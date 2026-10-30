@@ -202,7 +202,7 @@
 | **P1-R1** | `alembic upgrade head` 实跑 + `downgrade` 回滚验证 | ✅ **已闭合**（0001→0002→0003 往返验证通过） |
 | **P1-R2** | 8 条集成验收用例（幂等 / scope 回滚 / 乱序 / 失败注入 / fixture 回放） | ✅ **已闭合**（9 条全绿） |
 | **P1-R3** | `POST /internal/events` 端到端（入库 + Outbox 各一条） | ✅ **已闭合** |
-| **P1-R4** | Gitee 仓库建立 + 流水线首跑 | **阻塞：需远程仓库地址** |
+| **P1-R4** | Gitee 仓库建立 + 流水线首跑 | ⏳ **进行中**：仓库已建（`gitee.com/Leonx_niu/nexus-core-agent`），首次提交完成 `acc874e`（162 文件 / 21774 行），全闸门本地通过；**待**：Gitee 凭据推送 + `P1-R4` 流水线首跑 |
 | **P1-R5** | `pre-commit install` 实装 | ✅ **已闭合**（`.git/hooks/pre-commit` 已生成） |
 
 ### P1-R2 的 8 条用例清单（恢复后照此实现）
@@ -272,3 +272,4 @@
 | 2026-10-30 | 数据库解封物料就绪：`docker-compose.yml`（PG17+pgvector / Redis）、`.env.example`、`scripts/wait_for_db.py`、`Dockerfile` |
 | 2026-10-30 | **数据库就绪**；新建《数据库设计 v1》；迁移 0002/0003 落地 15 张表；**闭合 P1-R1**；17 条约束测试全绿；发现并修正自引用外键必须 DEFERRABLE 的设计缺陷 |
 | 2026-10-30 | **闭合 P1-R2 / P1-R3 / P1-R5**：9 条验收用例 + 8 条接口端到端全绿；发现并修正 `ReceiveEventHandler` 消息先于会话插入导致外键失败的真实 bug；pre-commit 钩子已安装 |
+| 2026-10-30 | **首次提交 `acc874e`**（162 文件 / 21774 行，P0+P1 全量）；解通 pre-commit 4 个连环坑：formatter 不固定 → CRLF → ruff 需 `--force-exclude` → 临时目录找不到 `pyproject.toml`。最终 `gen_contracts.py` 改为「`.codegen_tmp` 仓内生成 → 用仓库 ruff 配置格式化 → 归一 LF」，漂移检查连续 3 次 exit=0 |
