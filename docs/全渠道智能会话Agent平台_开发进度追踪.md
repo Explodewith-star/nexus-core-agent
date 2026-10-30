@@ -33,7 +33,7 @@
 ✅ .importlinter 9 条分层契约
 ✅ 契约 codegen + 漂移检查（scripts/gen_contracts.py）
 ✅ pre-commit 闸门（6 个 hook）
-✅ Gitee CI 配置（.workflow/ci.yml）
+✅ 本地全量闸门 `scripts/gate.py`（7 步，约 8s；代替不可用的托管 CI）
 ✅ 配置 / 结构化日志 / Clock Port
 ✅ 6 条负向验证全部实际执行通过
 ✅ scripts/lint_imports.py（规避 Windows cp936 假失败）
@@ -202,7 +202,7 @@
 | **P1-R1** | `alembic upgrade head` 实跑 + `downgrade` 回滚验证 | ✅ **已闭合**（0001→0002→0003 往返验证通过） |
 | **P1-R2** | 8 条集成验收用例（幂等 / scope 回滚 / 乱序 / 失败注入 / fixture 回放） | ✅ **已闭合**（9 条全绿） |
 | **P1-R3** | `POST /internal/events` 端到端（入库 + Outbox 各一条） | ✅ **已闭合** |
-| **P1-R4** | Gitee 仓库建立 + 流水线首跑 | ⏳ **进行中**：仓库已建（`gitee.com/Leonx_niu/nexus-core-agent`），首次提交完成 `acc874e`（162 文件 / 21774 行），全闸门本地通过；**待**：Gitee 凭据推送 + `P1-R4` 流水线首跑 |
+| **P1-R4** | Gitee 仓库建立 + 流水线首跑 | 🟡 **半数闭合**：仓库 `gitee.com/Leonx_niu/nexus-core-agent` 已建，首次提交 `acc874e` + 文档提交 `f3fa5a6` 已推送，全闸门本地通过。**流水线不可用** → 转 **TD-6**（Gitee Go 的 Python 上限 3.9 / 无 Docker，详见技术债表） |
 | **P1-R5** | `pre-commit install` 实装 | ✅ **已闭合**（`.git/hooks/pre-commit` 已生成） |
 
 ### P1-R2 的 8 条用例清单（恢复后照此实现）
@@ -240,6 +240,23 @@
 | **TD-3** | `OutboxRelay` 未接线（类已完成，无调用方） | 事件不会真正投递 | P4-R6 |
 | **TD-4** | 未实现 OTel 埋点 | 无跨服务 trace | P6 |
 | **TD-5** | 成本记账只有原始数据，无聚合与告警 | 无法评估真实花费 | P4-R8 |
+| **TD-6** | **托管 CI 不可用，已用本地闸门替代**。Gitee Go 的 `build@python` 插件仅支持 Python 2.7/3.6/3.7/3.8/3.9（CentOS 8.3 镜像），项目锁 3.12；且共享 runner 无 Docker，集成测试无法运行。**决策（2026-10-30）：删除 `.workflow/ci.yml`，改由 `scripts/gate.py` 承担「本地 CI」** | pre-commit 可被 `--no-verify` 绕过；`gate.py` 靠自觉执行，无强制力 | 出现第二名开发者 / 需要强制 PR 校验时，改用 GitHub Actions 镜像仓或自托管 runner |
+
+### TD-6 详细调研结论（2026-10-30）
+
+| 项 | 结论 | 依据 |
+|---|---|---|
+| 配置文件位置 | 仓库根 `.workflow/*.yml`，文件名无强制规则，可多个 | `help.gitee.com/gitee-go/get-started-in-3-steps` |
+| 顶层字段 | `version / name / displayName / triggers / strategy / variables / stages` | `/gitee-go/pipeline/basic-config` |
+| stage 嵌套 | `stages[]` 元素直接是 `name / displayName / strategy / trigger / executor / steps[]`，**没有 `stage:` 键**（文档示例的 `- stage:` 是笔误，以平台生成文件为准） | `gitee-go/spring-boot-maven-deploy-case:.workflow/pipeline-20221130.yml` |
+| step 字段 | `step:` 必须是**插件 ID**（`build@python` / `build@maven` / `shell@agent` / `deploy@agent` …），不能自造名字；脚本用插件私有字段 `commands:`，不是 `script:` | `/gitee-go/pipeline/scheduling`、`/gitee-go/plugin/ci-build` |
+| **Python 版本上限** | **2.7 / 3.6 / 3.7 / 3.8 / 3.9**，基础镜像 CentOS Linux 8.3.2011 | `/gitee-go/plugin/ci-build`（已实测抓取页面确认） |
+| 自定义镜像 | 旧版 YAML **无 `image:` 字段**；新版「基于镜像的脚本执行」插件支持自定义 Docker 镜像，但属另一代产品，字段映射未验证 | `/enterprise/pipeline/plugin/image-script-run` |
+| 启用方式 | **必须在网页「流水线」Tab 手动开通 + 新建流水线**；仅推 `.workflow/*.yml` 不会注册 Webhook | `/enterprise/pipeline/create`、`/enterprise/pipeline/source/trigger` |
+| 免费额度 | 每仓库 200 分钟（永久）+ 个人每月 500 分钟；新版按核分 1000/月 | `/gitee-go/price`、`/enterprise/pipeline/billing` |
+| 开通门槛 | 账号须绑手机号、仓库非空、有流水线权限 | `/gitee-go/get-started-in-3-steps` |
+
+**不可行的根因**：本项目 `requires-python >= 3.12`，且唯一有验证价值的测试（17 条 schema 约束 + 9 条收事件 + 8 条 API 端到端）需要真实 PostgreSQL。Gitee Go 共享 runner 两条都不满足。
 
 ---
 
@@ -273,3 +290,5 @@
 | 2026-10-30 | **数据库就绪**；新建《数据库设计 v1》；迁移 0002/0003 落地 15 张表；**闭合 P1-R1**；17 条约束测试全绿；发现并修正自引用外键必须 DEFERRABLE 的设计缺陷 |
 | 2026-10-30 | **闭合 P1-R2 / P1-R3 / P1-R5**：9 条验收用例 + 8 条接口端到端全绿；发现并修正 `ReceiveEventHandler` 消息先于会话插入导致外键失败的真实 bug；pre-commit 钩子已安装 |
 | 2026-10-30 | **首次提交 `acc874e`**（162 文件 / 21774 行，P0+P1 全量）；解通 pre-commit 4 个连环坑：formatter 不固定 → CRLF → ruff 需 `--force-exclude` → 临时目录找不到 `pyproject.toml`。最终 `gen_contracts.py` 改为「`.codegen_tmp` 仓内生成 → 用仓库 ruff 配置格式化 → 归一 LF」，漂移检查连续 3 次 exit=0 |
+| 2026-10-30 | **推送成功**（`main → origin/main`，`acc874e`）。调研 Gitee Go 后发现**托管 CI 对本项目不可行**：`build@python` 仅支持 ≤3.9、共享 runner 无 Docker、`step:` 必须为插件 ID。记入 **TD-6**，P1-R4 流水线部分转技术债 |
+| 2026-10-30 | **决策：放弃托管 CI，改本地闸门**。删除 `.workflow/ci.yml`（语法与平台不符，留着会误导）；新增 **`scripts/gate.py`**——把 CI 的 7 步检查收敛为一条命令（ruff format / ruff check / 分层契约 / 契约漂移 / mypy / unit+contract / integration），实测 8s 全过。`--full` 才跑需要 Docker 的集成测试，与 pre-commit 形成「快速钩子 + 全量验收」两层防线 |
