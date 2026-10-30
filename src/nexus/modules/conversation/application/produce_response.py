@@ -143,7 +143,7 @@ class ProduceResponseHandler:
                     kind="reply" if sendable else "no_reply",
                     occurred_at=now,
                     target_message_id=reply.decision.message_id,
-                    reason_code=_reason_code(reply),
+                    reason_code=reason_code(reply),
                 )
 
                 if sendable:
@@ -235,7 +235,7 @@ def _assemble(
     )
 
 
-def _reason_code(reply: ReplyOutcome) -> str:
+def reason_code(reply: ReplyOutcome) -> str:
     """三种"没发出去"必须能在审计里区分开。
 
     * ``decision.reason`` —— 规则判定不该回（``no_signal`` / ``cooldown`` …）

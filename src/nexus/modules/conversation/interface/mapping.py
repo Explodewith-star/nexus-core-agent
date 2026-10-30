@@ -5,16 +5,22 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from nexus.contracts.canonical_event import CanonicalEvent
 from nexus.modules.conversation.application.ports import InboundEventRecord
+from nexus.modules.conversation.application.produce_response import ProduceResponseCommand
+from nexus.modules.conversation.application.prompt import StableBlocks
 from nexus.modules.conversation.application.receive_event import ReceiveEventCommand
+from nexus.modules.conversation.domain.output_policy import Claim
+from nexus.modules.conversation.domain.participation import ParticipationSignal
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
     IncomingMessage,
 )
+from nexus.modules.conversation.interface.schemas import ReplyRequestBody
 
 
 def to_command(event: CanonicalEvent) -> ReceiveEventCommand:
@@ -63,3 +69,55 @@ def _content(event: CanonicalEvent) -> dict[str, Any]:
         "parts": [part.model_dump(mode="json") for part in event.content_parts],
         "mentions": [mention.model_dump(mode="json") for mention in (event.mentions or [])],
     }
+
+
+# ------------------------------------------------------------ 回复请求的映射
+
+DEFAULT_RULES = "你在群聊里答疑，只回答与工作、技术相关的具体问题。不知道就说不知道。"
+DEFAULT_PERSONA = "人格：直接、简短，不说客套话。"
+
+
+def to_reply_command(body: ReplyRequestBody, *, now: datetime) -> ProduceResponseCommand:
+    """HTTP 请求体 → 应用层命令。
+
+    ``occurred_at`` 缺省时用服务器当前时间：调试接口不该逼迫调用方
+    构造时间戳，但一旦提供就必须尊重（回放测试依赖它）。
+    """
+    occurred_at = body.occurred_at or now
+    return ProduceResponseCommand(
+        tenant_id=body.tenant_id,
+        workspace_id=body.workspace_id,
+        conversation_id=body.conversation_id,
+        message=IncomingMessage(
+            message_id=body.message_id,
+            sender_channel_user_id=body.sender_channel_user_id,
+            occurred_at=occurred_at,
+        ),
+        signal=ParticipationSignal(
+            message_id=body.message_id,
+            occurred_at=occurred_at,
+            text=body.text,
+            mentioned=body.signal.mentioned,
+            is_direct_message=body.signal.is_direct_message,
+            replies_to_agent=body.signal.replies_to_agent,
+            interest_score=body.signal.interest_score,
+        ),
+        stable=StableBlocks(
+            rules=body.rules or DEFAULT_RULES,
+            persona=body.persona or DEFAULT_PERSONA,
+        ),
+        scope=body.disclosure_scope,
+        sensitivity=body.sensitivity,
+        claims=tuple(
+            Claim(
+                claim_id=claim.claim_id,
+                text=claim.text,
+                verification=claim.verification,
+                evidence_refs=tuple(claim.evidence_refs),
+            )
+            for claim in body.claims
+        ),
+        memory=body.memory,
+        recent_messages=body.recent_messages,
+        max_chars=body.max_chars,
+    )

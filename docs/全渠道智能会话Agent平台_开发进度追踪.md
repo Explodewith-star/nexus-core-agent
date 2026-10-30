@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-30  
-> 当前基线：**363 个测试全绿（321 unit+contract / 42 integration），9 条分层契约 KEPT**
+> 当前基线：**375 个测试全绿（323 unit+contract / 52 integration），9 条分层契约 KEPT**
 
 ---
 
@@ -85,6 +85,7 @@
 ✅ ProduceResponseHandler（P4-R1 接线：读 state/预算 → 决策 → 生成 → 门禁 → 落库 → Outbox）
 ✅ World State 与 AutonomyBudget 持久化（P4-R2：JSONB 快照 + UPSERT，重启可恢复）
 ✅ chat_actions 审计流（每次决策都记，含 no_reply，可回答"为什么没回"）
+✅ `POST /internal/replies` 调试接口（可 curl 触发完整链路，`/health` 报告 llm_ready）
 ```
 
 ### P5 记忆治理（领域层已完成的规则）
@@ -214,6 +215,53 @@
 连续消息会进入冷却期（默认 8 秒），群聊主动发言频率将明显低于此前测试表现。
 这是设计意图而非回归——但接入微信时必须观察真实表现，8 秒对群聊可能偏长。
 
+### 验证手册（P4-R1 之后）
+
+**全量闸门（一条命令）**
+
+```powershell
+uv run python scripts/gate.py --full      # 7 步约 8 秒，含需要 Docker 的集成测试
+```
+
+**起服务并 curl**
+
+```powershell
+uv run uvicorn nexus.bootstrap.api:create_app --factory --host 127.0.0.1 --port 8000
+curl http://127.0.0.1:8000/health         # llm_ready=false 表示没配 key
+```
+
+```powershell
+# 群聊闲聊（不指向 Agent）→ 200，sendable=false，model_calls=0
+curl -X POST http://127.0.0.1:8000/internal/replies `
+  -H "Content-Type: application/json" `
+  -d '{\"conversation_id\":\"demo\",\"message_id\":\"m1\",\"text\":\"今天中午吃啥\",\"signal\":{\"interest_score\":0.05}}'
+
+# @ 它问技术问题 → 200，sendable=true，reply_text 是模型生成的话
+curl -X POST http://127.0.0.1:8000/internal/replies `
+  -H "Content-Type: application/json" `
+  -d '{\"conversation_id\":\"demo\",\"message_id\":\"m2\",\"text\":\"磁盘满了怎么排查\",\"signal\":{\"mentioned\":true}}'
+
+# 模型编造、无证据 → 200，sendable=false，blocked_reasons=[unsupported_claims]
+curl -X POST http://127.0.0.1:8000/internal/replies `
+  -H "Content-Type: application/json" `
+  -d '{\"conversation_id\":\"demo\",\"message_id\":\"m3\",\"text\":\"什么时候满的\",\"signal\":{\"mentioned\":true},\"claims\":[{\"claim_id\":\"c1\",\"text\":\"两小时前满了\",\"verification\":\"unsupported\"}]}'
+```
+
+响应里同时有人看的摘要（`sendable` / `reply_text` / `blocked_reasons` / `audit_reason_code`）
+和机读的完整 `CanonicalResponse`（`response` 字段）。
+
+**直接查库**
+
+```powershell
+docker exec nexus-postgres psql -U nexus -d nexus `
+  -c "SELECT kind, reason_code, occurred_at FROM chat_actions ORDER BY action_id DESC LIMIT 10;" `
+  -c "SELECT aggregate_id, payload->>'action' FROM outbox;" `
+  -c "SELECT conversation_id, energy FROM autonomy_budgets;"
+```
+
+**关键观察点**：`autonomy_budgets` 只在该说话时才有行；`chat_actions` 每次决策都有行；
+`outbox` 只有 `sendable=true` 才有行。
+
 ---
 
 ## 4. P1 未完成项（第一阶段的 DB 验收）
@@ -314,3 +362,5 @@
 | 2026-10-30 | **推送成功**（`main → origin/main`，`acc874e`）。调研 Gitee Go 后发现**托管 CI 对本项目不可行**：`build@python` 仅支持 ≤3.9、共享 runner 无 Docker、`step:` 必须为插件 ID。记入 **TD-6**，P1-R4 流水线部分转技术债 |
 | 2026-10-30 | **决策：放弃托管 CI，改本地闸门**。删除 `.workflow/ci.yml`（语法与平台不符，留着会误导）；新增 **`scripts/gate.py`**——把 CI 的 7 步检查收敛为一条命令（ruff format / ruff check / 分层契约 / 契约漂移 / mypy / unit+contract / integration），实测 8s 全过。`--full` 才跑需要 Docker 的集成测试，与 pre-commit 形成「快速钩子 + 全量验收」两层防线 |
 | 2026-10-30 | **闭合 P4-R1 + P4-R2**：新增 `ProduceResponseHandler`（P4-R1 接线）+ 三个新 Port（`ConversationState` / `AutonomyBudget` / `ChatAction`）+ 三个 SQL 仓储 + UoW 挂载。修正原计划的一处判断：扣预算移到「生成成功且可发送后」，避免上游 LLM 故障把 Agent 饿死。`model_suppressed:<reason>` 与规则拒绝的审计码分离。9 单元 + 8 集成（共 363 测试全绿）。mypy 抓到真实问题：unit/integration 同名测试模块冲突 → 集成版改名 `test_reply_persistence.py` |
+| 2026-10-30 | **修复审计盲点**（端到端演示发现）：门禁拦截时 `chat_actions` 记成 `(no_reply, direct_mention)`——"决定回复却没回复"的自相矛盾记录。`reason_code` 补齐 `output_policy_blocked:<reasons>` 分支，2 条测试锁死 |
+| 2026-10-30 | **新增 `POST /internal/replies`**：`ProduceResponseHandler` 接入组合根与 HTTP（此前无任何外部入口）。`build_container` 支持注入 `clock` / `llm` 供测试。`/health` 增加 `llm_ready`。请求体精简（人设可缺省），响应同时给人看摘要与机读完整 `CanonicalResponse`。10 条接口集成测试（含未配 key 的 503 兜底、非法枚举的 422 边界校验）。共 375 测试全绿 |

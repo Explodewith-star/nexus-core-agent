@@ -1,18 +1,53 @@
-"""组合根：所有依赖在这里显式装配，不使用隐式容器。"""
+"""组合根：所有依赖在这里显式装配，不使用隐式容器。
+
+这里也是唯一允许 import infrastructure 的地方（见 .importlinter 的
+``*-infra-bootstrap-only`` 契约）。因此"会话不存在时先建一行"这种
+需要直接碰 ORM 的前置动作，必须以可调用对象的形式从这里注入接口层，
+而不是让接口层去 import 仓储。
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from redis.asyncio import Redis
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from nexus.modules.conversation.application.produce_response import ProduceResponseHandler
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
+from nexus.modules.conversation.application.reply import (
+    ReplyGenerationConfig,
+    ReplyGenerator,
+)
+from nexus.modules.conversation.application.reply_pipeline import ReplyPipeline
+from nexus.modules.conversation.domain.output_policy import OutputPolicy
+from nexus.modules.conversation.domain.participation import (
+    ParticipationConfig,
+    ParticipationPolicy,
+)
+from nexus.modules.conversation.infrastructure.models import ConversationRow
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
+from nexus.modules.conversation.interface.http import EnsureConversation
 from nexus.shared.application.clock import Clock
+from nexus.shared.application.llm import LlmCallError, LlmProvider, LlmRequest, LlmResponse
 from nexus.shared.infra.clock import SystemClock
 from nexus.shared.infra.config import Settings, get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
+from nexus.shared.infra.llm_deepseek import DeepSeekProvider
+
+
+class _UnconfiguredLlm:
+    """未配置 API Key 时的占位。
+
+    真实调用抛 ``LlmCallError``，由 ``ReplyGenerator`` 转成 ``Result``
+    的失败分支，最终以 5xx 返回。比启动即崩更好：``/events`` 不依赖
+    LLM，仍可正常使用。
+    """
+
+    async def complete(self, request: LlmRequest) -> LlmResponse:
+        raise LlmCallError("未配置 NEXUS_DEEPSEEK_API_KEY", retryable=False)
 
 
 @dataclass(frozen=True)
@@ -22,27 +57,93 @@ class Container:
     session_factory: async_sessionmaker[AsyncSession]
     redis: Redis
     clock: Clock
+    llm: LlmProvider
+    llm_ready: bool
     receive_event_handler: ReceiveEventHandler
+    produce_response_handler: ProduceResponseHandler
+    ensure_conversation: EnsureConversation
 
 
-def build_container(settings: Settings | None = None) -> Container:
+def _make_ensure_conversation(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> EnsureConversation:
+    async def ensure_conversation(
+        conversation_id: str, tenant_id: str, workspace_id: str | None
+    ) -> None:
+        """幂等：已存在则原样保留，绝不覆盖 state 与预算。"""
+        async with session_factory() as session:
+            exists = await session.scalar(
+                select(ConversationRow.conversation_id).where(
+                    ConversationRow.conversation_id == conversation_id
+                )
+            )
+            if exists is not None:
+                return
+            session.add(
+                ConversationRow(
+                    conversation_id=conversation_id,
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    channel_type="internal",
+                    channel_instance_id="internal",
+                    kind="group",
+                    message_count=0,
+                    state={},
+                    version=0,
+                )
+            )
+            await session.commit()
+
+    return ensure_conversation
+
+
+def build_container(
+    settings: Settings | None = None,
+    *,
+    clock: Clock | None = None,
+    llm: LlmProvider | None = None,
+) -> Container:
+    """``clock`` 与 ``llm`` 可注入，供集成测试固定时间与替换模型实现。"""
     settings = settings or get_settings()
 
     engine = create_engine(settings.database_url)
     session_factory = create_session_factory(engine)
     redis = Redis.from_url(settings.redis_url)
-    clock: Clock = SystemClock()
+    resolved_clock: Clock = clock or SystemClock()
 
-    handler = ReceiveEventHandler(
-        uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
-        clock=clock,
+    configured = settings.deepseek_api_key
+    resolved_llm: LlmProvider = (
+        llm
+        if llm is not None
+        else (
+            DeepSeekProvider(configured, default_model=settings.llm_model)
+            if configured
+            else _UnconfiguredLlm()
+        )
     )
+
+    pipeline = ReplyPipeline(
+        participation=ParticipationPolicy(ParticipationConfig()),
+        generator=ReplyGenerator(
+            resolved_llm, resolved_clock, ReplyGenerationConfig(model=settings.llm_model)
+        ),
+        output_policy=OutputPolicy(),
+    )
+
+    def uow_factory() -> Any:
+        return SqlAlchemyUnitOfWork(session_factory)
 
     return Container(
         settings=settings,
         engine=engine,
         session_factory=session_factory,
         redis=redis,
-        clock=clock,
-        receive_event_handler=handler,
+        clock=resolved_clock,
+        llm=resolved_llm,
+        llm_ready=bool(configured) or llm is not None,
+        receive_event_handler=ReceiveEventHandler(uow_factory=uow_factory, clock=resolved_clock),
+        produce_response_handler=ProduceResponseHandler(
+            uow_factory=uow_factory, clock=resolved_clock, pipeline=pipeline
+        ),
+        ensure_conversation=_make_ensure_conversation(session_factory),
     )

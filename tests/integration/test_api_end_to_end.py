@@ -16,11 +16,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.bootstrap.api import create_app
-from nexus.bootstrap.container import Container
-from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
-from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
+from nexus.bootstrap.container import build_container
 from nexus.shared.infra.config import get_settings
-from nexus.shared.infra.db import create_engine, create_session_factory
 
 pytestmark = pytest.mark.integration
 
@@ -37,30 +34,18 @@ class FixedClock:
 async def client():  # type: ignore[no-untyped-def]
     """构造一个指向真实数据库、但使用独立 session 的 app。"""
     settings = get_settings()
-    engine = create_engine(settings.database_url)
-    factory = create_session_factory(engine)
+    container = build_container(settings, clock=FixedClock())
+    engine = container.engine
 
-    async with factory() as s:
+    async with container.session_factory() as s:
         await s.execute(text("TRUNCATE outbox, messages, inbound_events, conversations CASCADE"))
         await s.commit()
 
-    handler = ReceiveEventHandler(
-        uow_factory=lambda: SqlAlchemyUnitOfWork(factory),
-        clock=FixedClock(),
-    )
-    container = Container(
-        settings=settings,
-        engine=engine,
-        session_factory=factory,
-        redis=__import__("redis.asyncio", fromlist=["Redis"]).Redis.from_url(settings.redis_url),
-        clock=FixedClock(),
-        receive_event_handler=handler,
-    )
     app = create_app(container)
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c, factory
+        yield c, container.session_factory
 
     await engine.dispose()
 
