@@ -14,11 +14,64 @@
 | RawMessage → CanonicalEvent 映射 | ✅ |
 | dry 发送（只记录不操作界面） | ✅ |
 | HTTP 投递到平台 `/internal/events` | ✅ |
-| UIA 真实发送 | ⬜ P3-2 |
-| 媒体下载（图片/语音） | ⬜ P3-3 |
-| **启动自检（`preflight`）** | ✅ 只读检查版本 / 密钥 / 采集通路 / 窗口 / UIA |
+| 出站消费（Redis → sender） | ✅ |
+| 启动自检 `preflight` | ✅ |
+| UIA 真实发送 | ⬜ P3-R1 |
+| 媒体下载（图片/语音） | ⬜ P3-R2 |
 
-### 启动自检
+### 真实微信测试前的检查清单
+
+> 前提认知：微信风控看的是**动作的时间分布**，不是"点了哪里"。
+> `vendor/wechatauto/rhythm.py` 记录了 2026-09-21 一次真实风控（被要求重新登录），
+> 此后所有驱动真实界面的操作都必须按真人节奏走。
+
+**第一次发送只能发给「文件传输助手」**（自己发给自己）。确认整条链路无误后，
+再考虑白名单里的群。理由：出错时伤害最小且可自查。
+
+#### 开跑前
+
+```powershell
+# 1. 自检必须全 OK（含微信主窗口与 UIA）
+uv run python -m nexus_channel_wechat.preflight
+
+# 2. 确认节奏档位是 calm（写动作间隔 6~14s，5 分钟内最多 3 次）
+#    环境变量 NEXUS_CHANNEL_RHYTHM，默认已是 calm
+```
+
+#### 必须开启的护栏
+
+| 护栏 | 配置 | 作用 |
+|---|---|---|
+| 拟人节奏 | `NEXUS_CHANNEL_RHYTHM=calm` | 动作间隔抖动 + 突发上限 + 跨进程节流 |
+| 数据库回读确认 | `NEXUS_CHANNEL_SEND_VERIFY=true` | 发了没落地能发现 |
+| 目标会话硬校验 | `NEXUS_CHANNEL_VERIFY_TARGET_CHAT=true` | 会话切错就放弃发送 |
+| 前台体检 | `NEXUS_CHANNEL_SKIP_WHEN_FULLSCREEN=true` | 全屏时不抢焦点 |
+| 白名单 | `NEXUS_CHANNEL_WHITELIST=<chat_id>` | 只对指定会话说话 |
+
+#### 平台侧配套
+
+- `AutonomyBudget.cooldown_seconds` 默认 20s（原 8s 已被评为过激）；
+- 群聊主动发言受 `group_interest_threshold` 限制，测试期建议保持 0.6 以上；
+- 不重试语义：`SendResult.retryable=False` 时 consumer 会 ACK 掉而非重试，
+  避免"已发出但未确认"演变成重复消息。
+
+#### 观察指标（出现任一项立即停）
+
+1. 手机端出现"登录环境异常"或要求重新扫码登录；
+2. 消息发送后 5 秒内对方未收到（真人可确认）；
+3. 连续两条消息发送间隔 < 6 秒；
+4. `chat_actions` 里同一会话 5 分钟内出现 3 次以上 `reply`；
+5. 电脑端微信出现"操作过于频繁"提示。
+
+#### 出问题时的止损
+
+1. 立即 `Ctrl+C` 停通道进程；
+2. 确认是否已发出（看手机端），再决定是否补发；
+3. 把 `NEXUS_CHANNEL_RHYTHM` 调到更保守（calm 已是最保守的可用档，
+   `off` 只是关闭节流，**不是更安全**）；
+4. 停用 uia 后端，回到 `dry` 继续开发平台侧。
+
+## 启动自检
 
 ```powershell
 python -m nexus_channel_wechat.preflight
@@ -34,18 +87,26 @@ python -m nexus_channel_wechat.preflight
 `wxid` 不需要手填——自检的「读取自身账号」会打印出来，填进
 `NEXUS_CHANNEL_SELF_WXID` 即可（或用 `db.get_self_info()` 自动获取）。
 
-## 为什么 `wechatauto` 不在本仓库
+## `wechatauto` 怎么管
 
-`wechatauto` 是对微信客户端的逆向实现（Apache-2.0），体量大且与微信版本强绑定。
-放进主仓库会污染平台代码、拉长构建、放大供应链风险。
+`wechatauto` 是对微信客户端的逆向实现（Apache-2.0），与微信版本强绑定。
 
-因此通过 `NEXUS_CHANNEL_WECHATAUTO_PATH` 指向本地副本；缺失时**直接报错**，
-不做静默降级。
+**本仓库自带一份副本**：`vendor/wechatauto/`（约 878 KB 纯 Python 源码）。
+默认就用它，**不需要配置任何路径**，与 fishDev 等外部项目没有运行时依赖。
 
-```powershell
-# 指向包含 wechatauto 包的目录（其下应有 wechatauto\__init__.py）
-$env:NEXUS_CHANNEL_WECHATAUTO_PATH = "C:\App\Development\AiAgent\fishDev\fishbot\vendor"
-```
+| 能力 | 说明 |
+|---|---|
+| 默认路径 | `<包目录>/vendor`（由 `source.resolve_vendor_path` 决定） |
+| 覆盖方式 | `NEXUS_CHANNEL_WECHATAUTO_PATH` 仅在临时对比别的副本时才需要 |
+| 版本 | `1.2.7.0+fishbot`，来源与裁剪说明见 `vendor/wechatauto/THIRD_PARTY.md` |
+| 许可 | Apache-2.0，许可证副本已随目录提供 |
+| 维护方式 | **由本仓库维护**，升级时手工对比上游并记录差异 |
+
+> 此前通过 `NEXUS_CHANNEL_WECHATAUTO_PATH` 指向 fishDev 的工作目录，属于活耦合：
+> 对方改一行我们静默受影响，对方移目录我们直接启动失败。现已解耦。
+>
+> `vendor/` 已从 ruff 与 mypy 中排除——那是第三方代码，不按本仓库规范检查，
+> 也不得顺手"修"它。
 
 ## 试运行（不需要微信）
 

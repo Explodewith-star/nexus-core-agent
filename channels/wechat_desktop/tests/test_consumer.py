@@ -27,16 +27,17 @@ INSTANCE = "wx-test"
 
 
 class RecordingSender:
-    """``ok`` 可运行时切换，用于模拟"先失败后恢复"。"""
+    """``ok`` / ``retryable`` 可运行时切换，用于模拟不同失败语义。"""
 
-    def __init__(self, *, ok: bool = True, detail: str = "fake") -> None:
+    def __init__(self, *, ok: bool = True, detail: str = "fake", retryable: bool = True) -> None:
         self.calls: list[tuple[str, str]] = []
         self.ok = ok
         self.detail = detail
+        self.retryable = retryable
 
     def send_text(self, conversation_id: str, text: str) -> SendResult:
         self.calls.append((conversation_id, text))
-        return SendResult(ok=self.ok, detail=self.detail, dry_run=True)
+        return SendResult(ok=self.ok, detail=self.detail, dry_run=True, retryable=self.retryable)
 
 
 @pytest.fixture
@@ -229,8 +230,8 @@ def test_expired_response_is_not_sent(client, names) -> None:  # type: ignore[no
 
 
 def test_send_failure_is_not_acked(client, names) -> None:  # type: ignore[no-untyped-def]
-    """发送失败必须留在 PEL，否则消息就丢了。"""
-    sender = RecordingSender(ok=False, detail="uia not ready")
+    """确定没发出去时留在 PEL，否则消息就丢了。"""
+    sender = RecordingSender(ok=False, detail="uia not ready", retryable=True)
     consumer_ = consumer(client, sender, names)
     push(client, names[0], payload())
 
@@ -241,9 +242,30 @@ def test_send_failure_is_not_acked(client, names) -> None:  # type: ignore[no-un
     assert client.xpending(names[0], names[1])["pending"] == 1, "失败的消息要留下重试"
 
 
+def test_ambiguous_send_is_acked_to_prevent_duplicates(client, names) -> None:  # type: ignore[no-untyped-def]
+    """**最危险的一条**：已操作发送但结果不明时，必须 ACK 掉。
+
+    UIA 已经点过发送、只是数据库没确认，消息可能已经到对方那里了。
+    这时如果按普通失败去重试，用户会收到两条一样的消息。
+    宁可少发一次（可人工补），也不要发两遍。
+    """
+    sender = RecordingSender(ok=False, detail="已操作发送，数据库未确认", retryable=False)
+    consumer_ = consumer(client, sender, names)
+    push(client, names[0], payload())
+
+    stats = consumer_.run_once()
+
+    assert stats.failed == 1
+    assert len(sender.calls) == 1, "不该重试"
+    assert client.xpending(names[0], names[1])["pending"] == 0, "必须 ACK，否则下轮会重发"
+    # 但只要再跑一轮也不该重发
+    consumer_.run_once()
+    assert len(sender.calls) == 1
+
+
 def test_failed_message_is_retried_on_next_run(client, names) -> None:  # type: ignore[no-untyped-def]
-    """上次失败的消息，下一轮应被重新读到（走 PEL 分支）。"""
-    sender = RecordingSender(ok=False)
+    """可重试的失败，下一轮应被重新读到（走 PEL 分支）。"""
+    sender = RecordingSender(ok=False, retryable=True)
     consumer_ = consumer(client, sender, names)
     push(client, names[0], payload())
 

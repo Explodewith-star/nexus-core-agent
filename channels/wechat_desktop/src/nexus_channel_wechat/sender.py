@@ -21,6 +21,18 @@ class SendResult:
     detail: str = ""
     dry_run: bool = False
     skipped: bool = False
+    retryable: bool = True
+    """失败后是否可以安全重试。
+
+    **只有"确定没发出去"才允许 True。** UIA 的本质是往当前窗口打字：
+    窗口不可见、会话校验失败、输入框没定位到——这些可以确定对方没收到，
+    重试是安全的。但一旦点过发送、只是**数据库未确认**，消息可能已经在
+    对方那里了，此时重试就是发两遍。
+
+    上游 fishbot 的经验（`_judge` 注释）：曾把"已操作发送但数据库未确认"
+    当成成功，结果上层以为发出了、对方什么也没收到；反过来把它当普通
+    失败去重试，就会重复骚扰。两种错都踩过，所以必须单独一档。
+    """
 
 
 class OutboundSender(Protocol):
@@ -33,6 +45,10 @@ class DrySender:
     def send_text(self, conversation_id: str, text: str) -> SendResult:
         LOGGER.info("[dry] -> %s: %s", conversation_id, text.replace("\n", " ⏎ "))
         return SendResult(ok=True, detail="dry-run", dry_run=True)
+
+
+class AmbiguousSendError(RuntimeError):
+    """已操作发送但无法确认结果。**不可重试**——重试会导致重复消息。"""
 
 
 class UiaSenderNotImplementedError(RuntimeError):

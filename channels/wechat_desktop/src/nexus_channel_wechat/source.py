@@ -25,21 +25,30 @@ LOGGER = logging.getLogger("nexus.channel.wechat.source")
 _IGNORED_PREFIXES = ("gh_", "weixin", "fmessage", "medianote", "floatbottle")
 
 
+#: 包内自带的 vendor 副本。默认用它，与任何外部项目无关。
+BUNDLED_VENDOR = Path(__file__).resolve().parents[2] / "vendor"
+
+
 class VendorUnavailableError(RuntimeError):
-    """wechatauto 不可用（路径未配置或导入失败）。"""
+    """wechatauto 不可用（路径不存在或导入失败）。"""
 
 
-def load_wechatauto(vendor_path: str) -> ModuleType:
+def resolve_vendor_path(configured: str = "") -> Path:
+    """确定 vendor 目录。
+
+    默认使用**包内副本** ``channels/wechat_desktop/vendor``，因此本通道与
+    fishDev 之类的外部项目没有任何运行时依赖。``NEXUS_CHANNEL_WECHATAUTO_PATH``
+    只在临时对比或调试别的副本时才需要设置。
+    """
+    return Path(configured).expanduser().resolve() if configured else BUNDLED_VENDOR
+
+
+def load_wechatauto(vendor_path: str = "") -> ModuleType:
     """把 vendor 目录加入 ``sys.path`` 后导入 ``wechatauto``。
 
     这里不做任何"降级为模拟数据"的兜底——静默降级会让线上问题难以发现。
     """
-    if not vendor_path:
-        raise VendorUnavailableError(
-            "未配置 NEXUS_CHANNEL_WECHATAUTO_PATH；只读真实微信需要指向 包含 wechatauto 包的目录"
-        )
-
-    path = Path(vendor_path).expanduser().resolve()
+    path = resolve_vendor_path(vendor_path)
     if not (path / "wechatauto").is_dir():
         raise VendorUnavailableError(f"目录下找不到 wechatauto 包：{path}")
 
@@ -97,7 +106,7 @@ class WechatDbSource:
         self._primed = False
 
     @classmethod
-    def open(cls, vendor_path: str, **kwargs: Any) -> WechatDbSource:
+    def open(cls, vendor_path: str = "", **kwargs: Any) -> WechatDbSource:
         wechatauto = load_wechatauto(vendor_path)
         return cls(wechatauto.WeChatDB(), **kwargs)
 

@@ -195,6 +195,18 @@ class ResponseConsumer:
             return ConsumeStats(read=1, skipped=1)
 
         result = self._sender.send_text(str(conversation_id), text)
+
+        if not result.ok and not result.retryable:
+            # 已操作发送但结果不明：ACK 掉，宁可少发一次也不发两遍。
+            # 必须 ERROR 级别留痕，这是一条需要人工核对的消息。
+            LOGGER.error(
+                "发送结果不确定，已 ACK 防止重复（请人工确认是否送达）：conversation=%s detail=%s",
+                conversation_id,
+                result.detail,
+            )
+            self._ack(entry_id)
+            return ConsumeStats(read=1, failed=1)
+
         if not result.ok:
             LOGGER.error(
                 "发送失败（不 ACK，留待重试）：conversation=%s detail=%s",

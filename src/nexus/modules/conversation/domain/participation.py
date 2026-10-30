@@ -117,7 +117,11 @@ class ParticipationDecision:
 
 @dataclass(frozen=True, kw_only=True)
 class ParticipationConfig(ValueObject):
-    cooldown_seconds: int = 8
+    #: 主动发言后的静默期。取 20s 而非更短，是因为真实微信通道受
+    #: wechatauto 的 rhythm 节流约束（calm 档写动作间隔 6~14s、5 分钟
+    #: 内最多 3 次）；平台侧若比它更激进，风控看到的仍是机器节奏。
+    #: 直接 @ / 私聊不受此限，见 ParticipationPolicy.decide。
+    cooldown_seconds: int = 20
     group_interest_threshold: float = 0.6
     base_cost: int = 5
     cost_per_100_chars: int = 2

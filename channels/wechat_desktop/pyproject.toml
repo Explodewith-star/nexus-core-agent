@@ -41,6 +41,8 @@ packages = ["src/nexus_channel_wechat"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+# vendor 是第三方代码（Apache-2.0），不按本仓库规范检查，也不得顺手"修"它
+extend-exclude = ["vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF", "S"]
@@ -53,7 +55,9 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 python_version = "3.12"
 strict = true
 mypy_path = "src"
+# 只检查本仓库代码；vendor 是第三方实现，见 THIRD_PARTY.md
 files = ["src", "tests"]
+exclude = ['^vendor/']
 
 [[tool.mypy.overrides]]
 module = ["wechatauto.*", "defusedxml.*"]

@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
+
+from nexus_channel_wechat.source import resolve_vendor_path
 
 BLOCKER = "blocker"
 WARNING = "warning"
@@ -72,14 +73,7 @@ class PreflightReport:
 
 
 def _vendor_import(vendor_path: str) -> tuple[Any | None, CheckResult]:
-    if not vendor_path:
-        return None, CheckResult(
-            "vendor 路径",
-            False,
-            BLOCKER,
-            "未配置 NEXUS_CHANNEL_WECHATAUTO_PATH",
-        )
-    path = Path(vendor_path).expanduser().resolve()
+    path = resolve_vendor_path(vendor_path)
     if not (path / "wechatauto").is_dir():
         return None, CheckResult("vendor 路径", False, BLOCKER, f"目录下没有 wechatauto 包：{path}")
     if str(path) not in sys.path:
@@ -89,7 +83,10 @@ def _vendor_import(vendor_path: str) -> tuple[Any | None, CheckResult]:
     except Exception as exc:
         return None, CheckResult("导入 wechatauto", False, BLOCKER, f"{type(exc).__name__}: {exc}")
     version = getattr(wechatauto, "__version__", "unknown")
-    return wechatauto, CheckResult("导入 wechatauto", True, INFO, f"版本 {version}")
+    source = "配置指定" if vendor_path else "包内副本"
+    return wechatauto, CheckResult(
+        "导入 wechatauto", True, INFO, f"版本 {version}（{source}：{path}）"
+    )
 
 
 def _check_db_dir(wx: Any) -> tuple[str, CheckResult]:
