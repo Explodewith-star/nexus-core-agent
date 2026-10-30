@@ -1,0 +1,21 @@
+# 统一换行符，避免 Gitee CI 在 Linux 容器里执行带 CRLF 的脚本失败
+* text=auto
+
+*.py        text eol=lf
+*.pyi       text eol=lf
+*.toml      text eol=lf
+*.json      text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.md        text eol=lf
+*.cfg       text eol=lf
+*.ini       text eol=lf
+.importlinter text eol=lf
+.gitignore    text eol=lf
+.gitattributes text eol=lf
+
+# 二进制
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary

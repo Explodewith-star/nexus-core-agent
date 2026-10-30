@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0",
+  "event_id": "evt-0001",
+  "event_type": "message.created",
+  "occurred_at": "2026-10-30T12:00:00+08:00",
+  "received_at": "2026-10-30T12:00:00.180+08:00",
+  "scope": { "tenant_id": "t1", "workspace_id": "w1" },
+  "channel": {
+    "channel_type": "wechat_desktop",
+    "channel_instance_id": "wx-1",
+    "adapter_name": "wechat-desktop",
+    "adapter_version": "0.1.0"
+  },
+  "conversation": {
+    "conversation_id": "c-group-1",
+    "kind": "group",
+    "title": "技术交流群",
+    "participant_count": 12
+  },
+  "message": { "message_id": "m-0001", "channel_sequence": 1001 },
+  "sender": { "channel_user_id": "wxid_abc123", "display_name": "小明" },
+  "mentions": [
+    { "kind": "user", "channel_user_id": "wxid_bot", "display_name": "大肥鱼" }
+  ],
+  "content_parts": [{ "type": "text", "text": "@大肥鱼 今天服务器又挂了" }],
+  "sensitivity": "internal",
+  "idempotency_key": "wx-1:c-group-1:1001"
+}

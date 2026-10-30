@@ -1,0 +1,234 @@
+"""把内部结果装配成 ``CanonicalResponse``。
+
+这是平台与渠道之间唯一出站契约的生成点。四条约束：
+
+1. **只有 ``sendable`` 才允许产生 reply 动作**；不可发送时返回 ``no_reply``，
+   并保留门禁结论与 reason_code 供审计——"为什么不发"必须可追溯；
+2. **出口类型是契约模型本身**，不是裸 dict。装配即校验，字段拼错或类型
+   不符在装配时就失败，而不是等到发送方；
+3. **claims / disclosure 原样落进契约**，不做二次加工，避免门禁结论在
+   序列化过程中被悄悄放宽；
+4. **延迟原因分两层**：领域只表达平台策略（``PostponeReason``），渠道硬限制
+   （如公众号 5 秒被动回复窗口）由 interface 层在能力协商时注入。
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from nexus.contracts.canonical_response import CanonicalResponse, DeferReason
+from nexus.modules.conversation.application.reply_pipeline import ReplyOutcome
+from nexus.modules.conversation.domain.output_policy import (
+    DisclosureScope,
+    OutputPolicyDecision,
+)
+from nexus.shared.application.llm import LlmUsage
+from nexus.shared.domain.channel_capability import (
+    ChannelCapabilities,
+    ChannelNegotiator,
+    NegotiationResult,
+    OutboundFormat,
+    OutboundIntent,
+)
+from nexus.shared.domain.delivery import PostponeReason
+
+#: 领域原因 → 契约原因。``passive_ack_window`` 不在此表内：它属于渠道限制，
+#: 领域层不应知道任何具体渠道。测试保证本映射覆盖 ``PostponeReason`` 的全部取值。
+POSTPONE_TO_CONTRACT: dict[PostponeReason, DeferReason] = {
+    PostponeReason.RATE_LIMIT: DeferReason.rate_limit,
+    PostponeReason.QUIET_HOURS: DeferReason.quiet_hours,
+    PostponeReason.AWAITING_APPROVAL: DeferReason.awaiting_approval,
+    PostponeReason.HUMAN_HANDOFF: DeferReason.human_handoff,
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class DeliveryPlan:
+    """投递计划。``postpone`` 为 None 时立即发送。"""
+
+    postpone: PostponeReason | None = None
+    expires_at: datetime | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ResponseContext:
+    tenant_id: str
+    workspace_id: str | None
+    conversation_id: str
+    scope: DisclosureScope
+    created_at: datetime
+    idempotency_key: str
+    max_chars: int = 200
+    delivery: DeliveryPlan = field(default_factory=DeliveryPlan)
+    capabilities: ChannelCapabilities | None = None
+
+
+def build_idempotency_key(*, conversation_id: str, reply_to_message_id: str, text: str) -> str:
+    """同一目标 + 同一文本 → 同一键。重试不会产生重复消息。"""
+    digest = hashlib.sha256(
+        f"{conversation_id}\x00{reply_to_message_id}\x00{text}".encode()
+    ).hexdigest()
+    return f"resp:{conversation_id}:{digest[:24]}"
+
+
+def build_response(
+    *,
+    outcome: ReplyOutcome,
+    context: ResponseContext,
+    usage: LlmUsage | None = None,
+    latency_ms: int = 0,
+    provider: str = "deepseek",
+    model: str = "deepseek-flash",
+) -> CanonicalResponse:
+    """装配并校验成 ``CanonicalResponse``。"""
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "response_id": context.idempotency_key,
+        "created_at": context.created_at,
+        "scope": _scope(context),
+        "conversation_id": context.conversation_id,
+        "participation": {
+            "reason_code": outcome.decision.reason.value,
+            "autonomy_cost": outcome.decision.estimated_cost,
+            "confidence": outcome.decision.confidence,
+        },
+        "idempotency_key": context.idempotency_key,
+    }
+
+    if outcome.policy is not None:
+        payload["disclosure"] = _disclosure(outcome.policy, context.scope)
+
+    if not outcome.sendable:
+        payload["action"] = "no_reply"
+        payload["audit"] = {"evidence_refs": [], "memory_refs": [], "tool_calls": []}
+        return CanonicalResponse.model_validate(payload)
+
+    draft = outcome.draft
+    if draft is None:
+        raise ValueError("sendable 成立时 draft 必须存在")
+
+    payload["action"] = "reply"
+    payload["reply_to"] = {"message_id": outcome.decision.message_id, "quote": False}
+
+    negotiation = _negotiate(context, draft.text)
+    if negotiation is not None and not negotiation.feasible:
+        payload["action"] = "no_reply"
+        payload["render"] = {
+            "preferred_format": "plain_text",
+            "max_chars": context.max_chars,
+            "fallback_chain": ["plain_text"],
+            "capability_check": "unknown",
+        }
+        payload["audit"] = _audit(outcome, usage, latency_ms, provider, model)
+        return CanonicalResponse.model_validate(payload)
+
+    text = draft.text if negotiation is None else negotiation.text
+    payload["content_parts"] = [{"type": "text", "text": text}]
+    payload["delivery"] = _delivery(context.delivery, negotiation)
+    payload["render"] = _render(context, negotiation)
+    payload["audit"] = _audit(outcome, usage, latency_ms, provider, model)
+    return CanonicalResponse.model_validate(payload)
+
+
+def _negotiate(context: ResponseContext, text: str) -> NegotiationResult | None:
+    """能力协商。未声明能力时返回 None（保持向后兼容）。"""
+    if context.capabilities is None:
+        return None
+    return ChannelNegotiator.negotiate(
+        context.capabilities,
+        OutboundIntent(text=text, format=OutboundFormat.TEXT),
+        now=context.created_at,
+    )
+
+
+def _render(context: ResponseContext, negotiation: NegotiationResult | None) -> dict[str, Any]:
+    max_chars = context.max_chars
+    capability_check = "pass"
+    if context.capabilities is not None:
+        max_chars = min(max_chars, context.capabilities.presentation.max_text_chars)
+    if negotiation is not None and negotiation.degradations:
+        capability_check = "degraded"
+    return {
+        "preferred_format": "plain_text",
+        "max_chars": max_chars,
+        "fallback_chain": ["plain_text"],
+        "capability_check": capability_check,
+    }
+
+
+def _scope(context: ResponseContext) -> dict[str, Any]:
+    scope: dict[str, Any] = {"tenant_id": context.tenant_id}
+    if context.workspace_id:
+        scope["workspace_id"] = context.workspace_id
+    return scope
+
+
+def _delivery(plan: DeliveryPlan, negotiation: NegotiationResult | None = None) -> dict[str, Any]:
+    """平台策略优先，其次渠道能力协商结论。"""
+    if plan.postpone is not None:
+        payload: dict[str, Any] = {
+            "mode": "deferred",
+            "defer_reason": POSTPONE_TO_CONTRACT[plan.postpone].value,
+        }
+        if plan.expires_at is not None:
+            payload["expires_at"] = plan.expires_at
+        return payload
+
+    if negotiation is not None and negotiation.timing.deferred:
+        deferred: dict[str, Any] = {
+            "mode": "deferred",
+            "defer_reason": negotiation.timing.defer_reason,
+        }
+        if negotiation.timing.expires_at is not None:
+            deferred["expires_at"] = negotiation.timing.expires_at
+        return deferred
+
+    immediate: dict[str, Any] = {"mode": "immediate"}
+    if negotiation is not None and negotiation.timing.expires_at is not None:
+        immediate["expires_at"] = negotiation.timing.expires_at
+    return immediate
+
+
+def _disclosure(policy: OutputPolicyDecision, scope: DisclosureScope) -> dict[str, Any]:
+    return {
+        "scope": scope.value,
+        "decision": policy.decision.value,
+        "reasons": list(policy.reasons),
+        "redacted_claims": list(policy.redacted_claim_ids),
+    }
+
+
+def _audit(
+    outcome: ReplyOutcome,
+    usage: LlmUsage | None,
+    latency_ms: int,
+    provider: str,
+    model: str,
+) -> dict[str, Any]:
+    model_calls: list[dict[str, Any]] = []
+    if usage is not None:
+        model_calls.append(
+            {
+                "provider": provider,
+                "model": model,
+                "purpose": "reply_generation",
+                "input_tokens": usage.input_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "output_tokens": usage.output_tokens,
+                "latency_ms": latency_ms,
+            }
+        )
+
+    evidence: list[str] = []
+    for claim in outcome.claims:
+        evidence.extend(claim.evidence_refs)
+
+    return {
+        "model_calls": model_calls,
+        "memory_refs": [],
+        "evidence_refs": evidence,
+        "tool_calls": [],
+    }

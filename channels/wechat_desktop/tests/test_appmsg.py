@@ -1,0 +1,214 @@
+"""appmsg 解析测试。
+
+fixture 全部按 wechatauto 实现推导合成（见 appmsg.py 顶部注释）。
+真实样本到手后在此追加用例，不改解析器设计。
+"""
+
+from __future__ import annotations
+
+from nexus_channel_wechat.appmsg import (
+    AppMsgSubType,
+    parse_appmsg,
+    strip_group_prefix,
+)
+
+QUOTE_XML = """<appmsg appid="" sdkver="0">
+  <title>已经恢复了，是磁盘满了</title>
+  <des></des>
+  <type>57</type>
+  <refermsg>
+    <type>1</type>
+    <chatusr>wxid_abc123</chatusr>
+    <displayname>小明</displayname>
+    <content>今天服务器又挂了</content>
+  </refermsg>
+  <url></url>
+  <fromusername>wxid_bot</fromusername>
+</appmsg>"""
+
+PAT_XML = """<appmsg appid="" sdkver="0">
+  <title>"老张" 拍了拍 "大肥鱼"</title>
+  <type>62</type>
+  <patinfo>
+    <fromusername>wxid_zhang</fromusername>
+    <pattedusername>wxid_bot</pattedusername>
+    <pattemplate>拍了拍我</pattemplate>
+  </patinfo>
+</appmsg>"""
+
+LINK_XML = """<appmsg appid="" sdkver="0">
+  <title>一篇文章</title>
+  <des>摘要内容</des>
+  <type>5</type>
+  <url>https://example.com/a</url>
+</appmsg>"""
+
+
+# --------------------------------------------------------------------- 群前缀
+
+
+def test_strips_known_sender_prefix() -> None:
+    body = "wxid_abc123:\n<appmsg><type>57</type></appmsg>"
+
+    assert strip_group_prefix(body, "wxid_abc123").startswith("<appmsg>")
+
+
+def test_strips_unknown_sender_prefix_when_xml_follows() -> None:
+    body = "wxid_someone:\n<appmsg><type>62</type></appmsg>"
+
+    assert strip_group_prefix(body).startswith("<appmsg>")
+
+
+def test_does_not_strip_plain_text_colon() -> None:
+    body = "时间: 2026-10-30"
+
+    assert strip_group_prefix(body) == body
+
+
+def test_empty_content_yields_empty_string() -> None:
+    assert strip_group_prefix("") == ""
+
+
+# --------------------------------------------------------------------- 引用回复
+
+
+def test_quote_is_parsed() -> None:
+    parsed = parse_appmsg(QUOTE_XML)
+
+    assert parsed is not None
+    assert parsed.subtype == AppMsgSubType.QUOTE
+    assert parsed.is_quote is True
+    assert parsed.title == "已经恢复了，是磁盘满了"
+    assert parsed.quote is not None
+    assert parsed.quote.sender_channel_user_id == "wxid_abc123"
+    assert parsed.quote.sender_display_name == "小明"
+    assert parsed.quote.content == "今天服务器又挂了"
+    assert parsed.quote.is_non_text is False
+
+
+def test_quote_with_group_prefix_is_parsed() -> None:
+    parsed = parse_appmsg("wxid_abc123:\n" + QUOTE_XML, sender_channel_user_id="wxid_abc123")
+
+    assert parsed is not None
+    assert parsed.is_quote is True
+
+
+def test_quote_of_non_text_is_flagged() -> None:
+    xml = """<appmsg><type>57</type><title>这是啥</title>
+    <refermsg><content>&lt;msg&gt;&lt;img /&gt;&lt;/msg&gt;</content>
+    <chatusr>wxid_x</chatusr><displayname>某人</displayname></refermsg></appmsg>"""
+
+    parsed = parse_appmsg(xml)
+
+    assert parsed is not None
+    assert parsed.quote is not None
+    assert parsed.quote.is_non_text is True
+
+
+def test_entities_are_unescaped() -> None:
+    xml = """<appmsg><type>57</type><title>A &amp; B</title>
+    <refermsg><content>&lt;b&gt;x&lt;/b&gt;</content>
+    <chatusr>wxid_x</chatusr><displayname>名</displayname></refermsg></appmsg>"""
+
+    parsed = parse_appmsg(xml)
+
+    assert parsed is not None
+    assert parsed.title == "A & B"
+
+
+def test_cdata_title_is_supported() -> None:
+    xml = """<appmsg><type>57</type><title><![CDATA[带 <标签> 的标题]]></title>
+    <refermsg><content>原文</content><chatusr>w</chatusr><displayname>d</displayname></refermsg></appmsg>"""
+
+    parsed = parse_appmsg(xml)
+
+    assert parsed is not None
+    assert "带" in parsed.title
+
+
+# --------------------------------------------------------------------- 拍一拍
+
+
+def test_pat_is_parsed() -> None:
+    parsed = parse_appmsg(PAT_XML)
+
+    assert parsed is not None
+    assert parsed.subtype == AppMsgSubType.PAT
+    assert parsed.is_pat is True
+    assert parsed.pat is not None
+    assert parsed.pat.from_channel_user_id == "wxid_zhang"
+    assert parsed.pat.patted_channel_user_id == "wxid_bot"
+    assert "拍了拍" in parsed.pat.title
+
+
+def test_pat_and_quote_are_mutually_exclusive() -> None:
+    pat = parse_appmsg(PAT_XML)
+    quote = parse_appmsg(QUOTE_XML)
+
+    assert pat is not None and pat.quote is None
+    assert quote is not None and quote.pat is None
+
+
+# --------------------------------------------------------------------- 其他子类型
+
+
+def test_link_is_parsed() -> None:
+    parsed = parse_appmsg(LINK_XML)
+
+    assert parsed is not None
+    assert parsed.subtype == AppMsgSubType.LINK
+    assert parsed.title == "一篇文章"
+    assert parsed.description == "摘要内容"
+    assert parsed.url == "https://example.com/a"
+
+
+def test_unknown_subtype_is_preserved_as_int() -> None:
+    parsed = parse_appmsg("<appmsg><type>9999</type><title>未知</title></appmsg>")
+
+    assert parsed is not None
+    assert isinstance(parsed.subtype, int)
+    assert parsed.subtype == 9999
+
+
+# --------------------------------------------------------------------- 回退路径
+
+
+def test_bare_ampersand_falls_back_to_regex() -> None:
+    """未转义的 & 会让 ElementTree 失败，回退路径必须仍能解析。"""
+    broken = """<appmsg><type>57</type><title>A & B</title>
+    <refermsg><content>原文 & 更多</content>
+    <chatusr>wxid_x</chatusr><displayname>名</displayname></refermsg></appmsg>"""
+
+    parsed = parse_appmsg(broken)
+
+    assert parsed is not None
+    assert parsed.is_quote is True
+    assert "&" in parsed.title
+
+
+def test_truncated_xml_falls_back() -> None:
+    """截断的 XML 不崩溃；能提取到什么就提取什么，缺失字段保持为空。"""
+    truncated = "<appmsg><type>62</type><title>拍一拍</title>"
+
+    parsed = parse_appmsg(truncated)
+
+    assert parsed is not None
+    assert parsed.subtype == AppMsgSubType.PAT
+    assert parsed.title == "拍一拍"
+    # 没有 patinfo 就不伪造 PatInfo——否则上层会以为拿到了完整信息
+    assert parsed.pat is None
+
+
+# --------------------------------------------------------------------- 非 appmsg
+
+
+def test_plain_text_returns_none() -> None:
+    assert parse_appmsg("普通文本消息") is None
+
+
+def test_empty_returns_none() -> None:
+    assert parse_appmsg("") is None
+
+
+def test_appmsg_without_type_returns_none() -> None:
+    assert parse_appmsg("<appmsg><title>x</title></appmsg>") is None

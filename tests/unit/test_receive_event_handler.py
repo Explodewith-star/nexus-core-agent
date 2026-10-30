@@ -1,0 +1,275 @@
+"""ReceiveEventHandler 的单元测试。
+
+用内存版 UnitOfWork 代替数据库，验证：
+* 正常接收
+* 重复投递（I1，存储层语义）
+* 作用域不一致（I3）→ 返回 Err 且**无任何残留**
+* 乱序接收（I2）→ 不推进序列号
+* 非消息事件不产生消息行
+
+Fake UoW 具备真实事务语义：未提交的退出会恢复到进入时的快照，
+因此可以断言"失败后没有残留"。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, cast
+
+from nexus.modules.conversation.application.ports import (
+    ConversationUnitOfWork,
+    InboundEventRecord,
+    OutboxMessage,
+)
+from nexus.modules.conversation.application.receive_event import (
+    ReceiveEventCommand,
+    ReceiveEventHandler,
+    ReceiveEventResult,
+)
+from nexus.modules.conversation.domain.conversation import Conversation, ReceiveOutcome
+from nexus.modules.conversation.domain.value_objects import (
+    ConversationKind,
+    ConversationScope,
+    IncomingMessage,
+)
+from nexus.shared.application.result import Err, Ok
+from nexus.shared.domain.errors import ScopeMismatchError
+
+NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
+
+SCOPE = ConversationScope(
+    tenant_id="t1",
+    workspace_id="w1",
+    channel_type="wechat_desktop",
+    channel_instance_id="wx-1",
+)
+
+OTHER_SCOPE = ConversationScope(
+    tenant_id="t1",
+    workspace_id="w1",
+    channel_type="wechat_desktop",
+    channel_instance_id="wx-2",
+)
+
+
+class FakeClock:
+    def now(self) -> datetime:
+        return NOW
+
+
+@dataclass
+class FakeInboundEvents:
+    rows: dict[tuple[str, str, str], InboundEventRecord] = field(default_factory=dict)
+
+    async def add_if_absent(self, record: InboundEventRecord) -> bool:
+        key = (record.tenant_id, record.channel_instance_id, record.idempotency_key)
+        if key in self.rows:
+            return False
+        self.rows[key] = record
+        return True
+
+
+@dataclass
+class FakeConversations:
+    rows: dict[str, Conversation] = field(default_factory=dict)
+
+    async def get(self, conversation_id: str) -> Conversation | None:
+        return self.rows.get(conversation_id)
+
+    async def save(self, conversation: Conversation) -> None:
+        self.rows[conversation.id] = conversation
+
+
+@dataclass
+class FakeMessages:
+    rows: list[tuple[str, IncomingMessage, Mapping[str, Any]]] = field(default_factory=list)
+
+    async def add(
+        self,
+        conversation_id: str,
+        message: IncomingMessage,
+        content: Mapping[str, Any],
+    ) -> None:
+        self.rows.append((conversation_id, message, content))
+
+
+@dataclass
+class FakeOutbox:
+    rows: list[OutboxMessage] = field(default_factory=list)
+
+    async def add(self, message: OutboxMessage) -> None:
+        self.rows.append(message)
+
+
+class FakeUnitOfWork:
+    """具备快照回滚语义的事务替身。"""
+
+    def __init__(self) -> None:
+        self.inbound_events = FakeInboundEvents()
+        self.conversations = FakeConversations()
+        self.messages = FakeMessages()
+        self.outbox = FakeOutbox()
+        self.committed = False
+        self.rolled_back = False
+        self._snapshot: tuple[Any, ...] | None = None
+
+    async def __aenter__(self) -> FakeUnitOfWork:
+        self.committed = False
+        self.rolled_back = False
+        self._snapshot = (
+            dict(self.inbound_events.rows),
+            dict(self.conversations.rows),
+            list(self.messages.rows),
+            list(self.outbox.rows),
+        )
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        if self.committed:
+            return
+        inbound, conversations, messages, outbox = self._snapshot or ({}, {}, [], [])
+        self.inbound_events.rows.clear()
+        self.inbound_events.rows.update(inbound)
+        self.conversations.rows.clear()
+        self.conversations.rows.update(conversations)
+        self.messages.rows = list(messages)
+        self.outbox.rows = list(outbox)
+        self.rolled_back = True
+
+    async def commit(self) -> None:
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+
+
+def make_command(
+    *,
+    idempotency_key: str = "idem-1",
+    event_id: str = "evt-1",
+    conversation_id: str = "conv-1",
+    scope: ConversationScope = SCOPE,
+    message_id: str = "m1",
+    sequence: int | None = 10,
+    with_message: bool = True,
+) -> ReceiveEventCommand:
+    record = InboundEventRecord(
+        event_id=event_id,
+        tenant_id=scope.tenant_id,
+        workspace_id=scope.workspace_id,
+        channel_type=scope.channel_type,
+        channel_instance_id=scope.channel_instance_id,
+        conversation_id=conversation_id,
+        message_id=message_id if with_message else None,
+        event_type="message.created",
+        occurred_at=NOW,
+        idempotency_key=idempotency_key,
+        payload={"raw": "ignored"},
+    )
+    message = (
+        IncomingMessage(
+            message_id=message_id,
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+            channel_sequence=sequence,
+        )
+        if with_message
+        else None
+    )
+    return ReceiveEventCommand(
+        record=record,
+        scope=scope,
+        conversation_kind=ConversationKind.GROUP,
+        conversation_title="测试群",
+        message=message,
+        content={"parts": [{"type": "text", "text": "hi"}]},
+    )
+
+
+def make_handler(uow: FakeUnitOfWork) -> ReceiveEventHandler:
+    return ReceiveEventHandler(
+        uow_factory=lambda: cast(ConversationUnitOfWork, uow),
+        clock=FakeClock(),
+    )
+
+
+async def test_first_event_creates_conversation_and_outbox() -> None:
+    uow = FakeUnitOfWork()
+
+    result = await make_handler(uow).handle(make_command())
+
+    assert isinstance(result, Ok)
+    body: ReceiveEventResult = result.value
+    assert body.duplicate is False
+    assert body.outcome is ReceiveOutcome.ACCEPTED
+    assert uow.committed is True
+    assert len(uow.inbound_events.rows) == 1
+    assert len(uow.messages.rows) == 1
+    assert len(uow.outbox.rows) == 1
+    assert uow.outbox.rows[0].event_type == "MessageReceived"
+    conversation = uow.conversations.rows["conv-1"]
+    assert conversation.message_count == 1
+    assert conversation.last_sequence == 10
+
+
+async def test_duplicate_event_has_no_side_effects() -> None:
+    uow = FakeUnitOfWork()
+    handler = make_handler(uow)
+    await handler.handle(make_command())
+
+    result = await handler.handle(make_command(event_id="evt-2", message_id="m2"))
+
+    assert isinstance(result, Ok)
+    assert result.value.duplicate is True
+    assert len(uow.inbound_events.rows) == 1
+    assert len(uow.messages.rows) == 1
+    assert len(uow.outbox.rows) == 1
+
+
+async def test_scope_mismatch_returns_error_and_leaves_no_trace() -> None:
+    uow = FakeUnitOfWork()
+    handler = make_handler(uow)
+    await handler.handle(make_command())
+
+    result = await handler.handle(
+        make_command(idempotency_key="idem-2", event_id="evt-2", scope=OTHER_SCOPE)
+    )
+
+    assert isinstance(result, Err)
+    assert isinstance(result.error, ScopeMismatchError)
+    assert uow.committed is False
+    assert len(uow.inbound_events.rows) == 1
+    assert len(uow.messages.rows) == 1
+    assert len(uow.outbox.rows) == 1
+    assert uow.conversations.rows["conv-1"].message_count == 1
+
+
+async def test_out_of_order_message_is_accepted_without_advancing_sequence() -> None:
+    uow = FakeUnitOfWork()
+    handler = make_handler(uow)
+    await handler.handle(make_command())
+
+    result = await handler.handle(
+        make_command(idempotency_key="idem-2", event_id="evt-2", message_id="m-old", sequence=3)
+    )
+
+    assert isinstance(result, Ok)
+    assert result.value.outcome is ReceiveOutcome.OUT_OF_ORDER
+    conversation = uow.conversations.rows["conv-1"]
+    assert conversation.last_sequence == 10
+    assert conversation.message_count == 2
+
+
+async def test_non_message_event_persists_only_the_inbound_event() -> None:
+    uow = FakeUnitOfWork()
+
+    result = await make_handler(uow).handle(make_command(with_message=False))
+
+    assert isinstance(result, Ok)
+    assert result.value.outcome is None
+    assert len(uow.inbound_events.rows) == 1
+    assert uow.messages.rows == []
+    assert uow.outbox.rows == []
+    assert uow.conversations.rows["conv-1"].message_count == 0

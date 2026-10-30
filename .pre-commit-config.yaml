@@ -1,0 +1,42 @@
+# 本地钩子。全部通过 `uv run` 调用，保证与 CI 使用同一套版本。
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: ruff format
+        # --force-exclude：pre-commit 会传具体文件路径，而 ruff 默认
+        # 只在目录扫描时应用 exclude。不加则生成物会被格式化，导致契约漂移。
+        entry: uv run ruff format --force-exclude
+        language: system
+        types: [python]
+
+      - id: ruff-check
+        name: ruff check --fix
+        entry: uv run ruff check --force-exclude --fix
+        language: system
+        types: [python]
+
+      - id: mypy
+        name: mypy (strict)
+        entry: uv run mypy
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: import-linter
+        name: 分层契约 (import-linter)
+        entry: uv run python scripts/lint_imports.py
+        language: system
+        pass_filenames: false
+
+      - id: unit-tests
+        name: 单元测试
+        entry: uv run pytest tests/unit tests/contract
+        language: system
+        pass_filenames: false
+
+      - id: contract-drift
+        name: 契约产物漂移检查
+        entry: uv run python scripts/gen_contracts.py --check
+        language: system
+        pass_filenames: false

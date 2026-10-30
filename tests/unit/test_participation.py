@@ -1,0 +1,205 @@
+"""参与决策的规则顺序测试。
+
+每个用例都显式断言"为什么接/为什么不接"，因为 reason 会进入审计链——
+以后回看"它当时为什么说话"，靠的就是这个字段。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
+from nexus.modules.conversation.domain.participation import (
+    ParticipationConfig,
+    ParticipationPolicy,
+    ParticipationReason,
+    ParticipationSignal,
+    is_low_information,
+)
+from nexus.modules.conversation.domain.quiet_hours import QuietHours
+from nexus.modules.conversation.domain.world_state import (
+    AgentAction,
+    ConversationState,
+)
+
+T0 = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
+EMPTY = ConversationState()
+RICH = AutonomyBudget.full(T0, AutonomyRules(max_energy=100))
+
+
+def signal(**overrides: object) -> ParticipationSignal:
+    base: dict[str, object] = {
+        "message_id": "m1",
+        "occurred_at": T0,
+        "text": "今天服务器又挂了，帮忙看看",
+    }
+    base.update(overrides)
+    return ParticipationSignal(**base)  # type: ignore[arg-type]
+
+
+def decide(
+    policy: ParticipationPolicy,
+    sig: ParticipationSignal,
+    *,
+    state: ConversationState = EMPTY,
+    budget: AutonomyBudget = RICH,
+    now: datetime = T0,
+) -> ParticipationReason:
+    return policy.decide(sig, state, budget, now).reason
+
+
+# --------------------------------------------------------------------- 直接指向
+
+
+def test_direct_message_always_replies() -> None:
+    reason = decide(ParticipationPolicy(), signal(is_direct_message=True))
+
+    assert reason is ParticipationReason.DIRECT_MESSAGE
+
+
+def test_mention_replies() -> None:
+    assert (
+        decide(ParticipationPolicy(), signal(mentioned=True)) is ParticipationReason.DIRECT_MENTION
+    )
+
+
+def test_quote_reply_to_agent() -> None:
+    reason = decide(ParticipationPolicy(), signal(replies_to_agent=True))
+
+    assert reason is ParticipationReason.REPLY_TO_AGENT
+
+
+def test_pending_question_is_direct() -> None:
+    reason = decide(ParticipationPolicy(), signal(addressed_to_agent=True))
+
+    assert reason is ParticipationReason.DIRECT_QUESTION
+
+
+def test_direct_mention_beats_low_information() -> None:
+    reason = decide(ParticipationPolicy(), signal(text="嗯", mentioned=True))
+
+    assert reason is ParticipationReason.DIRECT_MENTION
+
+
+def test_direct_overrides_quiet_hours_and_cooldown() -> None:
+    policy = ParticipationPolicy(
+        ParticipationConfig(quiet_hours=QuietHours(start_hour=0, end_hour=23))
+    )
+    state = ConversationState(
+        last_agent_action=AgentAction(kind="reply", occurred_at=T0 - timedelta(seconds=2))
+    )
+
+    assert decide(policy, signal(mentioned=True), state=state) is ParticipationReason.DIRECT_MENTION
+
+
+def test_direct_but_budget_exhausted() -> None:
+    poor = AutonomyBudget(energy=1, last_refill_at=T0)
+
+    assert (
+        decide(ParticipationPolicy(), signal(mentioned=True), budget=poor)
+        is ParticipationReason.BUDGET_EXHAUSTED
+    )
+
+
+# --------------------------------------------------------------------- 非直接指向
+
+
+def test_cooldown_blocks_group_chatter() -> None:
+    state = ConversationState(
+        last_agent_action=AgentAction(kind="reply", occurred_at=T0 - timedelta(seconds=3))
+    )
+
+    assert decide(ParticipationPolicy(), signal(), state=state) is ParticipationReason.COOLDOWN
+
+
+def test_cooldown_expires() -> None:
+    state = ConversationState(
+        last_agent_action=AgentAction(kind="reply", occurred_at=T0 - timedelta(seconds=30))
+    )
+    policy = ParticipationPolicy(ParticipationConfig(group_interest_threshold=0.9))
+
+    assert decide(policy, signal(), state=state) is ParticipationReason.NO_SIGNAL
+
+
+def test_quiet_hours_block_until_directed() -> None:
+    policy = ParticipationPolicy(
+        ParticipationConfig(quiet_hours=QuietHours(start_hour=22, end_hour=8))
+    )
+    night = T0.replace(hour=23)
+
+    assert decide(policy, signal(occurred_at=night), now=night) is ParticipationReason.QUIET_HOURS
+
+
+def test_low_information_in_group() -> None:
+    assert decide(ParticipationPolicy(), signal(text="哈哈")) is ParticipationReason.LOW_INFORMATION
+
+
+def test_interest_match_wins_when_threshold_met() -> None:
+    policy = ParticipationPolicy(ParticipationConfig(group_interest_threshold=0.5))
+
+    assert (
+        decide(policy, signal(text="这个编译器优化太离谱了", interest_score=0.8))
+        is ParticipationReason.INTEREST_MATCH
+    )
+
+
+def test_no_signal_when_below_threshold() -> None:
+    policy = ParticipationPolicy(ParticipationConfig(group_interest_threshold=0.9))
+
+    assert (
+        decide(policy, signal(text="今天天气不错", interest_score=0.2))
+        is ParticipationReason.NO_SIGNAL
+    )
+
+
+def test_interest_match_requires_budget() -> None:
+    poor = AutonomyBudget(energy=2, last_refill_at=T0)
+    policy = ParticipationPolicy(ParticipationConfig(group_interest_threshold=0.5))
+
+    assert (
+        decide(policy, signal(text="编译器的寄存器分配问题", interest_score=0.9), budget=poor)
+        is ParticipationReason.BUDGET_EXHAUSTED
+    )
+
+
+# --------------------------------------------------------------------- 成本估算
+
+
+def test_cost_grows_with_length() -> None:
+    policy = ParticipationPolicy(
+        ParticipationConfig(base_cost=5, cost_per_100_chars=2, max_cost=30)
+    )
+
+    assert policy.estimate_cost(None) == 5
+    assert policy.estimate_cost("短") == 5
+    assert policy.estimate_cost("字" * 150) == 7
+    assert policy.estimate_cost("字" * 5000) == 30
+
+
+def test_decision_carries_cost_and_confidence() -> None:
+    decision = ParticipationPolicy().decide(signal(mentioned=True), EMPTY, RICH, T0)
+
+    assert decision.estimated_cost == 5
+    assert decision.confidence == 1.0
+    assert decision.message_id == "m1"
+
+
+# --------------------------------------------------------------------- 低信息量判定
+
+
+@pytest.mark.parametrize("text", ["嗯", "哦", "？", "。。。", "  ", "哈哈", "OK"])
+def test_low_information_examples(text: str) -> None:
+    assert is_low_information(text) is True
+
+
+@pytest.mark.parametrize(
+    "text", ["今天服务器又挂了", "为什么我的进程 OOM 了", "嗯嗯，不过还有个问题"]
+)
+def test_high_information_examples(text: str) -> None:
+    assert is_low_information(text) is False
+
+
+def test_none_text_is_not_low_information() -> None:
+    assert is_low_information(None) is False

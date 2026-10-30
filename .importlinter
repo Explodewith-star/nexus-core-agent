@@ -1,0 +1,102 @@
+[importlinter]
+root_package = nexus
+include_external_packages = True
+
+# 1) Domain layer must not depend on any framework
+[importlinter:contract:domain-pure]
+name = domain layer is framework free
+type = forbidden
+source_modules =
+    nexus.shared.domain
+    nexus.modules.conversation.domain
+    nexus.modules.identity.domain
+forbidden_modules =
+    fastapi
+    sqlalchemy
+    alembic
+    redis
+    httpx
+    openai
+    asyncpg
+    pydantic
+    pydantic_settings
+    structlog
+
+# 2) Dependencies point inward only
+[importlinter:contract:conversation-layers]
+name = conversation layers
+type = layers
+layers =
+    nexus.modules.conversation.interface
+    nexus.modules.conversation.application
+    nexus.modules.conversation.domain
+
+[importlinter:contract:identity-layers]
+name = identity layers
+type = layers
+layers =
+    nexus.modules.identity.interface
+    nexus.modules.identity.application
+    nexus.modules.identity.domain
+
+# 3) infrastructure may only be imported by bootstrap
+[importlinter:contract:conversation-infra-independent]
+name = conversation infra bootstrap only
+type = forbidden
+source_modules =
+    nexus.modules.conversation.domain
+    nexus.modules.conversation.application
+    nexus.modules.conversation.interface
+forbidden_modules =
+    nexus.modules.conversation.infrastructure
+
+[importlinter:contract:identity-infra-independent]
+name = identity infra bootstrap only
+type = forbidden
+source_modules =
+    nexus.modules.identity.domain
+    nexus.modules.identity.application
+    nexus.modules.identity.interface
+forbidden_modules =
+    nexus.modules.identity.infrastructure
+
+# 4) Modules talk through api.py only
+[importlinter:contract:conversation-hides-identity]
+name = conversation hides identity internals
+type = forbidden
+source_modules =
+    nexus.modules.conversation
+forbidden_modules =
+    nexus.modules.identity.domain
+    nexus.modules.identity.application
+    nexus.modules.identity.infrastructure
+allow_indirect_imports = True
+
+[importlinter:contract:identity-hides-conversation]
+name = identity hides conversation internals
+type = forbidden
+source_modules =
+    nexus.modules.identity
+forbidden_modules =
+    nexus.modules.conversation.domain
+    nexus.modules.conversation.application
+    nexus.modules.conversation.infrastructure
+allow_indirect_imports = True
+
+# 5) shared must not depend on any business module
+[importlinter:contract:shared-independent]
+name = shared independent
+type = forbidden
+source_modules =
+    nexus.shared
+forbidden_modules =
+    nexus.modules
+# 6) contracts is a platform layer: modules may use it, it must not use modules
+[importlinter:contract:contracts-independent]
+name = contracts do not depend on platform internals
+type = forbidden
+source_modules =
+    nexus.contracts
+forbidden_modules =
+    nexus.modules
+    nexus.shared

@@ -1,0 +1,149 @@
+"""DeepSeek 官方 API 适配器（OpenAI 兼容协议）。
+
+要点：
+
+* 只依赖 httpx，不引入供应商 SDK；
+* 429 / 5xx / 超时判定为**可重试**，4xx（除 429）判定为**不可重试**；
+* 解析 ``usage.prompt_cache_hit_tokens``，把缓存命中率暴露给上层——
+  这是"Prompt 前缀是否真的稳定"的唯一客观证据；
+* 退避函数可注入，测试中不必真的等待。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import httpx
+
+from nexus.shared.application.llm import (
+    LlmCallError,
+    LlmRequest,
+    LlmResponse,
+    LlmUsage,
+)
+
+DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEFAULT_MODEL = "deepseek-flash"
+
+_RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+Sleeper = Callable[[float], Awaitable[None]]
+
+
+class DeepSeekProvider:
+    """DeepSeek 官方 API。支持切换 base_url 以复用其他 OpenAI 兼容服务。"""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
+        default_model: str = DEFAULT_MODEL,
+        timeout_seconds: float = 60.0,
+        max_retries: int = 2,
+        base_backoff_seconds: float = 0.5,
+        client: httpx.AsyncClient | None = None,
+        sleep: Sleeper | None = None,
+    ) -> None:
+        if not api_key:
+            raise ValueError("缺少 API Key")
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+        self._default_model = default_model
+        self._max_retries = max_retries
+        self._base_backoff = base_backoff_seconds
+        self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
+        self._sleep: Sleeper = sleep or asyncio.sleep
+
+    async def complete(self, request: LlmRequest) -> LlmResponse:
+        payload = self._build_payload(request)
+        attempt = 0
+        last_error: LlmCallError | None = None
+
+        while attempt <= self._max_retries:
+            attempt += 1
+            started = time.perf_counter()
+            try:
+                response = await self._client.post(
+                    f"{self._base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+            except httpx.HTTPError as exc:
+                last_error = LlmCallError(f"网络异常：{exc}", retryable=True)
+                await self._backoff(attempt)
+                continue
+
+            if response.status_code in _RETRYABLE_STATUS:
+                last_error = LlmCallError(
+                    f"服务端可重试错误：{response.status_code}",
+                    retryable=True,
+                    status=response.status_code,
+                )
+                await self._backoff(attempt)
+                continue
+
+            if response.status_code >= 400:
+                raise LlmCallError(
+                    f"请求被拒绝：{response.status_code} {response.text[:300]}",
+                    retryable=False,
+                    status=response.status_code,
+                )
+
+            return self._parse(response, latency_ms=int((time.perf_counter() - started) * 1000))
+
+        raise last_error or LlmCallError("调用失败且无详细错误", retryable=True)
+
+    # ------------------------------------------------------------------ 内部
+    def _build_payload(self, request: LlmRequest) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": request.model or self._default_model,
+            "messages": [
+                {"role": message.role.value, "content": message.content}
+                for message in request.messages
+            ],
+            "temperature": request.temperature,
+            "stream": False,
+        }
+        if request.max_output_tokens is not None:
+            payload["max_tokens"] = request.max_output_tokens
+        if request.json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        return payload
+
+    def _parse(self, response: httpx.Response, *, latency_ms: int) -> LlmResponse:
+        try:
+            body: Any = response.json()
+            choice = body["choices"][0]
+            text = str(choice["message"]["content"])
+            finish_reason = choice.get("finish_reason")
+            usage_raw: Any = body.get("usage") or {}
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise LlmCallError(f"响应格式异常：{exc}", retryable=False) from exc
+
+        usage = LlmUsage(
+            input_tokens=int(usage_raw.get("prompt_tokens") or 0),
+            cached_tokens=int(usage_raw.get("prompt_cache_hit_tokens") or 0),
+            output_tokens=int(usage_raw.get("completion_tokens") or 0),
+        )
+        return LlmResponse(
+            text=text,
+            model=str(body.get("model") or self._default_model),
+            usage=usage,
+            finish_reason=None if finish_reason is None else str(finish_reason),
+            latency_ms=latency_ms,
+        )
+
+    async def _backoff(self, attempt: int) -> None:
+        if attempt > self._max_retries:
+            return
+        await self._sleep(self._base_backoff * (2 ** (attempt - 1)))
+
+    async def aclose(self) -> None:
+        await self._client.aclose()

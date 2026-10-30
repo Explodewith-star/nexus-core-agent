@@ -1,0 +1,96 @@
+"""Prompt 组装：把"稳定前缀"与"变动后缀"物理分开。
+
+背景（DR-004 §4.2）：上下文缓存命中价是未命中的 1/50，但**命中要求前缀逐字节一致**。
+因此：
+
+* system 消息只允许放稳定内容（规则、人格核心、工具契约）；
+* 记忆、近期消息、本轮指令一律放进 user 消息；
+* 组装的返回值带 ``system_fingerprint``，使"前缀是否稳定"可以被**断言**，
+  而不是靠评审时的自觉。
+
+另外提供保险丝：稳定区一旦出现时间戳或 UUID 这类易变标记，直接报错——
+这类东西几乎总是被误写进前缀，等发现缓存不命中时排查成本很高。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+
+from nexus.shared.application.llm import LlmMessage, LlmRole
+from nexus.shared.domain.errors import InvalidValueError
+
+SEPARATOR = "\n\n"
+
+#: 易变标记：ISO 时间、UUID。命中说明它们被误放进了稳定区。
+_VOLATILE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"),
+    re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class StableBlocks:
+    """稳定前缀。同一 Agent 实例生命周期内不应变化。"""
+
+    rules: str
+    persona: str
+    tool_contract: str = ""
+
+    def render(self) -> str:
+        if not self.rules.strip():
+            raise InvalidValueError("稳定区缺少 rules")
+        if not self.persona.strip():
+            raise InvalidValueError("稳定区缺少 persona")
+        parts = [block.strip() for block in (self.rules, self.persona, self.tool_contract)]
+        return SEPARATOR.join(part for part in parts if part)
+
+
+@dataclass(frozen=True, kw_only=True)
+class DynamicBlocks:
+    """变动后缀。每轮都可能不同。"""
+
+    memory: str = ""
+    recent_messages: str = ""
+    instruction: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class AssembledPrompt:
+    messages: tuple[LlmMessage, ...]
+    system_fingerprint: str
+    system_chars: int
+
+
+def find_volatile_markers(text: str) -> tuple[str, ...]:
+    return tuple(
+        match.group(0) for pattern in _VOLATILE_PATTERNS for match in pattern.finditer(text)
+    )
+
+
+def assemble_prompt(stable: StableBlocks, dynamic: DynamicBlocks) -> AssembledPrompt:
+    system = stable.render()
+
+    volatile = find_volatile_markers(system)
+    if volatile:
+        raise InvalidValueError(
+            "稳定区出现易变标记，会导致上下文缓存永不命中；请移到 DynamicBlocks",
+            markers=volatile[:3],
+        )
+
+    sections = [
+        (f"## 相关记忆\n{dynamic.memory}", dynamic.memory),
+        (f"## 最近对话\n{dynamic.recent_messages}", dynamic.recent_messages),
+        (f"## 本轮要求\n{dynamic.instruction}", dynamic.instruction),
+    ]
+    user = SEPARATOR.join(text for text, raw in sections if raw.strip()) or "（无新消息）"
+
+    return AssembledPrompt(
+        messages=(
+            LlmMessage(role=LlmRole.SYSTEM, content=system),
+            LlmMessage(role=LlmRole.USER, content=user),
+        ),
+        system_fingerprint=hashlib.sha256(system.encode("utf-8")).hexdigest(),
+        system_chars=len(system),
+    )

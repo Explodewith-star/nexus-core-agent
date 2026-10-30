@@ -1,0 +1,242 @@
+"""回复流水线的组合行为测试：决策 → 生成 → 门禁。"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+
+from nexus.modules.conversation.application.prompt import StableBlocks
+from nexus.modules.conversation.application.reply import ReplyGenerationConfig, ReplyGenerator
+from nexus.modules.conversation.application.reply_pipeline import (
+    ReplyOutcome,
+    ReplyPipeline,
+    ReplyPipelineCommand,
+)
+from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
+from nexus.modules.conversation.domain.output_policy import (
+    Claim,
+    ClaimVerification,
+    DisclosureScope,
+    OutputPolicy,
+)
+from nexus.modules.conversation.domain.participation import (
+    ParticipationConfig,
+    ParticipationPolicy,
+    ParticipationSignal,
+)
+from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.modules.conversation.domain.world_state import ConversationState
+from nexus.shared.application.llm import (
+    LlmCallError,
+    LlmProvider,
+    LlmRequest,
+    LlmResponse,
+    LlmUsage,
+)
+from nexus.shared.application.result import Ok
+from nexus.shared.domain.errors import DomainError
+from nexus.shared.domain.sensitivity import Sensitivity
+
+NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
+
+STABLE = StableBlocks(rules="你是群聊助手。", persona="人格：大肥鱼。")
+RICH = AutonomyBudget.full(NOW, AutonomyRules(max_energy=100))
+
+
+class FixedClock:
+    def now(self) -> datetime:
+        return NOW
+
+
+class FakeLlm:
+    def __init__(self, outcome: str | Exception) -> None:
+        self._outcome = outcome
+        self.requests: list[LlmRequest] = []
+
+    async def complete(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return LlmResponse(text=self._outcome, model=request.model, usage=LlmUsage(), latency_ms=5)
+
+
+def pipeline(
+    llm: LlmProvider,
+    *,
+    interest_threshold: float = 0.6,
+    allow_partially_supported: bool = False,
+) -> ReplyPipeline:
+    return ReplyPipeline(
+        participation=ParticipationPolicy(
+            ParticipationConfig(group_interest_threshold=interest_threshold)
+        ),
+        generator=ReplyGenerator(llm, FixedClock(), ReplyGenerationConfig(max_chars=100)),
+        output_policy=OutputPolicy(allow_partially_supported=allow_partially_supported),
+    )
+
+
+def command(**overrides: object) -> ReplyPipelineCommand:
+    base: dict[str, object] = {
+        "conversation_id": "c1",
+        "message": IncomingMessage(
+            message_id="m1",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+            channel_sequence=1,
+        ),
+        "signal": ParticipationSignal(
+            message_id="m1",
+            occurred_at=NOW,
+            text="磁盘满了怎么处理",
+            mentioned=True,
+        ),
+        "state": ConversationState(),
+        "budget": RICH,
+        "stable": STABLE,
+        "scope": DisclosureScope.CURRENT_CONVERSATION,
+        "sensitivity": Sensitivity.INTERNAL,
+        "now": NOW,
+    }
+    base.update(overrides)
+    return ReplyPipelineCommand(**base)  # type: ignore[arg-type]
+
+
+def ok_reply(text: str = "先清日志再扩容。") -> str:
+    return json.dumps({"should_send": True, "reply": text, "reason": "direct"})
+
+
+def expect_ok(result: object) -> ReplyOutcome:
+    assert isinstance(result, Ok), f"期望 Ok，实际 {result!r}"
+    value: ReplyOutcome = result.value
+    return value
+
+
+def assert_err(result: object) -> DomainError:
+    from nexus.shared.application.result import Err
+
+    assert isinstance(result, Err), f"期望 Err，实际 {result!r}"
+    error: DomainError = result.error
+    return error
+
+
+async def test_direct_mention_produces_sendable_reply() -> None:
+    llm = FakeLlm(ok_reply())
+
+    outcome = expect_ok(await pipeline(llm).run(command()))
+
+    assert outcome.sendable is True
+    assert outcome.draft is not None
+    assert outcome.draft.text == "先清日志再扩容。"
+    assert len(llm.requests) == 1
+
+
+async def test_silence_decision_never_calls_model() -> None:
+    llm = FakeLlm(ok_reply())
+
+    outcome = expect_ok(
+        await pipeline(llm, interest_threshold=0.99).run(
+            command(
+                signal=ParticipationSignal(
+                    message_id="m1", occurred_at=NOW, text="今天天气不错", interest_score=0.1
+                )
+            )
+        )
+    )
+
+    assert outcome.decision.should_reply is False
+    assert outcome.sendable is False
+    assert llm.requests == []
+
+
+async def test_model_declining_is_not_sendable() -> None:
+    llm = FakeLlm(json.dumps({"should_send": False, "reply": "", "reason": "small_talk"}))
+
+    outcome = expect_ok(await pipeline(llm).run(command()))
+
+    assert outcome.draft is not None
+    assert outcome.draft.suppressed is True
+    assert outcome.sendable is False
+    assert outcome.policy is None
+
+
+async def test_unsupported_claim_blocks_sending() -> None:
+    llm = FakeLlm(ok_reply())
+
+    outcome = expect_ok(
+        await pipeline(llm).run(
+            command(
+                claims=(
+                    Claim(
+                        claim_id="c1",
+                        text="磁盘 2 小时前就满了",
+                        verification=ClaimVerification.UNSUPPORTED,
+                    ),
+                )
+            )
+        )
+    )
+
+    assert outcome.policy is not None
+    assert outcome.policy.allowed is False
+    assert outcome.sendable is False
+
+
+async def test_supported_claim_allows_sending() -> None:
+    llm = FakeLlm(ok_reply())
+
+    outcome = expect_ok(
+        await pipeline(llm).run(
+            command(
+                claims=(
+                    Claim(
+                        claim_id="c1",
+                        text="磁盘满了",
+                        verification=ClaimVerification.SUPPORTED,
+                        evidence_refs=("msg:c1:1001",),
+                    ),
+                )
+            )
+        )
+    )
+
+    assert outcome.sendable is True
+
+
+async def test_sensitivity_blocks_cross_scope_send() -> None:
+    llm = FakeLlm(ok_reply())
+
+    outcome = expect_ok(
+        await pipeline(llm).run(
+            command(scope=DisclosureScope.TENANT_PUBLIC, sensitivity=Sensitivity.PRIVATE)
+        )
+    )
+
+    assert outcome.policy is not None
+    assert outcome.sendable is False
+
+
+async def test_partially_supported_can_be_allowed_by_config() -> None:
+    claims = (
+        Claim(
+            claim_id="c1",
+            text="大概是磁盘问题",
+            verification=ClaimVerification.PARTIALLY_SUPPORTED,
+            evidence_refs=("msg:c1:1001",),
+        ),
+    )
+
+    strict = expect_ok(await pipeline(FakeLlm(ok_reply())).run(command(claims=claims)))
+    lenient = expect_ok(
+        await pipeline(FakeLlm(ok_reply()), allow_partially_supported=True).run(
+            command(claims=claims)
+        )
+    )
+
+    assert strict.sendable is False
+    assert lenient.sendable is True
+
+
+async def test_llm_failure_propagates_as_error() -> None:
+    error = assert_err(await pipeline(FakeLlm(LlmCallError("down", retryable=True))).run(command()))
+
+    assert error.code == "llm_unavailable"

@@ -1,0 +1,95 @@
+[project]
+name = "nexus"
+version = "0.1.0"
+description = "全渠道智能会话 Agent 平台"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30.0",
+    "alembic>=1.14.0",
+    "pgvector>=0.3.6",
+    "redis>=5.2.0",
+    "structlog>=24.4.0",
+    "tzdata>=2024.1",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+    "import-linter>=2.1",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-cov>=6.0.0",
+    "datamodel-code-generator[ruff]>=0.26.0",
+    "jsonschema>=4.23.0",
+    "types-jsonschema>=4.23.0",
+    "hypothesis>=6.115.0",
+    "httpx>=0.28.0",
+    "pre-commit>=4.0.0",
+    "testcontainers>=4.8.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nexus"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = ["src/nexus/contracts", "docs", "contracts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF", "ASYNC", "S"]
+# 中文注释/文档中的全角标点会被判定为 ambiguous unicode，属误报
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["nexus"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+"scripts/**" = ["S603", "S607"]
+# 枚举值 "secret" 不是凭据，是敏感等级名
+"src/nexus/shared/domain/sensitivity.py" = ["S105"]
+"src/nexus/modules/knowledge/domain/validation.py" = ["S105"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+files = ["src", "tests"]
+plugins = ["pydantic.mypy"]
+warn_unreachable = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["alembic.*", "testcontainers.*", "datamodel_code_generator.*"]
+ignore_missing_imports = true
+
+# OpenTelemetry 是可选的：未安装时必须能通过类型检查
+[[tool.mypy.overrides]]
+module = ["opentelemetry.*"]
+ignore_missing_imports = true
+
+# 生成物不做严格类型检查，避免 codegen 输出阻塞 CI
+[[tool.mypy.overrides]]
+module = ["nexus.contracts.*"]
+ignore_errors = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+markers = [
+    "integration: 需要 Docker 的集成测试（默认不跑）",
+]

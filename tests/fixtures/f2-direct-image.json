@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "event_id": "evt-0002",
+  "event_type": "message.created",
+  "occurred_at": "2026-10-30T12:05:00+08:00",
+  "scope": { "tenant_id": "t1", "workspace_id": "w1" },
+  "channel": {
+    "channel_type": "wechat_desktop",
+    "channel_instance_id": "wx-1",
+    "adapter_version": "0.1.0"
+  },
+  "conversation": { "conversation_id": "c-dm-1", "kind": "direct" },
+  "message": { "message_id": "m-0002", "channel_sequence": 2002 },
+  "sender": { "channel_user_id": "wxid_xyz789", "display_name": "老张" },
+  "content_parts": [
+    {
+      "type": "image",
+      "media_ref": "media/2026/10/30/img-0002.jpg",
+      "mime_type": "image/jpeg",
+      "width": 1280,
+      "height": 720,
+      "is_sticker": false
+    }
+  ],
+  "idempotency_key": "wx-1:c-dm-1:2002"
+}

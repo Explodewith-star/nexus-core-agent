@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "event_id": "evt-0005",
+  "event_type": "message.recalled",
+  "occurred_at": "2026-10-30T12:12:00+08:00",
+  "scope": { "tenant_id": "t1", "workspace_id": "w1" },
+  "channel": {
+    "channel_type": "wechat_desktop",
+    "channel_instance_id": "wx-1",
+    "adapter_version": "0.1.0"
+  },
+  "conversation": {
+    "conversation_id": "c-group-1",
+    "kind": "group",
+    "title": "技术交流群"
+  },
+  "message": { "message_id": "m-0005", "channel_sequence": 1004 },
+  "sender": { "channel_user_id": "wxid_abc123", "display_name": "小明" },
+  "content_parts": [
+    { "type": "system", "event": "message.recalled", "text": "小明 撤回了一条消息" }
+  ],
+  "idempotency_key": "wx-1:c-group-1:1004:recall"
+}

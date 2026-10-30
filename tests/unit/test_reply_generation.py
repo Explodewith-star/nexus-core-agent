@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+
+from nexus.modules.conversation.application.prompt import StableBlocks
+from nexus.modules.conversation.application.reply import (
+    GenerateReplyCommand,
+    ReplyGenerationConfig,
+    ReplyGenerator,
+)
+from nexus.modules.conversation.domain.participation import (
+    ParticipationDecision,
+    ParticipationReason,
+)
+from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.shared.application.llm import (
+    LlmCallError,
+    LlmProvider,
+    LlmRequest,
+    LlmResponse,
+    LlmUsage,
+)
+from nexus.shared.application.result import Err, Ok
+from nexus.shared.domain.errors import InvalidValueError, LlmUnavailableError
+
+NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
+
+STABLE = StableBlocks(rules="你是群聊助手。", persona="人格：大肥鱼。", tool_contract="工具：none")
+
+USAGE = LlmUsage(input_tokens=900, cached_tokens=800, output_tokens=30)
+
+
+class FakeClock:
+    def now(self) -> datetime:
+        return NOW
+
+
+class FakeLlm:
+    def __init__(self, outcome: str | Exception) -> None:
+        self._outcome = outcome
+        self.requests: list[LlmRequest] = []
+
+    async def complete(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return LlmResponse(
+            text=self._outcome,
+            model=request.model,
+            usage=USAGE,
+            finish_reason="stop",
+            latency_ms=42,
+        )
+
+
+def command(*, memory: str = "", max_chars: int = 200) -> GenerateReplyCommand:
+    return GenerateReplyCommand(
+        conversation_id="c1",
+        message=IncomingMessage(
+            message_id="m1",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+            channel_sequence=1,
+        ),
+        decision=ParticipationDecision(
+            should_reply=True,
+            reason=ParticipationReason.DIRECT_MENTION,
+            message_id="m1",
+            estimated_cost=5,
+            confidence=1.0,
+        ),
+        stable=STABLE,
+        memory=memory,
+        recent_messages="小明：在吗",
+    )
+
+
+def generator(llm: LlmProvider, *, max_chars: int = 200) -> ReplyGenerator:
+    return ReplyGenerator(
+        llm, FakeClock(), ReplyGenerationConfig(max_chars=max_chars, model="deepseek-flash")
+    )
+
+
+async def test_plain_reply_is_returned() -> None:
+    llm = FakeLlm(
+        json.dumps({"should_send": True, "reply": "在的，磁盘满了。", "reason": "direct"})
+    )
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    draft = result.value
+    assert draft.text == "在的，磁盘满了。"
+    assert draft.suppressed is False
+    assert draft.truncated is False
+    assert draft.usage.cached_tokens == 800
+    assert draft.latency_ms == 42
+
+
+async def test_model_can_decline_to_reply() -> None:
+    llm = FakeLlm(json.dumps({"should_send": False, "reply": "", "reason": "small_talk"}))
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.suppressed is True
+    assert result.value.text == ""
+    assert result.value.reason == "small_talk"
+
+
+async def test_string_false_is_accepted() -> None:
+    llm = FakeLlm('{"should_send": "false", "reply": "嗯", "reason": "x"}')
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.suppressed is True
+
+
+async def test_empty_reply_is_treated_as_suppressed() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "   "}))
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.suppressed is True
+    assert result.value.reason == "empty_reply"
+
+
+async def test_malformed_json_is_rejected() -> None:
+    llm = FakeLlm("这不是 JSON")
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Err)
+    assert isinstance(result.error, InvalidValueError)
+
+
+async def test_non_object_json_is_rejected() -> None:
+    llm = FakeLlm("[1, 2, 3]")
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Err)
+    assert isinstance(result.error, InvalidValueError)
+
+
+async def test_long_reply_is_truncated_at_sentence_boundary() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "第一句话。第二句话很长很长。"}))
+
+    result = await generator(llm, max_chars=10).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.truncated is True
+    assert result.value.text == "第一句话。"
+    assert len(result.value.text) <= 10
+
+
+async def test_long_reply_without_punctuation_is_hard_truncated() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "啊啊啊啊啊啊啊啊啊啊"}))
+
+    result = await generator(llm, max_chars=5).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.truncated is True
+    assert result.value.text.endswith("…")
+    assert len(result.value.text) == 5
+
+
+async def test_llm_failure_returns_unavailable_error() -> None:
+    llm = FakeLlm(LlmCallError("boom", retryable=True))
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Err)
+    assert isinstance(result.error, LlmUnavailableError)
+    assert result.error.http_status == 503
+    assert result.error.code == "llm_unavailable"
+
+
+async def test_request_uses_json_mode_and_config() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+
+    await generator(llm).generate(command())
+
+    request = llm.requests[0]
+    assert request.json_mode is True
+    assert request.model == "deepseek-flash"
+    assert request.temperature == 0.8
+    assert request.max_output_tokens == 400
+
+
+async def test_system_prefix_is_stable_across_different_memory() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+    gen = generator(llm)
+
+    await gen.generate(command(memory="用户喜欢喝茶"))
+    await gen.generate(command(memory="用户喜欢猫"))
+
+    first, second = llm.requests[0].messages, llm.requests[1].messages
+    assert first[0].content == second[0].content
+    assert first[1].content != second[1].content
+
+
+async def test_instruction_carries_budget_and_reason() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+
+    await generator(llm, max_chars=50).generate(command())
+
+    user_content = llm.requests[0].messages[1].content
+    assert "50 字" in user_content
+    assert "direct_mention" in user_content
+    assert "should_send" in user_content

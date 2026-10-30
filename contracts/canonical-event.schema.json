@@ -1,0 +1,353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nexuscore.local/contracts/canonical-event/1.0/schema.json",
+  "title": "CanonicalEvent",
+  "description": "渠道适配器 -> Agent Core 的唯一入站事件契约。Agent Core 不得消费任何渠道原始 Payload。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "event_type",
+    "occurred_at",
+    "scope",
+    "channel",
+    "conversation",
+    "message",
+    "sender",
+    "content_parts",
+    "idempotency_key"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "event_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "description": "平台内全局唯一事件标识"
+    },
+    "event_type": {
+      "enum": [
+        "message.created",
+        "message.edited",
+        "message.recalled",
+        "reaction.added",
+        "reaction.removed",
+        "participant.joined",
+        "participant.left",
+        "conversation.updated",
+        "channel.health",
+        "timer.fired",
+        "tool.result"
+      ]
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "渠道侧发生时间，RFC3339 且带时区"
+    },
+    "received_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "适配器收到时间，与 occurred_at 的差值即渠道延迟"
+    },
+    "scope": { "$ref": "#/$defs/Scope" },
+    "channel": { "$ref": "#/$defs/Channel" },
+    "conversation": { "$ref": "#/$defs/Conversation" },
+    "message": { "$ref": "#/$defs/Message" },
+    "sender": { "$ref": "#/$defs/Identity" },
+    "mentions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Mention" },
+      "default": []
+    },
+    "content_parts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/ContentPart" }
+    },
+    "reply_to": { "$ref": "#/$defs/ReplyRef" },
+    "sensitivity": {
+      "enum": ["public", "internal", "private", "secret"],
+      "description": "缺省时的取值属于适配器的策略决定，契约层不设默认值"
+    },
+    "retention_class": {
+      "enum": ["ephemeral", "standard", "long", "legal_hold"],
+      "description": "缺省时的取值属于平台的保留策略，契约层不设默认值"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 256,
+      "description": "渠道内唯一。同一原始消息重复投递必须生成相同的 key"
+    },
+    "trace_id": { "type": "string", "maxLength": 128 },
+    "provenance": { "$ref": "#/$defs/Provenance" },
+    "ext": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "渠道私有信息，仅供排障，核心逻辑不得读取"
+    }
+  },
+  "$defs": {
+    "Scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tenant_id"],
+      "properties": {
+        "tenant_id": { "type": "string", "minLength": 1 },
+        "workspace_id": { "type": "string" }
+      }
+    },
+    "Channel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel_type", "channel_instance_id"],
+      "properties": {
+        "channel_type": {
+          "enum": [
+            "wechat_desktop",
+            "wecom_app",
+            "wecom_kf",
+            "wechat_mp",
+            "webchat",
+            "telegram",
+            "discord",
+            "slack",
+            "teams",
+            "feishu",
+            "dingtalk",
+            "qq",
+            "generic"
+          ]
+        },
+        "channel_instance_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "同一渠道类型的账号/实例标识，用于多账号隔离"
+        },
+        "adapter_name": { "type": "string" },
+        "adapter_version": { "type": "string" }
+      }
+    },
+    "Conversation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["conversation_id", "kind"],
+      "properties": {
+        "conversation_id": { "type": "string", "minLength": 1 },
+        "thread_id": { "type": "string" },
+        "kind": { "enum": ["direct", "group", "channel", "broadcast"] },
+        "title": { "type": "string", "maxLength": 512 },
+        "participant_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message_id"],
+      "properties": {
+        "message_id": { "type": "string", "minLength": 1 },
+        "parent_message_id": { "type": "string" },
+        "channel_sequence": {
+          "type": "integer",
+          "description": "渠道侧单调递增序号，用于增量游标；无此概念时省略"
+        },
+        "edited_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "Identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel_user_id"],
+      "properties": {
+        "channel_user_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "渠道侧用户标识。适配器必须提供，这是身份解析的输入"
+        },
+        "identity_id": {
+          "type": "string",
+          "description": "平台内部身份。适配器通常不知道，由 Identity Plane 解析后回填；仅当适配器已完成解析时才填写"
+        },
+        "display_name": { "type": "string", "maxLength": 256 },
+        "is_self": { "type": "boolean", "default": false },
+        "roles": {
+          "type": "array",
+          "items": { "enum": ["owner", "admin", "member", "guest", "bot"] },
+          "default": []
+        }
+      }
+    },
+    "Mention": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "anyOf": [
+        { "required": ["channel_user_id"] },
+        { "required": ["identity_id"] }
+      ],
+      "properties": {
+        "kind": { "enum": ["user", "all", "role"] },
+        "identity_id": { "type": "string" },
+        "channel_user_id": { "type": "string" },
+        "display_name": { "type": "string", "maxLength": 256 }
+      }
+    },
+    "ContentPart": {
+      "oneOf": [
+        { "$ref": "#/$defs/TextPart" },
+        { "$ref": "#/$defs/ImagePart" },
+        { "$ref": "#/$defs/AudioPart" },
+        { "$ref": "#/$defs/VideoPart" },
+        { "$ref": "#/$defs/FilePart" },
+        { "$ref": "#/$defs/LocationPart" },
+        { "$ref": "#/$defs/CardPart" },
+        { "$ref": "#/$defs/SystemPart" },
+        { "$ref": "#/$defs/QuotePart" }
+      ]
+    },
+    "TextPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "text" },
+        "text": { "type": "string", "maxLength": 65536 }
+      }
+    },
+    "ImagePart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "media_ref"],
+      "properties": {
+        "type": { "const": "image" },
+        "media_ref": { "$ref": "#/$defs/MediaRef" },
+        "mime_type": { "type": "string" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "is_sticker": { "type": "boolean", "default": false },
+        "caption": { "type": "string" }
+      }
+    },
+    "AudioPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "media_ref"],
+      "properties": {
+        "type": { "const": "audio" },
+        "media_ref": { "$ref": "#/$defs/MediaRef" },
+        "mime_type": { "type": "string" },
+        "duration_seconds": { "type": "number", "minimum": 0 },
+        "transcript": {
+          "type": "string",
+          "description": "由 ASR Provider 填充；未转写时省略"
+        },
+        "transcript_provider": { "type": "string" },
+        "transcript_confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "VideoPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "media_ref"],
+      "properties": {
+        "type": { "const": "video" },
+        "media_ref": { "$ref": "#/$defs/MediaRef" },
+        "mime_type": { "type": "string" },
+        "duration_seconds": { "type": "number", "minimum": 0 },
+        "thumbnail_ref": { "$ref": "#/$defs/MediaRef" }
+      }
+    },
+    "FilePart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "media_ref"],
+      "properties": {
+        "type": { "const": "file" },
+        "media_ref": { "$ref": "#/$defs/MediaRef" },
+        "file_name": { "type": "string" },
+        "mime_type": { "type": "string" },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "LocationPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "latitude", "longitude"],
+      "properties": {
+        "type": { "const": "location" },
+        "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+        "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+        "name": { "type": "string" },
+        "address": { "type": "string" }
+      }
+    },
+    "CardPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "card" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "url": { "type": "string" },
+        "thumbnail_ref": { "$ref": "#/$defs/MediaRef" }
+      }
+    },
+    "SystemPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "event"],
+      "properties": {
+        "type": { "const": "system" },
+        "event": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "QuotePart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "description": "quoted_message_id 可能不可得：微信桌面通道的 refermsg 只提供被引用的文本与发起人，不提供原消息 ID。因此要求 quoted_text 与 quoted_message_id 至少存在一个。",
+      "anyOf": [
+        { "required": ["quoted_message_id"] },
+        { "required": ["quoted_text"] }
+      ],
+      "properties": {
+        "type": { "const": "quote" },
+        "quoted_message_id": { "type": "string" },
+        "quoted_text": { "type": "string" },
+        "quoted_sender_id": { "type": "string" }
+      }
+    },
+    "MediaRef": {
+      "type": "string",
+      "minLength": 1,
+      "description": "平台媒体引用（存储相对路径或对象键），不是可被核心逻辑直接请求的外链 URL"
+    },
+    "ReplyRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message_id"],
+      "properties": {
+        "message_id": { "type": "string" },
+        "quoted_text": { "type": "string" },
+        "quoted_sender_id": { "type": "string" }
+      }
+    },
+    "Provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "raw_payload_ref": {
+          "type": "string",
+          "description": "原始 Payload 的存储引用，仅用于排障与审计回放"
+        },
+        "raw_payload_sha256": { "type": "string" },
+        "adapter_notes": { "type": "string" }
+      }
+    }
+  }
+}

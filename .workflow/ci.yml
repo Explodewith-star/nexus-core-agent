@@ -1,0 +1,49 @@
+# Gitee Go 流水线。语法以 Gitee 当前 CI 产品为准，若平台升级需按官方模板调整。
+# 设计原则：托管 CI 只跑「不需要 Docker」的测试，因此不依赖 testcontainers。
+version: 1.0
+name: ci
+displayName: nexus-ci
+triggers:
+  push:
+    branches:
+      include:
+        - main
+        - master
+  pull_request:
+    branches:
+      include:
+        - main
+        - master
+
+stages:
+  - stage:
+      name: quality
+      displayName: 质量闸门
+      steps:
+        - step: setup
+          displayName: 安装依赖
+          script: |
+            set -e
+            pip install -q uv
+            uv sync --frozen
+
+        - step: lint
+          displayName: Lint 与分层契约
+          script: |
+            set -e
+            uv run ruff format --force-exclude --check
+            uv run ruff check --force-exclude
+            uv run python scripts/lint_imports.py
+            uv run python scripts/gen_contracts.py --check
+
+        - step: types
+          displayName: 类型检查
+          script: |
+            set -e
+            uv run mypy
+
+        - step: tests
+          displayName: 单元与契约测试
+          script: |
+            set -e
+            uv run pytest tests/unit tests/contract

@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nexuscore.local/contracts/channel-capability/1.0/schema.json",
+  "title": "ChannelCapability",
+  "description": "渠道能力协商契约。适配器声明自己能做什么、有什么硬限制；Agent Core 输出抽象意图，由适配器按本声明选择最佳表现形式或安全降级。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "channel_type",
+    "channel_instance_id",
+    "supports",
+    "limits",
+    "delivery"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "channel_type": {
+      "enum": [
+        "wechat_desktop",
+        "wecom_app",
+        "wecom_kf",
+        "wechat_mp",
+        "webchat",
+        "telegram",
+        "discord",
+        "slack",
+        "teams",
+        "feishu",
+        "dingtalk",
+        "qq",
+        "generic"
+      ]
+    },
+    "channel_instance_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "同一渠道类型下的账号或连接实例标识"
+    },
+    "adapter_name": { "type": "string" },
+    "adapter_version": { "type": "string" },
+    "declared_at": { "type": "string", "format": "date-time" },
+    "supports": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["direct_message", "group_message", "reply", "proactive_message"],
+      "properties": {
+        "direct_message": { "type": "boolean" },
+        "group_message": { "type": "boolean" },
+        "reply": { "type": "boolean" },
+        "threads": { "type": "boolean", "default": false },
+        "quote_reply": { "type": "boolean", "default": false },
+        "mentions": { "type": "boolean", "default": false },
+        "mention_all": { "type": "boolean", "default": false },
+        "edit": { "type": "boolean", "default": false },
+        "recall": { "type": "boolean", "default": false },
+        "reactions": { "type": "boolean", "default": false },
+        "typing_indicator": { "type": "boolean", "default": false },
+        "read_receipt": { "type": "boolean", "default": false },
+        "voice_in": { "type": "boolean", "default": false },
+        "voice_out": { "type": "boolean", "default": false },
+        "image_in": { "type": "boolean", "default": false },
+        "image_out": { "type": "boolean", "default": false },
+        "file_in": { "type": "boolean", "default": false },
+        "file_out": { "type": "boolean", "default": false },
+        "card_out": { "type": "boolean", "default": false },
+        "proactive_message": {
+          "type": "boolean",
+          "description": "是否允许 Agent 主动发起消息（含定时提醒、主动搭话）"
+        },
+        "history_fetch": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否允许平台回拉历史消息（否则只能靠实时事件）"
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_text_chars": { "type": "integer", "minimum": 1 },
+        "max_message_bytes": { "type": "integer", "minimum": 1 },
+        "max_image_bytes": { "type": "integer", "minimum": 1 },
+        "max_parts_per_message": { "type": "integer", "minimum": 1 },
+        "rate_limit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "per_minute": { "type": "integer", "minimum": 0 },
+            "per_hour": { "type": "integer", "minimum": 0 },
+            "per_day": { "type": "integer", "minimum": 0 },
+            "proactive_per_day": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "reply_window_hours": {
+          "type": ["number", "null"],
+          "description": "用户最后一次发言后，允许自由回复的时长。微信客服为 48；公众号被动回复为 null 并改用 passive_reply_deadline_seconds"
+        },
+        "passive_reply_deadline_seconds": {
+          "type": ["integer", "null"],
+          "description": "被动回复的硬性超时。公众号为 5 秒，超时必须改用客服消息异步补发"
+        },
+        "quiet_hours": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+            "end": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+            "timezone": { "type": "string", "default": "Asia/Shanghai" }
+          }
+        }
+      }
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ack_semantics", "read_back_verify"],
+      "properties": {
+        "ack_semantics": {
+          "enum": ["verified_or_failed", "best_effort", "fire_and_forget"],
+          "description": "verified_or_failed 表示适配器必须给出确定成功或失败；best_effort 允许语义上的“已投递但未确认”；fire_and_forget 不提供送达保证"
+        },
+        "read_back_verify": {
+          "type": "boolean",
+          "description": "是否支持发送后回读确认（例如从渠道数据库回读最后一条消息）"
+        },
+        "supports_retry": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否允许自动重试。桌面自动化通道通常为 false，因为重试会导致重复消息"
+        },
+        "duplicate_window_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "在该窗口内必须用工 idempotency_key 去重，防止重复发送"
+        },
+        "requires_foreground": {
+          "type": "boolean",
+          "default": false,
+          "description": "发送是否需要独占前台窗口/焦点。桌面自动化通道为 true"
+        }
+      }
+    },
+    "degradation_chain": {
+      "type": "array",
+      "items": { "enum": ["voice", "card", "markdown", "plain_text", "reaction"] },
+      "description": "能力不足时的降级顺序，最后一项应为最保守形式",
+      "default": ["plain_text"]
+    },
+    "media_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_audio_seconds": { "type": "integer", "minimum": 0 },
+        "max_video_seconds": { "type": "integer", "minimum": 0 },
+        "supported_image_formats": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "notes": {
+      "type": "string",
+      "description": "适配器已知限制与人工操作注意事项，仅用于运维排障"
+    }
+  }
+}

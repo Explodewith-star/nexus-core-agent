@@ -1,0 +1,260 @@
+"""会话世界状态（World State）与纯函数 reducer。
+
+设计要点：
+
+* **纯函数**：``reduce(state, change)`` 不读时钟、不写数据库、不抛异常（除非法输入）。
+* **幂等**：重复投递的同一事件会被忽略（依赖有界的 ``seen_message_ids``），
+  因此至少一次投递不会污染状态。
+* **可重放**：同一事件序列重放任意多次，结果完全一致——这是"补课"、故障回放
+  与灰度对比的前提。
+* **单调**：活跃线程时间与 Agent 行为时间只进不退，乱序事件不会让状态倒退。
+
+边界：这里只保存"现在正在发生什么"，不保存长期事实（那是 Current Fact 的职责）。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Any
+
+from nexus.shared.domain.base import ValueObject
+from nexus.shared.domain.errors import InvalidValueError
+
+MAX_PENDING_QUESTIONS = 20
+MAX_SEEN_MESSAGE_IDS = 64
+
+
+@dataclass(frozen=True, kw_only=True)
+class PendingQuestion(ValueObject):
+    """被直接提问、尚未被回答的问题。"""
+
+    message_id: str
+    channel_user_id: str
+    asked_at: datetime
+    text: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ActiveThread(ValueObject):
+    """当前活跃话题。``thread_key`` 先由适配器给出（如群内话题/回复链）。"""
+
+    thread_key: str
+    last_message_at: datetime
+    last_sender_channel_user_id: str
+    message_count: int = 1
+
+    def __post_init__(self) -> None:
+        if self.message_count < 1:
+            raise InvalidValueError("message_count 至少为 1", message_count=self.message_count)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AgentAction(ValueObject):
+    """Agent 最近一次对外行为，用于冷却与频控。"""
+
+    kind: str
+    occurred_at: datetime
+    target_message_id: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConversationState(ValueObject):
+    """会话当前状态的完整快照。"""
+
+    active_thread: ActiveThread | None = None
+    pending_questions: tuple[PendingQuestion, ...] = ()
+    last_agent_action: AgentAction | None = None
+    seen_message_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len(self.pending_questions) > MAX_PENDING_QUESTIONS:
+            raise InvalidValueError(
+                "pending_questions 超出上限",
+                count=len(self.pending_questions),
+                limit=MAX_PENDING_QUESTIONS,
+            )
+        if len(self.seen_message_ids) > MAX_SEEN_MESSAGE_IDS:
+            raise InvalidValueError(
+                "seen_message_ids 超出上限",
+                count=len(self.seen_message_ids),
+                limit=MAX_SEEN_MESSAGE_IDS,
+            )
+        ids = [question.message_id for question in self.pending_questions]
+        if len(set(ids)) != len(ids):
+            raise InvalidValueError("pending_questions 存在重复 message_id")
+
+    # ------------------------------------------------------------------ 序列化
+    def to_dict(self) -> dict[str, Any]:
+        """转为可存入 JSONB 的结构。"""
+        return {
+            "active_thread": None
+            if self.active_thread is None
+            else {
+                "thread_key": self.active_thread.thread_key,
+                "last_message_at": self.active_thread.last_message_at.isoformat(),
+                "last_sender_channel_user_id": self.active_thread.last_sender_channel_user_id,
+                "message_count": self.active_thread.message_count,
+            },
+            "pending_questions": [
+                {
+                    "message_id": question.message_id,
+                    "channel_user_id": question.channel_user_id,
+                    "asked_at": question.asked_at.isoformat(),
+                    "text": question.text,
+                }
+                for question in self.pending_questions
+            ],
+            "last_agent_action": None
+            if self.last_agent_action is None
+            else {
+                "kind": self.last_agent_action.kind,
+                "occurred_at": self.last_agent_action.occurred_at.isoformat(),
+                "target_message_id": self.last_agent_action.target_message_id,
+            },
+            "seen_message_ids": list(self.seen_message_ids),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ConversationState:
+        thread_raw = data.get("active_thread")
+        thread = (
+            None
+            if thread_raw is None
+            else ActiveThread(
+                thread_key=str(thread_raw["thread_key"]),
+                last_message_at=datetime.fromisoformat(str(thread_raw["last_message_at"])),
+                last_sender_channel_user_id=str(thread_raw["last_sender_channel_user_id"]),
+                message_count=int(thread_raw.get("message_count", 1)),
+            )
+        )
+        action_raw = data.get("last_agent_action")
+        action = (
+            None
+            if action_raw is None
+            else AgentAction(
+                kind=str(action_raw["kind"]),
+                occurred_at=datetime.fromisoformat(str(action_raw["occurred_at"])),
+                target_message_id=action_raw.get("target_message_id"),
+            )
+        )
+        return cls(
+            active_thread=thread,
+            pending_questions=tuple(
+                PendingQuestion(
+                    message_id=str(item["message_id"]),
+                    channel_user_id=str(item["channel_user_id"]),
+                    asked_at=datetime.fromisoformat(str(item["asked_at"])),
+                    text=item.get("text"),
+                )
+                for item in data.get("pending_questions", [])
+            ),
+            last_agent_action=action,
+            seen_message_ids=tuple(str(item) for item in data.get("seen_message_ids", [])),
+        )
+
+
+# ---------------------------------------------------------------------- 变更输入
+
+
+@dataclass(frozen=True, kw_only=True)
+class MessageObserved(ValueObject):
+    """观察到一条消息。``addressed_to_agent`` 表示是否在问 Agent。"""
+
+    message_id: str
+    channel_user_id: str
+    occurred_at: datetime
+    addressed_to_agent: bool = False
+    thread_key: str = "default"
+    text: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class AgentActed(ValueObject):
+    """Agent 执行了一次对外行为。"""
+
+    kind: str
+    occurred_at: datetime
+    target_message_id: str | None = None
+
+
+type StateChange = MessageObserved | AgentActed
+
+
+# ---------------------------------------------------------------------- reducer
+
+
+def reduce(state: ConversationState, change: StateChange) -> ConversationState:
+    """把一次变更折叠进状态。纯函数，可重复调用。"""
+    if isinstance(change, MessageObserved):
+        return _on_message(state, change)
+    return _on_agent_acted(state, change)
+
+
+def _on_message(state: ConversationState, change: MessageObserved) -> ConversationState:
+    if change.message_id in state.seen_message_ids:
+        return state
+
+    seen = (*state.seen_message_ids, change.message_id)[-MAX_SEEN_MESSAGE_IDS:]
+
+    thread = state.active_thread
+    if thread is None or change.occurred_at >= thread.last_message_at:
+        same_thread = thread is not None and thread.thread_key == change.thread_key
+        thread = ActiveThread(
+            thread_key=change.thread_key,
+            last_message_at=change.occurred_at,
+            last_sender_channel_user_id=change.channel_user_id,
+            message_count=thread.message_count + 1 if same_thread and thread else 1,
+        )
+
+    pending = state.pending_questions
+    if change.addressed_to_agent:
+        pending = _with_question(
+            pending,
+            PendingQuestion(
+                message_id=change.message_id,
+                channel_user_id=change.channel_user_id,
+                asked_at=change.occurred_at,
+                text=change.text,
+            ),
+        )
+
+    return replace(
+        state,
+        active_thread=thread,
+        pending_questions=pending,
+        seen_message_ids=seen,
+    )
+
+
+def _on_agent_acted(state: ConversationState, change: AgentActed) -> ConversationState:
+    pending = state.pending_questions
+    if change.target_message_id is not None:
+        pending = tuple(
+            question for question in pending if question.message_id != change.target_message_id
+        )
+
+    action = state.last_agent_action
+    if action is not None and change.occurred_at < action.occurred_at:
+        # 乱序：不覆盖更新的行为记录，但回答问题这一事实仍然生效
+        return replace(state, pending_questions=pending)
+
+    return replace(
+        state,
+        pending_questions=pending,
+        last_agent_action=AgentAction(
+            kind=change.kind,
+            occurred_at=change.occurred_at,
+            target_message_id=change.target_message_id,
+        ),
+    )
+
+
+def _with_question(
+    pending: tuple[PendingQuestion, ...], question: PendingQuestion
+) -> tuple[PendingQuestion, ...]:
+    items = [item for item in pending if item.message_id != question.message_id]
+    items.append(question)
+    items.sort(key=lambda item: (item.asked_at, item.message_id))
+    return tuple(items[-MAX_PENDING_QUESTIONS:])

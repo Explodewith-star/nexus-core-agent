@@ -1,0 +1,274 @@
+# 全渠道智能会话 Agent 平台：开发进度追踪
+
+> 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
+> 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
+> 最后更新：2026-10-30  
+> 当前基线：**178 个测试全绿，9 条分层契约 KEPT**
+
+---
+
+## 1. 总体进度
+
+| 阶段 | 目标 | 状态 | 完成度 |
+|---|---|---|---|
+| **P0** 工程基线 | 分层成为 CI 可执行规则 | ✅ 完成 | 100% |
+| **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI） | 97% |
+| **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
+| **P3** 微信通道 | 只读 + dry 发送 | 🟡 P3-1/P3-3 完成 | 62% |
+| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟡 主体完成，接线待补 | 92% |
+| **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
+| **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
+| **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
+
+**全项目加权完成度：约 78%**
+
+---
+
+## 2. 已完成能力清单（可直接使用）
+
+### P0 工程基线
+
+```text
+✅ pyproject（uv + ruff + mypy strict + pytest）
+✅ .importlinter 9 条分层契约
+✅ 契约 codegen + 漂移检查（scripts/gen_contracts.py）
+✅ pre-commit 闸门（6 个 hook）
+✅ Gitee CI 配置（.workflow/ci.yml）
+✅ 配置 / 结构化日志 / Clock Port
+✅ 6 条负向验证全部实际执行通过
+✅ scripts/lint_imports.py（规避 Windows cp936 假失败）
+```
+
+### P1 垂直切片
+
+```text
+✅ 领域基类：Entity / AggregateRoot / DomainEvent / ValueObject / 错误体系
+✅ 应用基类：Result / UnitOfWork Port / Clock Port
+✅ Conversation 聚合（3 条不变量：幂等 / 序号单调 / 作用域一致）
+✅ ReceiveEventHandler（事务边界 + 失败无残留）
+✅ 4 张表 ORM + Alembic 首版迁移脚本
+✅ 5 个 fixture 全部通过契约校验
+✅ scripts/replay_fixtures.py（dry 模式验证通过）
+```
+
+### P2 世界状态与决策
+
+```text
+✅ ConversationState reducer（3 字段，hypothesis 证明幂等/可重放）
+✅ AutonomyBudget（整数能量、整分钟回血、可重放）
+✅ QuietHours（支持跨零点）
+✅ ParticipationPolicy（6 级规则优先级 + 低信息量判定）
+```
+
+### P3 微信通道（独立包）
+
+```text
+✅ channels/wechat_desktop 独立包，与主仓库零耦合
+✅ 只读增量游标 + 白名单 + 公众号过滤
+✅ RawMessage → CanonicalEvent 确定性映射
+✅ DrySender / HttpSink / StdoutSink
+✅ **appmsg 解析（引用回复 57 / 拍一拍 62）**——ElementTree + 正则双路径
+✅ RawMessage 携带 raw_content，quote/pat 映射为结构化 content_parts
+✅ 52 个测试；事件按仓库根 contracts/ 的 JSON Schema 校验通过
+```
+
+### P4 生成与门禁
+
+```text
+✅ ILlmProvider 抽象 + DeepSeekProvider（重试/退避/错误分类/缓存命中解析）
+✅ Prompt 稳定前缀 + 变动后缀 + 指纹 + 易变标记保险丝
+✅ ReplyGenerator（JSON 协议、沉默协议、句末截断）
+✅ OutputPolicy（敏感性优先 / 无证据 block / 部分证据 redact）
+✅ ReplyPipeline（决策→生成→门禁，sendable 唯一判据）
+✅ CanonicalResponse 装配（返回契约模型，非裸 dict）
+✅ PostponeReason 领域子集 + 契约超集 + 穷尽映射
+```
+
+### P5 记忆治理（领域层已完成的规则）
+
+```text
+✅ TrustLevel L0-L5（can_assert_fact / requires_review / never_fact 语义属性）
+✅ MemoryCandidate（构造期不变量 + is_about_speaker / is_third_party_claim）
+✅ MemoryValidator（6 条规则，源码与否定标记可配置）
+✅ FactRecord / FactLedger（publish / supersede / retract，构造期校验唯一 ACTIVE）
+✅ ForgetRequest + ForgetTarget（默认覆盖 7 处清理点，审计留痕不可删）
+```
+
+### P5 未完成项
+
+| 编号 | 欠账 | 阻塞原因 |
+|---|---|---|
+| **P5-R1** | `MemoryCandidate` 抽取用例（LLM 产出候选 → 验证 → 落库） | 需数据库 + P4-R1 |
+| **P5-R2** | Embedding + pgvector 检索（`IEmbeddingProvider` 适配硅基流动） | 需数据库 |
+| **P5-R3** | Rerank 与证据组装（`IRerankerProvider`） | 需 P5-R2 |
+| **P5-R4** | 事实落库与查询（`fact_records` 表 + 仓储） | 需数据库 |
+| **P5-R5** | 遗忘执行器（清理向量、图谱投影、摘要、缓存） | 需 P5-R2 |
+| **P5-R6** | `Claim` 抽取与证据绑定（衔接 P4-R3） | 需 P5-R3 |
+
+### P6 可观测（追踪层已完成）
+
+```text
+✅ Tracer / Span Port（shared/application/tracing.py），应用层不依赖 OTel SDK
+✅ NoopTracer / InMemoryTracer / OtelTracer 三种实现
+✅ configure_tracing：SDK 缺失时自动降级 Noop 并警告，不崩溃
+✅ ModelPricing（微美元/百万 token 整数计价，先累加后舍入）
+✅ is_peak_hour（北京时间工作日 9-12 / 14-18，高峰价 ×2）
+✅ TracedLlmProvider（零改动装饰器，span 带 token/缓存命中率/成本）
+✅ 错误原样透传，追踪层不改变语义
+```
+
+**可观测性已验证的经济指标**：每次 LLM 调用都会记录
+`llm.cache_hit_ratio` 与 `llm.cost_micro_usd`——这是"Prompt 前缀是否真的稳定"
+与"实际花了多少钱"的客观依据。
+
+### P6 未完成项
+
+| 编号 | 欠账 | 阻塞原因 |
+|---|---|---|
+| **P6-R1** | 用例层 span（ReceiveEventHandler / ReplyPipeline 包装） | 需 P4-R1 接线 |
+| **P6-R2** | OTLP / Console exporter 实际接入验证 | 需安装 `opentelemetry-sdk`（可选依赖） |
+| **P6-R3** | 成本聚合与月度预算告警（DR-004 §4.3） | 需数据库 |
+| **P6-R4** | 评估集与回归对比（修改 Prompt 前后效果） | 需 P5 检索 |
+| **P6-R5** | Web Console（trace 查看、配置、白名单） | 需 P4-R1 |
+| **P6-R6** | 按 `trace_id` 串联事件 → 决策 → 生成 → 发送 | 需 P4-R1 |
+
+### P7 能力协商（已完成部分）
+
+```text
+✅ ChannelCapabilities（PresentationCapabilities + DeliverySemantics 分层）
+✅ ChannelNegotiator.negotiate（格式降级 / 截断 / 主动拒绝 / 时间窗口）
+✅ 5 个渠道预设：桌面 / 公众号 / 微信客服 / 企微 / Web
+✅ passive_ack_window 由协商产生（闭合 P4-R7）
+✅ 平台策略优先于渠道时序（postpone 覆盖 capability timing）
+```
+
+**关键预设差异**
+
+| 渠道 | 被动窗口 | 回复窗口 | 重试 | 前台 |
+|---|---|---|---|---|
+| 桌面微信 | — | — | ❌ | ✅ |
+| 公众号 | **5 秒** | — | ✅ | — |
+| 微信客服 | — | **48 小时** | ✅ | — |
+| 企微应用 | — | — | ✅ | — |
+
+### P7 未完成项
+
+| 编号 | 欠账 | 阻塞原因 |
+|---|---|---|
+| **P7-R1** | 企业微信自建应用适配器（回调验签 + 主动消息） | 需企业认证 |
+| **P7-R2** | 微信客服适配器（48h 窗口 + 客服消息） | 需企业认证 |
+| **P7-R3** | 公众号适配器（被动应答 + 异步补发） | 需认证服务号 |
+| **P7-R4** | 能力声明从适配器上报到平台（当前为静态预设） | 需 P4-R1 |
+| **P7-R5** | 多实例通道注册与健康检查 | 需 P4-R6 |
+
+---
+
+## 3. P4 未完成项（欠账清单）
+
+> 编号格式 `P4-Rx`，后续提交信息与文档引用统一使用此编号。
+
+| 编号 | 欠账 | 当前状态 | 阻塞原因 | 恢复条件 |
+|---|---|---|---|---|
+| **P4-R1** | `ReplyPipeline` 接入用例层：读取 World State → 决策 → 生成 → 更新 state → 写 Outbox | 未开始 | 需读写 `conversations.state` | 数据库可用 |
+| **P4-R2** | `AutonomyBudget` 持久化（当前仅内存值对象） | 未开始 | 需落库 | 数据库可用 |
+| **P4-R3** | 模型输出的陈述 → `Claim` 自动抽取与证据绑定 | 未开始 | 需检索层产出 evidence_refs | P5 检索完成 |
+| **P4-R4** | `evidence_refs` 解析与校验（指向 Message / DocumentEvidence 是否真实存在） | 未开始 | 需仓储查询 | 数据库可用 |
+| **P4-R5** | `REDACT` 后续处理：删除被标记陈述后重新生成或直接发送 | 未开始 | 无调用方（需 R1） | R1 完成 |
+| **P4-R6** | `CanonicalResponse` 投递链路：Outbox → Redis Streams → 通道 | 未开始 | 需 Redis + relay 接线 | 数据库/Redis 可用 |
+| **P4-R7** | interface 层注入 `passive_ack_window`（渠道能力协商） | ✅ **已闭合** | — | 由 `ChannelNegotiator` 产生，领域枚举不含该值 |
+| **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
+| **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | 未开始 | 需 R1 | R1 完成 |
+
+### P4-R1 详细拆解（恢复后按此顺序做）
+
+```text
+1. 从 conversations.state 反序列化 ConversationState
+2. 从持久化预算恢复 AutonomyBudget（或在 state 中恢复）
+3. 构造 ParticipationSignal（来自 CanonicalEvent + 渠道能力）
+4. 调用 ReplyPipeline.run
+5. 若 decision.should_reply 且生成成功：
+   a. ConversationState + AgentActed → 新 state → 写回
+   b. AutonomyBudget.spend(cost) → 写回
+   c. build_response(...) → 写入 Outbox
+6. 若非 sendable：仅写审计，不写 Outbox
+```
+
+---
+
+## 4. P1 未完成项（第一阶段的 DB 验收）
+
+| 编号 | 欠账 | 阻塞原因 |
+|---|---|---|
+| **P1-R1** | `alembic upgrade head` 实跑 + `downgrade` 回滚验证 | ✅ **已闭合**（0001→0002→0003 往返验证通过） |
+| **P1-R2** | 8 条集成验收用例（幂等 / scope 回滚 / 乱序 / 失败注入 / fixture 回放） | ✅ **已闭合**（9 条全绿） |
+| **P1-R3** | `POST /internal/events` 端到端（入库 + Outbox 各一条） | ✅ **已闭合** |
+| **P1-R4** | Gitee 仓库建立 + 流水线首跑 | **阻塞：需远程仓库地址** |
+| **P1-R5** | `pre-commit install` 实装 | ✅ **已闭合**（`.git/hooks/pre-commit` 已生成） |
+
+### P1-R2 的 8 条用例清单（恢复后照此实现）
+
+```text
+1. F1 投递 → inbound_events 1 / messages 1 / outbox 1
+2. F1 重复投递 → duplicate=true，三表行数不变
+3. 不同 channel_instance_id + 相同 idempotency_key → 两条独立事件
+4. 少字段事件 → 400，三表无写入
+5. 作用域不一致 → 409，三表无写入
+6. 乱序事件 → 入库成功、last_sequence 不变
+7. 模拟 DB 写入失败 → 事务回滚，outbox 无残留
+8. 5 个 fixture 顺序回放 → message_count 与输入条数一致
+```
+
+---
+
+## 5. P3 未完成项
+
+| 编号 | 欠账 | 阻塞原因 |
+|---|---|---|
+| **P3-R1** | UIA 真实发送（含锚点外置、版本自检、落库回读确认） | 需微信登录环境 |
+| **P3-R2** | 媒体下载（图片 / 语音）→ 供 ASR / 视觉使用 | 需微信环境 |
+| **P3-R3** | `appmsg` 精细解析（引用回复 / 拍一拍） | ✅ 已实现（推导 + 双路径解析） | 结构来自 wechatauto 代码推导；待真实样本校准 fixture |
+| **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | 需 R6 |
+
+---
+
+## 6. 已知技术债（不阻塞，但要记）
+
+| 编号 | 技术债 | 影响 | 建议时机 |
+|---|---|---|---|
+| **TD-1** | `nexus/contracts` 生成物的类名难看（`Kind1` / `Mention1` / `OutboundPart1`） | 可读性差 | codegen 参数调优 |
+| **TD-2** | ~~微信通道未处理 `appmsg` XML 结构~~ | ✅ 已解决（P3-R3） | — |
+| **TD-3** | `OutboxRelay` 未接线（类已完成，无调用方） | 事件不会真正投递 | P4-R6 |
+| **TD-4** | 未实现 OTel 埋点 | 无跨服务 trace | P6 |
+| **TD-5** | 成本记账只有原始数据，无聚合与告警 | 无法评估真实花费 | P4-R8 |
+
+---
+
+## 7. 环境相关事项
+
+| 事项 | 状态 |
+|---|---|
+| **数据库已就绪** | PostgreSQL 17.11 @127.0.0.1:5433（Docker，healthy）+ Redis @6380 + pgvector 0.8.7 |
+| 迁移状态 | `0001_init` → `0002` → `0003`，共 15 张表；downgrade 往返验证通过 |
+| 启动命令 | `docker compose up -d`（Docker Desktop AutoStart=false，重启后需手动起） |
+| Docker 出网 | DNS 污染严重，必须走镜像源 `docker.m.daocloud.io`（见 `daemon.json`） |
+| 云服务器 4C4G 无法承载平台核心（DR-003） | 已记录；本地开发先行 |
+| 本机 Python 3.14 为系统默认，项目锁 3.12（uv 管理） | 已处理 |
+| Windows 需 `tzdata` 才能用 `ZoneInfo` | 已加入依赖 |
+| Windows 重定向下 import-linter 假失败 | 已用 `scripts/lint_imports.py` 规避 |
+| 云服务器 4C4G 无法承载平台核心（DR-003） | 已记录 |
+| 云服务器 Docker 不可行（轻量无嵌套虚拟化） | 待用户确认实际环境 |
+
+---
+
+## 8. 变更记录
+
+| 日期 | 变更 |
+|---|---|
+| 2026-10-30 | 建立本文件；P0/P2 完成；P1/P3/P4 部分完成；记录 9 项 P4 欠账、5 项 P1 欠账、4 项 P3 欠账、5 项技术债 |
+| 2026-10-30 | P5 领域层完成（记忆候选/验证/事实版本/遗忘），记录 6 项 P5 欠账 |
+| 2026-10-30 | P6 追踪层完成（Tracer Port / Pricing / TracedLlmProvider），记录 6 项 P6 欠账 |
+| 2026-10-30 | 渠道能力协商完成，**闭合 P4-R7**；P7 前置完成 20%，记录 5 项 P7 欠账 |
+| 2026-10-30 | **P3-R3 完成**（appmsg 引用/拍一拍解析，关闭 TD-2）；发现并修正契约缺口：`QuotePart.quoted_message_id` 改为可选（微信不提供原消息 ID） |
+| 2026-10-30 | 数据库解封物料就绪：`docker-compose.yml`（PG17+pgvector / Redis）、`.env.example`、`scripts/wait_for_db.py`、`Dockerfile` |
+| 2026-10-30 | **数据库就绪**；新建《数据库设计 v1》；迁移 0002/0003 落地 15 张表；**闭合 P1-R1**；17 条约束测试全绿；发现并修正自引用外键必须 DEFERRABLE 的设计缺陷 |
+| 2026-10-30 | **闭合 P1-R2 / P1-R3 / P1-R5**：9 条验收用例 + 8 条接口端到端全绿；发现并修正 `ReceiveEventHandler` 消息先于会话插入导致外键失败的真实 bug；pre-commit 钩子已安装 |

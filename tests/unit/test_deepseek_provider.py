@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from nexus.shared.application.llm import (
+    LlmCallError,
+    LlmMessage,
+    LlmRequest,
+    LlmRole,
+)
+from nexus.shared.infra.llm_deepseek import DeepSeekProvider
+
+REQUEST = LlmRequest(
+    model="deepseek-flash",
+    messages=(
+        LlmMessage(role=LlmRole.SYSTEM, content="你是助手"),
+        LlmMessage(role=LlmRole.USER, content="在吗"),
+    ),
+    temperature=0.3,
+    max_output_tokens=128,
+    json_mode=True,
+)
+
+OK_BODY: dict[str, Any] = {
+    "model": "deepseek-flash",
+    "choices": [
+        {
+            "message": {"role": "assistant", "content": "在的，什么事"},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {
+        "prompt_tokens": 1000,
+        "prompt_cache_hit_tokens": 800,
+        "prompt_cache_miss_tokens": 200,
+        "completion_tokens": 20,
+    },
+}
+
+
+def provider_with(
+    handler: Any, **kwargs: Any
+) -> tuple[DeepSeekProvider, list[float], list[httpx.Request]]:
+    calls: list[httpx.Request] = []
+    sleeps: list[float] = []
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return handler(request, len(calls))  # type: ignore[no-any-return]
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(recording))
+    provider = DeepSeekProvider("sk-test", client=client, sleep=fake_sleep, **kwargs)
+    return provider, sleeps, calls
+
+
+def respond(request: httpx.Request, _call: int) -> httpx.Response:
+    return httpx.Response(200, json=OK_BODY)
+
+
+async def test_successful_call_parses_text_and_usage() -> None:
+    provider, _, _ = provider_with(respond)
+
+    response = await provider.complete(REQUEST)
+
+    assert response.text == "在的，什么事"
+    assert response.model == "deepseek-flash"
+    assert response.finish_reason == "stop"
+    assert response.usage.input_tokens == 1000
+    assert response.usage.cached_tokens == 800
+    assert response.usage.output_tokens == 20
+    assert response.usage.cache_hit_ratio == pytest.approx(0.8)
+
+
+async def test_request_payload_is_openai_compatible() -> None:
+    provider, _, calls = provider_with(respond)
+
+    await provider.complete(REQUEST)
+
+    request = calls[0]
+    assert request.url.path.endswith("/chat/completions")
+    assert request.headers["authorization"] == "Bearer sk-test"
+    body = json.loads(request.content)
+    assert body["model"] == "deepseek-flash"
+    assert body["temperature"] == 0.3
+    assert body["max_tokens"] == 128
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["stream"] is False
+    assert body["messages"][0] == {"role": "system", "content": "你是助手"}
+
+
+async def test_retries_on_429_then_succeeds() -> None:
+    def handler(request: httpx.Request, call: int) -> httpx.Response:
+        if call == 1:
+            return httpx.Response(429, json={"error": "rate limited"})
+        return httpx.Response(200, json=OK_BODY)
+
+    provider, sleeps, calls = provider_with(handler, max_retries=2)
+
+    response = await provider.complete(REQUEST)
+
+    assert response.text == "在的，什么事"
+    assert len(calls) == 2
+    assert sleeps == [0.5]
+
+
+async def test_retries_on_network_error() -> None:
+    def handler(request: httpx.Request, call: int) -> httpx.Response:
+        if call == 1:
+            raise httpx.ConnectError("boom", request=request)
+        return httpx.Response(200, json=OK_BODY)
+
+    provider, sleeps, calls = provider_with(handler, max_retries=2)
+
+    response = await provider.complete(REQUEST)
+
+    assert response.text == "在的，什么事"
+    assert len(calls) == 2
+    assert len(sleeps) == 1
+
+
+async def test_gives_up_after_max_retries() -> None:
+    provider, sleeps, calls = provider_with(
+        lambda request, call: httpx.Response(503, json={}), max_retries=1
+    )
+
+    with pytest.raises(LlmCallError) as captured:
+        await provider.complete(REQUEST)
+
+    assert captured.value.retryable is True
+    assert len(calls) == 2
+    assert sleeps == [0.5]
+
+
+async def test_client_error_is_not_retried() -> None:
+    provider, sleeps, calls = provider_with(
+        lambda request, call: httpx.Response(400, json={"error": "bad"}), max_retries=3
+    )
+
+    with pytest.raises(LlmCallError) as captured:
+        await provider.complete(REQUEST)
+
+    assert captured.value.retryable is False
+    assert captured.value.status == 400
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+async def test_malformed_response_is_not_retried() -> None:
+    provider, _, calls = provider_with(lambda request, call: httpx.Response(200, json={"x": 1}))
+
+    with pytest.raises(LlmCallError) as captured:
+        await provider.complete(REQUEST)
+
+    assert captured.value.retryable is False
+    assert len(calls) == 1
+
+
+async def test_missing_cache_fields_default_to_zero() -> None:
+    body = {
+        "model": "deepseek-flash",
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+    }
+    provider, _, _ = provider_with(lambda request, call: httpx.Response(200, json=body))
+
+    response = await provider.complete(REQUEST)
+
+    assert response.usage.cached_tokens == 0
+    assert response.usage.cache_hit_ratio == 0.0
+
+
+async def test_empty_api_key_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        DeepSeekProvider("")

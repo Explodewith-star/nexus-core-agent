@@ -1,0 +1,38 @@
+{
+  "messages": [
+    {
+      "chat_id": "c-group-1",
+      "chat_name": "技术交流群",
+      "is_group": true,
+      "sender_id": "wxid_abc123",
+      "sender_name": "小明",
+      "local_id": 1001,
+      "create_time": 1793332800,
+      "text": "@大肥鱼 今天服务器又挂了",
+      "msg_type": "文本",
+      "mentions_me": true
+    },
+    {
+      "chat_id": "c-group-1",
+      "chat_name": "技术交流群",
+      "is_group": true,
+      "sender_id": "wxid_xyz789",
+      "sender_name": "老张",
+      "local_id": 1002,
+      "create_time": 1793332860,
+      "text": "磁盘满了，清一下就好",
+      "msg_type": "文本"
+    },
+    {
+      "chat_id": "c-dm-1",
+      "chat_name": "老张",
+      "is_group": false,
+      "sender_id": "wxid_xyz789",
+      "sender_name": "老张",
+      "local_id": 2001,
+      "create_time": 1793332920,
+      "text": "",
+      "msg_type": "图片"
+    }
+  ]
+}
