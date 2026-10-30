@@ -53,24 +53,33 @@ class ChannelConfig:
         def get(name: str, default: str = "") -> str:
             return source.get(f"NEXUS_CHANNEL_{name}", default)
 
+        def get_or(name: str, default: str) -> str:
+            """空字符串视同未设置。
+
+            ``.env`` 模板里留一个空的 ``NEXUS_CHANNEL_REDIS_URL=`` 很常见，
+            而 ``source.get()`` 拿到的是 ``""`` 而不是缺省值——于是 url 变成
+            空串，出站消费静默连不上。对 URL / ID 这类字段，显式留空没有语义。
+            """
+            return source.get(f"NEXUS_CHANNEL_{name}") or default
+
         workspace = get("WORKSPACE_ID", "w1")
         whitelist = tuple(item.strip() for item in get("WHITELIST").split(",") if item.strip())
         rhythm = get("RHYTHM", "calm")
         if rhythm not in {"natural", "calm", "fast", "off"}:
             raise ValueError(f"未知的 rhythm 档位：{rhythm}")
         return cls(
-            platform_url=get("PLATFORM_URL", "http://127.0.0.1:8000"),
-            tenant_id=get("TENANT_ID", "t1"),
+            platform_url=get_or("PLATFORM_URL", "http://127.0.0.1:8000"),
+            tenant_id=get_or("TENANT_ID", "t1"),
             workspace_id=workspace or None,
-            channel_instance_id=get("INSTANCE_ID", "wx-1"),
-            adapter_version=get("ADAPTER_VERSION", "0.1.0"),
-            send_backend=get("SEND_BACKEND", "dry"),
-            poll_interval_seconds=float(get("POLL_INTERVAL_SECONDS", "2.0")),
-            startup_backlog_seconds=int(get("STARTUP_BACKLOG_SECONDS", "120")),
-            timezone=get("TIMEZONE", "Asia/Shanghai"),
-            redis_url=get("REDIS_URL", "redis://127.0.0.1:6380/0"),
-            event_stream=get("EVENT_STREAM", "nexus.events"),
-            consumer_group=get("CONSUMER_GROUP", "wechat"),
+            channel_instance_id=get_or("INSTANCE_ID", "wx-1"),
+            adapter_version=get_or("ADAPTER_VERSION", "0.1.0"),
+            send_backend=get_or("SEND_BACKEND", "dry"),
+            poll_interval_seconds=float(get_or("POLL_INTERVAL_SECONDS", "2.0")),
+            startup_backlog_seconds=int(get_or("STARTUP_BACKLOG_SECONDS", "120")),
+            timezone=get_or("TIMEZONE", "Asia/Shanghai"),
+            redis_url=get_or("REDIS_URL", "redis://127.0.0.1:6380/0"),
+            event_stream=get_or("EVENT_STREAM", "nexus.events"),
+            consumer_group=get_or("CONSUMER_GROUP", "wechat"),
             rhythm=rhythm,
             send_verify=get("SEND_VERIFY", "true").lower() in {"1", "true", "yes"},
             verify_target_chat=get("VERIFY_TARGET_CHAT", "true").lower() in {"1", "true", "yes"},

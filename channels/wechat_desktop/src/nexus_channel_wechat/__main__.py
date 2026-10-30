@@ -22,6 +22,7 @@ import threading
 from pathlib import Path
 
 import redis
+from dotenv import load_dotenv
 from redis import Redis
 
 from nexus_channel_wechat.agent import ChannelAgent
@@ -35,6 +36,32 @@ from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource
 
 LOGGER = logging.getLogger("nexus.channel.wechat")
+
+#: 仓库根相对通道包的深度：``channels/wechat_desktop/src/nexus_channel_wechat``
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+def _load_env_file() -> Path | None:
+    """加载 ``.env``，让两个进程看到同一份配置。
+
+    平台侧用 pydantic-settings 自动读仓库根 ``.env``，而本通道是独立进程、
+    默认只读 ``os.environ``。此前的结果是"在 ``.env`` 里配了白名单，
+    通道却没生效、也不报错"——排查很久才发现两边配置源不同。
+
+    ``override=False``：真实环境变量优先，方便命令行临时覆盖。
+    依次尝试 显式指定 → 当前目录 → 仓库根。
+    """
+    candidates = []
+    explicit = os.environ.get("NEXUS_CHANNEL_ENV_FILE", "")
+    if explicit:
+        candidates.append(Path(explicit))
+    candidates.extend([Path.cwd() / ".env", _REPO_ROOT / ".env"])
+
+    for path in candidates:
+        if path.is_file():
+            load_dotenv(path, override=False)
+            return path
+    return None
 
 
 def _build_source(config: ChannelConfig) -> MessageSource:
@@ -81,10 +108,12 @@ def _build_consumer(config: ChannelConfig, sender: OutboundSender) -> ResponseCo
 
 
 def main() -> int:
+    env_path = _load_env_file()
     logging.basicConfig(
         level=os.environ.get("NEXUS_CHANNEL_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)-5s [%(name)s] %(message)s",
     )
+    LOGGER.info("配置文件：%s", env_path or "（未找到 .env，只用进程环境变量）")
 
     config = ChannelConfig.from_env()
     if config.send_backend == "uia" or os.environ.get("NEXUS_CHANNEL_PREFLIGHT", "") in {

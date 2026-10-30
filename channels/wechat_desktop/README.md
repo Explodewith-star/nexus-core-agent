@@ -55,6 +55,20 @@ uv run python -m nexus_channel_wechat.preflight
 | 前台体检 | `NEXUS_CHANNEL_SKIP_WHEN_FULLSCREEN=true` | 全屏时不抢焦点 |
 | 白名单 | `NEXUS_CHANNEL_WHITELIST=<chat_id>` | 只对指定会话说话 |
 
+> **白名单填的是会话 `chat_id`，不是发送者 wxid。** 私聊的 `chat_id` 就是对方 wxid
+> （`wxid_xxx`），群聊是 `xxx@chatroom`。填错不会报错，只是什么都采集不到——
+> 这是排查「通道启动了却没动静」的第一个检查点。
+
+#### 有封号风险的操作前，先让微信关掉
+
+用户的主力微信可能是常开的。下列操作执行前必须**先确认微信已关闭**，而不是边开着边试：
+
+- 批量发送 / 连发多条
+- 遍历大量会话、批量读取历史消息
+- 修改窗口状态（最大化 / 最小化 / 置顶）——`vendor` 的 `ensure_visible()` 会最小化其他所有窗口
+- 反复重试发送（UIA 是往当前窗口打字，重试可能让用户收到两条同样消息）
+- 把 `rhythm` 调到 `fast` / `off`
+
 #### 平台侧配套
 
 - `AutonomyBudget.cooldown_seconds` 默认 20s（原 8s 已被评为过激）；
