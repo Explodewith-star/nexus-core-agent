@@ -3,8 +3,9 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-31  
-> 当前基线：**482 个测试全绿（主仓 352 unit+contract / 65 integration / 3 live，通道包 62），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 417（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`
+> 当前基线：**487 个测试全绿（主仓 357 unit+contract / 65 integration / 3 live，通道包 94），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 422（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
+> **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
 ---
 
@@ -15,8 +16,8 @@
 | **P0** 工程基线 | 分层成为 CI 可执行规则 | ✅ 完成 | 100% |
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
-| **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/消费/真实发送/自动回复全链路打通 | 100% |
-| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5（依赖 P5）与 R8 | 99% |
+| **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/决策/生成/真实发送全链路打通；剩 P3-R7（发送后还原窗口） | 98% |
+| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟡 链路完整，但对话质量有 4 项欠账（R10~R13） | 92% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
@@ -190,6 +191,11 @@
 | **P4-R7** | interface 层注入 `passive_ack_window`（渠道能力协商） | ✅ **已闭合** | — | 由 `ChannelNegotiator` 产生，领域枚举不含该值 |
 | **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
 | **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | ✅ **已闭合**（`-m live` 标记，3 条测试，不进自动闸门） | — | — |
+| **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
+| **P4-R10** | **对话历史装配**：`ProduceResponseCommand.recent_messages` 目前恒为 `""`，Agent 看不到上一句，带指代的问题（"那要是清完还满呢"）只能靠猜 | 未开始 | — | — |
+| **P4-R11** | **人设不分私聊/群聊**：`DEFAULT_RULES` 写死"你在群聊里答疑，只回答与工作、技术相关的具体问题"，私聊里打招呼（"晚上好啊"）会被模型判为寒暄而拒答，表现为"装死" | 未开始 | — | — |
+| **P4-R12** | **`max_chars` 无配置项**：`AutoReplyConfig` 未暴露，恒定走 `ProduceResponseCommand` 默认 200。实测回复 191/198 字，已两次撞线 | 未开始 | — | — |
+| **P4-R13** | **`reason_code` 被塞入模型自由文本**：现在形如 `model_suppressed:纯寒暄，无工作技术内容，不值得回复`，无法 `GROUP BY` 统计、长度不可控。应只留枚举值，模型理由另存 `model_reason` | 未开始 | — | — |
 
 ### P4-R1 落地说明（已完成）
 
@@ -341,6 +347,9 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | **P3-R2** | 媒体下载（图片 / 语音）→ 供 ASR / 视觉使用 | 需微信环境 |
 | **P3-R3** | `appmsg` 精细解析（引用回复 / 拍一拍） | ✅ 已实现（推导 + 双路径解析） | 结构来自 wechatauto 代码推导；待真实样本校准 fixture |
 | **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | ✅ **已闭合**（`ResponseConsumer`，10 测试） | — | — |
+| **P3-R5** | 新消息自动触发回复生成 | ✅ **已闭合**（`AutoReplyWorker`，19 单测 + 7 集成） | — | — |
+| **P3-R6** | **拟人节奏**：思考延迟 + 打字延迟 | ✅ **已闭合**（4~18s 随机 + 按字数模拟打字） | — | — |
+| **P3-R7** | **发送后不还原被最小化的遮挡窗口**：`ensure_visible()` 会最小化 VS Code/Edge 等窗口让微信置前，但从未调 `release_foreground()`，用户窗口一直保持最小化 | 未开始 | — | — |
 | **P3-R5** | 新消息自动触发回复生成（否则只能手工 `POST /internal/replies`） | ✅ **已闭合**（`AutoReplyWorker`，15 单测 + 7 集成） | — | — |
 
 ### P3-R5 落地说明：自动回复桥接
@@ -473,7 +482,111 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-30 | **解除与 fishDev 的活耦合**：把 `wechatauto` 复制进 `channels/wechat_desktop/vendor/`（878 KB / 37 个纯 .py），由本仓库维护。此前 `WECHATAUTO_PATH` 指向 fishDev 工作目录，对方改代码或移目录都会直接影响本通道。补齐 Apache-2.0 `LICENSE`（原目录缺，`__init__.py` 声称有但实际不存在）与 `THIRD_PARTY.md`（来源/版本/裁剪说明）。`vendor/` 已从 ruff 与 mypy 排除——第三方代码不按本仓库规范检查，也不得顺手修改 |
 | 2026-10-30 | **解决发送重试冲突**：`SendResult` 新增 `retryable`。`ResponseConsumer` 遇到 `retryable=False`（已操作发送但数据库未确认）时 **ACK 掉而非重试**——UIA 本质是往当前窗口打字，此类失败重试会让用户收到两条相同消息。确定没发出的失败（窗口不可见 / 会话校验失败）仍留 PEL 重试。新增 1 条测试专门锁死这个语义 |
 | 2026-10-30 | **收紧风控参数**（依据 `vendor/wechatauto/rhythm.py` 记录的 2026-09-21 真实风控事件）：`ParticipationConfig.cooldown_seconds` 8s → **20s**（原值比 fishDev calm 档的 6~14s 写动作间隔更激进）；通道新增 `rhythm` 配置默认 **calm**（写动作 6~14s 间隔、5 分钟内最多 3 次、跨进程落盘节流），以及 `send_verify` / `verify_target_chat` / `skip_when_fullscreen` 三项护栏开关。通道 README 新增《真实微信测试前的检查清单》：首次仅发「文件传输助手」、五项护栏、五个立即停止的观察指标、止损步骤 |
-| 2026-10-31 | **P3-R1 真实发送实测通过**。首次尝试失败，护栏正确拦下（`目标会话校验失败：打不开目标会话`，`retryable=True`，库里 0 条）。定位根因：**微信 4.x 非最大化时大量控件不在 UIA 树里**——3840×2160 屏幕、窗口 1342×971 时 `back_to_chat_tab()` 返回 False、搜索按钮与搜索框都查不到；最大化后全部正常。修复：`foreground.ensure_maximized()`，发送前自动最大化（只动微信窗口，不用 vendor 的 `ensure_visible` 以免最小化用户其他程序）。同时修掉 `UiaSender.start()` 直接 `import wechatauto` 的 bug（未经 `load_wechatauto` 加入 sys.path，uia 模式一启动必挂）。第二次实测成功：2.6s、`消息已发送并确认`、数据库回读找到该消息 |
+| 2026-10-31 | **P3-R1 真实发送实测通过**。首次尝试失败，护栏正确拦下（`目标会话校验失败：打不开目标会话`，`retryable=True`，库里 0 条）。定位根因：**微信 4.x 非最大化时大量控件不在 UIA 树里**——3840×2160 屏幕、窗口 1342×971 时 `back_to_chat_tab()` 返回 False、搜索按钮与搜索框都查不到；最大化后全部正常。修复：`foreground.ensure_maximized()`，发送前自动最大化（只动微信窗口，不用 vendor 的 `ensure_visible` 以免最小化用户其他程序）。同时修掉 `UiaSender.start()` 直接 `import wechatauto` 的 bug（未经 `load_wechatauto` 加入 sys.path，uia 模式一启动必挂）。第二次实测成功：2.6s、`消息已发送并确认`、数据库回读找到该消息。**⚠️ 本条把"窗口必须最大化"当成了根因，该结论已于同日被推翻，见下方「推翻错误归因：UIA 树不看窗口大小」一条** |
 | 2026-10-30 | **闭合 P3-R4**：新增 `ResponseConsumer`（通道包）。consumer group 从 `nexus.events` 读 `response.ready` → 校验 `channel_instance_id` → 只拼 text 分段 → `DrySender` → ACK。**发送失败不 ACK**（留 PEL 下轮重试）；**幂等键在发送成功后才写**（重复骚扰比延迟更糟）；**毒丸消息必 ACK**（不能堵住链路）；过期响应跳过。入站主线程 + 出站后台线程。10 条测试（真实 Redis）。**实测全链路闭环**：curl → 决策 → 真实 LLM → 门禁 → outbox → Redis → 消费者 → `[dry]` 打印 → ACK |
 | 2026-10-31 | **闭合 P3-R5：自动回复桥接**。此前 `/events` 只入库、`ProduceResponseHandler` 只能手工 `POST /internal/replies` 触发，中间没有任何东西连着——这是"有人 @ 它就自动回"的最后一环。新增 `application/auto_reply.py`：`AutoReplyWorker` 轮询 `messages` 表找未决策消息，逐条走「决策→生成→门禁→outbox」。**选扫表而非在 `/events` 里调用**：一次 LLM 3~8 秒，通道 `HttpSink` 必然超时并重投，同一条消息会生成两遍。**"已处理"复用 `chat_actions`**（每次决策都写，含 `no_reply`），配 `NOT EXISTS` 反连接 + 新部分索引 `ix_chat_actions_target`，不建新表也不会出现两份真相。三条硬边界：`exclude_sender` 排除 Agent 自己发的（否则自问自答，故该配置为空时拒绝启动 worker）、`lookback` 默认 300s（启动时不补历史积压）、`batch_limit=1` + 3s 间隔（多条回复同时涌向通道正是风控最敏感的节奏）。信号只读契约字段不读 `ext`：`@所有人` 不算指向、`quote` 段不进正文。顺带修掉通道 mapper 从未产出 `sender.is_self` 的契约缺口。15 单测 + 7 集成，实测 @ 消息 → 真实 UoW → outbox `response.ready` 闭环 |
 | 2026-10-31 | **推翻错误归因：UIA 树不看窗口大小**。用户在 fishDev demo 里用小窗口就能发送，追查后发现自己上一轮把"最大化之后成功了"误当成因果。真相：微信 4.x 是 Qt 5.15 应用（`Qt51514QWindowIcon`），`QAccessible` 响应 `WM_GETOBJECT` 前先看 `Weixin.dll` 里一个运行时 active byte——**冷启动为 0 时整棵 mmui 子树不物化**，UIA 只见空壳。实测同进程对照：894×647 与 2574×1414 两种尺寸下树节点数**完全相同**（2 个节点、0 个 EditControl）。vendor `accessibility.py` 会扫出该 byte 的 RVA 热写成 1 并回读校验（树里出现 `mmui::` 才算成功），首次扫 198 MB 的 `Weixin.dll` 约 8 秒，之后按「版本+大小+mtime」缓存。实测预热后 `current_chat()` 与 `search_box_rect()` 均正常返回。修复：删除 `foreground.ensure_maximized`（它每次都会抢走用户窗口），改为 `UiaSender.start()` 里 `_warm_up_uia()` 预热——**必须在启动时做**，否则第一条消息会撞上"字节刚写、树未物化"而被目标会话校验拒绝发送 |
+| 2026-10-31 | **修复配置的两个静默坑**：① **通道进程从未加载 `.env`**——平台侧 pydantic-settings 自动读，通道是独立进程只读 `os.environ`，于是"在 `.env` 里填了白名单、通道却没按白名单过滤"且**不报错**。`main()` 现在显式 `load_dotenv(override=False)` 并打印实际使用的文件路径。② **空占位会被当成有效值**：`.env` 里 `NEXUS_CHANNEL_REDIS_URL=` 这种空行，`source.get()` 返回 `""` 而不是缺省值，url 变成空串、出站消费静默连不上。新增 `get_or()`，空字符串视同未设置。同时把白名单语义写进示例：填的是**会话 chat_id**（私聊才是对方 wxid，群聊是 `xxx@chatroom`），填错不报错、只是什么都采集不到 |
+| 2026-10-31 | **补齐拟人延迟（P3-R6），消除机器指纹**。用户实测发现大段回复来得太快。查证：191 字的回复从"收到消息"到"发出"全程 **4 秒**（2s 决策 + 1.8s 生成 + 剪贴板瞬间粘贴 191 字 + 0.35s 发送），而真人打 191 字要 2~5 分钟，且**每次延迟都不同**——"稳定"比"快"更致命。`rhythm` 的 calm 档管不到这里：它只控写动作间隔，而这条路径只有两个写动作，中间 `time.sleep(0.35)` 是 vendor 硬编码。补两层：**思考延迟**（收到→生成，随机 4~18s）+ **打字延迟**（发送前，`len/cps` 并 ±25% 抖动，默认 4 字/秒、上限 90s）。无法改成逐字输入（输入法状态不可控、候选词会出错、失败率陡增），只能靠粘贴前等待让整体时长接近真人。**这是故意变慢**，已写入 copilot-instructions 高危操作清单：用户抱怨"回得慢"时不能顺手调快 |
+
+---
+
+## 9. 下次继续的入口
+
+> 这一节是给「下次打开这个仓库的人」（包括未来的自己）看的。
+> 先读完再动手，能省掉至少半小时的重复排查。
+
+### 9.1 当前状态（2026-10-31 收工）
+
+代码全部已提交并推送（`main` → `origin/main`），**无未提交改动**。
+平台服务与微信通道都已停止；Redis / Postgres 容器仍在运行。
+
+重启（两个终端）：
+
+```powershell
+# 1. 平台（含 outbox relay + 自动回复 worker）
+uv run uvicorn nexus.bootstrap.api:create_app --factory --host 127.0.0.1 --port 8000 --log-level info
+
+# 2. 微信通道（含入站采集 + 出站消费）
+cd channels/wechat_desktop
+uv run python -m nexus_channel_wechat
+```
+
+**本地 `.env` 关键配置**（在 `.gitignore` 里，未提交）：
+
+| 配置 | 值 | 含义 |
+|---|---|---|
+| `NEXUS_CHANNEL_SEND_BACKEND` | `uia` | **真实发送**。改回 `dry` 只打印不发 |
+| `NEXUS_CHANNEL_WHITELIST` | `wxid_zmc0nknlz49h22` | 只采集与大号的私聊（填的是会话 chat_id） |
+| `NEXUS_CHANNEL_SELF_WXID` | `wxid_nnl7suo7iwyd22` | 小号（Agent 自身） |
+| `NEXUS_AGENT_CHANNEL_USER_ID` | `wxid_nnl7suo7iwyd22` | 平台侧排除"自己发的消息"，为空则不启动 worker |
+| `NEXUS_AUTO_REPLY_*` | 默认 | 间隔 3s / 回看 300s / 思考延迟 4~18s |
+
+### 9.2 第一件事：验证真发（尚未完成）
+
+**这是唯一没跑过的新代码。** 已验证的只有：
+
+- 采集 → 入库 → 自动决策 → 真实 LLM 生成 → 门禁 → outbox → Redis → 消费 → `dry` 打印（完整闭环，5 条消息覆盖正负场景）
+- UIA 预热（`UIA 控件树已就绪`）与启动自检 7 项全 OK
+
+**未验证**：真的把一条消息发进微信并落库确认。
+
+做法：启动上面两个服务，用大号私聊小号发一条**技术问题**（20 字左右），等约 1 分钟（思考 4~18s + 打字 5~8s），然后查：
+
+```powershell
+docker exec nexus-postgres psql -U nexus -d nexus `
+  -c "SELECT kind, reason_code, target_message_id FROM chat_actions ORDER BY action_id DESC LIMIT 5;"
+```
+
+通道日志期望看到：`模拟打字 X.Xs（N 字）` → `已发送 → <显示名>（M.Ms）`。
+
+失败时按这个顺序排查：
+
+| 症状 | 原因 | 处理 |
+|---|---|---|
+| `目标会话校验失败` | UIA 树没物化（预热失败）或会话名解析错 | 看启动日志有没有 `UIA 控件树已就绪` |
+| `窗口未就绪` | **该分支已删除**，出现说明跑的是旧代码 | 重启通道 |
+| `已操作发送但数据库未确认` | `retryable=False`，**不会重试** | 去微信里人工确认是否已发出 |
+| 完全没反应 | 消息被判 `no_reply` | 查 `chat_actions.reason_code` |
+
+### 9.3 未解决问题（按优先级）
+
+| 优先级 | 编号 | 问题 | 为什么重要 |
+|---|---|---|---|
+| **P0** | — | 真发未验证 | 见 9.2，这是唯一未跑的代码路径 |
+| P1 | **P4-R11** | 人设不分私聊/群聊 | 私聊里说「晚上好啊」会被判寒暄而拒答，真人试用第一句就"装死" |
+| P1 | **P4-R10** | `recent_messages` 恒为空 | 带指代的问题（"那要是清完还满呢"）只能靠猜 |
+| P1 | **P3-R7** | 发送后不还原用户窗口 | `ensure_visible()` 会最小化遮挡窗口，从未调 `release_foreground()` |
+| P2 | **P4-R12** | `max_chars` 硬编码 200 | 实测 191/198 字，已两次撞线 |
+| P2 | **P4-R13** | `reason_code` 塞模型自由文本 | 形如 `model_suppressed:纯寒暄...`，无法 `GROUP BY` 统计 |
+| P2 | **P4-R8** | 成本恒为 `null` | 跑了十几次调用，账面上看不到花了多少钱 |
+| P3 | **TD-7** | `OutboxRelay` 缺 `SKIP LOCKED` | 双实例会重复投递 |
+| P3 | **P5-R1~R6** | 记忆治理整体未做 | 「我是谁」这类问题永远答不了，而这正是产品卖点 |
+
+### 9.4 三个不要再踩的坑
+
+1. **不要用「窗口尺寸」解释 UIA 不可用。** 实测同一进程 894×647 与 2574×1414 下 UIA 树节点数完全相同（都是 2 个节点、0 个 EditControl）。真正决定树是否物化的是 vendor `accessibility.py` 热写 `Weixin.dll` 的 Qt accessibility gate byte。`UiaSender.start()` 已负责预热。
+2. **不要缩短 `TYPING_SPEED_CPS` / `THINK_DELAY` 来「优化体验」。** 它们是防火墙不是性能旋钮。旧路径实测「收到消息 2 秒后开始生成 → 瞬间粘贴 191 字 → 0.35 秒后发送」，而真人要 2~5 分钟。
+3. **切 `uia` 前必须清 Redis Stream。** 通道启动会消费积压，测试遗留的 `response.ready` 会被真的发出去：
+
+```powershell
+docker exec nexus-redis redis-cli DEL nexus.events
+docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
+```
+
+### 9.5 建议的下一步顺序
+
+按「用户能立刻感知」排序，而不是按 P 编号：
+
+```text
+1. 验证真发（P0，见 9.2）
+2. P4-R11 人设分场景        —— 改动最小、观感提升最大
+3. P3-R7  发送后还原窗口    —— 不修的话每次发送都在打扰用户
+4. P4-R10 对话历史装配      —— 让"对话"名副其实
+5. P4-R13 reason_code 结构化 —— 为统计打基础，顺手做
+6. P4-R12 max_chars 可配
+7. P4-R8  成本聚合
+8. P5-R1~R6 记忆治理        —— 需要单独一轮，是核心卖点
+```
+
+**P3-R2（媒体下载）与 P7（官方通道）不建议现在做。** 桌面微信通道的天花板是封号而不是功能，在它上面做深度优化收益会随账号风险一起蒸发；P7 需要企业认证，没有认证动不了。

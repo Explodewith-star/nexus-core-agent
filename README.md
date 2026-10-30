@@ -164,6 +164,10 @@ uv run python scripts/gen_contracts.py
 | `NEXUS_AUTO_REPLY_ENABLED` | `true` | 入站消息是否自动触发回复生成（仍受参与策略与预算约束） |
 | `NEXUS_AUTO_REPLY_INTERVAL_SECONDS` | `3.0` | 两次回复生成的最小间隔，兼作通道限流的粗闸 |
 | `NEXUS_AUTO_REPLY_LOOKBACK_SECONDS` | `300` | 只处理这么久以内到达的消息，作用是启动时不补历史积压 |
+| `NEXUS_AUTO_REPLY_THINK_DELAY_MIN_SECONDS` | `4.0` | 看到消息到开始生成的随机等待下限（**风控用，勿调快**） |
+| `NEXUS_AUTO_REPLY_THINK_DELAY_MAX_SECONDS` | `18.0` | 同上，上限 |
+| `NEXUS_CHANNEL_TYPING_SPEED_CPS` | `4.0` | 模拟打字速度（字/秒）。**风控用，勿调快** |
+| `NEXUS_CHANNEL_TYPING_MAX_SECONDS` | `90` | 单条模拟打字等待上限 |
 
 > ⚠️ `NEXUS_AGENT_CHANNEL_USER_ID` 为空时 `/health` 会报 `auto_reply_ready: false`，
 > 此时只能手工 `POST /internal/replies` 触发生成。把它配上，通道推上来的消息才会自动走
