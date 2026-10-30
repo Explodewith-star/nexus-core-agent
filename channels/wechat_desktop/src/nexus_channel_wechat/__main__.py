@@ -29,6 +29,7 @@ from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.consumer import ResponseConsumer
 from nexus_channel_wechat.mapper import to_canonical_event
 from nexus_channel_wechat.messages import MessageSource
+from nexus_channel_wechat.preflight import run_preflight
 from nexus_channel_wechat.sender import OutboundSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource
@@ -86,6 +87,19 @@ def main() -> int:
     )
 
     config = ChannelConfig.from_env()
+    if config.send_backend == "uia" or os.environ.get("NEXUS_CHANNEL_PREFLIGHT", "") in {
+        "1",
+        "true",
+        "yes",
+    }:
+        # DR-006 第 4 条：发送前必须证明版本/密钥/锚点可用，失败即拒启。
+        # dry 模式下只打印报告不阻断（入站仍可读）；uia 模式下阻断即退出。
+        report = run_preflight(config.wechatauto_path)
+        (LOGGER.info if report.ok else LOGGER.error)("启动自检：\n%s", report.render())
+        if not report.ok and config.send_backend == "uia":
+            LOGGER.error("自检未通过，拒绝启用 uia 发送")
+            return 2
+
     sender = build_sender(config.send_backend)
     source = _build_source(config)
     sink = _build_sink(config)

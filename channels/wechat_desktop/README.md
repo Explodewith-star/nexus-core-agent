@@ -16,6 +16,23 @@
 | HTTP 投递到平台 `/internal/events` | ✅ |
 | UIA 真实发送 | ⬜ P3-2 |
 | 媒体下载（图片/语音） | ⬜ P3-3 |
+| **启动自检（`preflight`）** | ✅ 只读检查版本 / 密钥 / 采集通路 / 窗口 / UIA |
+
+### 启动自检
+
+```powershell
+python -m nexus_channel_wechat.preflight
+```
+
+只读，不发送。检查项：vendor 导入、数据目录、数据库连接（密钥提取）、
+自身账号、**会话与消息能否真读出来**、微信主窗口、UIA 引擎。
+
+- 有阻断项时退出码为 1；
+- `SEND_BACKEND=uia` 时启动会自动跑一次，**有阻断项直接拒启**（DR-006 第 4 条）；
+- `NEXUS_CHANNEL_PREFLIGHT=1` 可让 dry 模式也跑（只告警不阻断）。
+
+`wxid` 不需要手填——自检的「读取自身账号」会打印出来，填进
+`NEXUS_CHANNEL_SELF_WXID` 即可（或用 `db.get_self_info()` 自动获取）。
 
 ## 为什么 `wechatauto` 不在本仓库
 
