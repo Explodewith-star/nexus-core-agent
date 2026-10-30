@@ -88,6 +88,8 @@ def to_reply_command(body: ReplyRequestBody, *, now: datetime) -> ProduceRespons
         tenant_id=body.tenant_id,
         workspace_id=body.workspace_id,
         conversation_id=body.conversation_id,
+        channel_type=body.channel_type,
+        channel_instance_id=body.channel_instance_id,
         message=IncomingMessage(
             message_id=body.message_id,
             sender_channel_user_id=body.sender_channel_user_id,

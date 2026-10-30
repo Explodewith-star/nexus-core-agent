@@ -61,6 +61,8 @@ class ResponseContext:
     scope: DisclosureScope
     created_at: datetime
     idempotency_key: str
+    channel_type: str
+    channel_instance_id: str
     max_chars: int = 200
     delivery: DeliveryPlan = field(default_factory=DeliveryPlan)
     capabilities: ChannelCapabilities | None = None
@@ -89,6 +91,10 @@ def build_response(
         "response_id": context.idempotency_key,
         "created_at": context.created_at,
         "scope": _scope(context),
+        "channel": {
+            "channel_type": context.channel_type,
+            "channel_instance_id": context.channel_instance_id,
+        },
         "conversation_id": context.conversation_id,
         "participation": {
             "reason_code": outcome.decision.reason.value,

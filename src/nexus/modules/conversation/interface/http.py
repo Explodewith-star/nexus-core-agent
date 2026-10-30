@@ -38,7 +38,7 @@ from nexus.shared.application.clock import Clock
 from nexus.shared.application.result import Err
 
 #: 幂等前置动作：确保会话行存在（接口层不做持久化，由组合根注入实现）。
-EnsureConversation = Callable[[str, str, str | None], Awaitable[None]]
+EnsureConversation = Callable[[str, str, str | None, str, str], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -73,7 +73,11 @@ def build_router(api: InternalApi) -> APIRouter:
     @router.post("/replies", response_model=ReplyResponseBody)
     async def produce_reply(payload: ReplyRequestBody) -> ReplyResponseBody:
         await api.ensure_conversation(
-            payload.conversation_id, payload.tenant_id, payload.workspace_id
+            payload.conversation_id,
+            payload.tenant_id,
+            payload.workspace_id,
+            payload.channel_type,
+            payload.channel_instance_id,
         )
 
         result = await api.produce_response.handle(to_reply_command(payload, now=api.clock.now()))

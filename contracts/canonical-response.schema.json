@@ -10,6 +10,7 @@
     "response_id",
     "created_at",
     "scope",
+    "channel",
     "conversation_id",
     "action"
   ],
@@ -18,6 +19,7 @@
     "response_id": { "type": "string", "minLength": 8, "maxLength": 128 },
     "created_at": { "type": "string", "format": "date-time" },
     "scope": { "$ref": "#/$defs/Scope" },
+    "channel": { "$ref": "#/$defs/ChannelRef" },
     "conversation_id": { "type": "string", "minLength": 1 },
     "thread_id": { "type": "string" },
     "action": {
@@ -87,6 +89,16 @@
       "properties": {
         "tenant_id": { "type": "string", "minLength": 1 },
         "workspace_id": { "type": "string" }
+      }
+    },
+    "ChannelRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "出站路由依据。必填：同一 stream 上可能有多个适配器实例订阅，缺了就无法判断这条响应归谁",
+      "required": ["channel_type", "channel_instance_id"],
+      "properties": {
+        "channel_type": { "type": "string", "minLength": 1 },
+        "channel_instance_id": { "type": "string", "minLength": 1 }
       }
     },
     "ReplyRef": {

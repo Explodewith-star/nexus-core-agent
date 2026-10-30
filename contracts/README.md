@@ -19,6 +19,7 @@
 5. **身份**：`identity_id` 是平台内部身份，不得用渠道用户 ID 顶替；渠道 ID 放 `channel_user_id`。
 6. **幂等**：入站事件必须携带渠道内稳定的 `idempotency_key`；出站意图重试必须复用同一个 `idempotency_key`。
 7. **不变量**：`canonical-response` 的 `claims` 必须可被 `evidence_refs` 追溯；`disclosure.decision` 为 `block` 时不得发送。
+8. **路由对称**：入站事件的 `channel` 告诉平台"这条来自谁"，出站响应的 `channel` 告诉适配器"这条发给谁"。两者都是**必填**——同一 stream 上多个适配器实例订阅，缺了就无法路由。
 
 ## 生成与校验
 

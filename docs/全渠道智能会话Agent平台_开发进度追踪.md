@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-30  
-> 当前基线：**395 个测试全绿（337 unit+contract / 58 integration），9 条分层契约 KEPT**
+> 当前基线：**457 个测试全绿（395 主仓 unit+contract+integration / 62 通道包），9 条分层契约 KEPT**
 
 ---
 
@@ -14,7 +14,7 @@
 | **P0** 工程基线 | 分层成为 CI 可执行规则 | ✅ 完成 | 100% |
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
-| **P3** 微信通道 | 只读 + dry 发送 | 🟡 P3-1/P3-3 完成 | 62% |
+| **P3** 微信通道 | 只读 + dry 发送 | 🟡 采集与出站消费完成，缺真发送 | 80% |
 | **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5/R8/R9 | 98% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
@@ -69,7 +69,9 @@
 ✅ DrySender / HttpSink / StdoutSink
 ✅ **appmsg 解析（引用回复 57 / 拍一拍 62）**——ElementTree + 正则双路径
 ✅ RawMessage 携带 raw_content，quote/pat 映射为结构化 content_parts
-✅ 52 个测试；事件按仓库根 contracts/ 的 JSON Schema 校验通过
+✅ **出站消费 ResponseConsumer**（P3-R4）：consumer group + PEL 重试 + 幂等键 + 实例路由 + 过期跳过 + 毒丸 ACK
+✅ 入站主线程 / 出站后台线程并行；Redis 不可用时只降级出站
+✅ 62 个测试；事件按仓库根 contracts/ 的 JSON Schema 校验通过
 ```
 
 ### P4 生成与门禁
@@ -334,7 +336,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | **P3-R1** | UIA 真实发送（含锚点外置、版本自检、落库回读确认） | 需微信登录环境 |
 | **P3-R2** | 媒体下载（图片 / 语音）→ 供 ASR / 视觉使用 | 需微信环境 |
 | **P3-R3** | `appmsg` 精细解析（引用回复 / 拍一拍） | ✅ 已实现（推导 + 双路径解析） | 结构来自 wechatauto 代码推导；待真实样本校准 fixture |
-| **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | **已解锁**（P4-R6 完成，Redis 里已有 `response.ready`） | 需实现消费者 | 可立即开工 |
+| **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | ✅ **已闭合**（`ResponseConsumer`，10 测试） | — | — |
 
 ---
 
@@ -407,3 +409,5 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-30 | **新增 `.github/copilot-instructions.md`**：把散落的约束固化（领域层纯函数、生成物禁改、新增 Port 必须同步 fake、自引用外键 DEFERRABLE、Windows 编码与 commit 坑）。所有技术断言逐条核实 |
 | 2026-10-30 | **闭合 P4-R6 + TD-3**：`OutboxRelay` 接入 FastAPI lifespan（进程内后台任务 + 优雅关停 + 可被 stop 提前唤醒）。`build_container` 装配 relay，`create_app(enable_relay=False)` 供测试。Redis 统一 `decode_responses=True`（否则消费端每次都要手动 decode）。relay 单批异常不退出（退出会让回复永久卡死）。6 集成 + 4 单元测试。新增 **TD-7**：`_claim_batch` 无 `SKIP LOCKED`，多实例会重复投递。实测端到端：curl 生成回复 → 1 秒内自动进 Redis Stream，`published_at` 与 `attempts` 符合预期 |
 | 2026-10-30 | **踩坑记录**：PowerShell 5.1 的 `Get-Content -Raw` / `Set-Content -Encoding utf8` 用系统编码读写，会**毁掉 UTF-8 文件里的中文并加 BOM**。批量改文件必须用编辑工具或 .NET 的 `WriteAllText` + 无 BOM 编码 |
+| 2026-10-30 | **契约变更**：`canonical-response.schema.json` 新增必填 `channel`（`channel_type` + `channel_instance_id`）。原因：出站响应此前无路由依据，同一 stream 上多个适配器实例会抢同一条响应。入站事件本就有 `channel`，出站补齐对称字段 |
+| 2026-10-30 | **闭合 P3-R4**：新增 `ResponseConsumer`（通道包）。consumer group 从 `nexus.events` 读 `response.ready` → 校验 `channel_instance_id` → 只拼 text 分段 → `DrySender` → ACK。**发送失败不 ACK**（留 PEL 下轮重试）；**幂等键在发送成功后才写**（重复骚扰比延迟更糟）；**毒丸消息必 ACK**（不能堵住链路）；过期响应跳过。入站主线程 + 出站后台线程。10 条测试（真实 Redis）。**实测全链路闭环**：curl → 决策 → 真实 LLM → 门禁 → outbox → Redis → 消费者 → `[dry]` 打印 → ACK |

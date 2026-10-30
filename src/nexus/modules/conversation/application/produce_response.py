@@ -75,6 +75,8 @@ class ProduceResponseCommand:
     message: IncomingMessage
     signal: ParticipationSignal
     stable: StableBlocks
+    channel_type: str
+    channel_instance_id: str
     scope: DisclosureScope = DisclosureScope.CURRENT_CONVERSATION
     sensitivity: Sensitivity = Sensitivity.PUBLIC
     workspace_id: str | None = None
@@ -240,6 +242,8 @@ def _assemble(
                 reply_to_message_id=reply.decision.message_id,
                 text=text,
             ),
+            channel_type=command.channel_type,
+            channel_instance_id=command.channel_instance_id,
             max_chars=command.max_chars,
         ),
         usage=None if draft is None else draft.usage,

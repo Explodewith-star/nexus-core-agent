@@ -1,0 +1,258 @@
+"""出站消费者的行为测试（P3-R4）。
+
+用真实 Redis：streams 的 group/pending/ack 语义用 fake 模拟容易骗自己，
+而这个模块的价值全在那些语义上。Redis 不可用时整组跳过。
+
+每个用例用独立的 stream 与 group 名，避免互相干扰。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+import redis
+from redis import Redis
+
+from nexus_channel_wechat.consumer import ResponseConsumer
+from nexus_channel_wechat.sender import SendResult
+
+REDIS_URL = os.environ.get("NEXUS_CHANNEL_TEST_REDIS_URL", "redis://127.0.0.1:6380/0")
+INSTANCE = "wx-test"
+
+
+class RecordingSender:
+    """``ok`` 可运行时切换，用于模拟"先失败后恢复"。"""
+
+    def __init__(self, *, ok: bool = True, detail: str = "fake") -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.ok = ok
+        self.detail = detail
+
+    def send_text(self, conversation_id: str, text: str) -> SendResult:
+        self.calls.append((conversation_id, text))
+        return SendResult(ok=self.ok, detail=self.detail, dry_run=True)
+
+
+@pytest.fixture
+def client() -> Generator[Redis, None, None]:
+    c = Redis.from_url(REDIS_URL, decode_responses=True)
+    try:
+        c.ping()
+    except redis.RedisError:
+        pytest.skip(f"需要可达的 Redis：{REDIS_URL}")
+    try:
+        yield c
+    finally:
+        c.close()
+
+
+@pytest.fixture
+def names(client: Redis) -> Generator[tuple[str, str], None, None]:
+    tag = uuid.uuid4().hex[:8]
+    stream, group = f"test:{tag}", f"grp:{tag}"
+    # 幂等键是 instance+response_id，跨用例/跨运行会残留，先清掉
+    for key in client.scan_iter(f"nexus:sent:{INSTANCE}:*"):
+        client.delete(key)
+    yield stream, group
+    client.delete(stream)
+
+
+def payload(
+    *,
+    response_id: str | None = None,
+    instance: str = INSTANCE,
+    text: str = "先看 df -h 确认分区",
+    action: str = "reply",
+    expires_at: str | None = None,
+    conversation_id: str = "chat-1",
+) -> dict[str, Any]:
+    # response_id 默认随机：幂等键是 instance+response_id，固定值会让用例互相干扰
+    resolved_id = response_id or f"resp-{uuid.uuid4().hex[:8]}"
+    body: dict[str, Any] = {
+        "schema_version": "1.0",
+        "response_id": resolved_id,
+        "idempotency_key": f"resp:{conversation_id}:{resolved_id}",
+        "created_at": "2026-10-30T12:00:00Z",
+        "scope": {"tenant_id": "t1"},
+        "channel": {"channel_type": "wechat_desktop", "channel_instance_id": instance},
+        "conversation_id": conversation_id,
+        "action": action,
+    }
+    if action == "reply":
+        body["content_parts"] = [{"type": "text", "text": text}]
+        body["delivery"] = {
+            "mode": "immediate",
+            "expires_at": expires_at,
+            "defer_reason": None,
+            "max_attempts": 1,
+            "send_after": None,
+        }
+        body["disclosure"] = {"scope": "current_conversation", "decision": "allow", "reasons": []}
+    return body
+
+
+def push(
+    client: Redis, stream: str, body: dict[str, Any], *, event_type: str = "response.ready"
+) -> str:
+    return str(
+        client.xadd(stream, {"type": event_type, "payload": json.dumps(body, ensure_ascii=False)})
+    )
+
+
+def consumer(client: Redis, sender: RecordingSender, names: tuple[str, str]) -> ResponseConsumer:
+    stream, group = names
+    c = ResponseConsumer(
+        client,
+        sender,
+        stream=stream,
+        group=group,
+        consumer_name="c1",
+        channel_instance_id=INSTANCE,
+        block_ms=10,
+    )
+    c.ensure_group()
+    return c
+
+
+# ------------------------------------------------------------------ 正常路径
+
+
+def test_reply_is_sent_and_acked(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    push(client, names[0], payload())
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 1
+    assert sender.calls == [("chat-1", "先看 df -h 确认分区")]
+    # ACK 掉之后 pending 应为空
+    pending = client.xpending(names[0], names[1])
+    assert pending["pending"] == 0
+
+
+def test_multiple_text_parts_are_joined(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    body = payload()
+    body["content_parts"] = [
+        {"type": "text", "text": "第一行"},
+        {"type": "text", "text": "第二行"},
+    ]
+    push(client, names[0], body)
+
+    consumer(client, sender, names).run_once()
+
+    assert sender.calls == [("chat-1", "第一行\n第二行")]
+
+
+# ------------------------------------------------------------------ 路由与过滤
+
+
+def test_other_instance_is_ignored(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    push(client, names[0], payload(instance="wx-other"))
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 0
+    assert sender.calls == []
+    assert client.xpending(names[0], names[1])["pending"] == 0, "不是给我的也该 ACK，否则堵塞别人"
+
+
+def test_non_reply_action_is_skipped(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    push(client, names[0], payload(action="no_reply"))
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 0
+    assert sender.calls == []
+
+
+def test_other_event_type_is_skipped(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    push(client, names[0], payload(), event_type="message.received")
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 0
+    assert sender.calls == []
+
+
+# ------------------------------------------------------------------ 幂等与毒丸
+
+
+def test_same_response_id_is_sent_once(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    consumer_ = consumer(client, sender, names)
+
+    push(client, names[0], payload(response_id="dup-1"))
+    consumer_.run_once()
+    push(client, names[0], payload(response_id="dup-1"))
+    consumer_.run_once()
+
+    assert len(sender.calls) == 1, "同一 response_id 不能发两次"
+
+
+def test_malformed_payload_is_acked_not_stuck(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    consumer_ = consumer(client, sender, names)
+    client.xadd(names[0], {"type": "response.ready", "payload": "{not json"})
+
+    stats = consumer_.run_once()
+
+    assert stats.sent == 0
+    assert client.xpending(names[0], names[1])["pending"] == 0, "毒丸消息必须 ACK，否则永久堵塞"
+
+    # 后续正常消息仍能处理
+    push(client, names[0], payload(response_id="after-poison"))
+    assert consumer_.run_once().sent == 1
+
+
+def test_expired_response_is_not_sent(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    past = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    push(client, names[0], payload(expires_at=past))
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 0
+    assert sender.calls == []
+
+
+# ------------------------------------------------------------------ 失败路径
+
+
+def test_send_failure_is_not_acked(client, names) -> None:  # type: ignore[no-untyped-def]
+    """发送失败必须留在 PEL，否则消息就丢了。"""
+    sender = RecordingSender(ok=False, detail="uia not ready")
+    consumer_ = consumer(client, sender, names)
+    push(client, names[0], payload())
+
+    stats = consumer_.run_once()
+
+    assert stats.failed == 1
+    assert sender.calls == [("chat-1", "先看 df -h 确认分区")]
+    assert client.xpending(names[0], names[1])["pending"] == 1, "失败的消息要留下重试"
+
+
+def test_failed_message_is_retried_on_next_run(client, names) -> None:  # type: ignore[no-untyped-def]
+    """上次失败的消息，下一轮应被重新读到（走 PEL 分支）。"""
+    sender = RecordingSender(ok=False)
+    consumer_ = consumer(client, sender, names)
+    push(client, names[0], payload())
+
+    consumer_.run_once()
+    assert len(sender.calls) == 1
+
+    sender.ok = True
+    stats = consumer_.run_once()
+
+    assert stats.sent == 1
+    assert len(sender.calls) == 2, "重试必须重新调用发送"
+    assert client.xpending(names[0], names[1])["pending"] == 0

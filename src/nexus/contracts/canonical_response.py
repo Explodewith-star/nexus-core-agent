@@ -34,6 +34,14 @@ class Scope(BaseModel):
     workspace_id: str | None = None
 
 
+class ChannelRef(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    channel_type: constr(min_length=1)
+    channel_instance_id: constr(min_length=1)
+
+
 class ReplyRef(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -292,6 +300,7 @@ class CanonicalResponse(BaseModel):
     response_id: constr(min_length=8, max_length=128)
     created_at: AwareDatetime
     scope: Scope
+    channel: ChannelRef
     conversation_id: constr(min_length=1)
     thread_id: str | None = None
     action: Action

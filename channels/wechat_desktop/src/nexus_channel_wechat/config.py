@@ -21,6 +21,10 @@ class ChannelConfig:
     startup_backlog_seconds: int = 120
     timezone: str = "Asia/Shanghai"
 
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    event_stream: str = "nexus.events"
+    consumer_group: str = "wechat"
+
     self_wxid: str = ""
     whitelist: tuple[str, ...] = field(default_factory=tuple)
     wechatauto_path: str = ""
@@ -50,6 +54,9 @@ class ChannelConfig:
             poll_interval_seconds=float(get("POLL_INTERVAL_SECONDS", "2.0")),
             startup_backlog_seconds=int(get("STARTUP_BACKLOG_SECONDS", "120")),
             timezone=get("TIMEZONE", "Asia/Shanghai"),
+            redis_url=get("REDIS_URL", "redis://127.0.0.1:6379/0"),
+            event_stream=get("EVENT_STREAM", "nexus.events"),
+            consumer_group=get("CONSUMER_GROUP", "wechat"),
             self_wxid=get("SELF_WXID"),
             whitelist=whitelist,
             wechatauto_path=get("WECHATAUTO_PATH"),

@@ -75,7 +75,11 @@ def _make_ensure_conversation(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> EnsureConversation:
     async def ensure_conversation(
-        conversation_id: str, tenant_id: str, workspace_id: str | None
+        conversation_id: str,
+        tenant_id: str,
+        workspace_id: str | None,
+        channel_type: str,
+        channel_instance_id: str,
     ) -> None:
         """幂等：已存在则原样保留，绝不覆盖 state 与预算。"""
         async with session_factory() as session:
@@ -91,8 +95,8 @@ def _make_ensure_conversation(
                     conversation_id=conversation_id,
                     tenant_id=tenant_id,
                     workspace_id=workspace_id,
-                    channel_type="internal",
-                    channel_instance_id="internal",
+                    channel_type=channel_type,
+                    channel_instance_id=channel_instance_id,
                     kind="group",
                     message_count=0,
                     state={},

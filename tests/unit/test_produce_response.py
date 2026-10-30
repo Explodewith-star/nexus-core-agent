@@ -238,6 +238,8 @@ def command(**overrides: object) -> ProduceResponseCommand:
     base: dict[str, object] = {
         "tenant_id": "t1",
         "conversation_id": "conv-1",
+        "channel_type": "wechat_desktop",
+        "channel_instance_id": "wx-1",
         "message": IncomingMessage(
             message_id="m1",
             sender_channel_user_id="u1",

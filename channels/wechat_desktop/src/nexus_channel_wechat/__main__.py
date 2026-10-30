@@ -1,5 +1,16 @@
 """入口：``python -m nexus_channel_wechat``。
 
+两个方向同时跑：
+
+* **入站**（主线程）：采集微信消息 → 映射 → POST 到平台 ``/internal/events``
+* **出站**（后台线程）：订阅 Redis Stream → 解析 ``response.ready`` → 发送
+
+出站放在后台线程而非主线程：入站轮询周期（默认 2s）比出站阻塞读
+（默认 1s）长，反向会让出站被入站节奏拖住。两个方向都只做 I/O，
+共用一个进程足够，拆进程等真正需要故障隔离时再说。
+
+Redis 不可用时只告警、不禁用整条通道——入站仍然有价值。
+
 环境变量见 README。当前阶段默认 **dry 发送 + 只读**。
 """
 
@@ -7,15 +18,22 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from pathlib import Path
+
+import redis
+from redis import Redis
 
 from nexus_channel_wechat.agent import ChannelAgent
 from nexus_channel_wechat.config import ChannelConfig
+from nexus_channel_wechat.consumer import ResponseConsumer
 from nexus_channel_wechat.mapper import to_canonical_event
 from nexus_channel_wechat.messages import MessageSource
-from nexus_channel_wechat.sender import build_sender
+from nexus_channel_wechat.sender import OutboundSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource
+
+LOGGER = logging.getLogger("nexus.channel.wechat")
 
 
 def _build_source(config: ChannelConfig) -> MessageSource:
@@ -40,6 +58,27 @@ def _build_sink(config: ChannelConfig) -> EventSink:
     return HttpSink(config.platform_url)
 
 
+def _build_consumer(config: ChannelConfig, sender: OutboundSender) -> ResponseConsumer | None:
+    client = Redis.from_url(config.redis_url, decode_responses=True)
+    try:
+        client.ping()
+    except redis.RedisError as exc:
+        LOGGER.warning(
+            "Redis 不可用，出站消费禁用（入站不受影响）：%s（%s）", exc, config.redis_url
+        )
+        client.close()
+        return None
+
+    return ResponseConsumer(
+        client,
+        sender,
+        stream=config.event_stream,
+        group=config.consumer_group,
+        consumer_name=f"{config.channel_instance_id}-{os.getpid()}",
+        channel_instance_id=config.channel_instance_id,
+    )
+
+
 def main() -> int:
     logging.basicConfig(
         level=os.environ.get("NEXUS_CHANNEL_LOG_LEVEL", "INFO").upper(),
@@ -51,11 +90,12 @@ def main() -> int:
     source = _build_source(config)
     sink = _build_sink(config)
 
-    logging.getLogger("nexus.channel.wechat").info(
-        "配置：instance=%s backend=%s platform=%s",
+    LOGGER.info(
+        "配置：instance=%s backend=%s platform=%s redis=%s",
         config.channel_instance_id,
         config.send_backend,
         config.platform_url,
+        config.redis_url,
     )
 
     agent = ChannelAgent(
@@ -64,15 +104,32 @@ def main() -> int:
         sink=sink,
         poll_interval_seconds=config.poll_interval_seconds,
     )
-    # 出站发送在 P3-2 接入；现在仅确认后端可用
-    _ = sender
+
+    consumer = _build_consumer(config, sender)
+    outbound_stop = threading.Event()
+    outbound: threading.Thread | None = None
+    if consumer is not None:
+        outbound = threading.Thread(
+            target=consumer.run_forever,
+            args=(outbound_stop,),
+            name="outbound-consumer",
+            daemon=True,
+        )
+        outbound.start()
 
     if os.environ.get("NEXUS_CHANNEL_ONCE", "") in {"1", "true", "yes"}:
         accepted = agent.run_once()
-        logging.getLogger("nexus.channel.wechat").info("单轮完成，接受 %d 条", accepted)
+        LOGGER.info("单轮完成：入站接受 %d 条", accepted)
+        if consumer is not None:
+            LOGGER.info("单轮完成：出站 %s", consumer.run_once())
         return 0
 
-    agent.run_forever()
+    try:
+        agent.run_forever()
+    finally:
+        outbound_stop.set()
+        if outbound is not None:
+            outbound.join(timeout=5)
     return 0
 
 

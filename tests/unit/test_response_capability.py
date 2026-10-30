@@ -43,6 +43,8 @@ def context(*, caps: ChannelCapabilities | None = None, **overrides: object) -> 
         "scope": DisclosureScope.CURRENT_CONVERSATION,
         "created_at": NOW,
         "idempotency_key": "resp:c1:abc",
+        "channel_type": "wechat_desktop",
+        "channel_instance_id": "wx-1",
         "max_chars": 500,
         "capabilities": caps,
     }

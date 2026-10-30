@@ -142,6 +142,8 @@ def command(**overrides: object) -> ProduceResponseCommand:
         "tenant_id": TENANT_ID,
         "workspace_id": SCOPE.workspace_id,
         "conversation_id": CONVERSATION_ID,
+        "channel_type": SCOPE.channel_type,
+        "channel_instance_id": SCOPE.channel_instance_id,
         "message": IncomingMessage(
             message_id="m-1",
             sender_channel_user_id="u1",

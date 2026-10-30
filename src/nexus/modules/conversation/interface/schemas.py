@@ -54,6 +54,12 @@ class ReplyRequestBody(BaseModel):
     conversation_id: str = Field(min_length=1)
     tenant_id: str = Field(default="t1", min_length=1)
     workspace_id: str | None = None
+    channel_type: str = Field(
+        default="internal", min_length=1, description="响应要投递回的渠道类型"
+    )
+    channel_instance_id: str = Field(
+        default="internal", min_length=1, description="响应要投递回的渠道实例"
+    )
 
     message_id: str = Field(min_length=1)
     sender_channel_user_id: str = Field(default="u1", min_length=1)
