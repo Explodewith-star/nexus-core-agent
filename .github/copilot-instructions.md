@@ -19,6 +19,7 @@
 uv run python scripts/gate.py --full          # 全量闸门 7 步，含需要 Docker 的集成测试
 uv run python scripts/gate.py                 # 同上但不含集成测试
 uv run pytest tests/unit tests/contract -q    # 零外部依赖，改代码时先跑这个
+uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花钱，不进闸门）
 ```
 
 一律 `uv run`。系统默认 Python 是 3.14，项目锁 3.12，直接 `python` 会用到错的解释器。

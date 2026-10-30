@@ -37,7 +37,8 @@ FAST_STEPS: tuple[tuple[str, Sequence[str]], ...] = (
 
 INTEGRATION_STEP: tuple[str, Sequence[str]] = (
     "integration",
-    ("-m", "pytest", "tests/integration", "-m", "integration"),
+    # 排除 live：真实 LLM 要花钱且不稳定，只做人工验收，不进自动闸门
+    ("-m", "pytest", "tests/integration", "-m", "integration and not live"),
 )
 
 

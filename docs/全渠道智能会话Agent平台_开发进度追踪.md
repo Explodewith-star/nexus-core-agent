@@ -3,7 +3,8 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-30  
-> 当前基线：**457 个测试全绿（395 主仓 unit+contract+integration / 62 通道包），9 条分层契约 KEPT**
+> 当前基线：**460 个测试全绿（主仓 337 unit+contract / 58 integration / 3 live，通道包 62），9 条分层契约 KEPT**  
+> `gate.py` 自动跑 395（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`
 
 ---
 
@@ -15,7 +16,7 @@
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
 | **P3** 微信通道 | 只读 + dry 发送 | 🟡 采集与出站消费完成，缺真发送 | 80% |
-| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5/R8/R9 | 98% |
+| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5（依赖 P5）与 R8 | 99% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
@@ -185,7 +186,7 @@
 | **P4-R6** | `CanonicalResponse` 投递链路：Outbox → Redis Streams → 通道 | ✅ **已闭合**（relay 进程内接线，6 集成 + 4 单元） | — | P3-R4 已解锁 |
 | **P4-R7** | interface 层注入 `passive_ack_window`（渠道能力协商） | ✅ **已闭合** | — | 由 `ChannelNegotiator` 产生，领域枚举不含该值 |
 | **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
-| **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | 未开始 | 需 R1 | ✅ R1 已完成，可随时开工 |
+| **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | ✅ **已闭合**（`-m live` 标记，3 条测试，不进自动闸门） | — | — |
 
 ### P4-R1 落地说明（已完成）
 
@@ -412,4 +413,5 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-30 | **契约变更**：`canonical-response.schema.json` 新增必填 `channel`（`channel_type` + `channel_instance_id`）。原因：出站响应此前无路由依据，同一 stream 上多个适配器实例会抢同一条响应。入站事件本就有 `channel`，出站补齐对称字段 |
 | 2026-10-30 | **DR-007**：明确不引入 Kafka / 独立 MQ。Outbox 模式已把 MQ 降级为可替换传输层（Redis 挂了不丢数据、换 MQ 只改 `OutboxRelay`），并给出四条切换触发条件。**同时修正 Redis 配置**：`allkeys-lru` → `noeviction`（原配置会在内存压力下静默驱逐未消费消息与幂等键），上限 200MB → 512MB |
 | 2026-10-30 | **发现测试隔离缺陷**：平台服务运行时 outbox relay 每秒扫描 `outbox` 表，与集成测试的 `TRUNCATE outbox` 竞争，导致"单独跑全过、`gate.py` 连跑偶发 1 failed"。已写入 `copilot-instructions.md`：跑集成测试前必须停服务 |
+| 2026-10-30 | **闭合 P4-R9**：新增 `live` 标记与 `tests/integration/test_live_llm.py`（3 条，真实 DeepSeek 调用）。`gate.py` 用 `-m "integration and not live"` 排除，避免为不稳定且花钱的调用让自动闸门变红。断言的是契约不变量（非空、不超长、不漏协议外壳、不同问题不同回复、闲聊 0 次模型调用），不断言具体文案。实测通过，单次约 0.0001 美元。**顺带发现 `audit.model_calls.cost_micro_usd` 恒为 null**（P4-R8 未做，成本未计价） |
 | 2026-10-30 | **闭合 P3-R4**：新增 `ResponseConsumer`（通道包）。consumer group 从 `nexus.events` 读 `response.ready` → 校验 `channel_instance_id` → 只拼 text 分段 → `DrySender` → ACK。**发送失败不 ACK**（留 PEL 下轮重试）；**幂等键在发送成功后才写**（重复骚扰比延迟更糟）；**毒丸消息必 ACK**（不能堵住链路）；过期响应跳过。入站主线程 + 出站后台线程。10 条测试（真实 Redis）。**实测全链路闭环**：curl → 决策 → 真实 LLM → 门禁 → outbox → Redis → 消费者 → `[dry]` 打印 → ACK |

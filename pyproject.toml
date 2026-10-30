@@ -92,4 +92,5 @@ asyncio_default_fixture_loop_scope = "function"
 addopts = "-q"
 markers = [
     "integration: 需要 Docker 的集成测试（默认不跑）",
+    "live: 真实调用外部 LLM，需要 API Key 且产生费用（默认不跑）",
 ]
