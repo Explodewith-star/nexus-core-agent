@@ -28,12 +28,14 @@ from nexus.modules.conversation.application.receive_event import (
     ReceiveEventHandler,
     ReceiveEventResult,
 )
+from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation, ReceiveOutcome
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
     IncomingMessage,
 )
+from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.result import Err, Ok
 from nexus.shared.domain.errors import ScopeMismatchError
 
@@ -103,6 +105,58 @@ class FakeOutbox:
         self.rows.append(message)
 
 
+@dataclass
+class FakeStates:
+    """本测试不校验 World State 语义，只需满足 Port。"""
+
+    rows: dict[str, ConversationState] = field(default_factory=dict)
+
+    async def load(self, conversation_id: str) -> ConversationState | None:
+        return self.rows.get(conversation_id)
+
+    async def save(self, conversation_id: str, state: ConversationState) -> None:
+        self.rows[conversation_id] = state
+
+
+@dataclass
+class FakeBudgets:
+    rows: dict[str, AutonomyBudget] = field(default_factory=dict)
+
+    async def get(self, conversation_id: str) -> AutonomyBudget | None:
+        return self.rows.get(conversation_id)
+
+    async def save(self, conversation_id: str, tenant_id: str, budget: AutonomyBudget) -> None:
+        self.rows[conversation_id] = budget
+
+
+@dataclass
+class FakeActions:
+    rows: list[dict[str, object]] = field(default_factory=list)
+
+    async def record(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        kind: str,
+        occurred_at: datetime,
+        target_message_id: str | None = None,
+        reason_code: str | None = None,
+        cost_micro_usd: int = 0,
+    ) -> None:
+        self.rows.append(
+            {
+                "tenant_id": tenant_id,
+                "conversation_id": conversation_id,
+                "kind": kind,
+                "occurred_at": occurred_at,
+                "target_message_id": target_message_id,
+                "reason_code": reason_code,
+                "cost_micro_usd": cost_micro_usd,
+            }
+        )
+
+
 class FakeUnitOfWork:
     """具备快照回滚语义的事务替身。"""
 
@@ -110,6 +164,9 @@ class FakeUnitOfWork:
         self.inbound_events = FakeInboundEvents()
         self.conversations = FakeConversations()
         self.messages = FakeMessages()
+        self.states = FakeStates()
+        self.budgets = FakeBudgets()
+        self.actions = FakeActions()
         self.outbox = FakeOutbox()
         self.committed = False
         self.rolled_back = False
@@ -122,6 +179,9 @@ class FakeUnitOfWork:
             dict(self.inbound_events.rows),
             dict(self.conversations.rows),
             list(self.messages.rows),
+            dict(self.states.rows),
+            dict(self.budgets.rows),
+            list(self.actions.rows),
             list(self.outbox.rows),
         )
         return self
@@ -129,12 +189,25 @@ class FakeUnitOfWork:
     async def __aexit__(self, *exc: object) -> None:
         if self.committed:
             return
-        inbound, conversations, messages, outbox = self._snapshot or ({}, {}, [], [])
+        inbound, conversations, messages, states, budgets, actions, outbox = self._snapshot or (
+            {},
+            {},
+            [],
+            {},
+            {},
+            [],
+            [],
+        )
         self.inbound_events.rows.clear()
         self.inbound_events.rows.update(inbound)
         self.conversations.rows.clear()
         self.conversations.rows.update(conversations)
         self.messages.rows = list(messages)
+        self.states.rows.clear()
+        self.states.rows.update(states)
+        self.budgets.rows.clear()
+        self.budgets.rows.update(budgets)
+        self.actions.rows = list(actions)
         self.outbox.rows = list(outbox)
         self.rolled_back = True
 

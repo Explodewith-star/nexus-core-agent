@@ -1,0 +1,419 @@
+"""ProduceResponseHandler 的单元测试：P4-R1 的接线语义。
+
+用内存版 UnitOfWork 代替数据库。这里验证的不是领域规则（那些在
+``test_reply_pipeline.py`` 里已覆盖），而是**接线的副作用边界**：
+
+* 该扣的扣了、不该扣的没扣；
+* 该推进的状态推进了、该沉默的没留下痕迹；
+* 审计每次都写、outbox 只在真要发时写；
+* 失败整体回滚，不留"扣了能量却没发出去"的中间态。
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, cast
+
+from nexus.modules.conversation.application.ports import (
+    ConversationUnitOfWork,
+    OutboxMessage,
+)
+from nexus.modules.conversation.application.produce_response import (
+    ProduceResponseCommand,
+    ProduceResponseHandler,
+    ProduceResponseResult,
+)
+from nexus.modules.conversation.application.prompt import StableBlocks
+from nexus.modules.conversation.application.reply import (
+    ReplyGenerationConfig,
+    ReplyGenerator,
+)
+from nexus.modules.conversation.application.reply_pipeline import ReplyPipeline
+from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
+from nexus.modules.conversation.domain.output_policy import (
+    Claim,
+    ClaimVerification,
+    DisclosureScope,
+    OutputPolicy,
+)
+from nexus.modules.conversation.domain.participation import (
+    ParticipationConfig,
+    ParticipationPolicy,
+    ParticipationSignal,
+)
+from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.modules.conversation.domain.world_state import (
+    AgentActed,
+    ConversationState,
+    reduce,
+)
+from nexus.shared.application.llm import (
+    LlmCallError,
+    LlmProvider,
+    LlmRequest,
+    LlmResponse,
+    LlmUsage,
+)
+from nexus.shared.application.result import Err, Ok
+from nexus.shared.domain.errors import DomainError, NotFoundError
+from nexus.shared.domain.sensitivity import Sensitivity
+
+NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
+EARLIER = datetime(2026, 10, 30, 11, 0, tzinfo=UTC)
+
+STABLE = StableBlocks(rules="你是群聊助手。", persona="人格：大肥鱼。")
+
+
+class FixedClock:
+    def now(self) -> datetime:
+        return NOW
+
+
+class FakeLlm:
+    def __init__(self, outcome: str | Exception) -> None:
+        self._outcome = outcome
+        self.requests: list[LlmRequest] = []
+
+    async def complete(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return LlmResponse(text=self._outcome, model=request.model, usage=LlmUsage(), latency_ms=7)
+
+
+@dataclass
+class FakeStates:
+    rows: dict[str, ConversationState] = field(default_factory=dict)
+    fail_on_save: bool = False
+
+    async def load(self, conversation_id: str) -> ConversationState | None:
+        return self.rows.get(conversation_id)
+
+    async def save(self, conversation_id: str, state: ConversationState) -> None:
+        if self.fail_on_save:
+            raise NotFoundError("注入的失败", conversation_id=conversation_id)
+        self.rows[conversation_id] = state
+
+
+@dataclass
+class FakeBudgets:
+    rows: dict[str, AutonomyBudget] = field(default_factory=dict)
+    tenant_ids: dict[str, str] = field(default_factory=dict)
+
+    async def get(self, conversation_id: str) -> AutonomyBudget | None:
+        return self.rows.get(conversation_id)
+
+    async def save(self, conversation_id: str, tenant_id: str, budget: AutonomyBudget) -> None:
+        self.rows[conversation_id] = budget
+        self.tenant_ids[conversation_id] = tenant_id
+
+
+@dataclass
+class RecordedAction:
+    tenant_id: str
+    conversation_id: str
+    kind: str
+    occurred_at: datetime
+    target_message_id: str | None
+    reason_code: str | None
+
+
+@dataclass
+class FakeActions:
+    rows: list[RecordedAction] = field(default_factory=list)
+
+    async def record(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        kind: str,
+        occurred_at: datetime,
+        target_message_id: str | None = None,
+        reason_code: str | None = None,
+        cost_micro_usd: int = 0,
+    ) -> None:
+        self.rows.append(
+            RecordedAction(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                kind=kind,
+                occurred_at=occurred_at,
+                target_message_id=target_message_id,
+                reason_code=reason_code,
+            )
+        )
+
+
+@dataclass
+class FakeOutbox:
+    rows: list[OutboxMessage] = field(default_factory=list)
+
+    async def add(self, message: OutboxMessage) -> None:
+        self.rows.append(message)
+
+
+class FakeUnitOfWork:
+    """带快照回滚的事务替身，语义与真实 UoW 一致。"""
+
+    def __init__(self) -> None:
+        self.states = FakeStates()
+        self.budgets = FakeBudgets()
+        self.actions = FakeActions()
+        self.outbox = FakeOutbox()
+        self.committed = False
+        self.rolled_back = False
+        self._snapshot: tuple[Any, ...] | None = None
+
+    async def __aenter__(self) -> FakeUnitOfWork:
+        self.committed = False
+        self.rolled_back = False
+        self._snapshot = (
+            dict(self.states.rows),
+            dict(self.budgets.rows),
+            list(self.actions.rows),
+            list(self.outbox.rows),
+        )
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        if self.committed:
+            return
+        states, budgets, actions, outbox = self._snapshot or ({}, {}, [], [])
+        self.states.rows.clear()
+        self.states.rows.update(states)
+        self.budgets.rows.clear()
+        self.budgets.rows.update(budgets)
+        self.actions.rows = list(actions)
+        self.outbox.rows = list(outbox)
+        self.rolled_back = True
+
+    async def commit(self) -> None:
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+
+
+def handler(
+    uow: FakeUnitOfWork,
+    llm: LlmProvider,
+    *,
+    interest_threshold: float = 0.6,
+) -> ProduceResponseHandler:
+    pipeline = ReplyPipeline(
+        participation=ParticipationPolicy(
+            ParticipationConfig(group_interest_threshold=interest_threshold)
+        ),
+        generator=ReplyGenerator(llm, FixedClock(), ReplyGenerationConfig(max_chars=100)),
+        output_policy=OutputPolicy(),
+    )
+    return ProduceResponseHandler(lambda: cast(ConversationUnitOfWork, uow), FixedClock(), pipeline)
+
+
+def command(**overrides: object) -> ProduceResponseCommand:
+    base: dict[str, object] = {
+        "tenant_id": "t1",
+        "conversation_id": "conv-1",
+        "message": IncomingMessage(
+            message_id="m1",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+            channel_sequence=1,
+        ),
+        "signal": ParticipationSignal(
+            message_id="m1", occurred_at=NOW, text="磁盘满了怎么处理", mentioned=True
+        ),
+        "stable": STABLE,
+        "scope": DisclosureScope.CURRENT_CONVERSATION,
+        "sensitivity": Sensitivity.INTERNAL,
+        "budget_rules": AutonomyRules(max_energy=100),
+    }
+    base.update(overrides)
+    return ProduceResponseCommand(**base)  # type: ignore[arg-type]
+
+
+def group_chatter(**overrides: object) -> ProduceResponseCommand:
+    """群聊非指向性消息：默认规则下不回复。"""
+    base: dict[str, object] = {
+        "signal": ParticipationSignal(
+            message_id="m9", occurred_at=NOW, text="今天吃什么", interest_score=0.1
+        )
+    }
+    base.update(overrides)
+    return command(**base)
+
+
+def ok_reply(text: str = "先清日志再扩容。") -> str:
+    return json.dumps({"should_send": True, "reply": text, "reason": "direct"})
+
+
+def value_of(result: object) -> ProduceResponseResult:
+    assert isinstance(result, Ok), f"期望 Ok，实际 {result!r}"
+    return cast(ProduceResponseResult, result.value)
+
+
+def error_of(result: object) -> DomainError:
+    assert isinstance(result, Err), f"期望 Err，实际 {result!r}"
+    error: DomainError = result.error
+    return error
+
+
+# ---------------------------------------------------------------- 正常路径
+
+
+async def test_sendable_reply_spends_budget_and_writes_outbox() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+
+    result = value_of(await handler(uow, llm).handle(command()))
+
+    assert result.sendable is True
+    assert len(llm.requests) == 1
+    assert uow.committed is True
+
+    # 预算被扣减，且是持久化后的值
+    budget = uow.budgets.rows["conv-1"]
+    assert budget.energy < 100
+    assert budget.energy == 100 - result.outcome.decision.estimated_cost
+
+    # World State 推进：记下这次行为，且不再有待答问题
+    state = uow.states.rows["conv-1"]
+    assert state.last_agent_action is not None
+    assert state.last_agent_action.kind == "reply"
+    assert state.last_agent_action.target_message_id == "m1"
+
+    # outbox 一条，事件类型明确
+    assert len(uow.outbox.rows) == 1
+    assert uow.outbox.rows[0].event_type == "response.ready"
+    assert uow.outbox.rows[0].payload["action"] == "reply"
+
+
+async def test_outbox_payload_is_a_valid_canonical_response() -> None:
+    uow = FakeUnitOfWork()
+
+    await handler(uow, FakeLlm(ok_reply())).handle(command())
+
+    payload = uow.outbox.rows[0].payload
+    assert payload["schema_version"] == "1.0"
+    assert payload["conversation_id"] == "conv-1"
+    assert payload["idempotency_key"].startswith("resp:conv-1:")
+    assert payload["content_parts"][0]["text"] == "先清日志再扩容。"
+    # JSONB 必须能序列化：所有值都得是 JSON 原生类型，不能有 datetime
+    json.dumps(payload)
+
+
+async def test_first_call_initialises_budget_and_second_reuses_it() -> None:
+    uow = FakeUnitOfWork()
+    subject = handler(uow, FakeLlm(ok_reply()))
+
+    first = value_of(await subject.handle(command()))
+    assert first.budget_created is True
+    energy_after_first = uow.budgets.rows["conv-1"].energy
+
+    # 冷却会让第二次被拒；把行为时间推到过去以满足冷却条件
+    uow.states.rows["conv-1"] = reduce(
+        uow.states.rows["conv-1"],
+        AgentActed(kind="reply", occurred_at=EARLIER, target_message_id="m0"),
+    )
+
+    second = value_of(await subject.handle(command()))
+    assert second.budget_created is False
+    assert uow.budgets.rows["conv-1"].energy < energy_after_first
+
+
+# ---------------------------------------------------------------- 沉默路径
+
+
+async def test_rule_rejection_calls_no_model_and_writes_no_outbox() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+
+    result = value_of(await handler(uow, llm, interest_threshold=0.99).handle(group_chatter()))
+
+    assert result.sendable is False
+    assert llm.requests == [], "决策为不回复时一次模型都不该调"
+    assert uow.outbox.rows == []
+    assert uow.budgets.rows == {}, "没发言就不该扣预算"
+    assert uow.states.rows == {}
+
+
+async def test_rejection_still_records_audit_with_reason() -> None:
+    uow = FakeUnitOfWork()
+
+    await handler(uow, FakeLlm(ok_reply()), interest_threshold=0.99).handle(group_chatter())
+
+    assert len(uow.actions.rows) == 1
+    action = uow.actions.rows[0]
+    assert action.kind == "no_reply"
+    assert action.reason_code == "no_signal"
+    assert action.tenant_id == "t1"
+    assert action.conversation_id == "conv-1"
+
+
+async def test_model_suppression_is_distinguishable_from_rule_rejection() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(json.dumps({"should_send": False, "reply": "", "reason": "small_talk"}))
+
+    result = value_of(await handler(uow, llm).handle(command()))
+
+    assert result.sendable is False
+    assert uow.outbox.rows == []
+    assert len(uow.actions.rows) == 1
+    # 策略判定为"该回"，但模型自己不想说：审计上必须能区分
+    assert uow.actions.rows[0].reason_code == "model_suppressed:small_talk"
+
+
+async def test_unsupported_claim_blocks_send_and_keeps_budget() -> None:
+    uow = FakeUnitOfWork()
+
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            command(
+                claims=(
+                    Claim(
+                        claim_id="c1",
+                        text="磁盘两小时前就满了",
+                        verification=ClaimVerification.UNSUPPORTED,
+                    ),
+                )
+            )
+        )
+    )
+
+    assert result.sendable is False
+    assert uow.outbox.rows == []
+    assert uow.budgets.rows == {}, "门禁拦下的回复没有发生，不该扣能量"
+    assert uow.actions.rows[0].kind == "no_reply"
+
+
+# ---------------------------------------------------------------- 失败路径
+
+
+async def test_llm_failure_rolls_back_without_touching_budget() -> None:
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState()
+
+    result = await handler(uow, FakeLlm(LlmCallError("down", retryable=True))).handle(command())
+
+    assert error_of(result).code == "llm_unavailable"
+    assert uow.committed is False
+    assert uow.rolled_back is True
+    assert uow.budgets.rows == {}, "生成失败没有产生发言，不能扣能量"
+    assert uow.outbox.rows == []
+    assert uow.actions.rows == [], "整个事务回滚，审计也不该残留"
+
+
+async def test_state_write_failure_rolls_back_budget_too() -> None:
+    """预算已写入但状态写入失败时，预算必须一起回滚。"""
+    uow = FakeUnitOfWork()
+    uow.states.fail_on_save = True
+
+    result = await handler(uow, FakeLlm(ok_reply())).handle(command())
+
+    assert error_of(result).code == "not_found"
+    assert uow.rolled_back is True
+    assert uow.budgets.rows == {}
+    assert uow.outbox.rows == []

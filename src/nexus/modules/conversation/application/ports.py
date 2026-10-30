@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
+from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.uow import UnitOfWork
 
 
@@ -68,6 +70,45 @@ class MessageRepository(Protocol):
     ) -> None: ...
 
 
+class ConversationStateRepository(Protocol):
+    """World State 快照的读写。
+
+    ``state`` 是 ``conversations`` 行上的 JSONB 列。读不到行返回 None
+    （由调用方决定用默认空状态还是报错），避免把"会话不存在"和
+    "状态为空"混为一谈。
+    """
+
+    async def load(self, conversation_id: str) -> ConversationState | None: ...
+
+    async def save(self, conversation_id: str, state: ConversationState) -> None:
+        """行不存在时抛 ``NotFoundError``。"""
+        ...
+
+
+class AutonomyBudgetRepository(Protocol):
+    """自治预算快照的读写。行不存在返回 None，由调用方用 ``AutonomyBudget.full`` 初始化。"""
+
+    async def get(self, conversation_id: str) -> AutonomyBudget | None: ...
+
+    async def save(self, conversation_id: str, tenant_id: str, budget: AutonomyBudget) -> None: ...
+
+
+class ChatActionRepository(Protocol):
+    """Agent 行为审计流。**每次决策都要记**，包括"决定不回复"。"""
+
+    async def record(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        kind: str,
+        occurred_at: datetime,
+        target_message_id: str | None = None,
+        reason_code: str | None = None,
+        cost_micro_usd: int = 0,
+    ) -> None: ...
+
+
 class OutboxRepository(Protocol):
     async def add(self, message: OutboxMessage) -> None: ...
 
@@ -78,4 +119,7 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     inbound_events: InboundEventRepository
     conversations: ConversationRepository
     messages: MessageRepository
+    states: ConversationStateRepository
+    budgets: AutonomyBudgetRepository
+    actions: ChatActionRepository
     outbox: OutboxRepository

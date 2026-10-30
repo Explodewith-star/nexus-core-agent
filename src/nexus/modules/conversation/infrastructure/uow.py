@@ -12,13 +12,19 @@ from typing import Self
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.application.ports import (
+    AutonomyBudgetRepository,
+    ChatActionRepository,
     ConversationRepository,
+    ConversationStateRepository,
     InboundEventRepository,
     MessageRepository,
     OutboxRepository,
 )
 from nexus.modules.conversation.infrastructure.repositories import (
+    SqlAutonomyBudgetRepository,
+    SqlChatActionRepository,
     SqlConversationRepository,
+    SqlConversationStateRepository,
     SqlInboundEventRepository,
     SqlMessageRepository,
     SqlOutboxRepository,
@@ -26,11 +32,14 @@ from nexus.modules.conversation.infrastructure.repositories import (
 
 
 class SqlAlchemyUnitOfWork:
-    """把四个仓储绑定到同一个 ``AsyncSession``。"""
+    """把仓储绑定到同一个 ``AsyncSession``。"""
 
     inbound_events: InboundEventRepository
     conversations: ConversationRepository
     messages: MessageRepository
+    states: ConversationStateRepository
+    budgets: AutonomyBudgetRepository
+    actions: ChatActionRepository
     outbox: OutboxRepository
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
@@ -45,6 +54,9 @@ class SqlAlchemyUnitOfWork:
         self.inbound_events = SqlInboundEventRepository(session)
         self.conversations = SqlConversationRepository(session)
         self.messages = SqlMessageRepository(session)
+        self.states = SqlConversationStateRepository(session)
+        self.budgets = SqlAutonomyBudgetRepository(session)
+        self.actions = SqlChatActionRepository(session)
         self.outbox = SqlOutboxRepository(session)
         return self
 

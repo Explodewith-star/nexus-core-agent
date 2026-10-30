@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-30  
-> 当前基线：**178 个测试全绿，9 条分层契约 KEPT**
+> 当前基线：**363 个测试全绿（321 unit+contract / 42 integration），9 条分层契约 KEPT**
 
 ---
 
@@ -12,15 +12,15 @@
 | 阶段 | 目标 | 状态 | 完成度 |
 |---|---|---|---|
 | **P0** 工程基线 | 分层成为 CI 可执行规则 | ✅ 完成 | 100% |
-| **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI） | 97% |
+| **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
 | **P3** 微信通道 | 只读 + dry 发送 | 🟡 P3-1/P3-3 完成 | 62% |
-| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟡 主体完成，接线待补 | 92% |
+| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟡 接线完成（R1/R2/R7 闭合） | 96% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
 
-**全项目加权完成度：约 78%**
+**全项目加权完成度：约 82%**
 
 ---
 
@@ -82,6 +82,9 @@
 ✅ ReplyPipeline（决策→生成→门禁，sendable 唯一判据）
 ✅ CanonicalResponse 装配（返回契约模型，非裸 dict）
 ✅ PostponeReason 领域子集 + 契约超集 + 穷尽映射
+✅ ProduceResponseHandler（P4-R1 接线：读 state/预算 → 决策 → 生成 → 门禁 → 落库 → Outbox）
+✅ World State 与 AutonomyBudget 持久化（P4-R2：JSONB 快照 + UPSERT，重启可恢复）
+✅ chat_actions 审计流（每次决策都记，含 no_reply，可回答"为什么没回"）
 ```
 
 ### P5 记忆治理（领域层已完成的规则）
@@ -169,29 +172,47 @@
 
 | 编号 | 欠账 | 当前状态 | 阻塞原因 | 恢复条件 |
 |---|---|---|---|---|
-| **P4-R1** | `ReplyPipeline` 接入用例层：读取 World State → 决策 → 生成 → 更新 state → 写 Outbox | 未开始 | 需读写 `conversations.state` | 数据库可用 |
-| **P4-R2** | `AutonomyBudget` 持久化（当前仅内存值对象） | 未开始 | 需落库 | 数据库可用 |
+| **P4-R1** | `ReplyPipeline` 接入用例层：读取 World State → 决策 → 生成 → 更新 state → 写 Outbox | ✅ **已闭合**（`ProduceResponseHandler`，9 单元 + 8 集成） | — | — |
+| **P4-R2** | `AutonomyBudget` 持久化（当前仅内存值对象） | ✅ **已闭合**（随 R1 落地：`autonomy_budgets` UPSERT，重启可恢复） | — | — |
 | **P4-R3** | 模型输出的陈述 → `Claim` 自动抽取与证据绑定 | 未开始 | 需检索层产出 evidence_refs | P5 检索完成 |
 | **P4-R4** | `evidence_refs` 解析与校验（指向 Message / DocumentEvidence 是否真实存在） | 未开始 | 需仓储查询 | 数据库可用 |
 | **P4-R5** | `REDACT` 后续处理：删除被标记陈述后重新生成或直接发送 | 未开始 | 无调用方（需 R1） | R1 完成 |
 | **P4-R6** | `CanonicalResponse` 投递链路：Outbox → Redis Streams → 通道 | 未开始 | 需 Redis + relay 接线 | 数据库/Redis 可用 |
 | **P4-R7** | interface 层注入 `passive_ack_window`（渠道能力协商） | ✅ **已闭合** | — | 由 `ChannelNegotiator` 产生，领域枚举不含该值 |
 | **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
-| **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | 未开始 | 需 R1 | R1 完成 |
+| **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | 未开始 | 需 R1 | ✅ R1 已完成，可随时开工 |
 
-### P4-R1 详细拆解（恢复后按此顺序做）
+### P4-R1 落地说明（已完成）
+
+实现：`application/produce_response.py` + 三个新 Port + 三个 SQL 仓储。
 
 ```text
-1. 从 conversations.state 反序列化 ConversationState
-2. 从持久化预算恢复 AutonomyBudget（或在 state 中恢复）
-3. 构造 ParticipationSignal（来自 CanonicalEvent + 渠道能力）
-4. 调用 ReplyPipeline.run
-5. 若 decision.should_reply 且生成成功：
-   a. ConversationState + AgentActed → 新 state → 写回
-   b. AutonomyBudget.spend(cost) → 写回
-   c. build_response(...) → 写入 Outbox
-6. 若非 sendable：仅写审计，不写 Outbox
+1. states.load()  → ConversationState（行缺失用空状态，不报错）
+2. budgets.get()  → AutonomyBudget（缺失用 .full() 初始化，budget_created=True）
+3. ReplyPipeline.run()
+4. 仅当 sendable：
+   a. budgets.save(budget.spend(cost))       ← UPSERT，重启可恢复
+   b. states.save(reduce(state, AgentActed)) ← 只更新 state 列，不动 version
+   c. outbox.add("response.ready", CanonicalResponse)
+5. 无论 sendable 与否：actions.record(kind=reply|no_reply, reason_code)
+6. 单事务；任一步失败则预算/状态/审计/outbox 全部回滚
 ```
+
+关键取舍（与原始拆解的差异）：
+
+| 点 | 原计划 | 实际 | 原因 |
+|---|---|---|---|
+| 扣预算时机 | 决策后 | **生成成功且可发送后** | 生成失败没有发言，扣能量会让 Agent 因上游故障逐渐哑掉 |
+| 沉默是否写 Outbox | 否 | 否（保持一致） | 下游只关心"要发什么"，沉默是本地审计事实 |
+| 模型沉默的审计码 | 与规则拒绝同 | `model_suppressed:<reason>` | 两者在审计上必须可区分：一个是策略拦的，一个是模型自己不想说 |
+| 新建预算的 `tenant_id` | 未提及 | 由 command 显式传入 | 预算行有 NOT NULL 约束，且要与会话作用域一致 |
+
+遗留：`ParticipationSignal` 仍由调用方构造（微信适配器尚未产出它，属 P3-R4 范畴）。
+
+**运行时行为变化（需知晓）**：此前 `conversations.state` 永远写 `{}`，`last_agent_action` 恒为空，
+`ParticipationPolicy._in_cooldown` **从未生效过**。P4-R1 之后该字段真正持久化，
+连续消息会进入冷却期（默认 8 秒），群聊主动发言频率将明显低于此前测试表现。
+这是设计意图而非回归——但接入微信时必须观察真实表现，8 秒对群聊可能偏长。
 
 ---
 
@@ -292,3 +313,4 @@
 | 2026-10-30 | **首次提交 `acc874e`**（162 文件 / 21774 行，P0+P1 全量）；解通 pre-commit 4 个连环坑：formatter 不固定 → CRLF → ruff 需 `--force-exclude` → 临时目录找不到 `pyproject.toml`。最终 `gen_contracts.py` 改为「`.codegen_tmp` 仓内生成 → 用仓库 ruff 配置格式化 → 归一 LF」，漂移检查连续 3 次 exit=0 |
 | 2026-10-30 | **推送成功**（`main → origin/main`，`acc874e`）。调研 Gitee Go 后发现**托管 CI 对本项目不可行**：`build@python` 仅支持 ≤3.9、共享 runner 无 Docker、`step:` 必须为插件 ID。记入 **TD-6**，P1-R4 流水线部分转技术债 |
 | 2026-10-30 | **决策：放弃托管 CI，改本地闸门**。删除 `.workflow/ci.yml`（语法与平台不符，留着会误导）；新增 **`scripts/gate.py`**——把 CI 的 7 步检查收敛为一条命令（ruff format / ruff check / 分层契约 / 契约漂移 / mypy / unit+contract / integration），实测 8s 全过。`--full` 才跑需要 Docker 的集成测试，与 pre-commit 形成「快速钩子 + 全量验收」两层防线 |
+| 2026-10-30 | **闭合 P4-R1 + P4-R2**：新增 `ProduceResponseHandler`（P4-R1 接线）+ 三个新 Port（`ConversationState` / `AutonomyBudget` / `ChatAction`）+ 三个 SQL 仓储 + UoW 挂载。修正原计划的一处判断：扣预算移到「生成成功且可发送后」，避免上游 LLM 故障把 Agent 饿死。`model_suppressed:<reason>` 与规则拒绝的审计码分离。9 单元 + 8 集成（共 363 测试全绿）。mypy 抓到真实问题：unit/integration 同名测试模块冲突 → 集成版改名 `test_reply_persistence.py` |

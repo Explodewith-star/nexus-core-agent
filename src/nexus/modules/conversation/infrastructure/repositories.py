@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import update
@@ -13,18 +14,22 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.modules.conversation.application.ports import InboundEventRecord, OutboxMessage
+from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
     IncomingMessage,
 )
+from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.modules.conversation.infrastructure.models import (
+    AutonomyBudgetRow,
+    ChatActionRow,
     ConversationRow,
     InboundEventRow,
     MessageRow,
 )
-from nexus.shared.domain.errors import ConcurrencyConflictError
+from nexus.shared.domain.errors import ConcurrencyConflictError, NotFoundError
 from nexus.shared.infra.outbox import OutboxRow
 
 
@@ -152,6 +157,111 @@ class SqlMessageRepository:
             .on_conflict_do_nothing(index_elements=["message_id"])
         )
         await self._session.execute(stmt)
+
+
+class SqlConversationStateRepository:
+    """World State 快照，存在 ``conversations.state`` 这个 JSONB 列上。
+
+    只改 ``state``，不碰 ``version``：乐观锁属于会话聚合根的写入路径，
+    两条路径若都自增 version 会互相打断。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def load(self, conversation_id: str) -> ConversationState | None:
+        row = await self._session.get(ConversationRow, conversation_id)
+        if row is None:
+            return None
+        return ConversationState.from_dict(row.state or {})
+
+    async def save(self, conversation_id: str, state: ConversationState) -> None:
+        stmt = (
+            update(ConversationRow)
+            .where(ConversationRow.conversation_id == conversation_id)
+            .values(state=state.to_dict())
+        )
+        result = await self._session.execute(stmt)
+        if getattr(result, "rowcount", 0) == 0:
+            raise NotFoundError("会话不存在，无法保存 World State", conversation_id=conversation_id)
+
+
+class SqlAutonomyBudgetRepository:
+    """自治预算快照。规则参数随行存储，便于回溯"当时用的是哪套配置"。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self, conversation_id: str) -> AutonomyBudget | None:
+        row = await self._session.get(AutonomyBudgetRow, conversation_id)
+        if row is None:
+            return None
+        return AutonomyBudget(
+            energy=row.energy,
+            last_refill_at=row.last_refill_at,
+            rules=AutonomyRules(
+                max_energy=row.max_energy,
+                regen_per_minute=row.regen_per_minute,
+                busy_threshold=row.busy_threshold,
+            ),
+        )
+
+    async def save(self, conversation_id: str, tenant_id: str, budget: AutonomyBudget) -> None:
+        stmt = (
+            pg_insert(AutonomyBudgetRow)
+            .values(
+                conversation_id=conversation_id,
+                tenant_id=tenant_id,
+                energy=budget.energy,
+                last_refill_at=budget.last_refill_at,
+                max_energy=budget.rules.max_energy,
+                regen_per_minute=budget.rules.regen_per_minute,
+                busy_threshold=budget.rules.busy_threshold,
+                version=0,
+            )
+            .on_conflict_do_update(
+                index_elements=["conversation_id"],
+                set_={
+                    "energy": budget.energy,
+                    "last_refill_at": budget.last_refill_at,
+                    "max_energy": budget.rules.max_energy,
+                    "regen_per_minute": budget.rules.regen_per_minute,
+                    "busy_threshold": budget.rules.busy_threshold,
+                    "version": AutonomyBudgetRow.version + 1,
+                },
+            )
+        )
+        await self._session.execute(stmt)
+
+
+class SqlChatActionRepository:
+    """只追加的行为审计流。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def record(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        kind: str,
+        occurred_at: datetime,
+        target_message_id: str | None = None,
+        reason_code: str | None = None,
+        cost_micro_usd: int = 0,
+    ) -> None:
+        self._session.add(
+            ChatActionRow(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                kind=kind,
+                target_message_id=target_message_id,
+                reason_code=reason_code,
+                cost_micro_usd=cost_micro_usd,
+                occurred_at=occurred_at,
+            )
+        )
 
 
 class SqlOutboxRepository:
