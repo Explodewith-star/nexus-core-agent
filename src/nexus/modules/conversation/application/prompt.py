@@ -29,6 +29,12 @@ _VOLATILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE),
 )
 
+#: 缺省稳定区内容。放应用层而不是接口层，是因为它同时被 HTTP 调试入口
+#: （未提供 rules/persona 时）和自动回复桥接使用，两边必须是同一套措辞，
+#: 否则"手工测出来的效果"和"真实链路的效果"会不一致。
+DEFAULT_RULES = "你在群聊里答疑，只回答与工作、技术相关的具体问题。不知道就说不知道。"
+DEFAULT_PERSONA = "人格：直接、简短，不说客套话。"
+
 
 @dataclass(frozen=True, kw_only=True)
 class StableBlocks:

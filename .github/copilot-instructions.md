@@ -40,6 +40,13 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **新增 Port 方法或属性 → 同步更新所有 fake**。单元测试用 `cast(ConversationUnitOfWork, fake)`
   绕过类型检查，mypy 抓不到，只有运行时才 `AttributeError`。加完 Port 先跑一遍
   `pytest tests/unit`，别等集成测试。
+- **`chat_actions` 兼作「这条消息决策过没有」的标记**。自动回复桥接靠
+  `NOT EXISTS (chat_actions WHERE target_message_id = ...)` 判断，所以**新增任何决策路径都必须写它**，
+  包括「决定不回复」。漏写会让同一条消息被反复决策、反复烧模型调用。
+- **`NEXUS_AGENT_CHANNEL_USER_ID` 为空时自动回复不启动**。这不是可选优化：没有自身渠道身份就
+  分不清「别人说的」和「Agent 刚说的」，会自问自答无限循环。改这块代码不要把它降级成有默认值。
+- **后台任务有两个（outbox relay + auto reply），共享一个 `stop` Event**。加第三个任务时沿用
+  同一模式：`asyncio.create_task` + `stop.wait()` 可提前唤醒 + `finally` 里 cancel 并 await。
 - **自引用外键必须 `deferrable=True, initially="DEFERRED"`**。否则 supersede/版本链无法在
   同一事务内完成（`fact_records.superseded_by` 就是因此改的）。
 - **新会话首次写消息：先 `conversations.save()` 再 `messages.add()`**。顺序反了直接
@@ -47,7 +54,8 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **测试文件名不能跨目录重名**。`tests/unit/x.py` 与 `tests/integration/x.py` 同时存在会让
   mypy 报 "Duplicate module"，且 `pytest` 收集行为不确定。
 - **跑集成测试前必须停掉本地平台服务**。服务的 outbox relay 每秒扫 `outbox` 表，与测试的
-  `TRUNCATE outbox` 抢同一张表。症状是"单独跑全过、`gate.py` 连跑偶发 1 failed"，很难查。
+  `TRUNCATE outbox` 抢同一张表；自动回复 worker 还会消费测试插入的 `messages`。症状是
+  "单独跑全过、`gate.py` 连跑偶发 1 failed"，很难查。
 - **`.importlinter` 必须是纯 ASCII**。import-linter 用系统编码读配置，中文会导致 GBK 解码失败。
 
 ## Windows 环境坑

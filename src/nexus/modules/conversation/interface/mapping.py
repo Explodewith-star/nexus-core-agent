@@ -11,7 +11,11 @@ from typing import Any
 from nexus.contracts.canonical_event import CanonicalEvent
 from nexus.modules.conversation.application.ports import InboundEventRecord
 from nexus.modules.conversation.application.produce_response import ProduceResponseCommand
-from nexus.modules.conversation.application.prompt import StableBlocks
+from nexus.modules.conversation.application.prompt import (
+    DEFAULT_PERSONA,
+    DEFAULT_RULES,
+    StableBlocks,
+)
 from nexus.modules.conversation.application.receive_event import ReceiveEventCommand
 from nexus.modules.conversation.domain.output_policy import Claim
 from nexus.modules.conversation.domain.participation import ParticipationSignal
@@ -72,9 +76,6 @@ def _content(event: CanonicalEvent) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------ 回复请求的映射
-
-DEFAULT_RULES = "你在群聊里答疑，只回答与工作、技术相关的具体问题。不知道就说不知道。"
-DEFAULT_PERSONA = "人格：直接、简短，不说客套话。"
 
 
 def to_reply_command(body: ReplyRequestBody, *, now: datetime) -> ProduceResponseCommand:

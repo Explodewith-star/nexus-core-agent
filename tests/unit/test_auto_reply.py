@@ -1,0 +1,341 @@
+"""AutoReplyWorker 与入站信号提取的单元测试。
+
+这里验证两件事：
+
+* **信号从契约字段来，不从 ``ext`` 或猜测来**——@ 必须是精确命中 Agent 的
+  channel_user_id，引用必须是被引用者等于 Agent；
+* **worker 的失败方向是对的**——生成失败的消息不会被标成"已处理"，
+  下一轮还会重试，而不是悄悄丢掉。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
+
+import pytest
+
+from nexus.modules.conversation.application.auto_reply import (
+    AutoReplyConfig,
+    AutoReplyWorker,
+    to_produce_command,
+)
+from nexus.modules.conversation.application.ports import PendingMessage
+from nexus.modules.conversation.application.produce_response import (
+    ProduceResponseHandler,
+    ProduceResponseResult,
+)
+from nexus.modules.conversation.application.reply_pipeline import ReplyOutcome
+from nexus.modules.conversation.domain.participation import (
+    ParticipationDecision,
+    ParticipationReason,
+)
+from nexus.modules.conversation.domain.value_objects import ConversationKind
+from nexus.shared.application.result import Err, Ok
+from nexus.shared.domain.errors import InvalidValueError
+
+NOW = datetime(2026, 10, 31, 0, 30, tzinfo=UTC)
+AGENT = "wxid_self"
+CONFIG = AutoReplyConfig(agent_channel_user_id=AGENT, lookback_seconds=300)
+
+
+class FixedClock:
+    def now(self) -> datetime:
+        return NOW
+
+
+# ---------------------------------------------------------------- 测试替身
+
+
+@dataclass
+class FakeSource:
+    rows: list[PendingMessage] = field(default_factory=list)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+
+    async def find_pending(
+        self,
+        *,
+        since: datetime,
+        exclude_sender: str | None,
+        limit: int,
+    ) -> Sequence[PendingMessage]:
+        self.calls.append({"since": since, "exclude_sender": exclude_sender, "limit": limit})
+        return self.rows[:limit]
+
+
+@dataclass
+class FakeProduce:
+    result: Any = None
+    commands: list[Any] = field(default_factory=list)
+
+    async def handle(self, command: Any) -> Any:
+        self.commands.append(command)
+        return self.result
+
+
+def pending(**overrides: object) -> PendingMessage:
+    base: dict[str, object] = {
+        "message_id": "conv-1:1",
+        "conversation_id": "conv-1",
+        "tenant_id": "t1",
+        "workspace_id": "w1",
+        "channel_type": "wechat_desktop",
+        "channel_instance_id": "wx-1",
+        "conversation_kind": ConversationKind.GROUP,
+        "sender_channel_user_id": "u1",
+        "occurred_at": NOW,
+        "content": {"parts": [{"type": "text", "text": "磁盘满了怎么处理"}], "mentions": []},
+    }
+    base.update(overrides)
+    return PendingMessage(**base)  # type: ignore[arg-type]
+
+
+def outcome(*, should_reply: bool, reason: ParticipationReason) -> ReplyOutcome:
+    return ReplyOutcome(
+        decision=ParticipationDecision(
+            should_reply=should_reply,
+            reason=reason,
+            message_id="conv-1:1",
+            estimated_cost=5,
+            confidence=1.0,
+        )
+    )
+
+
+def sendable(reason: ParticipationReason = ParticipationReason.DIRECT_MENTION) -> Ok[Any]:
+    return Ok(
+        ProduceResponseResult(
+            outcome=outcome(should_reply=True, reason=reason),
+            response={"action": "reply"},
+            sendable=True,
+        )
+    )
+
+
+def silent() -> Ok[Any]:
+    return Ok(
+        ProduceResponseResult(
+            outcome=outcome(should_reply=False, reason=ParticipationReason.NO_SIGNAL),
+            response={"action": "no_reply"},
+            sendable=False,
+        )
+    )
+
+
+def worker(
+    source: FakeSource, produce: FakeProduce, config: AutoReplyConfig = CONFIG
+) -> AutoReplyWorker:
+    return AutoReplyWorker(
+        source=source,
+        produce=cast(ProduceResponseHandler, produce),
+        clock=FixedClock(),
+        config=config,
+    )
+
+
+# -------------------------------------------------------------- 信号提取
+
+
+def test_text_excludes_quote_and_system_parts() -> None:
+    """被引用的话和"拍了拍你"不是本次提问，混进正文会让模型答错对象。"""
+    command = to_produce_command(
+        pending(
+            content={
+                "parts": [
+                    {"type": "quote", "quoted_text": "上一句别人的话", "quoted_sender_id": "u2"},
+                    {"type": "text", "text": "这句怎么理解"},
+                    {"type": "system", "event": "message.patted", "text": "有人拍了拍你"},
+                ]
+            }
+        ),
+        config=CONFIG,
+    )
+
+    assert command.signal.text == "这句怎么理解"
+
+
+def test_text_is_none_when_only_media_parts() -> None:
+    command = to_produce_command(
+        pending(content={"parts": [{"type": "image", "media_ref": "m/1.jpg"}], "mentions": []}),
+        config=CONFIG,
+    )
+
+    assert command.signal.text is None
+
+
+def test_mention_requires_exact_agent_identity() -> None:
+    """@ 了别人不算指向 Agent —— 否则群里每句话都会把 Agent 叫起来。"""
+    others = to_produce_command(
+        pending(
+            content={
+                "parts": [{"type": "text", "text": "老王你看下"}],
+                "mentions": [{"kind": "user", "channel_user_id": "wxid_wang"}],
+            }
+        ),
+        config=CONFIG,
+    )
+    mine = to_produce_command(
+        pending(
+            content={
+                "parts": [{"type": "text", "text": "你看下"}],
+                "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+            }
+        ),
+        config=CONFIG,
+    )
+
+    assert others.signal.mentioned is False
+    assert mine.signal.mentioned is True
+
+
+def test_mention_all_is_not_treated_as_directed() -> None:
+    """群里 @所有人 很频繁，当成 @ 我会让 Agent 对每条公告都跳出来。"""
+    command = to_produce_command(
+        pending(
+            content={
+                "parts": [{"type": "text", "text": "周会改到下午三点"}],
+                "mentions": [{"kind": "all", "channel_user_id": "wxid_someone"}],
+            }
+        ),
+        config=CONFIG,
+    )
+
+    assert command.signal.mentioned is False
+    assert command.signal.is_directed is False
+
+
+def test_quote_of_agent_sets_replies_to_agent() -> None:
+    command = to_produce_command(
+        pending(
+            content={
+                "parts": [
+                    {"type": "quote", "quoted_text": "先清日志", "quoted_sender_id": AGENT},
+                    {"type": "text", "text": "那要是清完还满呢"},
+                ]
+            }
+        ),
+        config=CONFIG,
+    )
+
+    assert command.signal.replies_to_agent is True
+
+
+def test_quote_of_someone_else_does_not_count() -> None:
+    command = to_produce_command(
+        pending(
+            content={
+                "parts": [
+                    {"type": "quote", "quoted_text": "先清日志", "quoted_sender_id": "wxid_other"},
+                    {"type": "text", "text": "那要是清完还满呢"},
+                ]
+            }
+        ),
+        config=CONFIG,
+    )
+
+    assert command.signal.replies_to_agent is False
+
+
+def test_direct_conversation_marks_direct_message() -> None:
+    direct = to_produce_command(pending(conversation_kind=ConversationKind.DIRECT), config=CONFIG)
+    group = to_produce_command(pending(conversation_kind=ConversationKind.GROUP), config=CONFIG)
+
+    assert direct.signal.is_direct_message is True
+    assert group.signal.is_direct_message is False
+
+
+def test_conversation_scope_is_carried_over() -> None:
+    """回复要能路由回同一个渠道实例，否则 outbox 消息投到别人那儿。"""
+    command = to_produce_command(
+        pending(tenant_id="t9", workspace_id=None, channel_instance_id="wx-7"), config=CONFIG
+    )
+
+    assert command.tenant_id == "t9"
+    assert command.workspace_id is None
+    assert command.channel_instance_id == "wx-7"
+    assert command.channel_type == "wechat_desktop"
+
+
+def test_config_rejects_empty_agent_identity() -> None:
+    """没有自身身份就分不清"别人说的"和"我刚说的"，会自问自答。"""
+    with pytest.raises(ValueError, match="agent_channel_user_id"):
+        AutoReplyConfig(agent_channel_user_id="")
+
+
+# ------------------------------------------------------------------ worker
+
+
+async def test_run_once_is_noop_when_nothing_pending() -> None:
+    source, produce = FakeSource(), FakeProduce(result=sendable())
+
+    tick = await worker(source, produce).run_once()
+
+    assert tick.scanned == 0
+    assert tick.message_id is None
+    assert produce.commands == []
+
+
+async def test_run_once_scopes_the_scan_window_and_excludes_self() -> None:
+    source = FakeSource(rows=[pending()])
+    produce = FakeProduce(result=sendable())
+
+    await worker(source, produce).run_once()
+
+    call = source.calls[0]
+    assert call["since"] == NOW - timedelta(seconds=300)
+    assert call["exclude_sender"] == AGENT
+    assert call["limit"] == 1
+
+
+async def test_run_once_produces_for_the_oldest_message() -> None:
+    """一次只决定一条：多条回复同时涌向通道正是风控最敏感的模式。"""
+    older = pending(message_id="conv-1:1")
+    newer = pending(message_id="conv-1:2")
+    source = FakeSource(rows=[older, newer])
+    produce = FakeProduce(result=sendable())
+
+    tick = await worker(source, produce).run_once()
+
+    assert len(produce.commands) == 1
+    assert produce.commands[0].message.message_id == "conv-1:1"
+    assert tick.replied is True
+    assert tick.reason_code == "direct_mention"
+
+
+async def test_run_once_reports_silent_decision() -> None:
+    source = FakeSource(rows=[pending()])
+    produce = FakeProduce(result=silent())
+
+    tick = await worker(source, produce).run_once()
+
+    assert tick.replied is False
+    assert tick.reason_code == "no_signal"
+    # 决策写进 chat_actions 了，这条消息下一轮不该再被扫到。
+    assert tick.error is None
+
+
+async def test_run_once_surfaces_failure_without_marking_handled() -> None:
+    """生成失败不写 chat_actions，消息保持 pending 等下轮重试。"""
+    source = FakeSource(rows=[pending()])
+    produce = FakeProduce(result=Err(InvalidValueError("模型超时")))
+
+    tick = await worker(source, produce).run_once()
+
+    assert tick.replied is False
+    assert tick.error is not None
+    assert tick.reason_code is None
+
+
+async def test_run_forever_stops_promptly_when_event_is_set() -> None:
+    source, produce = FakeSource(), FakeProduce(result=sendable())
+    stop = asyncio.Event()
+    task = asyncio.create_task(worker(source, produce).run_forever(interval_seconds=30, stop=stop))
+
+    await asyncio.sleep(0.01)
+    stop.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    assert source.calls, "首轮应立即扫描一次"

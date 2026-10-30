@@ -42,6 +42,24 @@ class Settings(BaseSettings):
     outbox_poll_interval_seconds: float = Field(default=1.0, gt=0)
     outbox_batch_size: int = Field(default=100, gt=0)
 
+    agent_channel_user_id: str = Field(
+        default="",
+        description="Agent 在渠道侧的身份（微信通道填 self_wxid）。"
+        "留空时自动回复不启动——无法把自己发的消息排除掉，会自问自答。",
+    )
+    auto_reply_enabled: bool = Field(
+        default=True, description="入站消息是否自动触发回复生成（仍受参与策略与预算约束）"
+    )
+    auto_reply_interval_seconds: float = Field(
+        default=3.0, gt=0, description="两次回复生成之间的最小间隔，兼作通道限流的粗闸"
+    )
+    auto_reply_lookback_seconds: int = Field(
+        default=300,
+        gt=0,
+        description="只处理这么久以内到达的消息。启动时不补历史积压，"
+        "否则一次启动会对着一堆旧消息连发生成。",
+    )
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

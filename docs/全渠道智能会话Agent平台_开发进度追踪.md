@@ -2,9 +2,9 @@
 
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
-> 最后更新：2026-10-30  
-> 当前基线：**460 个测试全绿（主仓 337 unit+contract / 58 integration / 3 live，通道包 62），9 条分层契约 KEPT**  
-> `gate.py` 自动跑 395（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`
+> 最后更新：2026-10-31  
+> 当前基线：**482 个测试全绿（主仓 352 unit+contract / 65 integration / 3 live，通道包 62），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 417（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`
 
 ---
 
@@ -15,7 +15,7 @@
 | **P0** 工程基线 | 分层成为 CI 可执行规则 | ✅ 完成 | 100% |
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
-| **P3** 微信通道 | 只读 + dry 发送 | 🟢 采集/消费/真实发送全部打通 | 95% |
+| **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/消费/真实发送/自动回复全链路打通 | 100% |
 | **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5（依赖 P5）与 R8 | 99% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
@@ -72,6 +72,8 @@
 ✅ RawMessage 携带 raw_content，quote/pat 映射为结构化 content_parts
 ✅ **出站消费 ResponseConsumer**（P3-R4）：consumer group + PEL 重试 + 幂等键 + 实例路由 + 过期跳过 + 毒丸 ACK
 ✅ 入站主线程 / 出站后台线程并行；Redis 不可用时只降级出站
+✅ **自动回复桥接**：入站消息 → 决策 → 生成 → 门禁 → outbox，无需人工触发
+✅ `sender.is_self` 随映射产出（此前恒为契约默认 False）
 ✅ 62 个测试；事件按仓库根 contracts/ 的 JSON Schema 校验通过
 ```
 
@@ -91,6 +93,7 @@
 ✅ `POST /internal/replies` 调试接口（可 curl 触发完整链路，`/health` 报告 llm_ready）
 ✅ 证据引用核验（P4-R4：`msg:<id>` 查库 + 会话归属校验，验不过降级为 unsupported）
 ✅ Outbox → Redis Streams 投递（P4-R6：进程内 relay + 优雅关停 + 失败指数退避）
+✅ 自动回复桥接（`AutoReplyWorker`：扫 `messages` 找未决策消息，逐条走完整链路）
 ```
 
 ### P5 记忆治理（领域层已完成的规则）
@@ -338,6 +341,58 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | **P3-R2** | 媒体下载（图片 / 语音）→ 供 ASR / 视觉使用 | 需微信环境 |
 | **P3-R3** | `appmsg` 精细解析（引用回复 / 拍一拍） | ✅ 已实现（推导 + 双路径解析） | 结构来自 wechatauto 代码推导；待真实样本校准 fixture |
 | **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | ✅ **已闭合**（`ResponseConsumer`，10 测试） | — | — |
+| **P3-R5** | 新消息自动触发回复生成（否则只能手工 `POST /internal/replies`） | ✅ **已闭合**（`AutoReplyWorker`，15 单测 + 7 集成） | — | — |
+
+### P3-R5 落地说明：自动回复桥接
+
+**问题**：`/events` 只入库、`/internal/replies` 只被手工调用，中间没有东西连着。
+通道把消息推上来之后，没有人去问"这条要不要回"。这是"有人 @ 它就自动回"
+的最后一环。
+
+**落点**：`application/auto_reply.py`，组合根在 lifespan 里以协程启动。
+
+**为什么是扫表而不是在 `/events` 里顺手调用**
+
+| 方案 | 问题 |
+|---|---|
+| `/events` 内同步调用 | 一次 LLM 3~8 秒，通道 `HttpSink` 必然超时；超时后通道重投 → 同一条消息生成两遍 |
+| `asyncio.create_task` fire-and-forget | 进程重启就丢，且完全不可观察 |
+| **扫 `messages` 表（采用）** | 消息本来就落库了，扫表就是最省事的可靠队列；进程重启后仍在（受 lookback 窗口约束） |
+
+**"已处理"用什么标记**
+
+复用 `chat_actions`，不新建表。那张表每次决策都写一条（**包括 `no_reply`**），
+它本来就是"这条我想过没有"的审计流。复用它不会出现"审计说没想过、
+队列说处理过了"的两份真相。实现是一条 `NOT EXISTS` 反连接，配合新加的
+部分索引 `ix_chat_actions_target`（`WHERE target_message_id IS NOT NULL`）。
+
+**三条必须守住的边界**
+
+1. **排除自己发的消息**：`exclude_sender = NEXUS_AGENT_CHANNEL_USER_ID`。
+   没有它，Agent 会把刚说出去的话当新问题再回一遍，无限循环。
+   这也是该配置项为空时**拒绝启动 worker** 的原因——不是可选优化。
+2. **只处理 lookback 窗口内的消息**（默认 300 秒）：否则一次启动会对着
+   历史积压连发生成，既烧钱又是最典型的风控信号。
+3. **一次只决定一条**（`batch_limit=1`）：多条回复同时涌向通道正是风控
+   最敏感的节奏。决定完睡 `NEXUS_AUTO_REPLY_INTERVAL_SECONDS`（默认 3 秒）。
+
+**信号从契约字段来，不读 `ext`**
+
+契约明确写了 `ext` 仅供排障、核心逻辑不得依赖。因此：
+
+| 信号 | 来源 |
+|---|---|
+| `text` | `content.parts` 里只有 `type == "text"` 的段（`quote` 是被引用者的话、`system` 是拍一拍，混进去会让模型答错对象） |
+| `mentioned` | `content.mentions` 里 `channel_user_id == agent_id`。**`@所有人` 不算**——群里公告很频繁 |
+| `replies_to_agent` | `content.parts` 里 `type == "quote"` 且 `quoted_sender_id == agent_id` |
+| `is_direct_message` | `conversations.kind == "direct"` |
+
+**失败方向**：生成失败（LLM 抛错）时 `chat_actions` 不写，消息保持 pending
+等下一轮重试；超过 lookback 自然淘汰，不会无限重试也不会"三天前的消息
+今天突然被回"。
+
+**已知限制**：`recent_messages` / `memory` 目前传空字符串，上下文只有本条消息。
+补齐属于 P5（记忆检索）与对话历史装配，不在本项范围内。
 
 ---
 
@@ -420,3 +475,4 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-30 | **收紧风控参数**（依据 `vendor/wechatauto/rhythm.py` 记录的 2026-09-21 真实风控事件）：`ParticipationConfig.cooldown_seconds` 8s → **20s**（原值比 fishDev calm 档的 6~14s 写动作间隔更激进）；通道新增 `rhythm` 配置默认 **calm**（写动作 6~14s 间隔、5 分钟内最多 3 次、跨进程落盘节流），以及 `send_verify` / `verify_target_chat` / `skip_when_fullscreen` 三项护栏开关。通道 README 新增《真实微信测试前的检查清单》：首次仅发「文件传输助手」、五项护栏、五个立即停止的观察指标、止损步骤 |
 | 2026-10-31 | **P3-R1 真实发送实测通过**。首次尝试失败，护栏正确拦下（`目标会话校验失败：打不开目标会话`，`retryable=True`，库里 0 条）。定位根因：**微信 4.x 非最大化时大量控件不在 UIA 树里**——3840×2160 屏幕、窗口 1342×971 时 `back_to_chat_tab()` 返回 False、搜索按钮与搜索框都查不到；最大化后全部正常。修复：`foreground.ensure_maximized()`，发送前自动最大化（只动微信窗口，不用 vendor 的 `ensure_visible` 以免最小化用户其他程序）。同时修掉 `UiaSender.start()` 直接 `import wechatauto` 的 bug（未经 `load_wechatauto` 加入 sys.path，uia 模式一启动必挂）。第二次实测成功：2.6s、`消息已发送并确认`、数据库回读找到该消息 |
 | 2026-10-30 | **闭合 P3-R4**：新增 `ResponseConsumer`（通道包）。consumer group 从 `nexus.events` 读 `response.ready` → 校验 `channel_instance_id` → 只拼 text 分段 → `DrySender` → ACK。**发送失败不 ACK**（留 PEL 下轮重试）；**幂等键在发送成功后才写**（重复骚扰比延迟更糟）；**毒丸消息必 ACK**（不能堵住链路）；过期响应跳过。入站主线程 + 出站后台线程。10 条测试（真实 Redis）。**实测全链路闭环**：curl → 决策 → 真实 LLM → 门禁 → outbox → Redis → 消费者 → `[dry]` 打印 → ACK |
+| 2026-10-31 | **闭合 P3-R5：自动回复桥接**。此前 `/events` 只入库、`ProduceResponseHandler` 只能手工 `POST /internal/replies` 触发，中间没有任何东西连着——这是"有人 @ 它就自动回"的最后一环。新增 `application/auto_reply.py`：`AutoReplyWorker` 轮询 `messages` 表找未决策消息，逐条走「决策→生成→门禁→outbox」。**选扫表而非在 `/events` 里调用**：一次 LLM 3~8 秒，通道 `HttpSink` 必然超时并重投，同一条消息会生成两遍。**"已处理"复用 `chat_actions`**（每次决策都写，含 `no_reply`），配 `NOT EXISTS` 反连接 + 新部分索引 `ix_chat_actions_target`，不建新表也不会出现两份真相。三条硬边界：`exclude_sender` 排除 Agent 自己发的（否则自问自答，故该配置为空时拒绝启动 worker）、`lookback` 默认 300s（启动时不补历史积压）、`batch_limit=1` + 3s 间隔（多条回复同时涌向通道正是风控最敏感的节奏）。信号只读契约字段不读 `ext`：`@所有人` 不算指向、`quote` 段不进正文。顺带修掉通道 mapper 从未产出 `sender.is_self` 的契约缺口。15 单测 + 7 集成，实测 @ 消息 → 真实 UoW → outbox `response.ready` 闭环 |

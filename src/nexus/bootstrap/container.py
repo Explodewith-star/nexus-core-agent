@@ -15,6 +15,7 @@ from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from nexus.modules.conversation.application.auto_reply import AutoReplyConfig, AutoReplyWorker
 from nexus.modules.conversation.application.produce_response import ProduceResponseHandler
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
 from nexus.modules.conversation.application.reply import (
@@ -28,6 +29,7 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationPolicy,
 )
 from nexus.modules.conversation.infrastructure.models import ConversationRow
+from nexus.modules.conversation.infrastructure.repositories import SqlPendingMessageQuery
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
 from nexus.modules.conversation.interface.http import EnsureConversation
 from nexus.shared.application.clock import Clock
@@ -64,6 +66,8 @@ class Container:
     produce_response_handler: ProduceResponseHandler
     ensure_conversation: EnsureConversation
     outbox_relay: OutboxRelay
+    auto_reply_worker: AutoReplyWorker | None
+    """``None`` 表示自动回复未启用（缺 ``agent_channel_user_id`` 或显式关闭）。"""
 
     async def aclose(self) -> None:
         """释放连接。重复调用安全。"""
@@ -144,6 +148,25 @@ def build_container(
     def uow_factory() -> Any:
         return SqlAlchemyUnitOfWork(session_factory)
 
+    produce_handler = ProduceResponseHandler(
+        uow_factory=uow_factory, clock=resolved_clock, pipeline=pipeline
+    )
+
+    # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
+    # 发出去的消息当新入站消息再回一遍。这里不抛错——本地只做接入调试时
+    # 关掉自动回复是合理用法——但会在 /health 里显式暴露未就绪。
+    auto_reply_worker: AutoReplyWorker | None = None
+    if settings.auto_reply_enabled and settings.agent_channel_user_id:
+        auto_reply_worker = AutoReplyWorker(
+            source=SqlPendingMessageQuery(session_factory),
+            produce=produce_handler,
+            clock=resolved_clock,
+            config=AutoReplyConfig(
+                agent_channel_user_id=settings.agent_channel_user_id,
+                lookback_seconds=settings.auto_reply_lookback_seconds,
+            ),
+        )
+
     return Container(
         settings=settings,
         engine=engine,
@@ -153,13 +176,12 @@ def build_container(
         llm=resolved_llm,
         llm_ready=bool(configured) or llm is not None,
         receive_event_handler=ReceiveEventHandler(uow_factory=uow_factory, clock=resolved_clock),
-        produce_response_handler=ProduceResponseHandler(
-            uow_factory=uow_factory, clock=resolved_clock, pipeline=pipeline
-        ),
+        produce_response_handler=produce_handler,
         ensure_conversation=_make_ensure_conversation(session_factory),
         outbox_relay=OutboxRelay(
             session_factory,
             redis,
             batch_size=settings.outbox_batch_size,
         ),
+        auto_reply_worker=auto_reply_worker,
     )

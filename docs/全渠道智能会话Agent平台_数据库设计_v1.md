@@ -141,6 +141,10 @@ CREATE TABLE chat_actions (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX ix_chat_actions_conversation_time ON chat_actions (conversation_id, occurred_at DESC);
+-- 自动回复桥接用 NOT EXISTS 反连接这两列来判断"这条消息决策过没有"。
+-- 没有它，每轮扫描都要全表扫 chat_actions。
+CREATE INDEX ix_chat_actions_target ON chat_actions (conversation_id, target_message_id)
+    WHERE target_message_id IS NOT NULL;
 ```
 
 **不加外键到 messages**：`target_message_id` 可能指向未入库的历史消息（微信通道首次启动只回看 120 秒）。

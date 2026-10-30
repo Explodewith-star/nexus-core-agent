@@ -103,6 +103,8 @@ class MessageRow(Base):
 
     __table_args__ = (
         Index("ix_messages_conversation_sequence", "conversation_id", "channel_sequence"),
+        # 自动回复桥接按 occurred_at 扫"最近未决策的消息"，没有它每轮都是全表扫。
+        Index("ix_messages_occurred_at", "occurred_at"),
     )
 
 
@@ -160,5 +162,13 @@ class ChatActionRow(Base):
 
     __table_args__ = (
         Index("ix_chat_actions_conversation_time", "conversation_id", "occurred_at"),
+        # 自动回复桥接用 (conversation_id, target_message_id) 反连接判断
+        # "这条消息决策过没有"。部分索引：no_reply 之外的 action 也可能没有目标消息。
+        Index(
+            "ix_chat_actions_target",
+            "conversation_id",
+            "target_message_id",
+            postgresql_where=text("target_message_id IS NOT NULL"),
+        ),
         CheckConstraint("cost_micro_usd >= 0", name="ck_chat_actions_cost_nonneg"),
     )

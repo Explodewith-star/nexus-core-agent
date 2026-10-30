@@ -160,6 +160,14 @@ uv run python scripts/gen_contracts.py
 | `NEXUS_DEEPSEEK_API_KEY` | 空 | **禁止提交**；缺失时 LLM 调用不可用 |
 | `NEXUS_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 可指向其他 OpenAI 兼容服务 |
 | `NEXUS_LLM_MODEL` | `deepseek-flash` | 需要图片理解时必须用 `deepseek-flash` |
+| `NEXUS_AGENT_CHANNEL_USER_ID` | 空 | Agent 在渠道侧的身份（微信填 `self_wxid`）。**留空则不启动自动回复**——没有它无法排除自己发的消息，会自问自答 |
+| `NEXUS_AUTO_REPLY_ENABLED` | `true` | 入站消息是否自动触发回复生成（仍受参与策略与预算约束） |
+| `NEXUS_AUTO_REPLY_INTERVAL_SECONDS` | `3.0` | 两次回复生成的最小间隔，兼作通道限流的粗闸 |
+| `NEXUS_AUTO_REPLY_LOOKBACK_SECONDS` | `300` | 只处理这么久以内到达的消息，作用是启动时不补历史积压 |
+
+> ⚠️ `NEXUS_AGENT_CHANNEL_USER_ID` 为空时 `/health` 会报 `auto_reply_ready: false`，
+> 此时只能手工 `POST /internal/replies` 触发生成。把它配上，通道推上来的消息才会自动走
+> 「决策 → 生成 → 门禁 → outbox → 通道发送」。
 
 > ⚠️ Windows 需要 `tzdata` 依赖才能使用 `ZoneInfo("Asia/Shanghai")`（已加入依赖）。
 > 精简 Linux 镜像同样要确保 tzdata 存在，否则时间戳转换直接抛异常。

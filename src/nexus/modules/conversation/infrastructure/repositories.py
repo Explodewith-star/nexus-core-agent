@@ -11,9 +11,13 @@ from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from nexus.modules.conversation.application.ports import InboundEventRecord, OutboxMessage
+from nexus.modules.conversation.application.ports import (
+    InboundEventRecord,
+    OutboxMessage,
+    PendingMessage,
+)
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
@@ -158,6 +162,77 @@ class SqlMessageRepository:
             .on_conflict_do_nothing(index_elements=["message_id"])
         )
         await self._session.execute(stmt)
+
+
+class SqlPendingMessageQuery:
+    """未决策消息的扫描。
+
+    用一条 ``NOT EXISTS`` 反连接同时完成"取新消息"与"排除已决策"，
+    而不是先查 chat_actions 再过滤：后者要把最近所有的 action 都取回 Python，
+    消息一多就退化成两张大表的内存 join。
+
+    只读，因此自己管理 session 生命周期——它被后台 worker 调用，
+    不参与任何写事务。
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def find_pending(
+        self,
+        *,
+        since: datetime,
+        exclude_sender: str | None,
+        limit: int,
+    ) -> Sequence[PendingMessage]:
+        decided = (
+            select(ChatActionRow.action_id)
+            .where(
+                ChatActionRow.target_message_id == MessageRow.message_id,
+                ChatActionRow.conversation_id == MessageRow.conversation_id,
+            )
+            .exists()
+        )
+        stmt = (
+            select(
+                MessageRow.message_id,
+                MessageRow.conversation_id,
+                MessageRow.sender_channel_user_id,
+                MessageRow.occurred_at,
+                MessageRow.content,
+                ConversationRow.tenant_id,
+                ConversationRow.workspace_id,
+                ConversationRow.channel_type,
+                ConversationRow.channel_instance_id,
+                ConversationRow.kind,
+            )
+            .join(ConversationRow, ConversationRow.conversation_id == MessageRow.conversation_id)
+            .where(MessageRow.occurred_at >= since)
+            .where(~decided)
+            .order_by(MessageRow.occurred_at, MessageRow.message_id)
+            .limit(limit)
+        )
+        if exclude_sender:
+            stmt = stmt.where(MessageRow.sender_channel_user_id != exclude_sender)
+
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        return [
+            PendingMessage(
+                message_id=row.message_id,
+                conversation_id=row.conversation_id,
+                tenant_id=row.tenant_id,
+                workspace_id=row.workspace_id,
+                channel_type=row.channel_type,
+                channel_instance_id=row.channel_instance_id,
+                conversation_kind=ConversationKind(row.kind),
+                sender_channel_user_id=row.sender_channel_user_id,
+                occurred_at=row.occurred_at,
+                content=row.content or {},
+            )
+            for row in rows
+        ]
 
 
 class SqlConversationStateRepository:

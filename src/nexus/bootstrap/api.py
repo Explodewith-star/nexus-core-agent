@@ -3,17 +3,22 @@
 以工厂形式暴露，供 ``uvicorn nexus.bootstrap.api:create_app --factory`` 使用，
 避免 import 时就建立数据库连接。
 
-应用生命周期内跑一个 outbox relay 后台任务，把 ``response.ready`` 推送到
-Redis Streams。选择在进程内跑而不是独立 worker，理由：
+应用生命周期内跑两个后台任务：
+
+* **outbox relay**：把 ``response.ready`` 推送到 Redis Streams；
+* **auto reply worker**：轮询 ``messages`` 表里尚未决策的入站消息，
+  逐条走「参与决策 → 生成 → 输出门禁」。
+
+选择在进程内跑而不是独立 worker，理由：
 
 * 当前是单实例单机部署，多一个进程就多一套启停与监控；
-* ``OutboxRelay`` 的语义是"至少一次"，消费端必须幂等，
+* relay 的语义是"至少一次"，消费端必须幂等，
   进程内跑和独立跑在这点上没有区别；
 * 关停时必须优雅退出，否则最后一批未投递的事件要等到下次启动。
 
-代价：relay 与 HTTP 共享事件循环，一批投递卡住会拖慢请求。
-``batch_size`` 默认 100、单批是纯 IO，实测可接受；若将来 outbox 堆积，
-应该拆成独立 worker（见 TD-7）。
+代价：两个后台任务与 HTTP 共享事件循环，一批投递卡住会拖慢请求。
+``batch_size`` 默认 100、auto reply 一次只处理一条，单批都是纯 IO，
+实测可接受；若将来 outbox 堆积，应该拆成独立 worker（见 TD-7）。
 """
 
 from __future__ import annotations
@@ -30,34 +35,59 @@ from nexus.bootstrap.container import Container, build_container
 from nexus.modules.conversation.interface.http import InternalApi, build_router
 
 
-def create_app(container: Container | None = None, *, enable_relay: bool = True) -> FastAPI:
-    """``enable_relay=False`` 供测试使用：ASGITransport 本就不会触发 lifespan，
-    但显式关掉比依赖这个实现细节更清楚。"""
+def create_app(
+    container: Container | None = None,
+    *,
+    enable_relay: bool = True,
+    enable_auto_reply: bool = True,
+) -> FastAPI:
+    """``enable_relay=False`` / ``enable_auto_reply=False`` 供测试使用：
+    ASGITransport 本就不会触发 lifespan，但显式关掉比依赖这个实现细节更清楚。"""
     app_container = container or build_container()
     log = structlog.get_logger(__name__)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop = asyncio.Event()
-        task: asyncio.Task[None] | None = None
+        tasks: list[asyncio.Task[None]] = []
+
         if enable_relay:
-            task = asyncio.create_task(
-                app_container.outbox_relay.run_forever(
-                    interval_seconds=app_container.settings.outbox_poll_interval_seconds,
-                    stop=stop,
-                ),
-                name="outbox-relay",
+            tasks.append(
+                asyncio.create_task(
+                    app_container.outbox_relay.run_forever(
+                        interval_seconds=app_container.settings.outbox_poll_interval_seconds,
+                        stop=stop,
+                    ),
+                    name="outbox-relay",
+                )
             )
             log.info("app.relay_started")
+
+        worker = app_container.auto_reply_worker
+        if enable_auto_reply and worker is not None:
+            tasks.append(
+                asyncio.create_task(
+                    worker.run_forever(
+                        interval_seconds=app_container.settings.auto_reply_interval_seconds,
+                        stop=stop,
+                    ),
+                    name="auto-reply",
+                )
+            )
+            log.info("app.auto_reply_started")
+        elif enable_auto_reply:
+            log.warning("app.auto_reply_disabled", reason="未配置 NEXUS_AGENT_CHANNEL_USER_ID")
+
         try:
             yield
         finally:
             stop.set()
-            if task is not None:
+            for task in tasks:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
-                log.info("app.relay_stopped")
+            if tasks:
+                log.info("app.background_stopped", count=len(tasks))
             await app_container.aclose()
 
     app = FastAPI(title="nexus", version=__version__, lifespan=lifespan)
@@ -80,6 +110,7 @@ def create_app(container: Container | None = None, *, enable_relay: bool = True)
             "version": __version__,
             "llm_ready": app_container.llm_ready,
             "relay_enabled": enable_relay,
+            "auto_reply_ready": enable_auto_reply and app_container.auto_reply_worker is not None,
         }
 
     return app

@@ -57,6 +57,10 @@ def to_canonical_event(raw: RawMessage, *, config: ChannelConfig) -> dict[str, A
     sender: dict[str, Any] = {"channel_user_id": raw.sender_id or "unknown"}
     if raw.sender_name:
         sender["display_name"] = raw.sender_name
+    if config.self_wxid and raw.sender_id == config.self_wxid:
+        # 契约字段，此前一直没填。平台侧的自动回复桥接需要靠它（或等价的
+        # 自身身份配置）排除"Agent 自己刚说出去的话"，否则会自问自答。
+        sender["is_self"] = True
 
     mentions: list[dict[str, Any]] = []
     if raw.mentions_me and config.self_wxid:
