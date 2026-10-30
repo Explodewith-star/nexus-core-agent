@@ -45,6 +45,8 @@ uv run pytest tests/unit tests/contract -q    # 零外部依赖，改代码时�
   `ForeignKeyViolation`（P1-R2 抓到过）。
 - **测试文件名不能跨目录重名**。`tests/unit/x.py` 与 `tests/integration/x.py` 同时存在会让
   mypy 报 "Duplicate module"，且 `pytest` 收集行为不确定。
+- **跑集成测试前必须停掉本地平台服务**。服务的 outbox relay 每秒扫 `outbox` 表，与测试的
+  `TRUNCATE outbox` 抢同一张表。症状是"单独跑全过、`gate.py` 连跑偶发 1 failed"，很难查。
 - **`.importlinter` 必须是纯 ASCII**。import-linter 用系统编码读配置，中文会导致 GBK 解码失败。
 
 ## Windows 环境坑

@@ -252,7 +252,75 @@ agent-worker                          1024 MB
 
 ---
 
-## 7. 硬约束清单（违反即视为架构缺陷）
+## 7. DR-007 消息中间件：不引入 Kafka / 独立 MQ
+
+**决策**：继续用 Redis Streams 作为事件传输层，**不引入** Kafka、RabbitMQ、NATS JetStream。
+
+### 为什么现在不需要
+
+关键不在「Redis 够不够强」，而在 **Transactional Outbox 已经把 MQ 降级为可替换的传输层**：
+
+```text
+业务写入 ──同一事务──> outbox 表（PostgreSQL，真相在这里）
+                          │
+                    OutboxRelay        ← 唯一的 MQ 接缝
+                          │
+              Redis Streams │ Kafka │ RabbitMQ │ NATS
+                          │
+                   ResponseConsumer
+```
+
+由此得到两个结论：
+
+1. **Redis 挂掉不丢数据**。outbox 行留在 PG 里堆积，Redis 恢复后 relay 自动补投
+   （已实测：Redis 重启后 XLEN 从 1 继续涨到 2，relay 自动重连）。
+   所以不需要 Kafka 的持久化日志来兜底。
+2. **换 MQ 只改一个类**。`OutboxRelay` 的 `_claim_batch` 与投递目标是全部接缝，
+   用例层与领域层零改动。因此「现在不换」不会造成将来迁移困难。
+
+### 量级对比
+
+| 维度 | 当前需求 | Kafka 的现实门槛 |
+|---|---|---|
+| 事件量 | 每天数百~数千 | 每秒数千以上 |
+| 消费者 | 1 个通道实例 | 多团队 / 多语言 |
+| 保留期 | 投完即弃（秒级） | 天级、任意位点重放 |
+| 部署 | 单机 4C4G | 3 broker + KRaft + 分区规划 + 监控 |
+| 资源 | Redis 占 512MB 上限 | 每 broker 建议 6GB+ page cache |
+
+在 4C4G 上跑单节点 Kafka：**没有高可用，等于用运维复杂度换一个能力相近的东西**。
+
+### Redis Streams 已覆盖的能力
+
+| 能力 | 状态 |
+|---|---|
+| at-least-once | ✅ PEL + XACK |
+| 消费者组 | ✅ 多实例分摊 |
+| 阻塞读低延迟 | ✅ |
+| 持久化 | ✅ AOF + RDB + volume |
+| 任意位点重放 | ❌ 但不需要——World State 重建是从 **PG 事件表**重放，不经 MQ |
+| 十万级吞吐 | ❌ 远未触及 |
+
+### 切换触发条件（满足任一即重新评估）
+
+1. 单个 channel instance 事件量 **> 1000 条/秒**；
+2. 需要**跨天重放事件流**做审计或回填（注意：状态重建走 PG，不走 MQ）；
+3. 出现**第二个独立团队/语言**消费同一事件流；
+4. Redis 成为实测瓶颈（CPU / 内存 / 网络持续打满）。
+
+到那时**优先评估 NATS JetStream** 而非 Kafka——本场景是「低吞吐多消费者」，
+不是「高吞吐日志管道」。
+
+### 配套的运维要求（已落地）
+
+- Redis 必须 `--maxmemory-policy noeviction`。用 `allkeys-lru` 会在内存压力下
+  静默驱逐未消费的 stream 消息和 `nexus:sent:*` 幂等键，前者丢响应、后者重复发消息。
+  **宁可让 outbox 在 PG 里堆积，也不要悄悄丢。**
+- outbox 是唯一真相源，任何情况下不得清空（除测试环境）。
+
+---
+
+## 8. 硬约束清单（违反即视为架构缺陷）
 
 ```text
 1  核心不得 import 渠道实现
@@ -269,7 +337,7 @@ agent-worker                          1024 MB
 
 ---
 
-## 8. 未决事项
+## 9. 未决事项
 
 | 事项 | 现状 | 影响 |
 |---|---|---|
@@ -280,7 +348,7 @@ agent-worker                          1024 MB
 
 ---
 
-## 9. 决策摘要
+## 10. 决策摘要
 
 | ID | 决策 | 状态 |
 |---|---|---|
@@ -290,3 +358,4 @@ agent-worker                          1024 MB
 | DR-004 | 模型全托管 API：LLM 与视觉走 DeepSeek 官方 `deepseek-flash`，向量/重排/语音走硅基流动；P0 无 GPU | 已定 |
 | DR-005 | P0 仅 PG+pgvector+Redis，其余组件后置但先定 Port | 已定 |
 | DR-006 | 微信通道两段式，个人号定位为高风险边缘适配器 | 已定 |
+| DR-007 | 不引入 Kafka/独立 MQ：Outbox 已把 MQ 降级为可替换传输层；切换触发条件见 §7 | 已定 |

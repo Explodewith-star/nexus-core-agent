@@ -55,9 +55,12 @@ services:
       - --appendonly
       - "yes"
       - --maxmemory
-      - 200mb
+      - 512mb
+      # noeviction：写满就报错，不静默驱逐。
+      # 用 allkeys-lru 会删掉未消费的 stream 消息和 nexus:sent 幂等键，
+      # 前者丢响应、后者导致重复发消息。宁可让 outbox 在 PG 里堆积等 Redis 恢复。
       - --maxmemory-policy
-      - allkeys-lru
+      - noeviction
     ports:
       - "6380:6379"
     volumes:
