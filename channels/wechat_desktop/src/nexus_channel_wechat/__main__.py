@@ -100,7 +100,7 @@ def main() -> int:
             LOGGER.error("自检未通过，拒绝启用 uia 发送")
             return 2
 
-    sender = build_sender(config.send_backend)
+    sender = build_sender(config)
     source = _build_source(config)
     sink = _build_sink(config)
 

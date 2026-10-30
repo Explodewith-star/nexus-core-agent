@@ -1,18 +1,38 @@
 """出站发送。
 
-沿用 demo 的**三态语义**（``ok`` / ``skipped`` / ``failed``）：
-绝不把"疑似成功"当成功——这是长跑系统最容易骗自己的地方。
+沿用 fishDev 的**三态语义**：``ok`` / ``skipped`` / ``failed``，
+并且把 failed 再分成「确定没发出」与「不确定是否发出」——后者绝不可重试。
 
-当前阶段只实现 ``DrySender``；真实 UIA 发送属于 P3-2，需要微信已登录且窗口可用。
+UIA 发送的本质是「往当前打开的输入框里打字」，因此每条消息发送前必须
+走完四道关：
+
+1. **前台体检**：正在全屏打游戏/开会时不抢焦点；
+2. **会话解析**：平台的 ``conversation_id`` 是微信 ``chat_id``，
+   而 ``send_msg`` 要的是会话显示名，必须查库转换；
+3. **会话硬校验**：读 ``uia.current_chat()``，不是目标会话就切，
+   切不过去**直接放弃**——发错人是不可撤销的；
+4. **落库回读确认**：``verify=True`` 让 vendor 层核对消息是否真的进了数据库。
+
+第 3、4 条来自 DR-006；第 2 条是本项目特有的（平台会话标识与微信显示名
+不是一回事，fishDev 不需要这层因为它们直接用显示名）。
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
+import time
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
+
+from nexus_channel_wechat.config import ChannelConfig
+from nexus_channel_wechat.foreground import is_send_safe
 
 LOGGER = logging.getLogger("nexus.channel.wechat.sender")
+
+#: 微信「文件传输助手」没有 wxid 映射，按会话名直接搜索
+_FILE_HELPER_IDS = frozenset({"filehelper", "文件传输助手"})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -29,9 +49,9 @@ class SendResult:
     重试是安全的。但一旦点过发送、只是**数据库未确认**，消息可能已经在
     对方那里了，此时重试就是发两遍。
 
-    上游 fishbot 的经验（`_judge` 注释）：曾把"已操作发送但数据库未确认"
-    当成成功，结果上层以为发出了、对方什么也没收到；反过来把它当普通
-    失败去重试，就会重复骚扰。两种错都踩过，所以必须单独一档。
+    上游 fishbot 的经验：曾把"已操作发送但数据库未确认"当成功，结果
+    上层以为发出了、对方什么也没收到；反过来当普通失败去重试，就会
+    重复骚扰。两种错都踩过，所以必须单独一档。
     """
 
 
@@ -47,30 +67,211 @@ class DrySender:
         return SendResult(ok=True, detail="dry-run", dry_run=True)
 
 
-class AmbiguousSendError(RuntimeError):
-    """已操作发送但无法确认结果。**不可重试**——重试会导致重复消息。"""
-
-
-class UiaSenderNotImplementedError(RuntimeError):
-    pass
-
-
 class UiaSender:
-    """真实发送占位。
+    """真实发送。
 
-    实现时必须满足 DR-006 的六条约束：独立进程、版本自检、锚点外置、
-    发前会话硬校验、落库回读确认、崩溃不影响核心。
+    构造时不碰微信（便于无微信环境下实例化），``start()`` 才导入 vendor。
     """
 
+    def __init__(self, config: ChannelConfig) -> None:
+        self._config = config
+        self._gui: Any = None
+        self._db: Any = None
+        self._rhythm: Any = None
+        # 一次只发一条：多步写动作不能被插队
+        self._lock = threading.RLock()
+        self._name_cache: dict[str, str] = {}
+        self.sent = 0
+        self.failed = 0
+        self.skipped = 0
+
+    # ------------------------------------------------------------------ 生命周期
+    def start(self, db: Any = None) -> None:
+        """初始化发送后端。``db`` 可传入 reader 的 WeChatDB 复用密钥与缓存。"""
+        import wechatauto
+
+        try:
+            wechatauto.rhythm.set_profile(self._config.rhythm)
+            LOGGER.info("拟人节奏档位 = %s", self._config.rhythm)
+        except Exception as exc:
+            LOGGER.warning("设置节奏档位 %s 失败：%s", self._config.rhythm, exc)
+        self._rhythm = wechatauto.rhythm
+
+        self._gui = wechatauto.WeChatGUI()
+        if db is not None:
+            # 复用同一个 WeChatDB，避免为回读确认再扫一遍进程内存
+            with contextlib.suppress(Exception):
+                self._gui._cached_db = db
+        self._db = db or self._open_db()
+        LOGGER.info("UIA 发送后端就绪")
+
+    def _open_db(self) -> Any:
+        try:
+            import wechatauto
+
+            return wechatauto.WeChatDB()
+        except Exception as exc:
+            LOGGER.warning("获取 WeChatDB 失败（会话名解析将退化为直接用 id）：%s", exc)
+            return None
+
+    def is_ready(self) -> bool:
+        if self._gui is None:
+            return False
+        try:
+            return bool(self._gui.is_alive())
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        self._gui = None
+        self._db = None
+
+    # ------------------------------------------------------------------ 发送
     def send_text(self, conversation_id: str, text: str) -> SendResult:
-        raise UiaSenderNotImplementedError(
-            "UIA 发送尚未实现（P3-2）。当前请使用 NEXUS_CHANNEL_SEND_BACKEND=dry"
-        )
+        with self._lock:
+            return self._send_text(conversation_id, str(text or "").strip())
+
+    def _send_text(self, chat_id: str, text: str) -> SendResult:
+        started = time.time()
+        if not text:
+            return SendResult(ok=False, detail="空消息，未发送", retryable=True)
+
+        if self._config.skip_when_fullscreen:
+            safe, why = is_send_safe(skip_fullscreen=True)
+            if not safe:
+                LOGGER.info("本轮跳过发送：%s", why)
+                self.skipped += 1
+                return SendResult(ok=False, detail=why, skipped=True, retryable=True)
+
+        if self._gui is None:
+            return SendResult(ok=False, detail="发送后端未初始化", retryable=True)
+
+        display = self._resolve_display_name(chat_id)
+        if not display:
+            # 不知道往哪个会话发 = 确定没发，可重试
+            self.failed += 1
+            return SendResult(
+                ok=False, detail=f"无法解析会话显示名（chat_id={chat_id}）", retryable=True
+            )
+
+        if self._config.verify_target_chat:
+            ok_target, detail = self._ensure_target_chat(display)
+            if not ok_target:
+                LOGGER.error("拒绝发送 → %s：%s", display, detail)
+                self.failed += 1
+                return SendResult(ok=False, detail=f"目标会话校验失败：{detail}", retryable=True)
+
+        try:
+            resp = self._gui.send_msg(text, display, verify=self._config.send_verify)
+        except Exception as exc:
+            LOGGER.error("发送异常 → %s：%s", display, exc)
+            self.failed += 1
+            # 抛异常时无法判断是否已点击，按"不确定"处理，绝不重试
+            return SendResult(ok=False, detail=f"异常：{exc}", retryable=False)
+
+        ok, detail, retryable = self._judge(resp)
+        elapsed = time.time() - started
+        if ok:
+            self.sent += 1
+            LOGGER.info("已发送 → %s（%.1fs）", display, elapsed)
+        else:
+            self.failed += 1
+            LOGGER.warning("发送失败 → %s：%s（retryable=%s）", display, detail, retryable)
+        return SendResult(ok=ok, detail=detail, retryable=retryable)
+
+    # ------------------------------------------------------------------ 内部
+    def _resolve_display_name(self, chat_id: str) -> str:
+        """平台侧 ``conversation_id`` 是微信 ``chat_id``，发送接口要显示名。"""
+        cached = self._name_cache.get(chat_id)
+        if cached is not None:
+            return cached
+
+        name = ""
+        if self._db is not None:
+            try:
+                if chat_id.endswith("@chatroom"):
+                    name = self._db.group_id_to_name(chat_id) or ""
+                else:
+                    name = self._db.get_nickname(chat_id) or ""
+            except Exception as exc:
+                LOGGER.warning("解析会话名失败（%s）：%s", chat_id, exc)
+                name = ""
+
+        if not name and chat_id in _FILE_HELPER_IDS:
+            name = "文件传输助手"
+        if not name:
+            # 兜底：直接用 id 搜索。群 id 通常搜不到，但好过静默不发
+            name = chat_id
+
+        self._name_cache[chat_id] = name
+        return name
+
+    def _ensure_target_chat(self, display_name: str) -> tuple[bool, str]:
+        """发前硬校验：当前打开的会话必须是目标会话。
+
+        UIA 发送是"往当前输入框打字"，会话切错就会发到别人那儿。
+        切不过去宁可放弃。
+        """
+        try:
+            uia = self._gui._get_uia()
+        except Exception as exc:
+            return False, f"UIA 不可用：{exc}"
+        if uia is None:
+            return False, "UIA 引擎不可用（无法确认目标会话）"
+
+        try:
+            current = uia.current_chat()
+        except Exception as exc:
+            return False, f"读取当前会话失败：{exc}"
+
+        if current == display_name:
+            return True, str(current)
+
+        LOGGER.info("当前会话是「%s」，切换到「%s」", current, display_name)
+        try:
+            if not uia.open_chat(display_name):
+                return False, f"打不开目标会话（当前「{current}」）"
+            after = uia.current_chat()
+        except Exception as exc:
+            return False, f"切换会话异常：{exc}"
+
+        if after != display_name:
+            return False, f"切换后仍是「{after}」，放弃发送"
+        return True, str(after)
+
+    @staticmethod
+    def _judge(resp: Any) -> tuple[bool, str, bool]:
+        """把 vendor 返回翻译成 (ok, detail, retryable)。
+
+        **只有明确成功才算成功**；"已操作发送但数据库未确认"必须判为
+        不可重试——那时消息可能已经在对方那里了。
+        """
+        if not isinstance(resp, dict):
+            return False, f"返回类型异常：{type(resp).__name__}", False
+
+        status = str(resp.get("status") or "")
+        message = str(resp.get("message") or "")
+
+        if status == "成功":
+            return True, message, True
+
+        if status != "失败":
+            # 既不是成功也不是失败：返回格式异常，无法判断是否已发出，
+            # 按"不确定"处理，绝不重试
+            return False, f"返回格式异常（status={status!r}）", False
+
+        if any(key in message for key in ("数据库未确认", "已操作发送")):
+            return False, message, False
+
+        # 窗口不可见 / 会话没打开 / 输入框没定位：确定没发出去，可安全重试
+        return False, message or "发送失败", True
 
 
-def build_sender(backend: str) -> OutboundSender:
-    if backend == "dry":
+def build_sender(config: ChannelConfig) -> OutboundSender:
+    if config.send_backend == "dry":
         return DrySender()
-    if backend == "uia":
-        return UiaSender()
-    raise ValueError(f"未知的 send_backend: {backend}")
+    if config.send_backend == "uia":
+        sender = UiaSender(config)
+        sender.start()
+        return sender
+    raise ValueError(f"未知的 send_backend: {config.send_backend}")

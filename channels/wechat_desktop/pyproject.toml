@@ -28,6 +28,7 @@ dev = [
     "mypy>=1.13.0",
     "jsonschema>=4.23.0",
     "types-jsonschema>=4.23.0",
+    "types-psutil>=5.9.0",
 ]
 
 [build-system]
