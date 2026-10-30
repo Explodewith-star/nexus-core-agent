@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from nexus_channel_wechat.config import ChannelConfig
-from nexus_channel_wechat.foreground import ensure_maximized, is_send_safe
+from nexus_channel_wechat.foreground import is_send_safe
 
 LOGGER = logging.getLogger("nexus.channel.wechat.sender")
 
@@ -107,6 +107,7 @@ class UiaSender:
             with contextlib.suppress(Exception):
                 self._gui._cached_db = db
         self._db = db or self._open_db()
+        self._warm_up_uia()
         LOGGER.info("UIA 发送后端就绪")
 
     def _open_db(self) -> Any:
@@ -126,6 +127,46 @@ class UiaSender:
             return bool(self._gui.is_alive())
         except Exception:
             return False
+
+    def _warm_up_uia(self, timeout: float = 30.0) -> bool:
+        """热激活微信的 Qt accessibility gate，等控件树真正物化。
+
+        微信 4.x 是 Qt 应用：``QAccessible`` 在响应 ``WM_GETOBJECT`` 之前会先看
+        ``Weixin.dll`` 里一个运行时 active byte。**冷启动时它是 0，整棵 mmui
+        子树根本不物化**，UIA 侧只能看到 ``Qt51514QWindowIcon`` +
+        ``MMUIRenderSubWindowHW`` 空壳——实测整棵树 2 个节点、0 个 EditControl，
+        与窗口大小无关（最大化前后一模一样）。
+
+        vendor 的 ``accessibility.py`` 会扫出该 byte 的 RVA 并热写成 1，写完
+        回读校验（树里出现 ``mmui::`` 节点才算成功）。首次扫 198MB 的
+        ``Weixin.dll`` 约 8 秒，之后按「版本+大小+mtime」缓存到
+        ``~/.wechatauto/gate_cache.json``，命中即零扫描。
+
+        **必须在启动时完成，不能等第一条消息**：否则第一次
+        ``current_chat()`` 正好撞上「字节刚写、树还没物化」，会被
+        ``_ensure_target_chat`` 判成"打不开目标会话"而拒绝发送——这正是
+        曾把根因误判成"窗口没最大化"的那次失败。
+        """
+        try:
+            uia = self._gui._get_uia()
+        except Exception as exc:
+            LOGGER.warning("UIA 引擎初始化失败：%s", exc)
+            return False
+        if uia is None:
+            LOGGER.warning("UIA 引擎不可用，发送时无法确认目标会话")
+            return False
+
+        try:
+            ok = bool(uia.ensure_window(wake=True, timeout=timeout))
+        except Exception as exc:
+            LOGGER.warning("UIA 预热失败：%s", exc)
+            return False
+
+        if ok:
+            LOGGER.info("UIA 控件树已就绪")
+        else:
+            LOGGER.warning("UIA 控件树未就绪（%.0fs 内未物化），发送会被目标会话校验拦下", timeout)
+        return ok
 
     def close(self) -> None:
         self._gui = None
@@ -159,14 +200,9 @@ class UiaSender:
                 ok=False, detail=f"无法解析会话显示名（chat_id={chat_id}）", retryable=True
             )
 
-        # 微信 4.x 非最大化时控件不在 UIA 树里（back_to_chat_tab 失败、
-        # 搜索框查不到），表现为"会话打不开"。发送前必须先最大化。
-        hwnd = int(getattr(self._gui, "main_hwnd", 0) or 0)
-        maximized, why = ensure_maximized(hwnd)
-        if not maximized:
-            self.failed += 1
-            return SendResult(ok=False, detail=f"窗口未就绪：{why}", retryable=True)
-
+        # 微信 4.x 的 UIA 树要靠 vendor 的 accessibility gate 才能物化，
+        # 这件事已在 start() 里预热完成。这里不再动窗口尺寸——真发失败的
+        # 唯一可靠判据是 _ensure_target_chat 读不到目标会话。
         if self._config.verify_target_chat:
             ok_target, detail = self._ensure_target_chat(display)
             if not ok_target:

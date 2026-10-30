@@ -38,12 +38,25 @@ uv run python -m nexus_channel_wechat.preflight
 #    环境变量 NEXUS_CHANNEL_RHYTHM，默认已是 calm
 ```
 
-> ⚠️ **微信窗口必须最大化。** 微信 4.x 主窗口是自绘的，非最大化时大量控件
-> 根本不在 UIA 树里：`back_to_chat_tab()` 返回 False、搜索按钮与搜索框都查不到，
-> 表现为"会话打不开 → 拒绝发送"。
+> ⚠️ **不要再靠"最大化窗口"去救 UIA。** 这是曾经踩过的一个错误归因：
+> 微信 4.x 是 Qt 5.15 应用，`QAccessible` 在响应 `WM_GETOBJECT` 前先看
+> `Weixin.dll` 里一个运行时 active byte。**冷启动时它是 0，整棵 mmui 子树
+> 根本不物化**，UIA 只能看到 `Qt51514QWindowIcon` + `MMUIRenderSubWindowHW` 空壳。
 >
-> 实测环境：3840×2160 屏幕，窗口 1342×971 时必然失败；最大化后全部通过。
-> `UiaSender` 现在会在发送前自动最大化（只动微信自己的窗口，不碰其他程序）。
+> 实测对照（同一进程，只改窗口大小）：
+>
+> | 窗口 | 逻辑尺寸 | UIA 树节点 | EditControl |
+> |---|---|---|---|
+> | 非最大化 | 894×647 | 2 | 0 |
+> | 最大化 | 2574×1414 | 2 | 0 |
+>
+> **完全一样。** 决定树是否物化的是 vendor 的 `accessibility.py` 热写那个 byte
+> （写完回读校验，树里出现 `mmui::` 节点才算成功），与窗口尺寸无关。
+> 激活后 `current_chat()` / `search_box_rect()` 都能正常读到。
+>
+> `UiaSender.start()` 会在启动时完成这次预热（首次扫 198 MB 的 `Weixin.dll`
+> 约 8 秒，之后按「版本+大小+mtime」缓存，命中即零扫描）。**不要在发送路径里
+> 等它**，否则第一条消息会撞上「字节刚写、树还没物化」而被目标会话校验拒绝。
 
 #### 必须开启的护栏
 

@@ -45,6 +45,10 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   包括「决定不回复」。漏写会让同一条消息被反复决策、反复烧模型调用。
 - **`NEXUS_AGENT_CHANNEL_USER_ID` 为空时自动回复不启动**。这不是可选优化：没有自身渠道身份就
   分不清「别人说的」和「Agent 刚说的」，会自问自答无限循环。改这块代码不要把它降级成有默认值。
+- **不要再用「窗口尺寸」解释微信 UIA 的可用性**。这个归因已经被实测推翻：同一进程里
+  894×647 与 2574×1414 的 UIA 树节点数完全相同（都是 2 个、0 个 EditControl）。真正决定
+  树是否物化的是 vendor `accessibility.py` 热写 `Weixin.dll` 里的 Qt accessibility gate byte。
+  改发送路径时不要再去动窗口几何，那只会平白抢走用户的窗口。
 - **后台任务有两个（outbox relay + auto reply），共享一个 `stop` Event**。加第三个任务时沿用
   同一模式：`asyncio.create_task` + `stop.wait()` 可提前唤醒 + `finally` 里 cancel 并 await。
 - **自引用外键必须 `deferrable=True, initially="DEFERRED"`**。否则 supersede/版本链无法在

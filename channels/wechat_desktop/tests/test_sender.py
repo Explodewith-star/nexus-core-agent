@@ -42,6 +42,7 @@ class FakeUia:
         self._openable = openable
         self._after = after
         self.opened: list[str] = []
+        self.materialized = True
 
     def current_chat(self) -> str:
         return self._current
@@ -52,6 +53,11 @@ class FakeUia:
             return False
         self._current = self._after if self._after is not None else name
         return True
+
+    def ensure_window(self, wake: bool = True, timeout: float | None = None) -> bool:
+        """与 vendor 同名接口：负责热激活 accessibility gate 并等树物化。"""
+        self.wake_called = True
+        return self.materialized
 
 
 class FakeGui:
@@ -68,15 +74,6 @@ class FakeGui:
 
     def _get_uia(self) -> FakeUia | None:
         return self._uia
-
-
-@pytest.fixture(autouse=True)
-def _window_ready(monkeypatch: pytest.MonkeyPatch) -> None:
-    """默认认为窗口已最大化；真实窗口检查在 test_window_check 里单独覆盖。"""
-    monkeypatch.setattr(
-        "nexus_channel_wechat.sender.ensure_maximized",
-        lambda hwnd, **kwargs: (True, "已最大化"),
-    )
 
 
 def sender_with(*, gui: FakeGui, db: FakeDb | None = None, verify_target: bool = True) -> UiaSender:
@@ -282,18 +279,47 @@ def test_judge_matrix(message: str, expected_retryable: bool) -> None:
     assert ok is (status == "成功")
 
 
-def test_refuses_when_window_not_maximized(monkeypatch: pytest.MonkeyPatch) -> None:
-    """微信 4.x 非最大化时控件不在 UIA 树里，必须拒绝发送而不是硬试。"""
-    monkeypatch.setattr(
-        "nexus_channel_wechat.sender.ensure_maximized",
-        lambda hwnd, **kwargs: (False, "最大化未生效"),
-    )
-    gui = FakeGui(uia=FakeUia(current="测试群"))
+def test_refuses_when_target_chat_cannot_be_confirmed() -> None:
+    """读不到当前会话就无法排除发错人，必须拒绝而不是硬试。
+
+    这是真实踩过的坑：首次 ``current_chat()`` 撞上「accessibility gate
+    刚写、mmui 树还没物化」，读到 None，当时被误判成"窗口没最大化"。
+    """
+    gui = FakeGui(uia=FakeUia(current="", openable=False))
     sender = sender_with(gui=gui)
 
     result = sender.send_text(GROUP_ID, "你好")
 
     assert result.ok is False
     assert gui.sent == []
-    assert "窗口未就绪" in result.detail
+    assert "目标会话校验失败" in result.detail
     assert result.retryable is True
+
+
+def test_warm_up_reports_not_materialized() -> None:
+    """预热未物化时返回 False，但不抛异常——入站采集不依赖 UIA，不该因此退出。"""
+    uia = FakeUia(current="测试群")
+    sender = sender_with(gui=FakeGui(uia=uia))
+    uia.materialized = False
+
+    assert sender._warm_up_uia(timeout=0.1) is False
+    assert uia.wake_called is True
+
+
+def test_warm_up_without_uia_engine_is_not_fatal() -> None:
+    sender = sender_with(gui=FakeGui(uia=None))
+
+    assert sender._warm_up_uia(timeout=0.1) is False
+
+
+def test_foreground_no_longer_exposes_maximize_helper() -> None:
+    """曾经为"让控件进 UIA 树"加的强制最大化已移除——那个归因是错的。
+
+    实测 894x647 与 2574x1414 两种尺寸下，UIA 树节点数完全相同（都是空壳），
+    真正决定树是否物化的是 vendor 的 accessibility gate 热激活。
+    留下 ensure_maximized 只会每次抢走用户的窗口。
+    """
+    from nexus_channel_wechat import foreground
+
+    assert not hasattr(foreground, "ensure_maximized")
+    assert not hasattr(foreground, "is_maximized")
