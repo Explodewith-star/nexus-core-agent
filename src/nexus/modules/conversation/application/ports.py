@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
+from nexus.modules.conversation.domain.evidence import EvidenceRef
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.uow import UnitOfWork
@@ -109,6 +110,24 @@ class ChatActionRepository(Protocol):
     ) -> None: ...
 
 
+class EvidenceRepository(Protocol):
+    """证据引用的存在性查询。
+
+    只负责回答"这些引用里哪些是真的"，不负责判断够不够用——
+    那是 ``verify_claims`` 的职责。
+    """
+
+    async def find_existing(self, refs: Sequence[EvidenceRef], *, conversation_id: str) -> set[str]:
+        """返回**真实存在且归属于该会话**的引用（``raw`` 形态）。
+
+        会话归属是硬约束：``messages.message_id`` 虽然是全局主键，
+        但允许引用其他会话的消息等于开了跨会话信息泄露的口子。
+        未接入的类型（当前 ``fact`` / ``doc``）一律不返回，
+        由调用方降级处理，而不是假装它存在。
+        """
+        ...
+
+
 class OutboxRepository(Protocol):
     async def add(self, message: OutboxMessage) -> None: ...
 
@@ -122,4 +141,5 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     states: ConversationStateRepository
     budgets: AutonomyBudgetRepository
     actions: ChatActionRepository
+    evidence: EvidenceRepository
     outbox: OutboxRepository

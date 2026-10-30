@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from nexus.contracts.canonical_response import CanonicalResponse
+from nexus.modules.conversation.application.evidence import Downgrade, verify_claims
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
     OutboxMessage,
@@ -90,6 +91,9 @@ class ProduceResponseResult:
     response: dict[str, object]
     sendable: bool
     budget_created: bool = False
+    downgrades: tuple[Downgrade, ...] = ()
+    """证据核验未通过、被降级为 unsupported 的陈述。非空即表示本次回复
+    本可发送、但因证据不可信被门禁拦下。"""
 
 
 class ProduceResponseHandler:
@@ -107,9 +111,17 @@ class ProduceResponseHandler:
         self, command: ProduceResponseCommand
     ) -> Result[ProduceResponseResult, DomainError]:
         now = self._clock.now()
+        downgrades: tuple[Downgrade, ...] = ()
         try:
             async with self._uow_factory() as uow:
                 state, budget_created, budget = await _load_state_and_budget(uow, command, now)
+
+                verified = await verify_claims(
+                    command.claims,
+                    repository=uow.evidence,
+                    conversation_id=command.conversation_id,
+                )
+                downgrades = verified.downgrades
 
                 outcome = await self._pipeline.run(
                     ReplyPipelineCommand(
@@ -124,7 +136,7 @@ class ProduceResponseHandler:
                         now=now,
                         memory=command.memory,
                         recent_messages=command.recent_messages,
-                        claims=command.claims,
+                        claims=verified.claims,
                     )
                 )
                 if not isinstance(outcome, Ok):
@@ -166,6 +178,7 @@ class ProduceResponseHandler:
                 response=response.model_dump(mode="json"),
                 sendable=sendable,
                 budget_created=budget_created,
+                downgrades=downgrades,
             )
         )
 

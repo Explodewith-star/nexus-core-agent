@@ -106,6 +106,7 @@ def _view(body: ProduceResponseResult) -> ReplyResponseBody:
         reply_text=None if draft is None else draft.text,
         model_calls=1 if draft is not None else 0,
         blocked_reasons=([] if policy is None or policy.allowed else list(policy.reasons)),
+        evidence_downgrades=[f"{item.claim_id}: {item.reason}" for item in body.downgrades],
         audit_reason_code=reason_code(outcome),
         budget_initialised=body.budget_created,
         response=body.response,

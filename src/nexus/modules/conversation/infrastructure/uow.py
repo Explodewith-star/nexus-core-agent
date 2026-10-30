@@ -16,6 +16,7 @@ from nexus.modules.conversation.application.ports import (
     ChatActionRepository,
     ConversationRepository,
     ConversationStateRepository,
+    EvidenceRepository,
     InboundEventRepository,
     MessageRepository,
     OutboxRepository,
@@ -25,6 +26,7 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlChatActionRepository,
     SqlConversationRepository,
     SqlConversationStateRepository,
+    SqlEvidenceRepository,
     SqlInboundEventRepository,
     SqlMessageRepository,
     SqlOutboxRepository,
@@ -40,6 +42,7 @@ class SqlAlchemyUnitOfWork:
     states: ConversationStateRepository
     budgets: AutonomyBudgetRepository
     actions: ChatActionRepository
+    evidence: EvidenceRepository
     outbox: OutboxRepository
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
@@ -57,6 +60,7 @@ class SqlAlchemyUnitOfWork:
         self.states = SqlConversationStateRepository(session)
         self.budgets = SqlAutonomyBudgetRepository(session)
         self.actions = SqlChatActionRepository(session)
+        self.evidence = SqlEvidenceRepository(session)
         self.outbox = SqlOutboxRepository(session)
         return self
 

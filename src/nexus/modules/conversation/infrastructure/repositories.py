@@ -5,17 +5,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.modules.conversation.application.ports import InboundEventRecord, OutboxMessage
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.conversation import Conversation
+from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
@@ -262,6 +263,30 @@ class SqlChatActionRepository:
                 occurred_at=occurred_at,
             )
         )
+
+
+class SqlEvidenceRepository:
+    """证据引用的存在性查询。
+
+    目前只实现 ``msg``：``fact`` / ``doc`` 属知识模块，等 P5 建表后接入。
+    未接入的类型返回空集（→ 调用方降级），而不是查一张不存在的表。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def find_existing(self, refs: Sequence[EvidenceRef], *, conversation_id: str) -> set[str]:
+        message_ids = [ref.ref_id for ref in refs if ref.kind is EvidenceKind.MESSAGE]
+        if not message_ids:
+            return set()
+
+        rows = await self._session.execute(
+            select(MessageRow.message_id).where(
+                MessageRow.message_id.in_(message_ids),
+                MessageRow.conversation_id == conversation_id,
+            )
+        )
+        return {f"{EvidenceKind.MESSAGE.value}:{row[0]}" for row in rows}
 
 
 class SqlOutboxRepository:

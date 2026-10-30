@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-30  
-> 当前基线：**377 个测试全绿（325 unit+contract / 52 integration），9 条分层契约 KEPT**
+> 当前基线：**385 个测试全绿（333 unit+contract / 52 integration），9 条分层契约 KEPT**
 
 ---
 
@@ -15,12 +15,12 @@
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
 | **P3** 微信通道 | 只读 + dry 发送 | 🟡 P3-1/P3-3 完成 | 62% |
-| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟡 接线完成（R1/R2/R7 闭合） | 96% |
+| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟡 接线与证据核验完成 | 97% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
 
-**全项目加权完成度：约 82%**
+**全项目加权完成度：约 84%**
 
 ---
 
@@ -86,6 +86,7 @@
 ✅ World State 与 AutonomyBudget 持久化（P4-R2：JSONB 快照 + UPSERT，重启可恢复）
 ✅ chat_actions 审计流（每次决策都记，含 no_reply，可回答"为什么没回"）
 ✅ `POST /internal/replies` 调试接口（可 curl 触发完整链路，`/health` 报告 llm_ready）
+✅ 证据引用核验（P4-R4：`msg:<id>` 查库 + 会话归属校验，验不过降级为 unsupported）
 ```
 
 ### P5 记忆治理（领域层已完成的规则）
@@ -176,7 +177,7 @@
 | **P4-R1** | `ReplyPipeline` 接入用例层：读取 World State → 决策 → 生成 → 更新 state → 写 Outbox | ✅ **已闭合**（`ProduceResponseHandler`，9 单元 + 8 集成） | — | — |
 | **P4-R2** | `AutonomyBudget` 持久化（当前仅内存值对象） | ✅ **已闭合**（随 R1 落地：`autonomy_budgets` UPSERT，重启可恢复） | — | — |
 | **P4-R3** | 模型输出的陈述 → `Claim` 自动抽取与证据绑定 | 未开始 | 需检索层产出 evidence_refs | P5 检索完成 |
-| **P4-R4** | `evidence_refs` 解析与校验（指向 Message / DocumentEvidence 是否真实存在） | 未开始 | 需仓储查询 | 数据库可用 |
+| **P4-R4** | `evidence_refs` 解析与校验（指向 Message / DocumentEvidence 是否真实存在） | ✅ **已闭合**（`verify_claims` + `SqlEvidenceRepository`，9 单元测试） | — | — |
 | **P4-R5** | `REDACT` 后续处理：删除被标记陈述后重新生成或直接发送 | 未开始 | 无调用方（需 R1） | R1 完成 |
 | **P4-R6** | `CanonicalResponse` 投递链路：Outbox → Redis Streams → 通道 | 未开始 | 需 Redis + relay 接线 | 数据库/Redis 可用 |
 | **P4-R7** | interface 层注入 `passive_ack_window`（渠道能力协商） | ✅ **已闭合** | — | 由 `ChannelNegotiator` 产生，领域枚举不含该值 |
@@ -209,6 +210,42 @@
 | 新建预算的 `tenant_id` | 未提及 | 由 command 显式传入 | 预算行有 NOT NULL 约束，且要与会话作用域一致 |
 
 遗留：`ParticipationSignal` 仍由调用方构造（微信适配器尚未产出它，属 P3-R4 范畴）。
+
+### P4-R4 落地说明（已完成）
+
+**问题**：`Claim.verification` 完全由调用方填写，`OutputPolicy` 只看这个枚举和
+`evidence_refs` 是否非空，**从不查库**。所以 `{"verification":"supported",
+"evidence_refs":["msg:FAKE-999"]}` 能让编造的内容通过门禁。实测确认：
+`sendable=true`，而 `messages` 表里那条消息 **0 条记录**。
+
+**修法**：应用层在调 `ReplyPipeline` 之前核验引用，验不过的 claim 降级为
+`UNSUPPORTED`，由既有门禁拦下。领域层保持纯函数不碰库。
+
+**引用格式**（带类型前缀，解析即校验）：
+
+```text
+msg:<message_id>     查 messages 表，且必须属于当前 conversation_id
+fact:<fact_id>       P5 接入前一律视为不存在
+doc:<document_id>    P5 接入前一律视为不存在
+```
+
+**三个行为决策**（已确认）：
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| 验不过怎么办 | **降级**而非 400 | 不可信 claim 是运行期常态（模型会编），不是调用方编程错误；降级复用同一条门禁路径，规则只有一处 |
+| 会话归属 | **严格校验** | `messages.message_id` 虽是全局主键，但允许跨会话引用等于开了信息泄露口子 |
+| 未接入类型 | 视为不存在 | 不假装 ``fact`` 存在，也不查不存在的表 |
+
+**降级原因对外可见**：响应新增 `evidence_downgrades` 字段，形如
+`c1: 证据不存在或不属于本会话: msg:xxx:FAKE-999`。
+
+**实测双向验证**：
+
+| 场景 | `sendable` | `evidence_downgrades` |
+|---|---|---|
+| 伪造 `msg:FAKE-999` | ❌ False | `c1: 证据不存在或不属于本会话: ...` |
+| 真实 `msg:h2`（库中存在） | ✅ True | `[]` |
 
 **运行时行为变化（需知晓）**：此前 `conversations.state` 永远写 `{}`，`last_agent_action` 恒为空，
 `ParticipationPolicy._in_cooldown` **从未生效过**。P4-R1 之后该字段真正持久化，
@@ -365,3 +402,4 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-30 | **修复审计盲点**（端到端演示发现）：门禁拦截时 `chat_actions` 记成 `(no_reply, direct_mention)`——"决定回复却没回复"的自相矛盾记录。`reason_code` 补齐 `output_policy_blocked:<reasons>` 分支，2 条测试锁死 |
 | 2026-10-30 | **新增 `POST /internal/replies`**：`ProduceResponseHandler` 接入组合根与 HTTP（此前无任何外部入口）。`build_container` 支持注入 `clock` / `llm` 供测试。`/health` 增加 `llm_ready`。请求体精简（人设可缺省），响应同时给人看摘要与机读完整 `CanonicalResponse`。10 条接口集成测试（含未配 key 的 503 兜底、非法枚举的 422 边界校验）。共 375 测试全绿 |
 | 2026-10-30 | **修复 Prompt 正文丢失**（首次真实 LLM 调用发现）：`_instruction` 输出的是 `对方这条消息：{message_id}`——把消息 ID 当正文喂给模型，导致模型对所有消息都回答"没有具体问题可回答"。`GenerateReplyCommand` 增加 `message_text`，由 `ReplyPipeline` 从 `signal.text` 注入；无文本时给显式占位（图片/语音），不再塞 ID。2 条测试锁死。真实调用验证通过（MySQL 连接池问题的排查建议质量可用，1.7s） |
+| 2026-10-30 | **闭合 P4-R4**（证据引用可伪造）：实测确认 `{"verification":"supported","evidence_refs":["msg:FAKE-999"]}` 能通过门禁而库里无此消息。新增 `EvidenceRef` 值对象（`msg:` / `fact:` / `doc:` 带类型前缀）+ `verify_claims` 应用层核验 + `SqlEvidenceRepository`（严格校验会话归属）。验不过的 claim 降级为 `UNSUPPORTED` 交由门禁拦下，原因写入响应 `evidence_downgrades`。9 条单元测试 + 实测双向验证（伪造拦下 / 真实放行）。共 385 测试全绿 |

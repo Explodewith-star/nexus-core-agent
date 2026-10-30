@@ -90,6 +90,10 @@ class ReplyResponseBody(BaseModel):
     blocked_reasons: list[str] = Field(
         default_factory=list, description="门禁拦截原因，空表示未被拦截"
     )
+    evidence_downgrades: list[str] = Field(
+        default_factory=list,
+        description="证据核验未通过而被降级的陈述及原因；非空说明引用指向了不存在或跨会话的对象",
+    )
     audit_reason_code: str = Field(description="写入 chat_actions 的 reason_code")
     budget_initialised: bool = Field(
         default=False,

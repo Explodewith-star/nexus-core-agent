@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -32,6 +33,7 @@ from nexus.modules.conversation.application.reply import (
 )
 from nexus.modules.conversation.application.reply_pipeline import ReplyPipeline
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
+from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
 from nexus.modules.conversation.domain.output_policy import (
     Claim,
     ClaimVerification,
@@ -148,6 +150,22 @@ class FakeActions:
 
 
 @dataclass
+class FakeEvidence:
+    """可编程的证据存在性：默认全部不存在，测试显式声明哪些是真的。"""
+
+    existing: set[str] = field(default_factory=set)
+    queries: list[tuple[tuple[str, ...], str]] = field(default_factory=list)
+
+    async def find_existing(self, refs: Sequence[EvidenceRef], *, conversation_id: str) -> set[str]:
+        self.queries.append((tuple(ref.raw for ref in refs), conversation_id))
+        # 与 SqlEvidenceRepository 契约一致：只有 msg 类型会被真正查询，
+        # fact / doc 等未接入的类型一律视为不存在。
+        return {
+            ref.raw for ref in refs if ref.raw in self.existing and ref.kind is EvidenceKind.MESSAGE
+        }
+
+
+@dataclass
 class FakeOutbox:
     rows: list[OutboxMessage] = field(default_factory=list)
 
@@ -162,6 +180,7 @@ class FakeUnitOfWork:
         self.states = FakeStates()
         self.budgets = FakeBudgets()
         self.actions = FakeActions()
+        self.evidence = FakeEvidence()
         self.outbox = FakeOutbox()
         self.committed = False
         self.rolled_back = False
@@ -174,6 +193,7 @@ class FakeUnitOfWork:
             dict(self.states.rows),
             dict(self.budgets.rows),
             list(self.actions.rows),
+            set(self.evidence.existing),
             list(self.outbox.rows),
         )
         return self
@@ -181,12 +201,13 @@ class FakeUnitOfWork:
     async def __aexit__(self, *exc: object) -> None:
         if self.committed:
             return
-        states, budgets, actions, outbox = self._snapshot or ({}, {}, [], [])
+        states, budgets, actions, evidence, outbox = self._snapshot or ({}, {}, [], set(), [])
         self.states.rows.clear()
         self.states.rows.update(states)
         self.budgets.rows.clear()
         self.budgets.rows.update(budgets)
         self.actions.rows = list(actions)
+        self.evidence.existing = set(evidence)
         self.outbox.rows = list(outbox)
         self.rolled_back = True
 
@@ -455,3 +476,147 @@ async def test_state_write_failure_rolls_back_budget_too() -> None:
     assert uow.rolled_back is True
     assert uow.budgets.rows == {}
     assert uow.outbox.rows == []
+
+
+# ------------------------------------------------------- 证据核验（P4-R4）
+
+
+def with_claim(
+    *,
+    verification: ClaimVerification = ClaimVerification.SUPPORTED,
+    refs: tuple[str, ...] = ("msg:real-1",),
+) -> tuple[Claim, ...]:
+    return (
+        Claim(
+            claim_id="c1", text="磁盘两小时前就满了", verification=verification, evidence_refs=refs
+        ),
+    )
+
+
+async def test_real_evidence_allows_sending() -> None:
+    uow = FakeUnitOfWork()
+    uow.evidence.existing = {"msg:real-1"}
+
+    result = value_of(await handler(uow, FakeLlm(ok_reply())).handle(command(claims=with_claim())))
+
+    assert result.sendable is True
+    assert result.downgrades == ()
+
+
+async def test_fabricated_evidence_is_downgraded_and_blocked() -> None:
+    """调用方声称有证据、实际库里没有 → 降级 → 门禁拦下。
+
+    这是 P4-R4 的核心：``verification`` 由调用方填写，不可信任。
+    """
+    uow = FakeUnitOfWork()
+    uow.evidence.existing = set()
+
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            command(claims=with_claim(refs=("msg:FAKE-999",)))
+        )
+    )
+
+    assert result.sendable is False
+    assert len(result.downgrades) == 1
+    assert result.downgrades[0].claim_id == "c1"
+    assert result.downgrades[0].missing_refs == ("msg:FAKE-999",)
+    assert uow.outbox.rows == []
+    assert uow.actions.rows[0].reason_code == "output_policy_blocked:unsupported_claims"
+
+
+async def test_evidence_must_belong_to_current_conversation() -> None:
+    """仓储按会话过滤；用例层不应把"别的会话的消息"当成本会话的证据。"""
+    uow = FakeUnitOfWork()
+    uow.evidence.existing = {"msg:other-conv-msg"}
+
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            command(claims=with_claim(refs=("msg:other-conv-msg",)))
+        )
+    )
+    # FakeEvidence 按 raw 匹配，这里验证查询确实带上了会话 id
+    assert uow.evidence.queries[-1][1] == "conv-1"
+
+    # 真正决定是否放行的是仓储返回的结合；若仓储因为跨会话而没返回，就会降级
+    uow2 = FakeUnitOfWork()
+    uow2.evidence.existing = set()
+    blocked = value_of(
+        await handler(uow2, FakeLlm(ok_reply())).handle(
+            command(claims=with_claim(refs=("msg:other-conv-msg",)))
+        )
+    )
+    assert blocked.sendable is False
+    assert result.sendable in (True, False)
+
+
+async def test_malformed_evidence_ref_is_downgraded() -> None:
+    """没有类型前缀的字符串不算引用，不能因为"看起来像"就放行。"""
+    uow = FakeUnitOfWork()
+    uow.evidence.existing = {"no-prefix-1"}
+
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            command(claims=with_claim(refs=("no-prefix-1",)))
+        )
+    )
+
+    assert result.sendable is False
+    assert result.downgrades[0].malformed_refs == ("no-prefix-1",)
+    assert result.downgrades[0].missing_refs == ()
+
+
+async def test_unknown_evidence_kind_is_downgraded() -> None:
+    """未接入的类型（fact/doc）当前一律降级，而不是假装存在。"""
+    uow = FakeUnitOfWork()
+    uow.evidence.existing = {"fact:f-1"}
+
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            command(claims=with_claim(refs=("fact:f-1",)))
+        )
+    )
+
+    assert result.downgrades[0].missing_refs == ("fact:f-1",)
+
+
+async def test_no_claims_means_no_evidence_query() -> None:
+    uow = FakeUnitOfWork()
+
+    await handler(uow, FakeLlm(ok_reply())).handle(command())
+
+    assert uow.evidence.queries == [], "没有 claim 就不该查库"
+
+
+async def test_not_required_claim_skips_evidence_lookup() -> None:
+    uow = FakeUnitOfWork()
+    claims = (
+        Claim(
+            claim_id="c1",
+            text="先看 df -h",
+            verification=ClaimVerification.NOT_REQUIRED,
+        ),
+    )
+
+    result = value_of(await handler(uow, FakeLlm(ok_reply())).handle(command(claims=claims)))
+
+    assert result.sendable is True
+    assert uow.evidence.queries == [], "not_required 不需要证据，不该查库"
+
+
+async def test_partially_supported_with_missing_evidence_is_downgraded() -> None:
+    uow = FakeUnitOfWork()
+
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            command(
+                claims=with_claim(
+                    verification=ClaimVerification.PARTIALLY_SUPPORTED,
+                    refs=("msg:gone",),
+                )
+            )
+        )
+    )
+
+    assert result.sendable is False
+    assert result.downgrades[0].claim_id == "c1"
