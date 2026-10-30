@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import time
 from collections.abc import Iterable
 from ctypes import wintypes
 
@@ -29,6 +30,10 @@ _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsZoomed.argtypes = [wintypes.HWND]
+_user32.IsZoomed.restype = wintypes.BOOL
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.ShowWindow.restype = wintypes.BOOL
 
 _SM_CXSCREEN = 0
 _SM_CYSCREEN = 1
@@ -110,3 +115,34 @@ def is_send_safe(
         return False, f"前台是全屏应用（{exe}），不抢焦点"
 
     return True, ""
+
+
+_SW_MAXIMIZE = 3
+
+
+def is_maximized(hwnd: int) -> bool:
+    return bool(_user32.IsZoomed(wintypes.HWND(hwnd)))
+
+
+def ensure_maximized(hwnd: int, *, settle: float = 0.6) -> tuple[bool, str]:
+    """确保窗口已最大化。返回 (是否成功, 说明)。
+
+    微信 4.x 主窗口是自绘的，**非最大化时大量控件根本不在 UIA 树里**。
+    实测 3840x2160 屏幕上、窗口 1342x971 时：``back_to_chat_tab()`` 返回
+    False，搜索按钮与搜索框都查不到，表现为"会话打不开 → 拒绝发送"。
+
+    因此发送前必须先把窗口最大化。这里只动微信自己的窗口，不碰其他程序
+    （vendor 的 ``ensure_visible`` 会最小化遮挡窗口，副作用太大）。
+    """
+    if not hwnd:
+        return False, "拿不到窗口句柄"
+    if is_maximized(hwnd):
+        return True, "已最大化"
+    try:
+        _user32.ShowWindow(wintypes.HWND(hwnd), _SW_MAXIMIZE)
+    except Exception as exc:
+        return False, f"最大化失败：{exc}"
+    time.sleep(settle)
+    if is_maximized(hwnd):
+        return True, "已最大化"
+    return False, "最大化未生效（窗口可能被锁定或处于特殊状态）"

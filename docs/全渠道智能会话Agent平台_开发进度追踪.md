@@ -15,7 +15,7 @@
 | **P0** 工程基线 | 分层成为 CI 可执行规则 | ✅ 完成 | 100% |
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
-| **P3** 微信通道 | 只读 + dry 发送 | 🟡 采集与出站消费完成，缺真发送 | 80% |
+| **P3** 微信通道 | 只读 + dry 发送 | 🟢 采集/消费/真实发送全部打通 | 95% |
 | **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5（依赖 P5）与 R8 | 99% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
@@ -334,7 +334,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 
 | 编号 | 欠账 | 阻塞原因 |
 |---|---|---|
-| **P3-R1** | UIA 真实发送（含锚点外置、版本自检、落库回读确认） | 需微信登录环境 |
+| **P3-R1** | UIA 真实发送（含锚点外置、版本自检、落库回读确认） | ✅ **已闭合**（2026-10-31 实测：文件传输助手，2.6s，落库确认通过） | — | — |
 | **P3-R2** | 媒体下载（图片 / 语音）→ 供 ASR / 视觉使用 | 需微信环境 |
 | **P3-R3** | `appmsg` 精细解析（引用回复 / 拍一拍） | ✅ 已实现（推导 + 双路径解析） | 结构来自 wechatauto 代码推导；待真实样本校准 fixture |
 | **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | ✅ **已闭合**（`ResponseConsumer`，10 测试） | — | — |
@@ -418,4 +418,5 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-30 | **解除与 fishDev 的活耦合**：把 `wechatauto` 复制进 `channels/wechat_desktop/vendor/`（878 KB / 37 个纯 .py），由本仓库维护。此前 `WECHATAUTO_PATH` 指向 fishDev 工作目录，对方改代码或移目录都会直接影响本通道。补齐 Apache-2.0 `LICENSE`（原目录缺，`__init__.py` 声称有但实际不存在）与 `THIRD_PARTY.md`（来源/版本/裁剪说明）。`vendor/` 已从 ruff 与 mypy 排除——第三方代码不按本仓库规范检查，也不得顺手修改 |
 | 2026-10-30 | **解决发送重试冲突**：`SendResult` 新增 `retryable`。`ResponseConsumer` 遇到 `retryable=False`（已操作发送但数据库未确认）时 **ACK 掉而非重试**——UIA 本质是往当前窗口打字，此类失败重试会让用户收到两条相同消息。确定没发出的失败（窗口不可见 / 会话校验失败）仍留 PEL 重试。新增 1 条测试专门锁死这个语义 |
 | 2026-10-30 | **收紧风控参数**（依据 `vendor/wechatauto/rhythm.py` 记录的 2026-09-21 真实风控事件）：`ParticipationConfig.cooldown_seconds` 8s → **20s**（原值比 fishDev calm 档的 6~14s 写动作间隔更激进）；通道新增 `rhythm` 配置默认 **calm**（写动作 6~14s 间隔、5 分钟内最多 3 次、跨进程落盘节流），以及 `send_verify` / `verify_target_chat` / `skip_when_fullscreen` 三项护栏开关。通道 README 新增《真实微信测试前的检查清单》：首次仅发「文件传输助手」、五项护栏、五个立即停止的观察指标、止损步骤 |
+| 2026-10-31 | **P3-R1 真实发送实测通过**。首次尝试失败，护栏正确拦下（`目标会话校验失败：打不开目标会话`，`retryable=True`，库里 0 条）。定位根因：**微信 4.x 非最大化时大量控件不在 UIA 树里**——3840×2160 屏幕、窗口 1342×971 时 `back_to_chat_tab()` 返回 False、搜索按钮与搜索框都查不到；最大化后全部正常。修复：`foreground.ensure_maximized()`，发送前自动最大化（只动微信窗口，不用 vendor 的 `ensure_visible` 以免最小化用户其他程序）。同时修掉 `UiaSender.start()` 直接 `import wechatauto` 的 bug（未经 `load_wechatauto` 加入 sys.path，uia 模式一启动必挂）。第二次实测成功：2.6s、`消息已发送并确认`、数据库回读找到该消息 |
 | 2026-10-30 | **闭合 P3-R4**：新增 `ResponseConsumer`（通道包）。consumer group 从 `nexus.events` 读 `response.ready` → 校验 `channel_instance_id` → 只拼 text 分段 → `DrySender` → ACK。**发送失败不 ACK**（留 PEL 下轮重试）；**幂等键在发送成功后才写**（重复骚扰比延迟更糟）；**毒丸消息必 ACK**（不能堵住链路）；过期响应跳过。入站主线程 + 出站后台线程。10 条测试（真实 Redis）。**实测全链路闭环**：curl → 决策 → 真实 LLM → 门禁 → outbox → Redis → 消费者 → `[dry]` 打印 → ACK |

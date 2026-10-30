@@ -70,6 +70,15 @@ class FakeGui:
         return self._uia
 
 
+@pytest.fixture(autouse=True)
+def _window_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认认为窗口已最大化；真实窗口检查在 test_window_check 里单独覆盖。"""
+    monkeypatch.setattr(
+        "nexus_channel_wechat.sender.ensure_maximized",
+        lambda hwnd, **kwargs: (True, "已最大化"),
+    )
+
+
 def sender_with(*, gui: FakeGui, db: FakeDb | None = None, verify_target: bool = True) -> UiaSender:
     config = ChannelConfig(
         send_backend="uia",
@@ -271,3 +280,20 @@ def test_judge_matrix(message: str, expected_retryable: bool) -> None:
     ok, _detail, retryable = UiaSender._judge({"status": status, "message": message})
     assert retryable is expected_retryable
     assert ok is (status == "成功")
+
+
+def test_refuses_when_window_not_maximized(monkeypatch: pytest.MonkeyPatch) -> None:
+    """微信 4.x 非最大化时控件不在 UIA 树里，必须拒绝发送而不是硬试。"""
+    monkeypatch.setattr(
+        "nexus_channel_wechat.sender.ensure_maximized",
+        lambda hwnd, **kwargs: (False, "最大化未生效"),
+    )
+    gui = FakeGui(uia=FakeUia(current="测试群"))
+    sender = sender_with(gui=gui)
+
+    result = sender.send_text(GROUP_ID, "你好")
+
+    assert result.ok is False
+    assert gui.sent == []
+    assert "窗口未就绪" in result.detail
+    assert result.retryable is True

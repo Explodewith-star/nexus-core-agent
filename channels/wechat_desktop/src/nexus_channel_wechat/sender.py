@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from nexus_channel_wechat.config import ChannelConfig
-from nexus_channel_wechat.foreground import is_send_safe
+from nexus_channel_wechat.foreground import ensure_maximized, is_send_safe
 
 LOGGER = logging.getLogger("nexus.channel.wechat.sender")
 
@@ -88,7 +88,11 @@ class UiaSender:
     # ------------------------------------------------------------------ 生命周期
     def start(self, db: Any = None) -> None:
         """初始化发送后端。``db`` 可传入 reader 的 WeChatDB 复用密钥与缓存。"""
-        import wechatauto
+        from nexus_channel_wechat.source import load_wechatauto
+
+        # 必须经 load_wechatauto：它负责把 vendor 目录加入 sys.path。
+        # 直接 import 会 ModuleNotFoundError（vendor 不在安装路径里）。
+        wechatauto = load_wechatauto(self._config.wechatauto_path)
 
         try:
             wechatauto.rhythm.set_profile(self._config.rhythm)
@@ -106,9 +110,10 @@ class UiaSender:
         LOGGER.info("UIA 发送后端就绪")
 
     def _open_db(self) -> Any:
-        try:
-            import wechatauto
+        from nexus_channel_wechat.source import load_wechatauto
 
+        try:
+            wechatauto = load_wechatauto(self._config.wechatauto_path)
             return wechatauto.WeChatDB()
         except Exception as exc:
             LOGGER.warning("获取 WeChatDB 失败（会话名解析将退化为直接用 id）：%s", exc)
@@ -153,6 +158,14 @@ class UiaSender:
             return SendResult(
                 ok=False, detail=f"无法解析会话显示名（chat_id={chat_id}）", retryable=True
             )
+
+        # 微信 4.x 非最大化时控件不在 UIA 树里（back_to_chat_tab 失败、
+        # 搜索框查不到），表现为"会话打不开"。发送前必须先最大化。
+        hwnd = int(getattr(self._gui, "main_hwnd", 0) or 0)
+        maximized, why = ensure_maximized(hwnd)
+        if not maximized:
+            self.failed += 1
+            return SendResult(ok=False, detail=f"窗口未就绪：{why}", retryable=True)
 
         if self._config.verify_target_chat:
             ok_target, detail = self._ensure_target_chat(display)
