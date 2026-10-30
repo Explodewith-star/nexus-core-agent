@@ -102,6 +102,7 @@ class ReplyPipeline:
                 message=command.message,
                 decision=decision,
                 stable=command.stable,
+                message_text=command.signal.text,
                 memory=command.memory,
                 recent_messages=command.recent_messages,
             )

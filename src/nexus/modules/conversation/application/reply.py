@@ -71,6 +71,13 @@ class GenerateReplyCommand:
     message: IncomingMessage
     decision: ParticipationDecision
     stable: StableBlocks
+    message_text: str | None = None
+    """待回复消息的正文。
+
+    必须显式传入：``IncomingMessage`` 只承载消息标识（ID / 发送者 / 时间），
+    正文由渠道适配器解析后单独携带。早先的实现误把 ``message_id`` 当作
+    正文塞进 prompt，模型看到的是一条 ID，于是对所有消息都判断"不值得回"。
+    """
     memory: str = ""
     recent_messages: str = ""
     extra_instruction: str = ""
@@ -136,8 +143,10 @@ class ReplyGenerator:
 
     def _instruction(self, command: GenerateReplyCommand) -> str:
         config = self._config
+        body = (command.message_text or "").strip()
         lines = [
-            f"对方这条消息：{command.message.message_id}",
+            f"对方这条消息（消息ID {command.message.message_id}）：",
+            body if body else "（无文本内容，可能是图片、语音或表情）",
             f"回复理由：{command.decision.reason.value}",
             f"字数上限：{config.max_chars} 字，超出会被截断。",
             '输出 JSON：{"should_send": true/false, "reply": "...", "reason": "..."}',

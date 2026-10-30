@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-30  
-> 当前基线：**375 个测试全绿（323 unit+contract / 52 integration），9 条分层契约 KEPT**
+> 当前基线：**377 个测试全绿（325 unit+contract / 52 integration），9 条分层契约 KEPT**
 
 ---
 
@@ -364,3 +364,4 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-30 | **闭合 P4-R1 + P4-R2**：新增 `ProduceResponseHandler`（P4-R1 接线）+ 三个新 Port（`ConversationState` / `AutonomyBudget` / `ChatAction`）+ 三个 SQL 仓储 + UoW 挂载。修正原计划的一处判断：扣预算移到「生成成功且可发送后」，避免上游 LLM 故障把 Agent 饿死。`model_suppressed:<reason>` 与规则拒绝的审计码分离。9 单元 + 8 集成（共 363 测试全绿）。mypy 抓到真实问题：unit/integration 同名测试模块冲突 → 集成版改名 `test_reply_persistence.py` |
 | 2026-10-30 | **修复审计盲点**（端到端演示发现）：门禁拦截时 `chat_actions` 记成 `(no_reply, direct_mention)`——"决定回复却没回复"的自相矛盾记录。`reason_code` 补齐 `output_policy_blocked:<reasons>` 分支，2 条测试锁死 |
 | 2026-10-30 | **新增 `POST /internal/replies`**：`ProduceResponseHandler` 接入组合根与 HTTP（此前无任何外部入口）。`build_container` 支持注入 `clock` / `llm` 供测试。`/health` 增加 `llm_ready`。请求体精简（人设可缺省），响应同时给人看摘要与机读完整 `CanonicalResponse`。10 条接口集成测试（含未配 key 的 503 兜底、非法枚举的 422 边界校验）。共 375 测试全绿 |
+| 2026-10-30 | **修复 Prompt 正文丢失**（首次真实 LLM 调用发现）：`_instruction` 输出的是 `对方这条消息：{message_id}`——把消息 ID 当正文喂给模型，导致模型对所有消息都回答"没有具体问题可回答"。`GenerateReplyCommand` 增加 `message_text`，由 `ReplyPipeline` 从 `signal.text` 注入；无文本时给显式占位（图片/语音），不再塞 ID。2 条测试锁死。真实调用验证通过（MySQL 连接池问题的排查建议质量可用，1.7s） |

@@ -236,6 +236,37 @@ async def test_partially_supported_can_be_allowed_by_config() -> None:
     assert lenient.sendable is True
 
 
+async def test_prompt_contains_message_body_not_just_id() -> None:
+    """回归：曾把 message_id 当成正文喂给模型。
+
+    症状是模型对任何消息都回答"没有具体问题可回答"，因为 prompt 里
+    只有一串 ID。这条测试锁死"正文必须进 prompt"。
+    """
+    llm = FakeLlm(ok_reply())
+
+    await pipeline(llm).run(command())
+
+    user_message = llm.requests[0].messages[-1].content
+    assert "磁盘满了怎么处理" in user_message
+    # message_id 只作为引用出现，不能取代正文
+    assert "m1" in user_message
+    assert user_message.index("磁盘满了怎么处理") > user_message.index("消息ID")
+
+
+async def test_empty_text_falls_back_to_explicit_placeholder() -> None:
+    """图片/语音消息没有正文，必须让模型知道"这是非文本"，而不是给它一串 ID。"""
+    llm = FakeLlm(ok_reply())
+
+    await pipeline(llm).run(
+        command(
+            signal=ParticipationSignal(message_id="m1", occurred_at=NOW, text=None, mentioned=True)
+        )
+    )
+
+    user_message = llm.requests[0].messages[-1].content
+    assert "无文本内容" in user_message
+
+
 async def test_llm_failure_propagates_as_error() -> None:
     error = assert_err(await pipeline(FakeLlm(LlmCallError("down", retryable=True))).run(command()))
 
