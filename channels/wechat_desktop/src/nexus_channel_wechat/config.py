@@ -40,11 +40,23 @@ class ChannelConfig:
     whitelist: tuple[str, ...] = field(default_factory=tuple)
     wechatauto_path: str = ""
 
+    #: 模拟打字速度（字/秒）。vendor 用「剪贴板 + Ctrl+V」一次性粘贴，
+    #: 从客户端看是"输入框突然出现一整段文字"，与真人逐字输入差异极大。
+    #: 无法改成逐字输入（输入法状态不可控、易出错），只能在粘贴前等待，
+    #: 让整体时间分布接近真人。0 表示不等待（仅调试用，有风控风险）。
+    typing_speed_cps: float = 4.0
+    #: 单条消息的模拟打字等待上限（秒），防止超长文本等到天荒地老。
+    typing_max_seconds: float = 90.0
+
     def __post_init__(self) -> None:
         if self.send_backend not in {"dry", "uia"}:
             raise ValueError(f"未知的 send_backend: {self.send_backend}")
         if self.poll_interval_seconds <= 0:
             raise ValueError("poll_interval_seconds 必须为正")
+        if self.typing_speed_cps < 0:
+            raise ValueError("typing_speed_cps 不能为负")
+        if self.typing_max_seconds < 0:
+            raise ValueError("typing_max_seconds 不能为负")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> ChannelConfig:
@@ -88,4 +100,6 @@ class ChannelConfig:
             self_wxid=get("SELF_WXID"),
             whitelist=whitelist,
             wechatauto_path=get("WECHATAUTO_PATH"),
+            typing_speed_cps=float(get_or("TYPING_SPEED_CPS", "4.0")),
+            typing_max_seconds=float(get_or("TYPING_MAX_SECONDS", "90")),
         )

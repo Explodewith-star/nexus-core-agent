@@ -59,6 +59,14 @@ class Settings(BaseSettings):
         description="只处理这么久以内到达的消息。启动时不补历史积压，"
         "否则一次启动会对着一堆旧消息连发生成。",
     )
+    auto_reply_think_delay_min_seconds: float = Field(
+        default=4.0, ge=0, description="看到消息到开始生成之间的最小随机等待（拟人）"
+    )
+    auto_reply_think_delay_max_seconds: float = Field(
+        default=18.0,
+        ge=0,
+        description="同上，最大值。固定短延迟是最强的机器指纹，必须随机且不同。",
+    )
 
 
 @lru_cache(maxsize=1)

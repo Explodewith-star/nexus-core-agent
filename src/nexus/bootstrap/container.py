@@ -164,6 +164,10 @@ def build_container(
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 lookback_seconds=settings.auto_reply_lookback_seconds,
+                think_delay_seconds=(
+                    settings.auto_reply_think_delay_min_seconds,
+                    settings.auto_reply_think_delay_max_seconds,
+                ),
             ),
         )
 

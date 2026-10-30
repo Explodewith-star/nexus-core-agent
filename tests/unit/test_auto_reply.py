@@ -39,7 +39,11 @@ from nexus.shared.domain.errors import InvalidValueError
 
 NOW = datetime(2026, 10, 31, 0, 30, tzinfo=UTC)
 AGENT = "wxid_self"
-CONFIG = AutoReplyConfig(agent_channel_user_id=AGENT, lookback_seconds=300)
+CONFIG = AutoReplyConfig(
+    agent_channel_user_id=AGENT,
+    lookback_seconds=300,
+    think_delay_seconds=(0.0, 0.0),
+)
 
 
 class FixedClock:
@@ -133,6 +137,26 @@ def worker(
         produce=cast(ProduceResponseHandler, produce),
         clock=FixedClock(),
         config=config,
+    )
+
+
+def worker_with_sleep(
+    source: FakeSource,
+    produce: FakeProduce,
+    slept: list[float],
+    config: AutoReplyConfig = CONFIG,
+) -> AutoReplyWorker:
+    """注入假 sleep，用于断言拟人延迟而不真的等待。"""
+
+    async def _fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    return AutoReplyWorker(
+        source=source,
+        produce=cast(ProduceResponseHandler, produce),
+        clock=FixedClock(),
+        config=config,
+        sleep=_fake_sleep,
     )
 
 
@@ -327,6 +351,51 @@ async def test_run_once_surfaces_failure_without_marking_handled() -> None:
     assert tick.replied is False
     assert tick.error is not None
     assert tick.reason_code is None
+
+
+async def test_think_delay_is_applied_before_deciding() -> None:
+    """看到消息要"读一下想一想"再回。真人延迟 5~30 秒且每次都不同，
+    机器稳定的 2~3 秒秒回是最强指纹。"""
+    slept: list[float] = []
+    source = FakeSource(rows=[pending()])
+    produce = FakeProduce(result=sendable())
+    config = AutoReplyConfig(
+        agent_channel_user_id=AGENT,
+        think_delay_seconds=(4.0, 18.0),
+        random_seed=7,
+    )
+
+    await worker_with_sleep(source, produce, slept, config).run_once()
+
+    assert len(slept) == 1
+    assert 4.0 <= slept[0] <= 18.0
+
+
+async def test_think_delay_is_zero_when_disabled() -> None:
+    slept: list[float] = []
+    source = FakeSource(rows=[pending()])
+    produce = FakeProduce(result=sendable())
+
+    await worker_with_sleep(source, produce, slept).run_once()
+
+    assert slept == []
+
+
+async def test_think_delay_does_not_fire_when_nothing_pending() -> None:
+    """没有消息时不该空等，否则轮询周期会被无谓拉长。"""
+    slept: list[float] = []
+    config = AutoReplyConfig(
+        agent_channel_user_id=AGENT, think_delay_seconds=(4.0, 18.0), random_seed=7
+    )
+
+    await worker_with_sleep(FakeSource(), FakeProduce(result=sendable()), slept, config).run_once()
+
+    assert slept == []
+
+
+async def test_think_delay_config_rejects_inverted_range() -> None:
+    with pytest.raises(ValueError, match="think_delay_seconds"):
+        AutoReplyConfig(agent_channel_user_id=AGENT, think_delay_seconds=(10.0, 2.0))
 
 
 async def test_run_forever_stops_promptly_when_event_is_set() -> None:

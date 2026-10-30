@@ -146,7 +146,12 @@ def worker_for(
             pipeline=pipeline,
         ),
         clock=FixedClock(),
-        config=AutoReplyConfig(agent_channel_user_id=AGENT, lookback_seconds=lookback),
+        config=AutoReplyConfig(
+            agent_channel_user_id=AGENT,
+            lookback_seconds=lookback,
+            # 拟人延迟对断言无意义，只在单元测试里用注入的 sleep 验证
+            think_delay_seconds=(0.0, 0.0),
+        ),
     )
 
 

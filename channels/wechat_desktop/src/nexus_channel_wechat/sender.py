@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import random
 import threading
 import time
 from dataclasses import dataclass
@@ -81,6 +82,9 @@ class UiaSender:
         # 一次只发一条：多步写动作不能被插队
         self._lock = threading.RLock()
         self._name_cache: dict[str, str] = {}
+        # 非加密随机是刻意的：拟人抖动需要"可复现的不均匀"，密码学安全的
+        # 随机数分布过于均匀，反而不像真人打字节奏。S311 在此不适用。
+        self._jitter = random.Random()  # noqa: S311
         self.sent = 0
         self.failed = 0
         self.skipped = 0
@@ -211,6 +215,7 @@ class UiaSender:
                 return SendResult(ok=False, detail=f"目标会话校验失败：{detail}", retryable=True)
 
         try:
+            self._type_delay(len(text))
             resp = self._gui.send_msg(text, display, verify=self._config.send_verify)
         except Exception as exc:
             LOGGER.error("发送异常 → %s：%s", display, exc)
@@ -287,6 +292,29 @@ class UiaSender:
         if after != display_name:
             return False, f"切换后仍是「{after}」，放弃发送"
         return True, str(after)
+
+    def _type_delay(self, char_count: int) -> None:
+        """按字数模拟打字耗时，发送前等待。
+
+        vendor 走「剪贴板 + Ctrl+V」，输入框是**瞬间**从空变成一整段文字的。
+        真人打 191 个汉字要 2~5 分钟，而这条路径只要 0.35 秒——这个差异在
+        客户端侧极其显眼，是最强的机器信号之一。
+
+        无法改成逐字输入（输入法状态不可控、候选词会出错、失败率陡增），
+        因此只能在粘贴前等待，让「收到消息 → 消息发出」的整体时长接近真人。
+        这是**故意变慢**：回得慢只是显得冷淡，回得快得像机器会被风控盯上。
+        """
+        cps = self._config.typing_speed_cps
+        if cps <= 0 or char_count <= 0:
+            return
+        base = char_count / cps
+        # ±25% 抖动：真人打字速度不会每次都一样
+        jittered = base * self._jitter.uniform(0.75, 1.25)
+        seconds = min(jittered, self._config.typing_max_seconds)
+        if seconds <= 0:
+            return
+        LOGGER.info("模拟打字 %.1fs（%d 字，%.1f 字/秒）", seconds, char_count, cps)
+        time.sleep(seconds)
 
     @staticmethod
     def _judge(resp: Any) -> tuple[bool, str, bool]:

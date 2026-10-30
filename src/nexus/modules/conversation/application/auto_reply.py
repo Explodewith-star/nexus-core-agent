@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Mapping
+import random
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -69,9 +70,25 @@ class AutoReplyConfig:
     rules: str = DEFAULT_RULES
     persona: str = DEFAULT_PERSONA
 
+    think_delay_seconds: tuple[float, float] = (4.0, 18.0)
+    """看到消息到开始生成之间的随机等待。
+
+    这不是仪式感，是风控。实测真人回复延迟在 5~30 秒之间且**每次都不同**，
+    而机器是稳定的 2~3 秒——"稳定"本身就是最强的指纹。真实微信通道若以
+    固定短延迟回应，等于把"我是程序"写在每条消息的元数据里。
+
+    ``(0.0, 0.0)`` 关闭（测试用）。
+    """
+
+    random_seed: int | None = None
+    """固定随机种子供测试断言；生产留 None。"""
+
     def __post_init__(self) -> None:
         if not self.agent_channel_user_id:
             raise ValueError("agent_channel_user_id 不能为空：否则无法区分自己发的消息")
+        low, high = self.think_delay_seconds
+        if low < 0 or high < low:
+            raise ValueError("think_delay_seconds 必须是 (low, high) 且 0 <= low <= high")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -194,11 +211,16 @@ class AutoReplyWorker:
         produce: ProduceResponseHandler,
         clock: Clock,
         config: AutoReplyConfig,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self._source = source
         self._produce = produce
         self._clock = clock
         self._config = config
+        self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
+        # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
+        # 随机数分布过于均匀，反而不像人。S311 在此不适用。
+        self._random = random.Random(config.random_seed)  # noqa: S311
 
     async def run_once(self) -> AutoReplyTick:
         now = self._clock.now()
@@ -213,6 +235,12 @@ class AutoReplyWorker:
         # 一次只处理最早的一条：并发决定会让多条回复同时涌向通道，
         # 那正是风控最敏感的模式。
         item = pending[0]
+
+        # 拟人延迟必须在**决定之前**：真人看到消息先读完再想，不是立刻回复。
+        # 这条延迟比打字延迟更能消除机器指纹——因为它打散的是"回应时机"，
+        # 而机器在这个维度上是稳定的 2~3 秒。
+        await self._think_delay()
+
         result = await self._produce.handle(to_produce_command(item, config=self._config))
         if isinstance(result, Err):
             return AutoReplyTick(
@@ -226,6 +254,14 @@ class AutoReplyWorker:
             replied=result.value.sendable,
             reason_code=reason_code(result.value.outcome),
         )
+
+    async def _think_delay(self) -> None:
+        low, high = self._config.think_delay_seconds
+        if high <= 0:
+            return
+        seconds = self._random.uniform(low, high)
+        if seconds > 0:
+            await self._sleep(seconds)
 
     async def run_forever(
         self,
