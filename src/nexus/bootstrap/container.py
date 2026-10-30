@@ -36,6 +36,7 @@ from nexus.shared.infra.clock import SystemClock
 from nexus.shared.infra.config import Settings, get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
 from nexus.shared.infra.llm_deepseek import DeepSeekProvider
+from nexus.shared.infra.outbox import OutboxRelay
 
 
 class _UnconfiguredLlm:
@@ -62,6 +63,12 @@ class Container:
     receive_event_handler: ReceiveEventHandler
     produce_response_handler: ProduceResponseHandler
     ensure_conversation: EnsureConversation
+    outbox_relay: OutboxRelay
+
+    async def aclose(self) -> None:
+        """释放连接。重复调用安全。"""
+        await self.redis.aclose()
+        await self.engine.dispose()
 
 
 def _make_ensure_conversation(
@@ -108,7 +115,7 @@ def build_container(
 
     engine = create_engine(settings.database_url)
     session_factory = create_session_factory(engine)
-    redis = Redis.from_url(settings.redis_url)
+    redis = Redis.from_url(settings.redis_url, decode_responses=True)
     resolved_clock: Clock = clock or SystemClock()
 
     configured = settings.deepseek_api_key
@@ -146,4 +153,9 @@ def build_container(
             uow_factory=uow_factory, clock=resolved_clock, pipeline=pipeline
         ),
         ensure_conversation=_make_ensure_conversation(session_factory),
+        outbox_relay=OutboxRelay(
+            session_factory,
+            redis,
+            batch_size=settings.outbox_batch_size,
+        ),
     )

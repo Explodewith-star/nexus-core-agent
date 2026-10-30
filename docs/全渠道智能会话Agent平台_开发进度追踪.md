@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-30  
-> 当前基线：**385 个测试全绿（333 unit+contract / 52 integration），9 条分层契约 KEPT**
+> 当前基线：**395 个测试全绿（337 unit+contract / 58 integration），9 条分层契约 KEPT**
 
 ---
 
@@ -15,7 +15,7 @@
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
 | **P3** 微信通道 | 只读 + dry 发送 | 🟡 P3-1/P3-3 完成 | 62% |
-| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟡 接线与证据核验完成 | 97% |
+| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5/R8/R9 | 98% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
@@ -87,6 +87,7 @@
 ✅ chat_actions 审计流（每次决策都记，含 no_reply，可回答"为什么没回"）
 ✅ `POST /internal/replies` 调试接口（可 curl 触发完整链路，`/health` 报告 llm_ready）
 ✅ 证据引用核验（P4-R4：`msg:<id>` 查库 + 会话归属校验，验不过降级为 unsupported）
+✅ Outbox → Redis Streams 投递（P4-R6：进程内 relay + 优雅关停 + 失败指数退避）
 ```
 
 ### P5 记忆治理（领域层已完成的规则）
@@ -179,7 +180,7 @@
 | **P4-R3** | 模型输出的陈述 → `Claim` 自动抽取与证据绑定 | 未开始 | 需检索层产出 evidence_refs | P5 检索完成 |
 | **P4-R4** | `evidence_refs` 解析与校验（指向 Message / DocumentEvidence 是否真实存在） | ✅ **已闭合**（`verify_claims` + `SqlEvidenceRepository`，9 单元测试） | — | — |
 | **P4-R5** | `REDACT` 后续处理：删除被标记陈述后重新生成或直接发送 | 未开始 | 无调用方（需 R1） | R1 完成 |
-| **P4-R6** | `CanonicalResponse` 投递链路：Outbox → Redis Streams → 通道 | 未开始 | 需 Redis + relay 接线 | 数据库/Redis 可用 |
+| **P4-R6** | `CanonicalResponse` 投递链路：Outbox → Redis Streams → 通道 | ✅ **已闭合**（relay 进程内接线，6 集成 + 4 单元） | — | P3-R4 已解锁 |
 | **P4-R7** | interface 层注入 `passive_ack_window`（渠道能力协商） | ✅ **已闭合** | — | 由 `ChannelNegotiator` 产生，领域枚举不含该值 |
 | **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
 | **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | 未开始 | 需 R1 | ✅ R1 已完成，可随时开工 |
@@ -333,7 +334,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | **P3-R1** | UIA 真实发送（含锚点外置、版本自检、落库回读确认） | 需微信登录环境 |
 | **P3-R2** | 媒体下载（图片 / 语音）→ 供 ASR / 视觉使用 | 需微信环境 |
 | **P3-R3** | `appmsg` 精细解析（引用回复 / 拍一拍） | ✅ 已实现（推导 + 双路径解析） | 结构来自 wechatauto 代码推导；待真实样本校准 fixture |
-| **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | 需 R6 |
+| **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | **已解锁**（P4-R6 完成，Redis 里已有 `response.ready`） | 需实现消费者 | 可立即开工 |
 
 ---
 
@@ -343,7 +344,8 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 |---|---|---|---|
 | **TD-1** | `nexus/contracts` 生成物的类名难看（`Kind1` / `Mention1` / `OutboundPart1`） | 可读性差 | codegen 参数调优 |
 | **TD-2** | ~~微信通道未处理 `appmsg` XML 结构~~ | ✅ 已解决（P3-R3） | — |
-| **TD-3** | `OutboxRelay` 未接线（类已完成，无调用方） | 事件不会真正投递 | P4-R6 |
+| **TD-3** | ~~`OutboxRelay` 未接线（类已完成，无调用方）~~ | ✅ 已解决（P4-R6） | — |
+| **TD-7** | `OutboxRelay._claim_batch` 用裸 `SELECT`，**没有 `FOR UPDATE SKIP LOCKED`**。多实例部署时两个进程会取到同一批行，造成重复投递 | 当前单实例无影响；消费端幂等，最坏是浪费。**多实例前必须加锁** | 拆分独立 worker 时一并处理（P3-R4 之后） |
 | **TD-4** | 未实现 OTel 埋点 | 无跨服务 trace | P6 |
 | **TD-5** | 成本记账只有原始数据，无聚合与告警 | 无法评估真实花费 | P4-R8 |
 | **TD-6** | **托管 CI 不可用，已用本地闸门替代**。Gitee Go 的 `build@python` 插件仅支持 Python 2.7/3.6/3.7/3.8/3.9（CentOS 8.3 镜像），项目锁 3.12；且共享 runner 无 Docker，集成测试无法运行。**决策（2026-10-30）：删除 `.workflow/ci.yml`，改由 `scripts/gate.py` 承担「本地 CI」** | pre-commit 可被 `--no-verify` 绕过；`gate.py` 靠自觉执行，无强制力 | 出现第二名开发者 / 需要强制 PR 校验时，改用 GitHub Actions 镜像仓或自托管 runner |
@@ -402,4 +404,6 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-30 | **修复审计盲点**（端到端演示发现）：门禁拦截时 `chat_actions` 记成 `(no_reply, direct_mention)`——"决定回复却没回复"的自相矛盾记录。`reason_code` 补齐 `output_policy_blocked:<reasons>` 分支，2 条测试锁死 |
 | 2026-10-30 | **新增 `POST /internal/replies`**：`ProduceResponseHandler` 接入组合根与 HTTP（此前无任何外部入口）。`build_container` 支持注入 `clock` / `llm` 供测试。`/health` 增加 `llm_ready`。请求体精简（人设可缺省），响应同时给人看摘要与机读完整 `CanonicalResponse`。10 条接口集成测试（含未配 key 的 503 兜底、非法枚举的 422 边界校验）。共 375 测试全绿 |
 | 2026-10-30 | **修复 Prompt 正文丢失**（首次真实 LLM 调用发现）：`_instruction` 输出的是 `对方这条消息：{message_id}`——把消息 ID 当正文喂给模型，导致模型对所有消息都回答"没有具体问题可回答"。`GenerateReplyCommand` 增加 `message_text`，由 `ReplyPipeline` 从 `signal.text` 注入；无文本时给显式占位（图片/语音），不再塞 ID。2 条测试锁死。真实调用验证通过（MySQL 连接池问题的排查建议质量可用，1.7s） |
-| 2026-10-30 | **闭合 P4-R4**（证据引用可伪造）：实测确认 `{"verification":"supported","evidence_refs":["msg:FAKE-999"]}` 能通过门禁而库里无此消息。新增 `EvidenceRef` 值对象（`msg:` / `fact:` / `doc:` 带类型前缀）+ `verify_claims` 应用层核验 + `SqlEvidenceRepository`（严格校验会话归属）。验不过的 claim 降级为 `UNSUPPORTED` 交由门禁拦下，原因写入响应 `evidence_downgrades`。9 条单元测试 + 实测双向验证（伪造拦下 / 真实放行）。共 385 测试全绿 |
+| 2026-10-30 | **新增 `.github/copilot-instructions.md`**：把散落的约束固化（领域层纯函数、生成物禁改、新增 Port 必须同步 fake、自引用外键 DEFERRABLE、Windows 编码与 commit 坑）。所有技术断言逐条核实 |
+| 2026-10-30 | **闭合 P4-R6 + TD-3**：`OutboxRelay` 接入 FastAPI lifespan（进程内后台任务 + 优雅关停 + 可被 stop 提前唤醒）。`build_container` 装配 relay，`create_app(enable_relay=False)` 供测试。Redis 统一 `decode_responses=True`（否则消费端每次都要手动 decode）。relay 单批异常不退出（退出会让回复永久卡死）。6 集成 + 4 单元测试。新增 **TD-7**：`_claim_batch` 无 `SKIP LOCKED`，多实例会重复投递。实测端到端：curl 生成回复 → 1 秒内自动进 Redis Stream，`published_at` 与 `attempts` 符合预期 |
+| 2026-10-30 | **踩坑记录**：PowerShell 5.1 的 `Get-Content -Raw` / `Set-Content -Encoding utf8` 用系统编码读写，会**毁掉 UTF-8 文件里的中文并加 BOM**。批量改文件必须用编辑工具或 .NET 的 `WriteAllText` + 无 BOM 编码 |

@@ -51,6 +51,9 @@ uv run pytest tests/unit tests/contract -q    # 零外部依赖，改代码时�
 
 - **中文 stdout 会乱码**，别靠肉眼读 PowerShell 里 Python 的输出做判断。要验中文内容就写文件再读，
   或断言用 `==` 比较而不是打印。
+- **不要用 `Get-Content -Raw` + `Set-Content` 批量改源码**。PowerShell 5.1 用系统编码（GBK）读写，
+  会把 UTF-8 文件里的中文毁成乱码，并且 `-Encoding utf8` 还会加 BOM（Python 能读，ruff 会报错）。
+  批量改文件用编辑工具，或 .NET 的 `WriteAllText` + `UTF8Encoding($false)`。
 - **`git commit` 多行信息用 `-F <文件>`**。`-m` 传多行在 PowerShell 下会被折叠，`Out-File -Encoding utf8`
   还会带 BOM（提交信息首字符变成 `﻿`）。写文件时用无 BOM 的 UTF-8。
 - **判断工具是否成功看退出码，不要看 stderr 是否为空**。git 把正常信息（`remote: ...`）也输出到

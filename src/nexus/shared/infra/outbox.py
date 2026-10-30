@@ -6,10 +6,13 @@ Outbox 是平台通用模式，不属于任何业务模块，因此放在 shared
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import structlog
 from redis.asyncio import Redis
 from sqlalchemy import BigInteger, DateTime, Index, Integer, Text, func, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
@@ -63,6 +66,30 @@ class OutboxRelay:
         self._stream = stream
         self._batch_size = batch_size
         self._max_backoff = max_backoff_seconds
+
+    async def run_forever(
+        self,
+        *,
+        interval_seconds: float = 1.0,
+        stop: asyncio.Event | None = None,
+    ) -> None:
+        """循环投递，直到 ``stop`` 被设置。
+
+        单批失败只记日志并继续：relay 死了会让整个系统的回复永久卡在
+        outbox 里，宁可重试也不要退出。真正的重试节奏由
+        ``next_attempt_at`` 的指数退避控制，这里只控制扫描频率。
+        """
+        log = structlog.get_logger(__name__)
+        while stop is None or not stop.is_set():
+            try:
+                published = await self.run_once()
+            except Exception:
+                log.exception("outbox.relay.batch_failed")
+            else:
+                if published:
+                    log.info("outbox.relay.published", count=published, stream=self._stream)
+            await _wait_or_stop(interval_seconds, stop)
+        log.info("outbox.relay.stopped")
 
     async def run_once(self) -> int:
         """投递一批，返回成功条数。单个事件失败不中断整批。"""
@@ -120,3 +147,12 @@ class OutboxRelay:
 
 def encode_payload(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+async def _wait_or_stop(seconds: float, stop: asyncio.Event | None) -> None:
+    """等待，但可被 ``stop`` 提前唤醒，避免关闭时要等满一个轮询周期。"""
+    if stop is None:
+        await asyncio.sleep(seconds)
+        return
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
