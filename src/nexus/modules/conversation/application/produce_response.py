@@ -236,9 +236,22 @@ def _assemble(
 
 
 def _reason_code(reply: ReplyOutcome) -> str:
-    """模型主动沉默与规则拒绝在审计上必须可区分。"""
-    if reply.decision.should_reply and reply.draft is not None and reply.draft.suppressed:
+    """三种"没发出去"必须能在审计里区分开。
+
+    * ``decision.reason`` —— 规则判定不该回（``no_signal`` / ``cooldown`` …）
+    * ``model_suppressed:<r>`` —— 规则说该回，模型自己不想说
+    * ``output_policy_blocked:<r>`` —— 规则说该回、模型也说了，但门禁拦下
+
+    第三种最危险：如果只记 ``decision.reason``，事后看到的是一条
+    "决定回复却没回复"的矛盾记录，根本查不出是证据不足被拦的。
+    """
+    if not reply.decision.should_reply:
+        return reply.decision.reason.value
+    if reply.draft is not None and reply.draft.suppressed:
         return (
             f"model_suppressed:{reply.draft.reason}" if reply.draft.reason else "model_suppressed"
         )
+    if reply.policy is not None and not reply.policy.allowed:
+        reasons = ",".join(reply.policy.reasons) or reply.policy.decision.value
+        return f"output_policy_blocked:{reasons}"
     return reply.decision.reason.value

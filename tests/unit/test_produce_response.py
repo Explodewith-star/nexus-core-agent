@@ -348,6 +348,7 @@ async def test_rejection_still_records_audit_with_reason() -> None:
     assert len(uow.actions.rows) == 1
     action = uow.actions.rows[0]
     assert action.kind == "no_reply"
+    # 规则直接拒绝时 reason_code 就是决策理由本身，不加前缀
     assert action.reason_code == "no_signal"
     assert action.tenant_id == "t1"
     assert action.conversation_id == "conv-1"
@@ -387,6 +388,43 @@ async def test_unsupported_claim_blocks_send_and_keeps_budget() -> None:
     assert uow.outbox.rows == []
     assert uow.budgets.rows == {}, "门禁拦下的回复没有发生，不该扣能量"
     assert uow.actions.rows[0].kind == "no_reply"
+
+
+async def test_policy_block_has_its_own_reason_code() -> None:
+    """门禁拦截必须在审计里可辨：不能记成 decision.reason。
+
+    若记成 ``direct_mention``，事后看到的是一条"决定回复却没回复"的
+    矛盾记录，查不出是证据不足被拦的。
+    """
+    uow = FakeUnitOfWork()
+
+    await handler(uow, FakeLlm(ok_reply())).handle(
+        command(
+            claims=(
+                Claim(
+                    claim_id="c1",
+                    text="磁盘两小时前就满了",
+                    verification=ClaimVerification.UNSUPPORTED,
+                ),
+            )
+        )
+    )
+
+    action = uow.actions.rows[0]
+    assert action.kind == "no_reply"
+    assert action.reason_code == "output_policy_blocked:unsupported_claims"
+
+
+async def test_sensitivity_block_also_has_its_own_reason_code() -> None:
+    """敏感度越界与证据不足都属门禁拦截，但原因要能分辨。"""
+    uow = FakeUnitOfWork()
+
+    await handler(uow, FakeLlm(ok_reply())).handle(
+        command(scope=DisclosureScope.TENANT_PUBLIC, sensitivity=Sensitivity.PRIVATE)
+    )
+
+    assert uow.actions.rows[0].reason_code is not None
+    assert uow.actions.rows[0].reason_code.startswith("output_policy_blocked:")
 
 
 # ---------------------------------------------------------------- 失败路径
