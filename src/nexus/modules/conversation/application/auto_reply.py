@@ -31,14 +31,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import random
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
 import structlog
 
-from nexus.modules.conversation.application.ports import PendingMessage, PendingMessageQuery
+from nexus.modules.conversation.application.ports import (
+    ConversationHistoryQuery,
+    HistoryCursor,
+    HistoryMessage,
+    PendingMessage,
+    PendingMessageQuery,
+)
 from nexus.modules.conversation.application.produce_response import (
     ProduceResponseCommand,
     ProduceResponseHandler,
@@ -46,7 +52,8 @@ from nexus.modules.conversation.application.produce_response import (
 )
 from nexus.modules.conversation.application.prompt import (
     DEFAULT_PERSONA,
-    DEFAULT_RULES,
+    DIRECT_RULES,
+    GROUP_RULES,
     StableBlocks,
 )
 from nexus.modules.conversation.domain.participation import ParticipationSignal
@@ -67,8 +74,31 @@ class AutoReplyConfig:
     agent_channel_user_id: str
     lookback_seconds: int = 300
     batch_limit: int = 1
-    rules: str = DEFAULT_RULES
     persona: str = DEFAULT_PERSONA
+
+    group_rules: str = GROUP_RULES
+    """群聊人设：答疑为主，只接与工作、技术相关的具体问题。
+
+    群聊里"每条寒暄都接"会刷屏，所以这里故意收窄。
+    """
+
+    direct_rules: str = DIRECT_RULES
+    """私聊人设：自然对话，寒暄也要接。
+
+    必须与群聊分开。实测：私聊里对方说「晚上好啊」，若沿用群聊那份
+    "只回答与工作、技术相关的具体问题"，模型会判定"纯寒暄不值得回复"
+    而选择沉默——真人体验是"装死"。这不是模型的问题，是规则写错了场景。
+    """
+
+    history_limit: int = 12
+    """装配多少条历史消息。0 关闭。
+
+    没有历史时，带指代的问题（"那要是清完还满呢"）模型只能靠猜。
+    """
+
+    max_chars: int = 400
+    """单条回复字数上限。默认 400 而不是 200：实测技术类回答经常撞 200
+    上限被截断，200 更适合闲聊而不是答疑。"""
 
     think_delay_seconds: tuple[float, float] = (4.0, 18.0)
     """看到消息到开始生成之间的随机等待。
@@ -89,6 +119,14 @@ class AutoReplyConfig:
         low, high = self.think_delay_seconds
         if low < 0 or high < low:
             raise ValueError("think_delay_seconds 必须是 (low, high) 且 0 <= low <= high")
+        if self.history_limit < 0:
+            raise ValueError("history_limit 不能为负")
+        if self.max_chars <= 0:
+            raise ValueError("max_chars 必须为正")
+
+    def rules_for(self, kind: ConversationKind) -> str:
+        """按会话类型选人设。私聊与群聊的社交语境完全不同，不能共用一份。"""
+        return self.direct_rules if kind is ConversationKind.DIRECT else self.group_rules
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -156,16 +194,73 @@ def _quotes_agent(content: Mapping[str, Any], agent_id: str) -> bool:
     )
 
 
+def render_history(messages: Sequence[HistoryMessage], *, agent_id: str) -> str:
+    """把历史消息渲染成 Prompt 的「最近对话」段。
+
+    为什么要标 ``我`` / ``对方``：模型必须能区分"这话是谁说的"。只给一串
+    裸文本时，它会把 Agent 自己上一轮的答案当成用户的提问再答一遍。
+
+    非文本消息（图片/语音/文件）渲染成占位符而不是丢弃：丢弃会让模型以为
+    中间那段对话不存在，接话时逻辑断裂。
+    """
+    lines: list[str] = []
+    for item in messages:
+        speaker = "我" if item.sender_channel_user_id == agent_id else "对方"
+        lines.append(f"{speaker}: {_render_parts(item.content)}")
+    return "\n".join(lines)
+
+
+#: 非文本段的占位。与通道侧的 `_PLACEHOLDERS` 保持一致的语义，但不共用常量——
+#: 平台不认识具体渠道，这里只是"没有文字内容"的中性表达。
+_PART_PLACEHOLDERS: dict[str, str] = {
+    "image": "[图片]",
+    "audio": "[语音]",
+    "video": "[视频]",
+    "file": "[文件]",
+    "location": "[位置]",
+    "card": "[卡片]",
+    "quote": "[引用]",
+    "system": "[系统消息]",
+}
+
+
+def _render_parts(content: Mapping[str, Any]) -> str:
+    """一条消息的全部内容段拼成一行。"""
+    parts = content.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return "[无内容]"
+    rendered: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        kind = str(part.get("type") or "")
+        if kind == "text":
+            text = part.get("text")
+            if isinstance(text, str) and text.strip():
+                rendered.append(text.strip())
+        elif kind == "quote":
+            quoted = part.get("quoted_text")
+            if isinstance(quoted, str) and quoted.strip():
+                rendered.append(f"（引用）{quoted.strip()}")
+        else:
+            rendered.append(_PART_PLACEHOLDERS.get(kind, f"[{kind or '未知'}]"))
+    return " ".join(rendered) or "[无内容]"
+
+
 def to_produce_command(
     pending: PendingMessage,
     *,
     config: AutoReplyConfig,
+    history: str = "",
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
     渠道侧已经完成格式转换（``mentions`` 里带 Agent 的 channel_user_id、
     ``quote`` 段带被引用者），这里**只读契约字段**，不读 ``ext``：
     契约明确写了 ext 仅供排障，核心逻辑不得依赖它。
+
+    ``history`` 由 ``AutoReplyWorker`` 从 ``messages`` 表装配。为空时行为与
+    以前一致（只有本条消息），因此这条改动是向后兼容的。
     """
     agent_id = config.agent_channel_user_id
     is_direct = pending.conversation_kind is ConversationKind.DIRECT
@@ -188,7 +283,12 @@ def to_produce_command(
             mentioned=_mentions(pending.content, agent_id),
             replies_to_agent=_quotes_agent(pending.content, agent_id),
         ),
-        stable=StableBlocks(rules=config.rules, persona=config.persona),
+        stable=StableBlocks(
+            rules=config.rules_for(pending.conversation_kind),
+            persona=config.persona,
+        ),
+        recent_messages=history,
+        max_chars=config.max_chars,
     )
 
 
@@ -208,12 +308,14 @@ class AutoReplyWorker:
         self,
         *,
         source: PendingMessageQuery,
+        history: ConversationHistoryQuery,
         produce: ProduceResponseHandler,
         clock: Clock,
         config: AutoReplyConfig,
         sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self._source = source
+        self._history = history
         self._produce = produce
         self._clock = clock
         self._config = config
@@ -241,7 +343,10 @@ class AutoReplyWorker:
         # 而机器在这个维度上是稳定的 2~3 秒。
         await self._think_delay()
 
-        result = await self._produce.handle(to_produce_command(item, config=self._config))
+        history = await self._load_history(item)
+        result = await self._produce.handle(
+            to_produce_command(item, config=self._config, history=history)
+        )
         if isinstance(result, Err):
             return AutoReplyTick(
                 scanned=len(pending),
@@ -254,6 +359,27 @@ class AutoReplyWorker:
             replied=result.value.sendable,
             reason_code=reason_code(result.value.outcome),
         )
+
+    async def _load_history(self, item: PendingMessage) -> str:
+        """装配「最近对话」。失败只降级为空历史，不阻断回复。
+
+        历史是增强项：查不到最多是"答得笨一点"，而抛异常会让这条消息
+        一直停在 pending 反复重试，比答得笨糟得多。
+        """
+        if self._config.history_limit <= 0:
+            return ""
+        try:
+            messages = await self._history.recent_messages(
+                conversation_id=item.conversation_id,
+                cursor=HistoryCursor.of(item),
+                limit=self._config.history_limit,
+            )
+        except Exception as exc:
+            structlog.get_logger(__name__).warning(
+                "auto_reply.history_failed", conversation_id=item.conversation_id, error=str(exc)
+            )
+            return ""
+        return render_history(messages, agent_id=self._config.agent_channel_user_id)
 
     async def _think_delay(self) -> None:
         low, high = self._config.think_delay_seconds

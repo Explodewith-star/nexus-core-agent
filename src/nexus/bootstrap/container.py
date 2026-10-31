@@ -29,7 +29,10 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationPolicy,
 )
 from nexus.modules.conversation.infrastructure.models import ConversationRow
-from nexus.modules.conversation.infrastructure.repositories import SqlPendingMessageQuery
+from nexus.modules.conversation.infrastructure.repositories import (
+    SqlConversationHistoryQuery,
+    SqlPendingMessageQuery,
+)
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
 from nexus.modules.conversation.interface.http import EnsureConversation
 from nexus.shared.application.clock import Clock
@@ -159,11 +162,14 @@ def build_container(
     if settings.auto_reply_enabled and settings.agent_channel_user_id:
         auto_reply_worker = AutoReplyWorker(
             source=SqlPendingMessageQuery(session_factory),
+            history=SqlConversationHistoryQuery(session_factory),
             produce=produce_handler,
             clock=resolved_clock,
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 lookback_seconds=settings.auto_reply_lookback_seconds,
+                history_limit=settings.auto_reply_history_limit,
+                max_chars=settings.auto_reply_max_chars,
                 think_delay_seconds=(
                     settings.auto_reply_think_delay_min_seconds,
                     settings.auto_reply_think_delay_max_seconds,

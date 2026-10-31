@@ -67,6 +67,12 @@ class Settings(BaseSettings):
         ge=0,
         description="同上，最大值。固定短延迟是最强的机器指纹，必须随机且不同。",
     )
+    auto_reply_history_limit: int = Field(
+        default=12,
+        ge=0,
+        description="Prompt 里装配多少条历史消息。0 关闭（模型看不到上文）。",
+    )
+    auto_reply_max_chars: int = Field(default=400, gt=0, description="单条回复字数上限")
 
 
 @lru_cache(maxsize=1)

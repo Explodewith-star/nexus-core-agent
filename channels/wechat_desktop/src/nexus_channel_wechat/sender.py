@@ -222,6 +222,8 @@ class UiaSender:
             self.failed += 1
             # 抛异常时无法判断是否已点击，按"不确定"处理，绝不重试
             return SendResult(ok=False, detail=f"异常：{exc}", retryable=False)
+        finally:
+            self._restore_foreground()
 
         ok, detail, retryable = self._judge(resp)
         elapsed = time.time() - started
@@ -292,6 +294,29 @@ class UiaSender:
         if after != display_name:
             return False, f"切换后仍是「{after}」，放弃发送"
         return True, str(after)
+
+    def _restore_foreground(self) -> None:
+        """发送收尾：取消微信置顶 + 还原被 vendor 最小化的遮挡窗口。
+
+        vendor 的 ``ensure_visible()`` 为了保证截图/OCR 拿到的是微信画面，
+        会把挡住它的窗口**最小化**，且**从不自动还原**（它的注释明确说
+        "批量发送时中途还原会重新挡住微信，反而更慢"）。
+
+        那是为批量发送优化的取舍。我们是"一次消息一次发送"，用户随时可能
+        在写代码，所以每条发完必须还回去——否则每收到一条自动回复，
+        用户的前台程序就被吞一次。
+
+        失败只记日志：还原失败不该影响"消息已发出"这个事实，更不能让
+        调用方误判为发送失败。
+        """
+        if not self._config.restore_foreground or self._gui is None:
+            return
+        try:
+            restored = self._gui.release_foreground(with_blockers=True)
+            if restored:
+                LOGGER.info("已还原 %d 个被最小化的窗口", restored)
+        except Exception as exc:
+            LOGGER.debug("还原遮挡窗口失败：%s", exc)
 
     def _type_delay(self, char_count: int) -> None:
         """按字数模拟打字耗时，发送前等待。

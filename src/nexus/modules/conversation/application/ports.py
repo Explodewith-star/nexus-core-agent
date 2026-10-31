@@ -52,6 +52,9 @@ class PendingMessage:
     会话字段一并带出，是因为构造回复命令需要 ``tenant_id`` / ``kind``，
     而它们存在 ``conversations`` 上。分开查两次会让桥接层多一次往返，
     也更容易读到不一致的快照。
+
+    ``channel_sequence`` 同时用于历史检索的游标：微信的 ``create_time``
+    只到秒，同一秒内多条消息只能靠渠道序号定序。
     """
 
     message_id: str
@@ -64,6 +67,7 @@ class PendingMessage:
     sender_channel_user_id: str
     occurred_at: datetime
     content: Mapping[str, Any]
+    channel_sequence: int | None = None
 
 
 class InboundEventRepository(Protocol):
@@ -90,6 +94,64 @@ class MessageRepository(Protocol):
         message: IncomingMessage,
         content: Mapping[str, Any],
     ) -> None: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class HistoryMessage:
+    """对话历史里的一条消息。只带渲染需要的字段。"""
+
+    message_id: str
+    sender_channel_user_id: str
+    occurred_at: datetime
+    content: Mapping[str, Any]
+
+
+@dataclass(frozen=True, kw_only=True)
+class HistoryCursor:
+    """历史检索的"当前消息"位置。
+
+    三个字段就是定序键，缺一不可——微信时间戳只到秒，只靠时间无法区分
+    同一秒内的多条消息（详见 ``ConversationHistoryQuery`` 的说明）。
+    """
+
+    occurred_at: datetime
+    channel_sequence: int | None
+    message_id: str
+
+    @classmethod
+    def of(cls, message: PendingMessage) -> HistoryCursor:
+        return cls(
+            occurred_at=message.occurred_at,
+            channel_sequence=message.channel_sequence,
+            message_id=message.message_id,
+        )
+
+
+class ConversationHistoryQuery(Protocol):
+    """取某会话「当前消息之前」最近的若干条消息，供 Prompt 装配。
+
+    只读、自己管理 session——被后台 worker 调用，不参与写事务。
+    """
+
+    async def recent_messages(
+        self,
+        *,
+        conversation_id: str,
+        cursor: HistoryCursor,
+        limit: int,
+    ) -> Sequence[HistoryMessage]:
+        """按时间升序返回（最旧的在前），便于直接拼成时间线。
+
+        **必须用与待处理消息同一套排序键做严格元组比较，不能只比时间。**
+        微信的 ``create_time`` 只到秒：同一秒内连发两条时：
+        * 用 ``occurred_at < before`` → 上一条被一起排掉，历史永远是空的；
+        * 用 ``occurred_at <= before`` + 排除当前 id → 会把**还没轮到**的
+          下一条也算进历史，模型看到"未来的问题"，表现就是答非所问。
+
+        两次错误都是实测踩到的，所以这里用完整的 ``(occurred_at,
+        channel_sequence, message_id)`` 三元组做定序。
+        """
+        ...
 
 
 class PendingMessageQuery(Protocol):

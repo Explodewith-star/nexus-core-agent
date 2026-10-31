@@ -35,7 +35,10 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationConfig,
     ParticipationPolicy,
 )
-from nexus.modules.conversation.infrastructure.repositories import SqlPendingMessageQuery
+from nexus.modules.conversation.infrastructure.repositories import (
+    SqlConversationHistoryQuery,
+    SqlPendingMessageQuery,
+)
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
 from nexus.modules.conversation.interface.mapping import to_command
 from nexus.shared.application.llm import LlmProvider, LlmRequest, LlmResponse, LlmUsage
@@ -59,9 +62,11 @@ class StubLlm:
     def __init__(self, text: str | None = None) -> None:
         self._text = text or json.dumps({"should_send": True, "reply": "先清日志再扩容。"})
         self.calls = 0
+        self.requests: list[LlmRequest] = []
 
     async def complete(self, request: LlmRequest) -> LlmResponse:
         self.calls += 1
+        self.requests.append(request)
         return LlmResponse(text=self._text, model=request.model, usage=LlmUsage(), latency_ms=5)
 
 
@@ -132,6 +137,7 @@ def worker_for(
     llm: LlmProvider,
     *,
     lookback: int = 300,
+    history_limit: int = 12,
 ) -> AutoReplyWorker:
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(ParticipationConfig()),
@@ -140,6 +146,7 @@ def worker_for(
     )
     return AutoReplyWorker(
         source=SqlPendingMessageQuery(factory),
+        history=SqlConversationHistoryQuery(factory),
         produce=ProduceResponseHandler(
             uow_factory=lambda: SqlAlchemyUnitOfWork(factory),
             clock=FixedClock(),
@@ -149,6 +156,7 @@ def worker_for(
         config=AutoReplyConfig(
             agent_channel_user_id=AGENT,
             lookback_seconds=lookback,
+            history_limit=history_limit,
             # 拟人延迟对断言无意义，只在单元测试里用注入的 sleep 验证
             think_delay_seconds=(0.0, 0.0),
         ),
@@ -287,3 +295,115 @@ async def test_direct_message_is_directed_without_mention(factory) -> None:  # t
 
     assert tick.replied is True
     assert tick.reason_code == "direct_message"
+
+
+# ------------------------------------------------------------ 对话历史装配
+
+
+async def test_second_message_sees_first_exchange_in_prompt(factory) -> None:  # type: ignore[no-untyped-def]
+    """第二轮必须能看到第一轮的问答。
+
+    没有历史时，带指代的问题（"那要是清完还满呢"）模型只能靠猜——
+    这正是用户实测反馈"答非所问"的根因。
+
+    注意 Agent 自己那句话的来源：平台不往 ``messages`` 写自己的回复，
+    它是由通道**回采**微信本地数据库（自己发出的消息也在库里）后作为
+    普通 ``message.created`` 事件报上来的。因此这里显式模拟这次回采，
+    否则测的就不是真实数据流。时间要按真实先后给——回采一定晚于原消息。
+    """
+    llm = StubLlm()
+    await ingest(
+        factory,
+        event(local_id=1, text_body="磁盘满了怎么处理", occurred_at=NOW),
+        event(local_id=2, text_body="那要是清完还满呢", occurred_at=NOW + timedelta(seconds=10)),
+    )
+    worker = worker_for(factory, llm)
+
+    await worker.run_once()
+    # 通道回采：Agent 刚发出去的那条，sender 是自己，时间在第一问与第二问之间
+    await ingest(
+        factory,
+        event(
+            local_id=100,
+            text_body="先清日志再扩容。",
+            sender=AGENT,
+            mentions_agent=False,
+            occurred_at=NOW + timedelta(seconds=5),
+        ),
+    )
+    await worker.run_once()
+
+    assert llm.calls == 2
+    first_prompt = "\n".join(m.content for m in llm.requests[0].messages)
+    second_prompt = "\n".join(m.content for m in llm.requests[1].messages)
+    assert "磁盘满了怎么处理" in second_prompt
+    assert "我: 先清日志再扩容。" in second_prompt, "Agent 自己上一轮的答案也要在历史里"
+    # 第一轮没有历史区（本轮消息当然在 Prompt 里，要排除历史段再看）
+    assert "## 最近对话" not in first_prompt
+    assert "## 最近对话" in second_prompt
+
+
+async def test_same_second_messages_are_ordered_by_channel_sequence(factory) -> None:  # type: ignore[no-untyped-def]
+    """同一秒内的多条消息必须能正确定序。
+
+    微信 ``create_time`` 只到秒，两条消息的 ``occurred_at`` 会完全相同。
+    两个方向都错过：
+    * ``occurred_at < before`` → 上一条被排掉，历史永远是空的；
+    * ``occurred_at <= before`` + 只排除当前 id → 下一条（"未来的问题"）
+      被算进历史，模型看到还没轮到的问题就会答非所问。
+    """
+    llm = StubLlm()
+    same_second = NOW
+    await ingest(
+        factory,
+        event(local_id=1, text_body="第一句", occurred_at=same_second),
+        event(local_id=2, text_body="第二句", occurred_at=same_second),
+        event(local_id=3, text_body="第三句", occurred_at=same_second),
+    )
+    worker = worker_for(factory, llm)
+
+    await worker.run_once()  # 处理 :1
+    await worker.run_once()  # 处理 :2
+    await worker.run_once()  # 处理 :3
+
+    second_prompt = "\n".join(m.content for m in llm.requests[1].messages)
+    third_prompt = "\n".join(m.content for m in llm.requests[2].messages)
+    # 处理 :2 时，历史里只能有 :1
+    assert "第一句" in second_prompt
+    assert "第三句" not in second_prompt, "还没轮到的消息不能出现在历史里"
+    # 处理 :3 时，历史里应有 :1 和 :2
+    assert "第一句" in third_prompt
+    assert "第二句" in third_prompt
+
+
+async def test_history_excludes_the_message_being_replied(factory) -> None:  # type: ignore[no-untyped-def]
+    """当前这条消息不能同时出现在「历史」和「本轮」里，否则会答两遍。"""
+    llm = StubLlm()
+    await ingest(
+        factory,
+        event(local_id=1, text_body="磁盘满了怎么处理"),
+        event(local_id=2, text_body="那要是清完还满呢"),
+    )
+    worker = worker_for(factory, llm)
+
+    await worker.run_once()
+    await worker.run_once()
+
+    second_prompt = "\n".join(m.content for m in llm.requests[1].messages)
+    history_part = second_prompt.split("## 本轮要求")[0]
+    assert "那要是清完还满呢" not in history_part
+
+
+async def test_direct_conversation_prompt_carries_direct_rules(factory) -> None:  # type: ignore[no-untyped-def]
+    """私聊的系统提示必须是「自然对话」那份，不能是群聊答疑那份。"""
+    llm = StubLlm()
+    await ingest(
+        factory,
+        event(local_id=5, text_body="晚上好啊", kind="direct", mentions_agent=False),
+    )
+
+    await worker_for(factory, llm).run_once()
+
+    system_prompt = next(m.content for m in llm.requests[0].messages if m.role.value == "system")
+    assert "寒暄" in system_prompt
+    assert "只回答与工作、技术相关的具体问题" not in system_prompt

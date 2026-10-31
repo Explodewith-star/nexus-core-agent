@@ -43,6 +43,7 @@ class FakeUia:
         self._after = after
         self.opened: list[str] = []
         self.materialized = True
+        self.wake_called = False
 
     def current_chat(self) -> str:
         return self._current
@@ -65,6 +66,7 @@ class FakeGui:
         self._resp = resp if resp is not None else {"status": "成功", "message": "ok", "data": None}
         self._uia = uia
         self.sent: list[tuple[str, str, bool]] = []
+        self.restored_calls = 0
 
     def send_msg(self, text: str, who: str | None = None, verify: bool = False) -> Any:
         self.sent.append((text, str(who), verify))
@@ -72,16 +74,29 @@ class FakeGui:
             raise self._resp
         return self._resp
 
+    def release_foreground(self, with_blockers: bool = True) -> int:
+        """与 vendor 同名接口：取消置顶并还原被最小化的遮挡窗口。"""
+        self.restored_calls += 1
+        return 0
+
     def _get_uia(self) -> FakeUia | None:
         return self._uia
 
 
-def sender_with(*, gui: FakeGui, db: FakeDb | None = None, verify_target: bool = True) -> UiaSender:
+def sender_with(
+    *,
+    gui: FakeGui,
+    db: FakeDb | None = None,
+    verify_target: bool = True,
+    restore_foreground: bool = True,
+) -> UiaSender:
     config = ChannelConfig(
         send_backend="uia",
         skip_when_fullscreen=False,  # 测试不依赖真实前台状态
         verify_target_chat=verify_target,
         send_verify=True,
+        restore_foreground=restore_foreground,
+        typing_speed_cps=0.0,  # 测试不等真实打字时间
     )
     sender = UiaSender(config)
     sender._gui = gui
@@ -323,3 +338,61 @@ def test_foreground_no_longer_exposes_maximize_helper() -> None:
 
     assert not hasattr(foreground, "ensure_maximized")
     assert not hasattr(foreground, "is_maximized")
+
+
+# ------------------------------------------------------- 发送后还原用户窗口
+
+
+def test_restores_foreground_after_successful_send() -> None:
+    """发送成功也要还原窗口。
+
+    vendor 的 ``ensure_visible()`` 会把挡住微信的窗口最小化，且从不自动还原
+    （它为批量发送优化）。我们不批量发，用户随时可能在写代码——每条发完
+    必须还回去，否则每收到一条自动回复，前台程序就被吞一次。
+    """
+    uia = FakeUia(current="测试群")
+    gui = FakeGui(uia=uia)
+    sender = sender_with(gui=gui)
+
+    result = sender.send_text(GROUP_ID, "你好")
+
+    assert result.ok is True
+    assert gui.restored_calls == 1
+
+
+def test_restores_foreground_even_when_send_raises() -> None:
+    """发送抛异常也要还原——否则用户窗口就永久卡在最小化状态。"""
+    uia = FakeUia(current="测试群")
+    gui = FakeGui(resp=RuntimeError("boom"), uia=uia)
+    sender = sender_with(gui=gui)
+
+    result = sender.send_text(GROUP_ID, "你好")
+
+    assert result.ok is False
+    assert gui.restored_calls == 1
+
+
+def test_restore_can_be_disabled() -> None:
+    uia = FakeUia(current="测试群")
+    gui = FakeGui(uia=uia)
+    sender = sender_with(gui=gui, restore_foreground=False)
+
+    sender.send_text(GROUP_ID, "你好")
+
+    assert gui.restored_calls == 0
+
+
+def test_restore_failure_does_not_change_send_result() -> None:
+    """还原失败只是体验问题，不能让调用方以为消息没发出去。"""
+    uia = FakeUia(current="测试群")
+
+    def _boom(with_blockers: bool = True) -> int:
+        raise RuntimeError("restore failed")
+
+    gui = FakeGui(uia=uia)
+    gui.release_foreground = _boom  # type: ignore[method-assign]
+    sender = sender_with(gui=gui)
+
+    result = sender.send_text(GROUP_ID, "你好")
+
+    assert result.ok is True

@@ -35,6 +35,11 @@ class ChannelConfig:
     verify_target_chat: bool = True
     #: 前台是全屏应用/黑名单进程时跳过发送，不抢焦点。
     skip_when_fullscreen: bool = True
+    #: 发送结束后取消微信置顶并还原被 minimize 的遮挡窗口。
+    #: vendor 的 ``ensure_visible()`` 会把挡住微信的窗口最小化以便截图/OCR，
+    #: 但**从不自动还原**——不调 ``release_foreground()`` 的话，用户每收到
+    #: 一条自动回复，VS Code / 浏览器就被永久吞进任务栏。
+    restore_foreground: bool = True
 
     self_wxid: str = ""
     whitelist: tuple[str, ...] = field(default_factory=tuple)
@@ -97,6 +102,7 @@ class ChannelConfig:
             verify_target_chat=get("VERIFY_TARGET_CHAT", "true").lower() in {"1", "true", "yes"},
             skip_when_fullscreen=get("SKIP_WHEN_FULLSCREEN", "true").lower()
             in {"1", "true", "yes"},
+            restore_foreground=get("RESTORE_FOREGROUND", "true").lower() in {"1", "true", "yes"},
             self_wxid=get("SELF_WXID"),
             whitelist=whitelist,
             wechatauto_path=get("WECHATAUTO_PATH"),

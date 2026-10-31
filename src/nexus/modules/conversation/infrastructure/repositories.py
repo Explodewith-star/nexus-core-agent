@@ -9,11 +9,13 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.application.ports import (
+    HistoryCursor,
+    HistoryMessage,
     InboundEventRecord,
     OutboxMessage,
     PendingMessage,
@@ -164,6 +166,66 @@ class SqlMessageRepository:
         await self._session.execute(stmt)
 
 
+class SqlConversationHistoryQuery:
+    """取会话最近若干条消息，供 Prompt 的「最近对话」段。
+
+    为什么必须按 ``occurred_at`` 而不是 ``channel_sequence`` 排序：
+    后者是渠道侧序号，跨渠道不可比（一个通道给 local_id，另一个给毫秒
+    时间戳），而 ``occurred_at`` 是归一后的语义时间。
+
+    ``before`` 排他上界是硬要求：当前正在处理的这条消息若也进历史，
+    Prompt 里会同时出现两份，模型容易把上一轮的问题重复回答。
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def recent_messages(
+        self,
+        *,
+        conversation_id: str,
+        cursor: HistoryCursor,
+        limit: int,
+    ) -> Sequence[HistoryMessage]:
+        if limit <= 0:
+            return []
+        # 定序键 (occurred_at, channel_sequence, message_id) 必须与
+        # SqlPendingMessageQuery.find_pending 完全一致，否则"历史上界"与实际
+        # 处理顺序会对不上。用元组比较而不是逐个字段写条件：
+        # 手写容易漏掉某一层，元组比较是数据库原生语义，没有歧义。
+        seq = func.coalesce(MessageRow.channel_sequence, -1)
+        cursor_seq = cursor.channel_sequence if cursor.channel_sequence is not None else -1
+        # 先按时间倒序取最近 N 条，再在 Python 里翻回正序：
+        # 直接正序 LIMIT 拿到的是"最早的 N 条"，那是会话开头而不是最近。
+        stmt = (
+            select(
+                MessageRow.message_id,
+                MessageRow.sender_channel_user_id,
+                MessageRow.occurred_at,
+                MessageRow.content,
+            )
+            .where(MessageRow.conversation_id == conversation_id)
+            .where(
+                tuple_(MessageRow.occurred_at, seq, MessageRow.message_id)
+                < tuple_(cursor.occurred_at, cursor_seq, cursor.message_id)
+            )
+            .order_by(MessageRow.occurred_at.desc(), seq.desc(), MessageRow.message_id.desc())
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        return [
+            HistoryMessage(
+                message_id=row.message_id,
+                sender_channel_user_id=row.sender_channel_user_id,
+                occurred_at=row.occurred_at,
+                content=row.content or {},
+            )
+            for row in reversed(rows)
+        ]
+
+
 class SqlPendingMessageQuery:
     """未决策消息的扫描。
 
@@ -199,6 +261,7 @@ class SqlPendingMessageQuery:
                 MessageRow.conversation_id,
                 MessageRow.sender_channel_user_id,
                 MessageRow.occurred_at,
+                MessageRow.channel_sequence,
                 MessageRow.content,
                 ConversationRow.tenant_id,
                 ConversationRow.workspace_id,
@@ -209,7 +272,13 @@ class SqlPendingMessageQuery:
             .join(ConversationRow, ConversationRow.conversation_id == MessageRow.conversation_id)
             .where(MessageRow.occurred_at >= since)
             .where(~decided)
-            .order_by(MessageRow.occurred_at, MessageRow.message_id)
+            # 与 SqlConversationHistoryQuery 的定序键保持一致：微信时间戳只到秒，
+            # 同一秒内的消息必须靠渠道序号区分先后，否则"历史上界"会错位。
+            .order_by(
+                MessageRow.occurred_at,
+                func.coalesce(MessageRow.channel_sequence, -1),
+                MessageRow.message_id,
+            )
             .limit(limit)
         )
         if exclude_sender:
@@ -230,6 +299,7 @@ class SqlPendingMessageQuery:
                 sender_channel_user_id=row.sender_channel_user_id,
                 occurred_at=row.occurred_at,
                 content=row.content or {},
+                channel_sequence=row.channel_sequence,
             )
             for row in rows
         ]

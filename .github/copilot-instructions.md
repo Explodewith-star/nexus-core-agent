@@ -51,6 +51,12 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   改发送路径时不要再去动窗口几何，那只会平白抢走用户的窗口。
 - **后台任务有两个（outbox relay + auto reply），共享一个 `stop` Event**。加第三个任务时沿用
   同一模式：`asyncio.create_task` + `stop.wait()` 可提前唤醒 + `finally` 里 cancel 并 await。
+- **消息定序必须用 `(occurred_at, channel_sequence, message_id)` 三元组**。微信 `create_time`
+  只到秒，同一秒内多条消息只靠时间无法定序：用 `<` 会把上一条一起排掉（历史永远为空），
+  用 `<=` + 排除当前 id 会把**还没轮到**的下一条算进来（模型看到"未来的问题"就会答非所问）。
+  `find_pending` 与 `recent_messages` 必须用同一套排序键，否则"历史上界"与实际处理顺序错位。
+- **Agent 自己的回复不进 `messages` 表**，它靠通道**回采**微信本地库作为普通事件报上来。
+  所以对话历史依赖通道回采；换掉通道时要确认它也会上报自己发出的消息，否则模型看不到自己说过什么。
 - **自引用外键必须 `deferrable=True, initially="DEFERRED"`**。否则 supersede/版本链无法在
   同一事务内完成（`fact_records.superseded_by` 就是因此改的）。
 - **新会话首次写消息：先 `conversations.save()` 再 `messages.add()`**。顺序反了直接

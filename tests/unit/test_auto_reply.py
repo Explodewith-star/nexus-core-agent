@@ -21,13 +21,19 @@ import pytest
 from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     AutoReplyWorker,
+    render_history,
     to_produce_command,
 )
-from nexus.modules.conversation.application.ports import PendingMessage
+from nexus.modules.conversation.application.ports import (
+    HistoryCursor,
+    HistoryMessage,
+    PendingMessage,
+)
 from nexus.modules.conversation.application.produce_response import (
     ProduceResponseHandler,
     ProduceResponseResult,
 )
+from nexus.modules.conversation.application.prompt import DIRECT_RULES, GROUP_RULES
 from nexus.modules.conversation.application.reply_pipeline import ReplyOutcome
 from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
@@ -129,11 +135,40 @@ def silent() -> Ok[Any]:
     )
 
 
+@dataclass
+class FakeHistory:
+    rows: list[HistoryMessage] = field(default_factory=list)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    error: Exception | None = None
+
+    async def recent_messages(
+        self,
+        *,
+        conversation_id: str,
+        cursor: HistoryCursor,
+        limit: int,
+    ) -> Sequence[HistoryMessage]:
+        self.calls.append(
+            {
+                "conversation_id": conversation_id,
+                "cursor": cursor,
+                "limit": limit,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        return self.rows
+
+
 def worker(
-    source: FakeSource, produce: FakeProduce, config: AutoReplyConfig = CONFIG
+    source: FakeSource,
+    produce: FakeProduce,
+    config: AutoReplyConfig = CONFIG,
+    history: FakeHistory | None = None,
 ) -> AutoReplyWorker:
     return AutoReplyWorker(
         source=source,
+        history=history or FakeHistory(),
         produce=cast(ProduceResponseHandler, produce),
         clock=FixedClock(),
         config=config,
@@ -145,6 +180,7 @@ def worker_with_sleep(
     produce: FakeProduce,
     slept: list[float],
     config: AutoReplyConfig = CONFIG,
+    history: FakeHistory | None = None,
 ) -> AutoReplyWorker:
     """注入假 sleep，用于断言拟人延迟而不真的等待。"""
 
@@ -153,6 +189,7 @@ def worker_with_sleep(
 
     return AutoReplyWorker(
         source=source,
+        history=history or FakeHistory(),
         produce=cast(ProduceResponseHandler, produce),
         clock=FixedClock(),
         config=config,
@@ -287,6 +324,153 @@ def test_config_rejects_empty_agent_identity() -> None:
     """没有自身身份就分不清"别人说的"和"我刚说的"，会自问自答。"""
     with pytest.raises(ValueError, match="agent_channel_user_id"):
         AutoReplyConfig(agent_channel_user_id="")
+
+
+# ------------------------------------------------------------ 人设分场景
+
+
+def test_direct_conversation_uses_direct_rules() -> None:
+    """私聊必须用「自然对话」人设。
+
+    这是真实踩过的坑：私聊里对方说「晚上好啊」，若沿用群聊那份
+    "只回答与工作、技术相关的具体问题"，模型会判定"纯寒暄不值得回复"
+    而沉默——真人体验是"装死"。
+    """
+    command = to_produce_command(pending(conversation_kind=ConversationKind.DIRECT), config=CONFIG)
+
+    assert command.stable.rules == DIRECT_RULES
+    assert "寒暄" in command.stable.rules
+
+
+def test_group_conversation_uses_group_rules() -> None:
+    command = to_produce_command(pending(conversation_kind=ConversationKind.GROUP), config=CONFIG)
+
+    assert command.stable.rules == GROUP_RULES
+    assert command.stable.rules != DIRECT_RULES
+
+
+def test_rules_for_dispatches_on_kind() -> None:
+    assert CONFIG.rules_for(ConversationKind.DIRECT) == DIRECT_RULES
+    assert CONFIG.rules_for(ConversationKind.GROUP) == GROUP_RULES
+    assert CONFIG.rules_for(ConversationKind.CHANNEL) == GROUP_RULES
+
+
+def test_max_chars_is_carried_into_command() -> None:
+    """字数上限必须走配置。硬编码 200 时实测回复 191/198 字反复撞线被截断。"""
+    config = AutoReplyConfig(agent_channel_user_id=AGENT, max_chars=600)
+
+    command = to_produce_command(pending(), config=config)
+
+    assert command.max_chars == 600
+
+
+# ------------------------------------------------------------ 对话历史
+
+
+def history_message(text: str, *, sender: str) -> HistoryMessage:
+    return HistoryMessage(
+        message_id=f"m-{text}",
+        sender_channel_user_id=sender,
+        occurred_at=NOW,
+        content={"parts": [{"type": "text", "text": text}]},
+    )
+
+
+def test_render_history_marks_who_said_what() -> None:
+    """不标发言人时，模型会把 Agent 自己上一轮的答案当成用户提问再答一遍。"""
+    rendered = render_history(
+        [
+            history_message("Redis 内存满了怎么办", sender="wxid_friend"),
+            history_message("先查 bigkeys", sender=AGENT),
+            history_message("那要是清完还满呢", sender="wxid_friend"),
+        ],
+        agent_id=AGENT,
+    )
+
+    assert rendered.splitlines() == [
+        "对方: Redis 内存满了怎么办",
+        "我: 先查 bigkeys",
+        "对方: 那要是清完还满呢",
+    ]
+
+
+def test_render_history_keeps_placeholders_for_media() -> None:
+    """非文本消息渲染成占位而不是丢弃，否则模型会以为那段对话不存在。"""
+    rendered = render_history(
+        [
+            HistoryMessage(
+                message_id="m-1",
+                sender_channel_user_id="wxid_friend",
+                occurred_at=NOW,
+                content={"parts": [{"type": "image", "media_ref": "m/1.jpg"}]},
+            )
+        ],
+        agent_id=AGENT,
+    )
+
+    assert rendered == "对方: [图片]"
+
+
+def test_render_history_keeps_quoted_text() -> None:
+    """引用段带着被引用的原文，丢掉会让"回复某句"失去语义。"""
+    rendered = render_history(
+        [
+            HistoryMessage(
+                message_id="m-1",
+                sender_channel_user_id="wxid_friend",
+                occurred_at=NOW,
+                content={
+                    "parts": [
+                        {"type": "quote", "quoted_text": "先清日志"},
+                        {"type": "text", "text": "清完了还是满"},
+                    ]
+                },
+            )
+        ],
+        agent_id=AGENT,
+    )
+
+    assert "先清日志" in rendered
+    assert "清完了还是满" in rendered
+
+
+async def test_run_once_injects_history_before_current_message() -> None:
+    """历史必须显式排除当前这条，否则 Prompt 里会有两份副本。"""
+    history = FakeHistory(rows=[history_message("上一句", sender="wxid_friend")])
+    produce = FakeProduce(result=sendable())
+
+    await worker(FakeSource(rows=[pending()]), produce, history=history).run_once()
+
+    assert len(history.calls) == 1
+    assert history.calls[0]["cursor"].message_id == "conv-1:1"
+    assert history.calls[0]["cursor"].occurred_at == NOW
+    assert history.calls[0]["limit"] == CONFIG.history_limit
+    assert produce.commands[0].recent_messages == "对方: 上一句"
+
+
+async def test_history_disabled_when_limit_is_zero() -> None:
+    history = FakeHistory(rows=[history_message("上一句", sender="wxid_friend")])
+    produce = FakeProduce(result=sendable())
+    config = AutoReplyConfig(
+        agent_channel_user_id=AGENT, history_limit=0, think_delay_seconds=(0.0, 0.0)
+    )
+
+    await worker(FakeSource(rows=[pending()]), produce, config=config, history=history).run_once()
+
+    assert history.calls == []
+    assert produce.commands[0].recent_messages == ""
+
+
+async def test_history_failure_does_not_block_reply() -> None:
+    """历史是增强项：查不到最多答得笨，抛出去会让消息永远卡在 pending。"""
+    history = FakeHistory(error=RuntimeError("db down"))
+    produce = FakeProduce(result=sendable())
+
+    tick = await worker(FakeSource(rows=[pending()]), produce, history=history).run_once()
+
+    assert tick.error is None
+    assert tick.replied is True
+    assert produce.commands[0].recent_messages == ""
 
 
 # ------------------------------------------------------------------ worker

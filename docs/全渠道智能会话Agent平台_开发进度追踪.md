@@ -3,8 +3,8 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-31  
-> 当前基线：**487 个测试全绿（主仓 357 unit+contract / 65 integration / 3 live，通道包 94），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 422（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
+> 当前基线：**536 个测试全绿（主仓 366 unit+contract / 69 integration / 3 live，通道包 98），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 435（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
 ---
@@ -16,13 +16,13 @@
 | **P0** 工程基线 | 分层成为 CI 可执行规则 | ✅ 完成 | 100% |
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
-| **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/决策/生成/真实发送全链路打通；剩 P3-R7（发送后还原窗口） | 98% |
-| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟡 链路完整，但对话质量有 4 项欠账（R10~R13） | 92% |
+| **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/决策/生成/真实发送/还原窗口全链路打通 | 100% |
+| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 剩 R3/R5（依赖 P5）、R8（成本）、R13（审计码结构化） | 96% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
 
-**全项目加权完成度：约 84%**
+**全项目加权完成度：约 86%**
 
 ---
 
@@ -111,8 +111,7 @@
 
 | 编号 | 欠账 | 阻塞原因 |
 |---|---|---|
-| **P5-R1** | `MemoryCandidate` 抽取用例（LLM 产出候选 → 验证 → 落库） | 需数据库 + P4-R1 |
-| **P5-R2** | Embedding + pgvector 检索（`IEmbeddingProvider` 适配硅基流动） | 需数据库 |
+| **P5-R1** | `MemoryCandidate` 抽取用例（LLM 产出候选 → 验证 → 落库） | 需数据库 + P4-R1 || **P5-R2** | Embedding + pgvector 检索（`IEmbeddingProvider` 适配硅基流动） | 需数据库 |
 | **P5-R3** | Rerank 与证据组装（`IRerankerProvider`） | 需 P5-R2 |
 | **P5-R4** | 事实落库与查询（`fact_records` 表 + 仓储） | 需数据库 |
 | **P5-R5** | 遗忘执行器（清理向量、图谱投影、摘要、缓存） | 需 P5-R2 |
@@ -192,9 +191,9 @@
 | **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
 | **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | ✅ **已闭合**（`-m live` 标记，3 条测试，不进自动闸门） | — | — |
 | **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
-| **P4-R10** | **对话历史装配**：`ProduceResponseCommand.recent_messages` 目前恒为 `""`，Agent 看不到上一句，带指代的问题（"那要是清完还满呢"）只能靠猜 | 未开始 | — | — |
-| **P4-R11** | **人设不分私聊/群聊**：`DEFAULT_RULES` 写死"你在群聊里答疑，只回答与工作、技术相关的具体问题"，私聊里打招呼（"晚上好啊"）会被模型判为寒暄而拒答，表现为"装死" | 未开始 | — | — |
-| **P4-R12** | **`max_chars` 无配置项**：`AutoReplyConfig` 未暴露，恒定走 `ProduceResponseCommand` 默认 200。实测回复 191/198 字，已两次撞线 | 未开始 | — | — |
+| **P4-R10** | **对话历史装配**：`ProduceResponseCommand.recent_messages` 之前恒为 `""`，Agent 看不到上一句，带指代的问题（"那要是清完还满呢"）只能靠猜 | ✅ **已闭合**（`ConversationHistoryQuery` + `render_history`，元组游标定序） | — | — |
+| **P4-R11** | **人设不分私聊/群聊**：`DEFAULT_RULES` 写死"你在群聊里答疑，只回答与工作、技术相关的具体问题"，私聊里打招呼（"晚上好啊"）会被模型判为寒暄而拒答，表现为"装死" | ✅ **已闭合**（`GROUP_RULES` / `DIRECT_RULES` + `rules_for(kind)`） | — | — |
+| **P4-R12** | **`max_chars` 无配置项**：恒定走默认 200。实测回复 191/198 字，两次撞线被截断 | ✅ **已闭合**（`NEXUS_AUTO_REPLY_MAX_CHARS`，默认 400） | — | — |
 | **P4-R13** | **`reason_code` 被塞入模型自由文本**：现在形如 `model_suppressed:纯寒暄，无工作技术内容，不值得回复`，无法 `GROUP BY` 统计、长度不可控。应只留枚举值，模型理由另存 `model_reason` | 未开始 | — | — |
 
 ### P4-R1 落地说明（已完成）
@@ -349,7 +348,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | **P3-R4** | 出站消费：订阅 CanonicalResponse 并调用 sender | ✅ **已闭合**（`ResponseConsumer`，10 测试） | — | — |
 | **P3-R5** | 新消息自动触发回复生成 | ✅ **已闭合**（`AutoReplyWorker`，19 单测 + 7 集成） | — | — |
 | **P3-R6** | **拟人节奏**：思考延迟 + 打字延迟 | ✅ **已闭合**（4~18s 随机 + 按字数模拟打字） | — | — |
-| **P3-R7** | **发送后不还原被最小化的遮挡窗口**：`ensure_visible()` 会最小化 VS Code/Edge 等窗口让微信置前，但从未调 `release_foreground()`，用户窗口一直保持最小化 | 未开始 | — | — |
+| **P3-R7** | **发送后不还原被最小化的遮挡窗口**：`ensure_visible()` 会最小化 VS Code/Edge 等窗口让微信置前，但从未调 `release_foreground()`，用户窗口一直保持最小化 | ✅ **已闭合**（`restore_foreground` 开关 + `finally` 里还原，4 测试） | — | — |
 | **P3-R5** | 新消息自动触发回复生成（否则只能手工 `POST /internal/replies`） | ✅ **已闭合**（`AutoReplyWorker`，15 单测 + 7 集成） | — | — |
 
 ### P3-R5 落地说明：自动回复桥接
@@ -488,6 +487,8 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **推翻错误归因：UIA 树不看窗口大小**。用户在 fishDev demo 里用小窗口就能发送，追查后发现自己上一轮把"最大化之后成功了"误当成因果。真相：微信 4.x 是 Qt 5.15 应用（`Qt51514QWindowIcon`），`QAccessible` 响应 `WM_GETOBJECT` 前先看 `Weixin.dll` 里一个运行时 active byte——**冷启动为 0 时整棵 mmui 子树不物化**，UIA 只见空壳。实测同进程对照：894×647 与 2574×1414 两种尺寸下树节点数**完全相同**（2 个节点、0 个 EditControl）。vendor `accessibility.py` 会扫出该 byte 的 RVA 热写成 1 并回读校验（树里出现 `mmui::` 才算成功），首次扫 198 MB 的 `Weixin.dll` 约 8 秒，之后按「版本+大小+mtime」缓存。实测预热后 `current_chat()` 与 `search_box_rect()` 均正常返回。修复：删除 `foreground.ensure_maximized`（它每次都会抢走用户窗口），改为 `UiaSender.start()` 里 `_warm_up_uia()` 预热——**必须在启动时做**，否则第一条消息会撞上"字节刚写、树未物化"而被目标会话校验拒绝发送 |
 | 2026-10-31 | **修复配置的两个静默坑**：① **通道进程从未加载 `.env`**——平台侧 pydantic-settings 自动读，通道是独立进程只读 `os.environ`，于是"在 `.env` 里填了白名单、通道却没按白名单过滤"且**不报错**。`main()` 现在显式 `load_dotenv(override=False)` 并打印实际使用的文件路径。② **空占位会被当成有效值**：`.env` 里 `NEXUS_CHANNEL_REDIS_URL=` 这种空行，`source.get()` 返回 `""` 而不是缺省值，url 变成空串、出站消费静默连不上。新增 `get_or()`，空字符串视同未设置。同时把白名单语义写进示例：填的是**会话 chat_id**（私聊才是对方 wxid，群聊是 `xxx@chatroom`），填错不报错、只是什么都采集不到 |
 | 2026-10-31 | **补齐拟人延迟（P3-R6），消除机器指纹**。用户实测发现大段回复来得太快。查证：191 字的回复从"收到消息"到"发出"全程 **4 秒**（2s 决策 + 1.8s 生成 + 剪贴板瞬间粘贴 191 字 + 0.35s 发送），而真人打 191 字要 2~5 分钟，且**每次延迟都不同**——"稳定"比"快"更致命。`rhythm` 的 calm 档管不到这里：它只控写动作间隔，而这条路径只有两个写动作，中间 `time.sleep(0.35)` 是 vendor 硬编码。补两层：**思考延迟**（收到→生成，随机 4~18s）+ **打字延迟**（发送前，`len/cps` 并 ±25% 抖动，默认 4 字/秒、上限 90s）。无法改成逐字输入（输入法状态不可控、候选词会出错、失败率陡增），只能靠粘贴前等待让整体时长接近真人。**这是故意变慢**，已写入 copilot-instructions 高危操作清单：用户抱怨"回得慢"时不能顺手调快 |
+| 2026-10-31 | **闭合 P4-R11 + P4-R10 + P4-R12：私聊能正常对话了**。用户实测发现私聊里说「晚上好啊」Agent 装死：`DEFAULT_RULES` 写死"你在群聊里答疑，只回答与工作、技术相关的具体问题"，模型据此判定"纯寒暄不值得回复"。人设必须分场景——私聊的社交语境不同，寒暄是期待被回应的开场白。新增 `GROUP_RULES` / `DIRECT_RULES` + `rules_for(kind)`。同时补上 `recent_messages`：此前恒为 `""`，模型看不到上一句，带指代的问题（"那要是清完还满呢"）只能靠猜。新增 `ConversationHistoryQuery`，只读、按 `(occurred_at, channel_sequence, message_id)` 元组取当前消息之前的历史，`render_history` 标 `我:` / `对方:` 让模型分得清谁说的。**踩了两个坑**：① 微信 `create_time` 只到秒，用 `occurred_at < before` 时同一秒内的上一条被一起排掉、历史永远为空；② 改成 `<=` + 排除当前 id 后，还没轮到处理的下一条反而进了历史（模型看到"未来的问题"，表现就是答非所问）。正解是完整三元组严格比较，且 `find_pending` 与历史查询必须用同一套排序键。`max_chars` 也从硬编码 200 变成配置项，默认 400（实测 191/198 字两次撞线被截断） |
+| 2026-10-31 | **闭合 P3-R7：发送后还原用户窗口**。vendor 的 `ensure_visible()` 为保证截图/OCR 拿到微信画面，会最小化挡住它的窗口，且**从不自动还原**（它的注释明确说批量发送时中途还原会重新挡住微信）。那是为批量发送做的取舍，而我们是"一条消息一次发送"——不还原的话用户每收到一条自动回复，VS Code/浏览器就被吞进任务栏。新增 `NEXUS_CHANNEL_RESTORE_FOREGROUND`（默认 true），在 `finally` 里调 `release_foreground(with_blockers=True)`，失败只记日志不影响"消息已发出"的判定。4 条测试（成功/抛异常/关闭开关/还原失败不改结果） |
 
 ---
 
@@ -522,18 +523,32 @@ uv run python -m nexus_channel_wechat
 | `NEXUS_AGENT_CHANNEL_USER_ID` | `wxid_nnl7suo7iwyd22` | 平台侧排除"自己发的消息"，为空则不启动 worker |
 | `NEXUS_AUTO_REPLY_*` | 默认 | 间隔 3s / 回看 300s / 思考延迟 4~18s |
 
-### 9.2 第一件事：验证真发（尚未完成）
+### 9.2 验证真发（✅ 已于 2026-10-31 01:26 完成）
 
-**这是唯一没跑过的新代码。** 已验证的只有：
+**证据链（不是"看起来像成功"，三条独立证据互相印证）**：
 
-- 采集 → 入库 → 自动决策 → 真实 LLM 生成 → 门禁 → outbox → Redis → 消费 → `dry` 打印（完整闭环，5 条消息覆盖正负场景）
-- UIA 预热（`UIA 控件树已就绪`）与启动自检 7 项全 OK
+1. 微信本地库 `get_messages("wxid_zmc0nknlz49h22")` 里存在 `local_id=257`，
+   `sender='wxid_nnl7suo7iwyd22'`（小号 = Agent 账号），内容是一段模型生成的
+   排查步骤——不是人手能顺手打出来的。
+2. `outbox` 里对应 `response_id=resp:wxid_zmc0nknlz49h22:8223837f...`。
+3. Redis 存在 `nexus:sent:wx-1:resp:wxid_zmc0nknlz49h22:8223837f... = 1`。
+   **这个键只在 `send_text` 返回 ok 后才写**，而 ok 的前提是 vendor 的
+   `send_msg(verify=True)` 做了数据库回读确认。
 
-**未验证**：真的把一条消息发进微信并落库确认。
+两次成功的实测对照：
 
-做法：启动上面两个服务，用大号私聊小号发一条**技术问题**（20 字左右），等约 1 分钟（思考 4~18s + 打字 5~8s），然后查：
+| 时间 | 输入 | 输出 | 耗时 | 备注 |
+|---|---|---|---|---|
+| 01:18:47 | Redis内存满了怎么办 | 完整排查步骤 | 12 秒 | **尚未加拟人延迟**——正是这次让用户提出"回得太快" |
+| ~01:26:54 | Redis官网在哪里 | `redis.io` | ~15 秒 | 思考 13s + 打字 2s，**新代码生效** |
+
+**结论：`uia` 真发送路径已验证可用，包括拟人延迟。** `ensure_maximized` 删除后
+小窗口下同样能发——印证了 §9.4 第 1 条。
+
+复验方法（改动发送路径后重跑）：
 
 ```powershell
+# 起服务后，用大号私聊小号发一条 20 字左右的技术问题，等约 30 秒
 docker exec nexus-postgres psql -U nexus -d nexus `
   -c "SELECT kind, reason_code, target_message_id FROM chat_actions ORDER BY action_id DESC LIMIT 5;"
 ```
@@ -553,11 +568,11 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 
 | 优先级 | 编号 | 问题 | 为什么重要 |
 |---|---|---|---|
-| **P0** | — | 真发未验证 | 见 9.2，这是唯一未跑的代码路径 |
-| P1 | **P4-R11** | 人设不分私聊/群聊 | 私聊里说「晚上好啊」会被判寒暄而拒答，真人试用第一句就"装死" |
-| P1 | **P4-R10** | `recent_messages` 恒为空 | 带指代的问题（"那要是清完还满呢"）只能靠猜 |
-| P1 | **P3-R7** | 发送后不还原用户窗口 | `ensure_visible()` 会最小化遮挡窗口，从未调 `release_foreground()` |
-| P2 | **P4-R12** | `max_chars` 硬编码 200 | 实测 191/198 字，已两次撞线 |
+| ~~P0~~ | — | ~~真发未验证~~ | ✅ 已完成，见 9.2 |
+| ~~P1~~ | ~~P4-R11~~ | ~~人设不分私聊/群聊~~ | ✅ 已闭合（`GROUP_RULES` / `DIRECT_RULES`） |
+| ~~P1~~ | ~~P4-R10~~ | ~~`recent_messages` 恒为空~~ | ✅ 已闭合（元组游标装配历史） |
+| ~~P1~~ | ~~P3-R7~~ | ~~发送后不还原用户窗口~~ | ✅ 已闭合（`restore_foreground`） |
+| ~~P2~~ | ~~P4-R12~~ | ~~`max_chars` 硬编码 200~~ | ✅ 已闭合（默认 400，可配） |
 | P2 | **P4-R13** | `reason_code` 塞模型自由文本 | 形如 `model_suppressed:纯寒暄...`，无法 `GROUP BY` 统计 |
 | P2 | **P4-R8** | 成本恒为 `null` | 跑了十几次调用，账面上看不到花了多少钱 |
 | P3 | **TD-7** | `OutboxRelay` 缺 `SKIP LOCKED` | 双实例会重复投递 |
@@ -579,12 +594,12 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 按「用户能立刻感知」排序，而不是按 P 编号：
 
 ```text
-1. 验证真发（P0，见 9.2）
-2. P4-R11 人设分场景        —— 改动最小、观感提升最大
-3. P3-R7  发送后还原窗口    —— 不修的话每次发送都在打扰用户
-4. P4-R10 对话历史装配      —— 让"对话"名副其实
-5. P4-R13 reason_code 结构化 —— 为统计打基础，顺手做
-6. P4-R12 max_chars 可配
+1. ✅ 验证真发（见 9.2）
+2. ✅ P4-R11 人设分场景
+3. ✅ P3-R7  发送后还原窗口
+4. ✅ P4-R10 对话历史装配
+5. ✅ P4-R12 max_chars 可配
+6. P4-R13 reason_code 结构化 —— 为统计打基础，顺手做
 7. P4-R8  成本聚合
 8. P5-R1~R6 记忆治理        —— 需要单独一轮，是核心卖点
 ```

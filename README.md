@@ -168,6 +168,9 @@ uv run python scripts/gen_contracts.py
 | `NEXUS_AUTO_REPLY_THINK_DELAY_MAX_SECONDS` | `18.0` | 同上，上限 |
 | `NEXUS_CHANNEL_TYPING_SPEED_CPS` | `4.0` | 模拟打字速度（字/秒）。**风控用，勿调快** |
 | `NEXUS_CHANNEL_TYPING_MAX_SECONDS` | `90` | 单条模拟打字等待上限 |
+| `NEXUS_CHANNEL_RESTORE_FOREGROUND` | `true` | 发送后还原被 vendor 最小化的遮挡窗口 |
+| `NEXUS_AUTO_REPLY_HISTORY_LIMIT` | `12` | Prompt 装配多少条历史消息，`0` 关闭 |
+| `NEXUS_AUTO_REPLY_MAX_CHARS` | `400` | 单条回复字数上限 |
 
 > ⚠️ `NEXUS_AGENT_CHANNEL_USER_ID` 为空时 `/health` 会报 `auto_reply_ready: false`，
 > 此时只能手工 `POST /internal/replies` 触发生成。把它配上，通道推上来的消息才会自动走
