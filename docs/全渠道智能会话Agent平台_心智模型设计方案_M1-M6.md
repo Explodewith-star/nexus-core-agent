@@ -296,7 +296,7 @@ M1 没做，M3 的反思没有"当下的我"可以挂靠。
 | `--cold`（同一句「在吗」） | 生人：`在啊`；熟人：`在。 / 你倒是冒头了，这几天没声没息的` —— 关系维度可分辨 |
 | 挑衅递进四轮 | `neutral → annoyed → annoyed → warmed`，注入文本逐轮变化，道歉后回温 |
 | 独白 | 四轮全部产出，且都读得出来"她在忍" |
-| 闸门 | `gate.py --full` 8 步全绿：664 unit+contract / 122 integration |
+| 闸门 | `gate.py --full` 8 步全绿：664 unit+contract / 126 integration |
 
 ### 9.5 已知风险
 
