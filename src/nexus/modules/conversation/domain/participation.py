@@ -82,6 +82,26 @@ class ParticipationReason(StrEnum):
     BUDGET_EXHAUSTED = "budget_exhausted"
     NO_SIGNAL = "no_signal"
 
+    @property
+    def is_directed(self) -> bool:
+        """对方是否在直接对 Agent 说话（而不是 Agent 自己去插话）。
+
+        这个区分必须一路传到生成环节：被 @ 了还让模型"自己判断值不值得回"，
+        结果就是真机实测那句「@我真的不是肥鱼 你在吗？」被判成
+        ``should_send=false``——用户看到的是"它不理我"。
+        """
+        return self in _DIRECTED_REASONS
+
+
+_DIRECTED_REASONS = frozenset(
+    {
+        ParticipationReason.DIRECT_MESSAGE,
+        ParticipationReason.DIRECT_MENTION,
+        ParticipationReason.REPLY_TO_AGENT,
+        ParticipationReason.DIRECT_QUESTION,
+    }
+)
+
 
 @dataclass(frozen=True, kw_only=True)
 class ParticipationSignal(ValueObject):

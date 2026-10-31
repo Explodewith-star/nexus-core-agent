@@ -56,7 +56,9 @@ class FakeLlm:
         )
 
 
-def command(*, memory: str = "", max_chars: int = 200) -> GenerateReplyCommand:
+def command(
+    *, memory: str = "", max_chars: int = 200, reason: ParticipationReason | None = None
+) -> GenerateReplyCommand:
     return GenerateReplyCommand(
         conversation_id="c1",
         message=IncomingMessage(
@@ -67,7 +69,7 @@ def command(*, memory: str = "", max_chars: int = 200) -> GenerateReplyCommand:
         ),
         decision=ParticipationDecision(
             should_reply=True,
-            reason=ParticipationReason.DIRECT_MENTION,
+            reason=reason or ParticipationReason.DIRECT_MENTION,
             message_id="m1",
             estimated_cost=5,
             confidence=1.0,
@@ -258,3 +260,28 @@ async def test_instruction_carries_budget_and_reason() -> None:
     assert "50 字" in user_content
     assert "direct_mention" in user_content
     assert "should_send" in user_content
+
+
+async def test_directed_message_must_be_answered() -> None:
+    """被点名时不能给模型"可以不回"的许可。
+
+    真机实测：群里「@我真的不是肥鱼 你在吗」判成 ``model_suppressed``，
+    理由"只是点名确认在不在，不需要回复"——用户看到的就是它不理人。
+    """
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "在。"}))
+
+    await generator(llm).generate(command(reason=ParticipationReason.DIRECT_MENTION))
+
+    user_content = llm.requests[0].messages[1].content
+    assert "必须给出回复" in user_content
+    assert "不值得回复" not in user_content
+
+
+async def test_undirected_message_allows_declining() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "在。"}))
+
+    await generator(llm).generate(command(reason=ParticipationReason.INTEREST_MATCH))
+
+    user_content = llm.requests[0].messages[1].content
+    assert "不值得接" in user_content
+    assert "必须给出回复" not in user_content

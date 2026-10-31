@@ -188,8 +188,19 @@ class ReplyGenerator:
             f"回复理由：{command.decision.reason.value}",
             f"字数上限：{max_chars} 字，超出会被截断。",
             '输出 JSON：{"should_send": true/false, "reply": "...", "reason": "..."}',
-            "如果这条消息不值得回复（例如只是寒暄、表情、或与你无关），should_send 设为 false。",
         ]
+        if command.decision.reason.is_directed:
+            lines.append(
+                "这条消息是直接对你说的（私聊 / 被 @ / 引用了你的话），必须给出回复，"
+                "不要用 should_send=false 回避；寒暄、试探、确认你在不在都算正常对话。"
+                "只有内容确实无从回应时才设 false。"
+            )
+        else:
+            lines.append(
+                "这条消息没有点你，是你在判断要不要插话。"
+                "如果它不值得接（例如没有营养、与你不相关、别人已经在聊自己的事），"
+                "should_send 设为 false。"
+            )
         if command.extra_instruction:
             lines.append(command.extra_instruction)
         return "\n".join(lines)

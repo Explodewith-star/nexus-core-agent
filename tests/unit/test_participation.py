@@ -203,3 +203,20 @@ def test_high_information_examples(text: str) -> None:
 
 def test_none_text_is_not_low_information() -> None:
     assert is_low_information(None) is False
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (ParticipationReason.DIRECT_MESSAGE, True),
+        (ParticipationReason.DIRECT_MENTION, True),
+        (ParticipationReason.REPLY_TO_AGENT, True),
+        (ParticipationReason.DIRECT_QUESTION, True),
+        (ParticipationReason.INTEREST_MATCH, False),
+        (ParticipationReason.NO_SIGNAL, False),
+    ],
+)
+def test_is_directed_only_for_reasons_aimed_at_the_agent(
+    reason: ParticipationReason, expected: bool
+) -> None:
+    assert reason.is_directed is expected
