@@ -165,21 +165,27 @@ class AutoReplyConfig:
     只有一条"喜欢摄影"就决定要不要插话，等于用一个标签代表一个人。
     """
 
-    merge_quiet_seconds: float = 1.5
-    """静默窗（W5 消息聚合）：这个会话安静这么久才算"这一批说完了"。
+    merge_quiet_seconds: float = 6.0
+    """静默窗（W5 消息聚合）：最后一条消息安静这么久，才算"这一批说完了"。
 
-    取值必须 **不大于 ``think_delay_seconds`` 的下限**——那样单条消息的额外等待
-    恒为 0（静默窗被已有的拟人延迟吸收）。调大到超过 think_delay 下限，就等于
-    给每一条回复都加延迟。
+    **按实测节奏定，不是按直觉定。** 2026-10-31 真机测到对方连发三句的间隔是
+    3~6 秒，而当时的 1.5 秒窗口只能合并相邻两条——第一版把 1.5 秒当成"够快了"，
+    实际是所有参考实现里最小的（OpenClaw 默认 2 秒、WhatsApp 5 秒）。
 
-    ``0`` 关闭聚合（每条消息单独回），用于对照与测试。
+    代价是单条消息最多多等 ``quiet - 已过时间``：``think_delay``（2~8 秒）会吸收
+    大部分，实测平均只多约 1 秒。**宁可多等 1 秒，也不要半合并。**
+
+    ``0`` 关闭聚合（总开关），退回"一条消息一条回复"。
     """
 
-    merge_max_wait_seconds: float = 10.0
+    merge_max_wait_seconds: float = 20.0
     """硬上限：对方一直不停发，到这个时间也必须先回一次。
 
     没有这个上限，一个连续刷屏的用户能让它永远不开口。语音 agent 的
     endpointing 把它叫 ``max wait``，n8n 的 debounce 节点叫 ``Max Wait Time``。
+
+    必须明显大于 ``merge_quiet_seconds``：否则窗口还没走完就被上限掐断，
+    等于静默窗白设。
     """
 
     merge_max_messages: int = 5
@@ -463,7 +469,8 @@ def speakers_label(
 
 #: 聚合等待最多重查几轮。有界是硬要求：单测里的 FixedClock 不前进，
 #: 无界循环会直接挂死；生产环境上一个刷屏的会话也不能卡住整个 worker。
-_MERGE_MAX_ROUNDS = 3
+#: 4 轮够盖住「静默窗 6 秒 × 三连发」这种最常见的形态。
+_MERGE_MAX_ROUNDS = 4
 
 
 def _has_non_text(items: Sequence[PendingMessage]) -> bool:
@@ -945,9 +952,11 @@ class AutoReplyWorker:
         最后那几秒进的话会漏掉，而漏掉的那句下一轮会变成一条独立回复——
         正是要消除的模式。
 
-        **只有真的看到第二句才等**：``think_delay`` 已经等了 2~8 秒，这段时间里
-        如果还有下一句，它早就进来了。单条消息不等待，才能保住
-        「单条消息零额外延迟」这个前提（见 W5 文档 §6）。
+        **为什么单条消息也要等**：第一版只在"已经看到第二句"时才等，结果
+        对方按 3~6 秒节奏连发三句时，第一句在我们决定时还是孤零零的一条，
+        于是被单独回了，后面两条又各自成批。**半合并比不合并更难理解**——
+        用户看到的是"有时候合并、有时候不合并"。所以窗口是无条件的：
+        最后一条安静满 ``merge_quiet_seconds`` 才开口。
 
         等待有界：最多重查 ``_MERGE_MAX_ROUNDS`` 轮，且总时长不超过
         ``merge_max_wait_seconds``。无界循环会让一个刷屏的会话卡住整个 worker，
@@ -959,14 +968,6 @@ class AutoReplyWorker:
             # 0 = 关闭聚合（总开关）。运维要"每条消息单独回"时只改这一个值，
             # 不用同时去动 merge_max_messages。
             return PendingTurn(items=(head,))
-        if len(turn) == 1:
-            # 只有一句：不等待。``think_delay`` 已经等了 2~8 秒，这段时间里如果
-            # 还有下一句，它早就进来了。再等就是纯粹的额外延迟——正好违背
-            # 「单条消息零额外延迟」这个前提。
-            #
-            # 唯一漏掉的情形：第一句处理完、第二句恰好在 think_delay 结束后才到。
-            # 那时第二句会走自己的轮次，行为与聚合上线前一致，不会更糟。
-            return turn
 
         deadline = self._clock.now() + timedelta(seconds=self._config.merge_max_wait_seconds)
         for _ in range(_MERGE_MAX_ROUNDS):

@@ -58,12 +58,32 @@ CONFIG = AutoReplyConfig(
     agent_channel_user_id=AGENT,
     lookback_seconds=300,
     think_delay_seconds=(0.0, 0.0),
+    # 单测里的 FixedClock 不前进，真等静默窗会变成 4×6 秒的真空转。
+    # 需要验证聚合的用例显式传一个正数并配 SteppingClock。
+    merge_quiet_seconds=0.0,
 )
 
 
 class FixedClock:
     def now(self) -> datetime:
         return NOW
+
+
+class SteppingClock:
+    """随 sleep 前进的时钟。
+
+    聚合等待靠"消息年龄"判断该不该继续等，而消息年龄是**时钟减去 occurred_at**。
+    用 FixedClock 测它只会原地转满轮数，既慢又测不出真实行为。
+    """
+
+    def __init__(self, start: datetime = NOW) -> None:
+        self._now = start
+
+    def now(self) -> datetime:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now = self._now + timedelta(seconds=seconds)
 
 
 # ---------------------------------------------------------------- 测试替身
@@ -472,7 +492,10 @@ async def test_thin_profile_does_not_score() -> None:
         profile=profile,
         scorer=scorer,
         config=AutoReplyConfig(
-            agent_channel_user_id=AGENT, think_delay_seconds=(0.0, 0.0), interest_min_terms=3
+            agent_channel_user_id=AGENT,
+            think_delay_seconds=(0.0, 0.0),
+            interest_min_terms=3,
+            merge_quiet_seconds=0.0,
         ),
     )
     await subject.run_once()
@@ -824,7 +847,10 @@ async def test_history_disabled_when_limit_is_zero() -> None:
     history = FakeHistory(rows=[history_message("上一句", sender="wxid_friend")])
     produce = FakeProduce(result=sendable())
     config = AutoReplyConfig(
-        agent_channel_user_id=AGENT, history_limit=0, think_delay_seconds=(0.0, 0.0)
+        agent_channel_user_id=AGENT,
+        history_limit=0,
+        think_delay_seconds=(0.0, 0.0),
+        merge_quiet_seconds=0.0,
     )
 
     await worker(FakeSource(rows=[pending()]), produce, config=config, history=history).run_once()
@@ -996,7 +1022,10 @@ async def test_recall_disabled_when_limit_is_zero() -> None:
     recall = FakeRecall(hits=[recalled("很久以前的一句话")])
     produce = FakeProduce(result=sendable())
     config = AutoReplyConfig(
-        agent_channel_user_id=AGENT, recall_limit=0, think_delay_seconds=(0.0, 0.0)
+        agent_channel_user_id=AGENT,
+        recall_limit=0,
+        think_delay_seconds=(0.0, 0.0),
+        merge_quiet_seconds=0.0,
     )
 
     await worker(FakeSource(rows=[pending()]), produce, config=config, recall=recall).run_once()
@@ -1162,6 +1191,8 @@ async def test_think_delay_is_applied_before_deciding() -> None:
         agent_channel_user_id=AGENT,
         think_delay_seconds=(4.0, 18.0),
         random_seed=7,
+        # 聚合窗口关掉：这条用例只测拟人延迟，多出来的聚合等待会混进 slept
+        merge_quiet_seconds=0.0,
     )
 
     await worker_with_sleep(source, produce, slept, config).run_once()
@@ -1224,6 +1255,11 @@ def burst(*texts: str, **overrides: object) -> list[PendingMessage]:
         base.update(overrides)
         rows.append(pending(**base))
     return rows
+
+
+#: 打开聚合的配置。``CONFIG`` 里聚合是关的（单测的 FixedClock 不前进，
+#: 真等静默窗只会变成空转），要验证聚合的用例显式用这个。
+MERGE_CONFIG = replace(CONFIG, merge_quiet_seconds=0.01)
 
 
 def test_select_turn_keeps_only_the_same_conversation() -> None:
@@ -1302,7 +1338,7 @@ async def test_burst_produces_one_generation_for_the_whole_turn() -> None:
     )
     produce = FakeProduce(result=silent())
 
-    await worker(source, produce).run_once()
+    await worker(source, produce, MERGE_CONFIG).run_once()
 
     assert len(produce.commands) == 1, "一批只允许一次生成"
     command = produce.commands[0]
@@ -1312,35 +1348,88 @@ async def test_burst_produces_one_generation_for_the_whole_turn() -> None:
     assert command.signal.text == "我想问下\n服务器磁盘满了\n怎么处理"
 
 
-async def test_single_message_does_not_trigger_a_merge_wait() -> None:
-    """单条消息不等待：``think_delay`` 已经替它等过了。
+async def test_single_message_waits_exactly_the_quiet_window() -> None:
+    """单条消息也要等安静窗——只是等到就走，不会无限等。
 
-    「单条消息零额外延迟」是这套设计能成立的前提，一旦破了，之前那次
-    时延优化等于白做。
+    第一版只在"已经看到第二句"时才等，结果对方按 3~6 秒节奏连发三句时，
+    第一句在我们决定时还是孤零零的一条，于是被单独回了。**半合并比不合并
+    更难理解**，所以窗口是无条件的。
     """
+    clock = SteppingClock()
     sleeps: list[float] = []
 
     async def record(seconds: float) -> None:
         sleeps.append(seconds)
+        clock.advance(seconds)
 
-    source = FakeSource(rows=burst("只有一句", conversation_kind=ConversationKind.DIRECT))
     config = replace(CONFIG, think_delay_seconds=(0.0, 0.0), merge_quiet_seconds=1.5)
+    auto = AutoReplyWorker(
+        source=FakeSource(rows=burst("只有一句", conversation_kind=ConversationKind.DIRECT)),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, FakeProduce(result=silent())),
+        clock=clock,
+        config=config,
+        sleep=record,
+    )
 
+    await auto.run_once()
+
+    assert sleeps == [1.5], "只等一个静默窗，不重复等"
+
+
+async def test_endless_burst_is_cut_off_by_the_hard_limit() -> None:
+    """对方一直不停发时，到硬上限必须先回一次，否则它永远不开口。
+
+    n8n 的 debounce 节点把这条叫 ``Max Wait Time``，语音 agent 的 endpointing
+    叫 ``max wait``——无论怎么实现，"只有静默窗没有上限"都是必须避开的坑。
+    """
+    clock = SteppingClock()
+    sleeps: list[float] = []
+    source = FakeSource(rows=burst("一", conversation_kind=ConversationKind.DIRECT))
+
+    async def keep_talking(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.advance(seconds)
+        # 每次都再补一句"刚发的"，模拟对方一直在打字
+        rows = source.rows
+        source.rows = [
+            *rows,
+            pending(
+                message_id=f"conv-1:{len(rows) + 1}",
+                channel_sequence=len(rows) + 1,
+                conversation_kind=ConversationKind.DIRECT,
+                occurred_at=clock.now(),
+                content={"parts": [{"type": "text", "text": "还有"}], "mentions": []},
+            ),
+        ]
+
+    config = replace(
+        CONFIG,
+        think_delay_seconds=(0.0, 0.0),
+        merge_quiet_seconds=6.0,
+        merge_max_wait_seconds=20.0,
+    )
     auto = AutoReplyWorker(
         source=source,
         history=FakeHistory(),
         produce=cast(ProduceResponseHandler, FakeProduce(result=silent())),
-        clock=FixedClock(),
+        clock=clock,
         config=config,
-        sleep=record,
+        sleep=keep_talking,
     )
+
     await auto.run_once()
 
-    assert sleeps == []
+    assert sum(sleeps) <= 20.0, "总等待不能超过硬上限"
+    assert 0 < len(sleeps) <= 4, "轮数有界（有界循环是防挂死的硬要求）"
 
 
 async def test_media_in_the_batch_flushes_without_waiting() -> None:
-    """批里有图片就立即处理，不让那张图陪着等静默窗。"""
+    """批里有图片就立即处理，不让那张图陪着等静默窗。
+
+    发一张图通常意味着"我说完了，看这个"——再等 6 秒观感很差。
+    OpenClaw 对所有渠道都是这么处理的。
+    """
     sleeps: list[float] = []
 
     async def record(seconds: float) -> None:
@@ -1355,20 +1444,19 @@ async def test_media_in_the_batch_flushes_without_waiting() -> None:
             content={"parts": [{"type": "image", "url": "x"}], "mentions": []},
         )
     )
-    config = replace(CONFIG, think_delay_seconds=(0.0, 0.0), merge_quiet_seconds=1.5)
+    config = replace(CONFIG, think_delay_seconds=(0.0, 0.0), merge_quiet_seconds=6.0)
     auto = AutoReplyWorker(
         source=FakeSource(rows=rows),
         history=FakeHistory(),
         produce=cast(ProduceResponseHandler, FakeProduce(result=silent())),
-        clock=FixedClock(),
+        clock=SteppingClock(),
         config=config,
         sleep=record,
     )
 
     await auto.run_once()
 
-    assert sleeps == []
-    assert sleeps == [] or all(s <= 0 for s in sleeps)
+    assert sleeps == [], "有媒体就不能等"
 
 
 async def test_group_burst_labels_each_speaker() -> None:
@@ -1411,7 +1499,7 @@ async def test_group_burst_labels_each_speaker() -> None:
     )
     produce = FakeProduce(result=silent())
 
-    await worker(FakeSource(rows=rows), produce, history=history).run_once()
+    await worker(FakeSource(rows=rows), produce, MERGE_CONFIG, history=history).run_once()
 
     command = produce.commands[0]
     assert command.signal.text == "成员1: 你看下这个\n成员2: 我也想问"
@@ -1421,7 +1509,7 @@ async def test_turn_scope_is_reported_on_the_tick() -> None:
     """tick 要能说出"这一轮吃掉了哪几条"，否则另外两条像是凭空消失。"""
     source = FakeSource(rows=burst("一", "二", conversation_kind=ConversationKind.DIRECT))
 
-    tick = await worker(source, FakeProduce(result=silent())).run_once()
+    tick = await worker(source, FakeProduce(result=silent()), MERGE_CONFIG).run_once()
 
     assert tick.covered == ("conv-1:2", "conv-1:1"), "批尾在前"
     assert tick.merged == 1
@@ -1437,6 +1525,6 @@ async def test_history_cursor_is_the_batch_head_not_the_tail() -> None:
     history = FakeHistory()
     source = FakeSource(rows=burst("一", "二", "三", conversation_kind=ConversationKind.DIRECT))
 
-    await worker(source, FakeProduce(result=silent()), history=history).run_once()
+    await worker(source, FakeProduce(result=silent()), MERGE_CONFIG, history=history).run_once()
 
     assert history.calls[0]["cursor"].message_id == "conv-1:1", "上界是批首"
