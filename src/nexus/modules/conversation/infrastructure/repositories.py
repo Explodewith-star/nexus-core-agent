@@ -395,6 +395,7 @@ class SqlChatActionRepository:
         occurred_at: datetime,
         target_message_id: str | None = None,
         reason_code: str | None = None,
+        model_reason: str | None = None,
         cost_micro_usd: int = 0,
     ) -> None:
         self._session.add(
@@ -404,6 +405,7 @@ class SqlChatActionRepository:
                 kind=kind,
                 target_message_id=target_message_id,
                 reason_code=reason_code,
+                model_reason=model_reason,
                 cost_micro_usd=cost_micro_usd,
                 occurred_at=occurred_at,
             )

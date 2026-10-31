@@ -5,6 +5,10 @@ DR-004 要求"按 provider × model × 能力记录 token、延迟、请求数"�
 
 因此价格表统一用 **微美元 / 每百万 token** 表示（整数）：
 ``3000`` 即 $0.003 / 1M tokens。所有计算走整数，不引入浮点。
+
+**为什么在 application 层而不是 infra**：这里是纯计算 + 一张常量价目表，
+没有 IO、没有框架、不读时钟（``is_peak_hour`` 收显式时间）。
+用例层要算成本，放在 infra 会迫使「application 依赖 infra」。
 """
 
 from __future__ import annotations

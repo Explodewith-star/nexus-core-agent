@@ -12,9 +12,9 @@ from nexus.shared.application.llm import (
     LlmRole,
     LlmUsage,
 )
+from nexus.shared.application.pricing import DEEPSEEK_FLASH
 from nexus.shared.domain.errors import InvalidValueError
 from nexus.shared.infra.llm_tracing import TracedLlmProvider, cost_of
-from nexus.shared.infra.pricing import DEEPSEEK_FLASH
 from nexus.shared.infra.tracing import InMemoryTracer, NoopTracer, configure_tracing
 
 NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)  # 北京 20:00，低谷
@@ -181,7 +181,7 @@ def test_cost_of_handles_unknown_model() -> None:
 
 
 def test_invalid_requests_are_rejected_by_pricing() -> None:
-    from nexus.shared.infra.pricing import ModelPricing
+    from nexus.shared.application.pricing import ModelPricing
 
     with pytest.raises(InvalidValueError):
         ModelPricing(

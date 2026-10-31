@@ -215,6 +215,7 @@ class ChatActionRepository(Protocol):
         occurred_at: datetime,
         target_message_id: str | None = None,
         reason_code: str | None = None,
+        model_reason: str | None = None,
         cost_micro_usd: int = 0,
     ) -> None: ...
 

@@ -24,8 +24,8 @@ from datetime import datetime
 
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.llm import LlmProvider, LlmRequest, LlmResponse
+from nexus.shared.application.pricing import ModelPricing, is_peak_hour, pricing_for
 from nexus.shared.application.tracing import Tracer
-from nexus.shared.infra.pricing import ModelPricing, is_peak_hour, pricing_for
 
 
 @dataclass(frozen=True, kw_only=True)

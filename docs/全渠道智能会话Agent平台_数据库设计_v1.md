@@ -93,6 +93,7 @@ shared（跨模块）
 | `0001_init` | 4 张管道表 | — ✅ |
 | `0002_conversation` | `autonomy_budgets` / `chat_actions` | P4-R1、P4-R2 |
 | `0003_knowledge` | `fact_records` / `memory_candidates` / `forget_requests` / `embeddings` | P5-R1、P5-R4 |
+| `0004_reason_code_and_indexes` | `chat_actions.model_reason` + 两个扫描索引 | P4-R13 ✅ |
 | `0004_identity_governance` | `persons` / `channel_identities` / `identity_aliases` / `consent_ledger` / `audit_log` / `channel_instances` | P4-R4、P7-R5 |
 | `0005_platform` | `external_resource_mapping` / `cost_ledger` | P4-R8、P6-R3 |
 
@@ -135,7 +136,8 @@ CREATE TABLE chat_actions (
     conversation_id     TEXT        NOT NULL,
     kind                TEXT        NOT NULL,   -- reply / react / no_reply / proactive
     target_message_id   TEXT,
-    reason_code         TEXT,                   -- ParticipationReason
+    reason_code         TEXT,                   -- 机器码，闭集，可 GROUP BY
+    model_reason        TEXT,                   -- 模型自己给的理由原话（自由文本）
     cost_micro_usd      BIGINT      NOT NULL DEFAULT 0,
     occurred_at         TIMESTAMPTZ NOT NULL,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -146,6 +148,13 @@ CREATE INDEX ix_chat_actions_conversation_time ON chat_actions (conversation_id,
 CREATE INDEX ix_chat_actions_target ON chat_actions (conversation_id, target_message_id)
     WHERE target_message_id IS NOT NULL;
 ```
+
+**为什么 `reason_code` 与 `model_reason` 分开**：审计码要能 `GROUP BY`（所以必须是闭集机器码），
+模型给的理由要能读（所以是自由文本）。两者塞进一个字段会让前者被污染——实测曾写成
+`model_suppressed:纯寒暄，无工作技术内容，不值得回复`，既无法聚合也无法约束长度。
+
+**`cost_micro_usd` 是汇总值不是单次调用**：`audit.model_calls[].cost_micro_usd` 记每次调用，
+这张表记一次决策的总和，便于直接 `SELECT sum(cost_micro_usd)` 回答"这个月花了多少"。
 
 **不加外键到 messages**：`target_message_id` 可能指向未入库的历史消息（微信通道首次启动只回看 120 秒）。
 

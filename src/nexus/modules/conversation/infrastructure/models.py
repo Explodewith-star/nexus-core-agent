@@ -151,7 +151,11 @@ class ChatActionRow(Base):
     conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     target_message_id: Mapped[str | None] = mapped_column(Text)
+    #: **机器码**，可 ``GROUP BY``。形如 ``no_signal`` / ``model_suppressed``。
     reason_code: Mapped[str | None] = mapped_column(Text)
+    #: 模型自己给出的理由原话（自由文本）。与 ``reason_code`` 分开存，
+    #: 因为前者要能聚合、后者要能读，塞进同一个字段会互相污染。
+    model_reason: Mapped[str | None] = mapped_column(Text)
     cost_micro_usd: Mapped[int] = mapped_column(
         BigInteger, nullable=False, server_default=text("0")
     )

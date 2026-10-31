@@ -82,7 +82,14 @@ class FakeLlm:
         self.requests.append(request)
         if isinstance(self._outcome, Exception):
             raise self._outcome
-        return LlmResponse(text=self._outcome, model=request.model, usage=LlmUsage(), latency_ms=7)
+        return LlmResponse(
+            text=self._outcome,
+            model=request.model,
+            # 带真实量级的用量：成本核算与缓存命中率都靠它，
+            # 全零的 LlmUsage() 会让"成本是否为 0"这类断言失去意义。
+            usage=LlmUsage(input_tokens=1200, cached_tokens=200, output_tokens=300),
+            latency_ms=7,
+        )
 
 
 @dataclass
@@ -120,6 +127,8 @@ class RecordedAction:
     occurred_at: datetime
     target_message_id: str | None
     reason_code: str | None
+    model_reason: str | None
+    cost_micro_usd: int
 
 
 @dataclass
@@ -135,6 +144,7 @@ class FakeActions:
         occurred_at: datetime,
         target_message_id: str | None = None,
         reason_code: str | None = None,
+        model_reason: str | None = None,
         cost_micro_usd: int = 0,
     ) -> None:
         self.rows.append(
@@ -145,6 +155,8 @@ class FakeActions:
                 occurred_at=occurred_at,
                 target_message_id=target_message_id,
                 reason_code=reason_code,
+                model_reason=model_reason,
+                cost_micro_usd=cost_micro_usd,
             )
         )
 
@@ -347,6 +359,130 @@ async def test_first_call_initialises_budget_and_second_reuses_it() -> None:
     assert uow.budgets.rows["conv-1"].energy < energy_after_first
 
 
+# ------------------------------------------------- 成本核算与审计码（R8/R13）
+
+
+async def test_model_call_carries_cost_micro_usd() -> None:
+    """每次模型调用的成本必须落到 ``audit.model_calls[].cost_micro_usd``。
+
+    该字段长期恒为 ``null``，于是"这个月花了多少钱"永远无法回答——
+    跑了几十次真实调用，账面上是零。
+    """
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+
+    result = value_of(await handler(uow, llm).handle(command()))
+
+    audit = result.response["audit"]
+    assert isinstance(audit, dict)
+    calls = audit["model_calls"]
+    assert isinstance(calls, list) and calls
+    cost = calls[0]["cost_micro_usd"]
+    assert isinstance(cost, int)
+    assert cost > 0, "有 token 用量就应该有正成本"
+
+
+async def test_cost_reaches_chat_actions_for_aggregation() -> None:
+    """成本要汇总进 ``chat_actions.cost_micro_usd``，否则无法 SQL 求和。
+
+    汇总成单值而不是每次调用一行：审计流是最常被扫的表，
+    要能直接 ``SELECT sum(cost_micro_usd)`` 回答"这轮对话花了多少"。
+    """
+    uow = FakeUnitOfWork()
+
+    result = value_of(await handler(uow, FakeLlm(ok_reply())).handle(command()))
+
+    audit = result.response["audit"]
+    assert isinstance(audit, dict)
+    calls = audit["model_calls"]
+    assert isinstance(calls, list)
+    expected = sum(call["cost_micro_usd"] for call in calls)
+    assert uow.actions.rows[0].cost_micro_usd == expected
+    assert expected > 0
+
+
+async def test_no_model_call_means_zero_cost() -> None:
+    """规则直接拒绝时不调用模型，成本必须是 0 而不是缺省的空。"""
+    uow = FakeUnitOfWork()
+
+    value_of(
+        await handler(uow, FakeLlm(ok_reply()), interest_threshold=0.99).handle(group_chatter())
+    )
+
+    assert uow.actions.rows[0].cost_micro_usd == 0
+
+
+async def test_suppressed_reply_still_records_its_cost() -> None:
+    """模型自己拒说时也花了钱，成本必须记上。
+
+    这条分支原先写死空 audit，于是"模型判定不值得回"的决策在账面上是零成本，
+    而实际每次都发生了调用——成本统计会系统性偏低。
+    """
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(json.dumps({"should_send": False, "reply": "", "reason": "small_talk"}))
+
+    value_of(await handler(uow, llm).handle(command()))
+
+    assert llm.requests, "确实调用了模型"
+    assert uow.actions.rows[0].cost_micro_usd > 0
+
+
+async def test_reason_code_never_carries_free_text() -> None:
+    """审计码必须是闭集内的机器码，可以被 ``GROUP BY``。
+
+    实测曾被写成 ``model_suppressed:纯寒暄，无工作技术内容，不值得回复``——
+    自由文本混进机器码，既无法聚合也无法约束长度。
+    """
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(
+        json.dumps(
+            {"should_send": False, "reply": "", "reason": "纯寒暄，不值得回复，字数也不固定"}
+        )
+    )
+
+    value_of(await handler(uow, llm).handle(command()))
+
+    code = uow.actions.rows[0].reason_code
+    assert code == "model_suppressed"
+    assert ":" not in (code or ""), "model_suppressed 不带后缀"
+    assert uow.actions.rows[0].model_reason == "纯寒暄，不值得回复，字数也不固定"
+
+
+async def test_policy_block_reason_code_keeps_its_closed_set_suffix() -> None:
+    """门禁拦截的后缀来自闭集，保留它是安全的（仍可 GROUP BY）。"""
+    uow = FakeUnitOfWork()
+
+    value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            command(
+                claims=(
+                    Claim(
+                        claim_id="c1",
+                        text="磁盘两小时前满了",
+                        verification=ClaimVerification.SUPPORTED,
+                        evidence_refs=("msg:missing",),
+                    ),
+                )
+            )
+        )
+    )
+
+    code = uow.actions.rows[0].reason_code or ""
+    assert code.startswith("output_policy_blocked:")
+    assert "unsupported_claims" in code
+
+
+async def test_rule_rejection_has_no_model_reason() -> None:
+    """规则拒绝没有"模型原话"可言，该字段必须为空而不是空字符串。"""
+    uow = FakeUnitOfWork()
+
+    value_of(
+        await handler(uow, FakeLlm(ok_reply()), interest_threshold=0.99).handle(group_chatter())
+    )
+
+    assert uow.actions.rows[0].model_reason is None
+
+
 # ------------------------------------------------------- 字数上限透传（P4-R12）
 
 
@@ -431,8 +567,11 @@ async def test_model_suppression_is_distinguishable_from_rule_rejection() -> Non
     assert result.sendable is False
     assert uow.outbox.rows == []
     assert len(uow.actions.rows) == 1
-    # 策略判定为"该回"，但模型自己不想说：审计上必须能区分
-    assert uow.actions.rows[0].reason_code == "model_suppressed:small_talk"
+    # 策略判定为"该回"，但模型自己不想说：审计上必须能区分。
+    # 审计码只留机器码，模型原话进 model_reason——审计码要能 GROUP BY，
+    # 自由文本混进去会让这张表既不能聚合也不能约束长度。
+    assert uow.actions.rows[0].reason_code == "model_suppressed"
+    assert uow.actions.rows[0].model_reason == "small_talk"
 
 
 async def test_unsupported_claim_blocks_send_and_keeps_budget() -> None:

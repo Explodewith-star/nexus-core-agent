@@ -44,6 +44,7 @@ from nexus.modules.conversation.application.response import (
     ResponseContext,
     build_idempotency_key,
     build_response,
+    total_cost_micro_usd,
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.output_policy import Claim, DisclosureScope
@@ -159,6 +160,10 @@ class ProduceResponseHandler:
                     occurred_at=now,
                     target_message_id=reply.decision.message_id,
                     reason_code=reason_code(reply),
+                    model_reason=suppression_reason(reply),
+                    cost_micro_usd=total_cost_micro_usd(
+                        response.audit.model_dump() if response.audit is not None else {}
+                    ),
                 )
 
                 if sendable:
@@ -285,22 +290,40 @@ def _assemble(
 
 
 def reason_code(reply: ReplyOutcome) -> str:
-    """三种"没发出去"必须能在审计里区分开。
+    """审计码。**必须是可统计的机器码，不含任何自由文本。**
+
+    三种"没发出去"必须能在审计里区分开：
 
     * ``decision.reason`` —— 规则判定不该回（``no_signal`` / ``cooldown`` …）
-    * ``model_suppressed:<r>`` —— 规则说该回，模型自己不想说
+    * ``model_suppressed`` —— 规则说该回，模型自己不想说
     * ``output_policy_blocked:<r>`` —— 规则说该回、模型也说了，但门禁拦下
 
     第三种最危险：如果只记 ``decision.reason``，事后看到的是一条
     "决定回复却没回复"的矛盾记录，根本查不出是证据不足被拦的。
+
+    ``output_policy_blocked`` 后缀保留，因为它是**闭集**（``OutputPolicy``
+    的判定原因），仍然可以 ``GROUP BY``。而 ``model_suppressed`` 的后缀是
+    模型自由发挥的一句话（实测形如"纯寒暄，无工作技术内容，不值得回复"），
+    塞进审计码会让这张表既不能聚合也不能约束长度——那段话改由
+    ``model_reason`` 字段承载，见 ``suppression_reason``。
     """
     if not reply.decision.should_reply:
         return reply.decision.reason.value
     if reply.draft is not None and reply.draft.suppressed:
-        return (
-            f"model_suppressed:{reply.draft.reason}" if reply.draft.reason else "model_suppressed"
-        )
+        return "model_suppressed"
     if reply.policy is not None and not reply.policy.allowed:
         reasons = ",".join(reply.policy.reasons) or reply.policy.decision.value
         return f"output_policy_blocked:{reasons}"
     return reply.decision.reason.value
+
+
+def suppression_reason(reply: ReplyOutcome) -> str | None:
+    """模型自己拒说时的原话，供 ``chat_actions.model_reason`` 存档。
+
+    只对 ``model_suppressed`` 有值。分离它的意义在于：审计码要能
+    ``GROUP BY``（所以是闭集），而模型给的理由要能读（所以是自由文本），
+    两者塞进同一个字段会导致前者被自由文本污染。
+    """
+    if reply.decision.should_reply and reply.draft is not None and reply.draft.suppressed:
+        return reply.draft.reason or None
+    return None

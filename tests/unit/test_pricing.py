@@ -5,13 +5,13 @@ from datetime import UTC, datetime
 import pytest
 
 from nexus.shared.application.llm import LlmUsage
-from nexus.shared.domain.errors import InvalidValueError
-from nexus.shared.infra.pricing import (
+from nexus.shared.application.pricing import (
     DEEPSEEK_FLASH,
     ModelPricing,
     is_peak_hour,
     pricing_for,
 )
+from nexus.shared.domain.errors import InvalidValueError
 
 
 def usage(*, input_tokens: int = 0, cached: int = 0, output: int = 0) -> LlmUsage:

@@ -26,6 +26,7 @@ from nexus.modules.conversation.domain.output_policy import (
     OutputPolicyDecision,
 )
 from nexus.shared.application.llm import LlmUsage
+from nexus.shared.application.pricing import pricing_for
 from nexus.shared.domain.channel_capability import (
     ChannelCapabilities,
     ChannelNegotiator,
@@ -109,7 +110,14 @@ def build_response(
 
     if not outcome.sendable:
         payload["action"] = "no_reply"
-        payload["audit"] = {"evidence_refs": [], "memory_refs": [], "tool_calls": []}
+        # 模型被调用过就必须记成本，哪怕最后判定不发。
+        # 这条分支原先写死空 audit，于是"模型自己拒说"的决策在账面上是零成本——
+        # 而实际上每次都花了钱，成本统计会系统性偏低。
+        payload["audit"] = (
+            _audit(outcome, usage, latency_ms, provider, model, at=context.created_at)
+            if usage is not None
+            else {"evidence_refs": [], "memory_refs": [], "tool_calls": []}
+        )
         return CanonicalResponse.model_validate(payload)
 
     draft = outcome.draft
@@ -128,14 +136,16 @@ def build_response(
             "fallback_chain": ["plain_text"],
             "capability_check": "unknown",
         }
-        payload["audit"] = _audit(outcome, usage, latency_ms, provider, model)
+        payload["audit"] = _audit(
+            outcome, usage, latency_ms, provider, model, at=context.created_at
+        )
         return CanonicalResponse.model_validate(payload)
 
     text = draft.text if negotiation is None else negotiation.text
     payload["content_parts"] = [{"type": "text", "text": text}]
     payload["delivery"] = _delivery(context.delivery, negotiation)
     payload["render"] = _render(context, negotiation)
-    payload["audit"] = _audit(outcome, usage, latency_ms, provider, model)
+    payload["audit"] = _audit(outcome, usage, latency_ms, provider, model, at=context.created_at)
     return CanonicalResponse.model_validate(payload)
 
 
@@ -213,6 +223,8 @@ def _audit(
     latency_ms: int,
     provider: str,
     model: str,
+    *,
+    at: datetime,
 ) -> dict[str, Any]:
     model_calls: list[dict[str, Any]] = []
     if usage is not None:
@@ -225,6 +237,9 @@ def _audit(
                 "cached_tokens": usage.cached_tokens,
                 "output_tokens": usage.output_tokens,
                 "latency_ms": latency_ms,
+                # 成本必须在这里算出来：契约字段留 null 会让"这个月花了多少钱"
+                # 永远无法回答。价格表按 provider×model 维护，高峰时段自动 ×2。
+                "cost_micro_usd": pricing_for(model, at).cost_micro_usd(usage),
             }
         )
 
@@ -238,3 +253,21 @@ def _audit(
         "evidence_refs": evidence,
         "tool_calls": [],
     }
+
+
+def total_cost_micro_usd(audit: dict[str, Any]) -> int:
+    """从 audit 段汇总本次决策的模型成本（微美元）。
+
+    汇总而不是各存一份：``chat_actions`` 只是审计流，成本要能直接
+    ``SELECT sum(cost_micro_usd)``，所以必须是单值。
+    """
+    calls = audit.get("model_calls")
+    if not isinstance(calls, list):
+        return 0
+    total = 0
+    for call in calls:
+        if isinstance(call, dict):
+            value = call.get("cost_micro_usd")
+            if isinstance(value, int):
+                total += value
+    return total

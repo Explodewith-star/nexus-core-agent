@@ -3,8 +3,8 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-31  
-> 当前基线：**543 个测试全绿（主仓 373 unit+contract / 69 integration / 3 live，通道包 98），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 442（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
+> 当前基线：**550 个测试全绿（主仓 380 unit+contract / 69 integration / 3 live，通道包 98），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 449（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
 ---
@@ -17,12 +17,12 @@
 | **P1** 首个垂直切片 | ReceiveCanonicalEvent 穿透四层 | ✅ 闭环（缺远程 CI，转 TD-6） | 100% |
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
 | **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/决策/生成/真实发送/还原窗口全链路打通 | 100% |
-| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 剩 R3/R5（依赖 P5）、R8（成本）、R13（审计码结构化） | 96% |
+| **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5（依赖 P5） | 99% |
 | **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
 
-**全项目加权完成度：约 86%**
+**全项目加权完成度：约 87%**
 
 ---
 
@@ -188,13 +188,12 @@
 | **P4-R5** | `REDACT` 后续处理：删除被标记陈述后重新生成或直接发送 | 未开始 | 无调用方（需 R1） | R1 完成 |
 | **P4-R6** | `CanonicalResponse` 投递链路：Outbox → Redis Streams → 通道 | ✅ **已闭合**（relay 进程内接线，6 集成 + 4 单元） | — | P3-R4 已解锁 |
 | **P4-R7** | interface 层注入 `passive_ack_window`（渠道能力协商） | ✅ **已闭合** | — | 由 `ChannelNegotiator` 产生，领域枚举不含该值 |
-| **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
+| **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | ✅ **已闭合**（`cost_micro_usd` 按 `ModelPricing` 计算 + 汇总进 `chat_actions`） | — | — |
 | **P4-R9** | 端到端：真实 LLM 调用 → 生成 → 门禁 → 序列化 | ✅ **已闭合**（`-m live` 标记，3 条测试，不进自动闸门） | — | — |
-| **P4-R8** | 模型用量汇总到成本表（`audit.model_calls` 已有数据，未聚合） | 未开始 | 需成本表 | 数据库可用 |
 | **P4-R10** | **对话历史装配**：`ProduceResponseCommand.recent_messages` 之前恒为 `""`，Agent 看不到上一句，带指代的问题（"那要是清完还满呢"）只能靠猜 | ✅ **已闭合**（`ConversationHistoryQuery` + `render_history`，元组游标定序） | — | — |
 | **P4-R11** | **人设不分私聊/群聊**：`DEFAULT_RULES` 写死"你在群聊里答疑，只回答与工作、技术相关的具体问题"，私聊里打招呼（"晚上好啊"）会被模型判为寒暄而拒答，表现为"装死" | ✅ **已闭合**（`GROUP_RULES` / `DIRECT_RULES` + `rules_for(kind)`） | — | — |
 | **P4-R12** | **`max_chars` 无配置项**：恒定走默认 200。实测回复 191/198 字，两次撞线被截断 | ✅ **已闭合**（`NEXUS_AUTO_REPLY_MAX_CHARS`，默认 400） | — | — |
-| **P4-R13** | **`reason_code` 被塞入模型自由文本**：现在形如 `model_suppressed:纯寒暄，无工作技术内容，不值得回复`，无法 `GROUP BY` 统计、长度不可控。应只留枚举值，模型理由另存 `model_reason` | 未开始 | — | — |
+| **P4-R13** | **`reason_code` 被塞入模型自由文本**：形如 `model_suppressed:纯寒暄，无工作技术内容，不值得回复`，无法 `GROUP BY`、长度不可控 | ✅ **已闭合**（审计码只留机器码；模型原话进新列 `chat_actions.model_reason`） | — | — |
 
 ### P4-R1 落地说明（已完成）
 
@@ -490,6 +489,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **闭合 P4-R11 + P4-R10 + P4-R12：私聊能正常对话了**。用户实测发现私聊里说「晚上好啊」Agent 装死：`DEFAULT_RULES` 写死"你在群聊里答疑，只回答与工作、技术相关的具体问题"，模型据此判定"纯寒暄不值得回复"。人设必须分场景——私聊的社交语境不同，寒暄是期待被回应的开场白。新增 `GROUP_RULES` / `DIRECT_RULES` + `rules_for(kind)`。同时补上 `recent_messages`：此前恒为 `""`，模型看不到上一句，带指代的问题（"那要是清完还满呢"）只能靠猜。新增 `ConversationHistoryQuery`，只读、按 `(occurred_at, channel_sequence, message_id)` 元组取当前消息之前的历史，`render_history` 标 `我:` / `对方:` 让模型分得清谁说的。**踩了两个坑**：① 微信 `create_time` 只到秒，用 `occurred_at < before` 时同一秒内的上一条被一起排掉、历史永远为空；② 改成 `<=` + 排除当前 id 后，还没轮到处理的下一条反而进了历史（模型看到"未来的问题"，表现就是答非所问）。正解是完整三元组严格比较，且 `find_pending` 与历史查询必须用同一套排序键。`max_chars` 也从硬编码 200 变成配置项，默认 400（实测 191/198 字两次撞线被截断） |
 | 2026-10-31 | **闭合 P3-R7：发送后还原用户窗口**。vendor 的 `ensure_visible()` 为保证截图/OCR 拿到微信画面，会最小化挡住它的窗口，且**从不自动还原**（它的注释明确说批量发送时中途还原会重新挡住微信）。那是为批量发送做的取舍，而我们是"一条消息一次发送"——不还原的话用户每收到一条自动回复，VS Code/浏览器就被吞进任务栏。新增 `NEXUS_CHANNEL_RESTORE_FOREGROUND`（默认 true），在 `finally` 里调 `release_foreground(with_blockers=True)`，失败只记日志不影响"消息已发出"的判定。4 条测试（成功/抛异常/关闭开关/还原失败不改结果） |
 | 2026-10-31 | **真机复验 P4-R10/R11/R12 时抓到三个新 bug**（都是"代码看着对、跑起来不对"）：① **`max_chars` 是死参数**——它只进了响应里的 `render.max_chars`，生成器仍用自己 config 的 200 截断，于是出现"响应声明 400、正文被砍到 200"的自相矛盾；`ReplyPipelineCommand`/`GenerateReplyCommand` 都没有这个字段，一路断在中间。② **字数上限与 token 上限脱节**——放宽到 400 字但 `max_output_tokens` 仍是 400，模型写到一半被硬砍、JSON 半截、解析失败，同一条消息每秒重试一次连烧 4 次调用。新增 `output_token_budget()` 让两者联动（1 汉字 ≈ 1.6 token + 96 余量）。③ **不可重试的失败在无限重试**——`DomainError` 根本没有 `retryable` 属性（`LlmUnavailableError` 那个只是写进了 `context` 字典没人读）。把 `retryable` 提为一等属性（默认 False，透传 `LlmCallError.retryable`），worker 对不可重试的失败调新增的 `ProduceResponseHandler.abandon()` 写一条 `no_reply / generation_failed:<code>` 切断重试风暴；可重试的仍保持 pending。顺带处理 `finish_reason=length` 时的残句（实测真实回复以 `\n5.` 结尾，发出去就是"消息没写完"），只在被砍的情况下剪掉纯序号残行 |
+| 2026-10-31 | **闭合 P4-R8 + P4-R13**。① **成本从恒为 `null` 到可查询**：`audit.model_calls[].cost_micro_usd` 此前根本没有这个键，跑了十几次真实调用账面上是零。现在按 `ModelPricing`（微美元/百万 token，整数计算，高峰时段自动 ×2）算出来；`chat_actions.cost_micro_usd` 记一次决策的**汇总值**，可直接 `SELECT sum()`。顺手修掉一个系统性偏低：`sendable=False` 分支原先写死空 audit，于是"模型自己拒说"的决策在账面上是零成本，而那些调用都真的花了钱（实测修前 0、修后 53 微美元）。② **审计码结构化**：`reason_code` 曾写成 `model_suppressed:纯寒暄，无工作技术内容，不值得回复`——自由文本混进机器码，既不能 `GROUP BY` 也不能约束长度。现在审计码只留闭集机器码（`model_suppressed` / `output_policy_blocked:<闭集原因>`），模型原话进新列 `chat_actions.model_reason`。迁移 **0004** 顺带补了两个 2026-10-30 遗漏的索引（`ix_chat_actions_target` / `ix_messages_occurred_at` 当时只改了模型和运行中的库，新环境从迁移建库会缺），`downgrade`→`upgrade` 往返已验证。实测：4 次决策 / 3 次回复 / 合计 718 微美元（$0.000718），`GROUP BY reason_code` 正常。另把 `pricing.py` 从 `shared/infra` 移到 `shared/application`——它是纯计算 + 常量价目表，放在 infra 会迫使"用例层依赖 infra" |
 
 ---
 
@@ -586,8 +586,8 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | ~~P1~~ | ~~P4-R10~~ | ~~`recent_messages` 恒为空~~ | ✅ 已闭合（元组游标装配历史） |
 | ~~P1~~ | ~~P3-R7~~ | ~~发送后不还原用户窗口~~ | ✅ 已闭合（`restore_foreground`） |
 | ~~P2~~ | ~~P4-R12~~ | ~~`max_chars` 硬编码 200~~ | ✅ 已闭合（默认 400，可配） |
-| P2 | **P4-R13** | `reason_code` 塞模型自由文本 | 形如 `model_suppressed:纯寒暄...`，无法 `GROUP BY` 统计 |
-| P2 | **P4-R8** | 成本恒为 `null` | 跑了十几次调用，账面上看不到花了多少钱 |
+| ~~P2~~ | ~~P4-R13~~ | ~~`reason_code` 塞模型自由文本~~ | ✅ 已闭合（机器码 + `model_reason` 分列） |
+| ~~P2~~ | ~~P4-R8~~ | ~~成本恒为 `null`~~ | ✅ 已闭合（`ModelPricing` 计算，可 SQL 求和） |
 | P3 | **TD-7** | `OutboxRelay` 缺 `SKIP LOCKED` | 双实例会重复投递 |
 | P3 | **P5-R1~R6** | 记忆治理整体未做 | 「我是谁」这类问题永远答不了，而这正是产品卖点 |
 
@@ -612,9 +612,10 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 3. ✅ P3-R7  发送后还原窗口
 4. ✅ P4-R10 对话历史装配
 5. ✅ P4-R12 max_chars 可配
-6. P4-R13 reason_code 结构化 —— 为统计打基础，顺手做
-7. P4-R8  成本聚合
+6. ✅ P4-R13 reason_code 结构化
+7. ✅ P4-R8  成本聚合
 8. P5-R1~R6 记忆治理        —— 需要单独一轮，是核心卖点
+9. TD-7    `OutboxRelay` 加 `SKIP LOCKED`（多实例前必须做）
 ```
 
 **P3-R2（媒体下载）与 P7（官方通道）不建议现在做。** 桌面微信通道的天花板是封号而不是功能，在它上面做深度优化收益会随账号风险一起蒸发；P7 需要企业认证，没有认证动不了。

@@ -64,6 +64,11 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   也一样。只有 `LlmUnavailableError(..., retryable=True)`（网络/429/5xx）才保持 pending 重试；
   其余由 worker 调 `ProduceResponseHandler.abandon()` 写 `no_reply / generation_failed:<code>` 收尾。
   新增错误类型时想清楚它该落在哪一侧。
+- **`chat_actions.reason_code` 只能是闭集机器码**。模型给的理由进 `model_reason` 列。
+  塞进同一个字段会让审计码无法 `GROUP BY`，也无法约束长度。
+- **改表结构必须同时改迁移**。2026-10-30 加的两个索引只改了模型和运行中的库、漏了迁移，
+  于是"新环境从迁移建库"会缺索引，症状是"消息一多就慢"，很难查到缺索引上去。
+  改完跑 `alembic downgrade -1` → `upgrade head` 往返验证。
 - **自引用外键必须 `deferrable=True, initially="DEFERRED"`**。否则 supersede/版本链无法在
   同一事务内完成（`fact_records.superseded_by` 就是因此改的）。
 - **新会话首次写消息：先 `conversations.save()` 再 `messages.add()`**。顺序反了直接
