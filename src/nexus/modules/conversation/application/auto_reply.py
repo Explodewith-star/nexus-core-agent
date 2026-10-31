@@ -73,6 +73,7 @@ from nexus.modules.conversation.domain.send_quota import (
     SendQuotaConfig,
     SendQuotaDecision,
     SendQuotaPolicy,
+    SendScope,
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.shared.application.clock import Clock
@@ -880,7 +881,12 @@ class AutoReplyWorker:
         # 私聊与 @ 都是对方挑起的，其余都是 Agent 自己想插话。
         directed = _is_directed(item, self._config.agent_channel_user_id)
         kind = SendKind.PASSIVE if directed else SendKind.PROACTIVE
-        return self._quota.decide(records, kind=kind, now=now)
+        scope = (
+            SendScope.DIRECT
+            if item.conversation_kind is ConversationKind.DIRECT
+            else SendScope.GROUP
+        )
+        return self._quota.decide(records, kind=kind, scope=scope, now=now)
 
     async def _interest_decision(self, item: PendingMessage) -> float:
         """这条消息与「发言人自己的兴趣」的匹配度（W4）。

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -44,6 +44,7 @@ from nexus.modules.conversation.domain.participation import (
 from nexus.modules.conversation.domain.send_quota import (
     QuotaReason,
     SendKind,
+    SendQuotaConfig,
     SendRecord,
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind
@@ -255,8 +256,11 @@ async def test_quota_blocks_after_hourly_limit_is_reached() -> None:
     而不是靠通道发不出去。
 
     用"被 @ 的消息"来测，因为它走 passive 账本——群里的闲聊走 proactive，
-    一天只允许一条，测不出"一小时三条"这条线。
+    一天只允许一条，测不出"一小时三条"这条线。上限在这里显式配成 3，
+    免得测试跟着默认值走：默认值会随真实使用调整，而这条用例测的是
+    "刚好到上限"这个边界本身。
     """
+    config = replace(CONFIG, quota=SendQuotaConfig(group_hourly=3, group_daily=100))
     ledger = FakeSendLedger(records=[sent_record(50), sent_record(30), sent_record(10)])
     producer = FakeProduce(result=silent())
     worker_with_quota = AutoReplyWorker(
@@ -273,7 +277,7 @@ async def test_quota_blocks_after_hourly_limit_is_reached() -> None:
         history=FakeHistory(),
         produce=cast(ProduceResponseHandler, producer),
         clock=FixedClock(),
-        config=CONFIG,
+        config=config,
         send_ledger=ledger,
     )
 
@@ -283,6 +287,47 @@ async def test_quota_blocks_after_hourly_limit_is_reached() -> None:
     assert command.quota is not None
     assert command.quota.allowed is False
     assert command.quota.reason is QuotaReason.HOURLY_LIMIT
+
+
+async def test_private_chat_is_not_judged_by_group_limits() -> None:
+    """回归：私聊里一小时第 4 句必须放行。
+
+    真实事故：回了 3 句之后第 4 句被判 ``quota_exceeded``，用户视角是
+    "我问了好几句，它只回一次"。根因是配额只有一个上限，把群聊的刷屏界
+    套到了私聊上。这里用"同一份流水、只改会话类型"来钉住这个区分。
+    """
+    records = [sent_record(m) for m in (50, 40, 30, 20, 10, 5)]
+    config = replace(CONFIG, quota=SendQuotaConfig(group_hourly=3, group_daily=100))
+
+    async def quota_for(kind: ConversationKind) -> bool:
+        producer = FakeProduce(result=silent())
+        worker = AutoReplyWorker(
+            source=FakeSource(
+                rows=[
+                    pending(
+                        conversation_kind=kind,
+                        # 带 @ 是为了让群聊也走 passive 账本：不带的群消息走
+                        # proactive（一天一条），测不到这里要测的那条线。
+                        content={
+                            "parts": [{"type": "text", "text": "你看下这个"}],
+                            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                        },
+                    )
+                ]
+            ),
+            history=FakeHistory(),
+            produce=cast(ProduceResponseHandler, producer),
+            clock=FixedClock(),
+            config=config,
+            send_ledger=FakeSendLedger(records=records),
+        )
+        await worker.run_once()
+        decision = producer.commands[0].quota
+        assert decision is not None
+        return decision.allowed is True
+
+    assert await quota_for(ConversationKind.DIRECT) is True
+    assert await quota_for(ConversationKind.GROUP) is False
 
 
 async def test_ledger_failure_falls_open_not_closed() -> None:

@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**806 个测试全绿（主仓 566 unit+contract / 113 integration / 3 live / 通道包 124），9 条分层契约 KEPT**  
+> 当前基线：**816 个测试全绿（主仓 572 unit+contract / 113 integration / 3 live / 通道包 128），9 条分层契约 KEPT**  
 > `gate.py --full` 自动跑 679（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **行为基线**：`uv run python scripts/eval_reply.py`（100 条语料，约 $0.01/次），报告对比 `tests/eval/baseline.json`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
@@ -1020,6 +1020,70 @@ worker 里那条分支根本不存在——不是"配成 0 分"，是"这条路�
 `interest_min_terms=3` 意味着**兴趣分一直短路在 0**——开了也不会发生任何事。
 所以下一步不是写代码，是**让它被 @ 着跑几天把画像攒出来**。
 
+### 9.2m 真机连测暴露的两个真问题（2026-10-31 16:20~16:24，真机微信，`SEND_BACKEND=uia`）
+
+用户在私聊里连问 4 句，只收到 1 条回复。数据追下去是**两个独立故障**同时发生。
+
+**问题一：全屏保护把回复静默删了（真 bug，已修）**
+
+```text
+16:20:36 [sender.py:192] 本轮跳过发送：前台是全屏应用（narakabladepoint.exe），不抢焦点
+16:20:36 [consumer.py:290] 本轮未发送（跳过或已发过）
+```
+
+原路径：`skipped → break → sent_parts == 0 → ACK`。事件被 ACK 掉，模型调用已花，
+回复文本已生成，用户什么都没收到，日志只有一行 INFO——**和"模型没生成"无法区分**。
+
+| 情形 | 原来的处理 | 现在 |
+|---|---|---|
+| 已发送过 | ACK 丢弃 | ACK 丢弃（不变） |
+| 熔断中 / 速率超限 | ACK 丢弃 | ACK 丢弃（不变，故意） |
+| **全屏保护跳过** | **ACK 丢弃** | **不 ACK，15s 起退避重试，最多 5 分钟，超时 WARNING** |
+
+多段消息只有部分段被跳过时，重试靠 `part_key` 幂等只补缺的那几段（`test_skip_after_partially_sent_resends_only_missing_parts`）。
+
+**问题二：私聊一小时只能回 3 句（配额设计错，已修）**
+
+| 时刻 | 消息 | 决策 |
+|---|---|---|
+| 16:02:48 | 第 1 条 | `reply` |
+| 16:20:33 | 第 2 条 | `reply` |
+| 16:21:56 | 第 3 条 | `reply` |
+| 16:22:47 | 第 4 条 | **`no_reply` / `quota_exceeded`** |
+| 16:23:37 | 第 5 条 | **`no_reply` / `quota_exceeded`** |
+
+一小时 3 条不是 bug，是当年写的 `passive_hourly=3`。**错在它把两个正交维度压成一条线**：
+`SendKind`（谁发起）× `SendScope`（私聊/群聊）。"一小时回 20 句"在私聊是聊天，
+在群聊是刷屏，同一个数字没有统一语义。
+
+修法：`SendQuotaPolicy.decide(records, kind=..., scope=..., now=...)`，
+**`scope` 强制无默认值**——默认成其中一个就把判断藏起来，而藏起来的判断正是事故原因。
+
+| 场景 | 旧 | 新 |
+|---|---|---|
+| 私聊被动 | 3 条/时、20 条/天 | **300 条/时、1000 条/天**（按要求先落 30/200，随后调至 300/1000） |
+| 群聊被动（被 @） | 同上 | **10 条/时、30 条/天** |
+| 群聊主动 | 1 条/天、间隔 120 分 | 不变 |
+| 通道 `rate_guard` | 3/分、12/时（不分场景） | 私聊 10/分、300/时；群聊 3/分、12/时（按 `@chatroom` 后缀判） |
+
+配置项 `NEXUS_SEND_QUOTA_PASSIVE_HOURLY/_DAILY` **删除而非保留别名**：留着名字就等于
+留着"一个上限管所有会话"的误解。
+
+**同时调了时延（用户明确同意）**：详见《W1-W4 开发清单》§5.5 的七段时间账。
+只改 4 个配置，未改代码逻辑：
+
+| 配置 | 旧 | 新 |
+|---|---|---|
+| `AUTO_REPLY_INTERVAL_SECONDS` | 3.0 | 0.5 |
+| `AUTO_REPLY_THINK_DELAY_MIN/MAX` | 4 / 18 | 2 / 8 |
+| `CHANNEL_POLL_INTERVAL_SECONDS` | 2.0 | 1.0 |
+| `CHANNEL_RHYTHM` | `calm` | `natural` |
+
+`TYPING_SPEED_CPS`、`verify_target_chat`、配额/熔断/限速一律未动。
+
+**测试**：`send_quota` 单测 17→21（补分轴回归）、消费端新增 4 条（不 ACK / 退避 /
+到期 WARNING 放弃 / 只补缺段）、通道包 124→128；`gate.py` 6 步全绿，572 unit+contract。
+
 ### 9.3 未解决问题（按优先级）
 | 优先级 | 编号 | 问题 | 为什么重要 |
 |---|---|---|---|
@@ -1043,7 +1107,10 @@ worker 里那条分支根本不存在——不是"配成 0 分"，是"这条路�
 ### 9.4 三个不要再踩的坑
 
 1. **不要用「窗口尺寸」解释 UIA 不可用。** 实测同一进程 894×647 与 2574×1414 下 UIA 树节点数完全相同（都是 2 个节点、0 个 EditControl）。真正决定树是否物化的是 vendor `accessibility.py` 热写 `Weixin.dll` 的 Qt accessibility gate byte。`UiaSender.start()` 已负责预热。
-2. **不要缩短 `TYPING_SPEED_CPS` / `THINK_DELAY` 来「优化体验」。** 它们是防火墙不是性能旋钮。旧路径实测「收到消息 2 秒后开始生成 → 瞬间粘贴 191 字 → 0.35 秒后发送」，而真人要 2~5 分钟。
+2. **不要靠"缩短 `TYPING_SPEED_CPS` / `THINK_DELAY`"来「优化体验」。** 它们是防火墙不是性能旋钮。旧路径实测「收到消息 2 秒后开始生成 → 瞬间粘贴 191 字 → 0.35 秒后发送」，而真人要 2~5 分钟。
+   用户嫌慢时的**正确顺序**：先算七段时间账（《W1-W4 开发清单》§5.5），只动工程延迟
+   （轮询 / worker tick）；动 rhythm 或 `THINK_DELAY` 必须说明代价并取得明确同意，
+   然后写回文档的"已批准基线"表。`TYPING_SPEED_CPS` 与 `verify_target_chat` 不在此列，一律不碰。
 3. **切 `uia` 前必须清 Redis Stream。** 通道启动会消费积压，测试遗留的 `response.ready` 会被真的发出去：
 
 ```powershell

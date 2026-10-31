@@ -17,6 +17,7 @@ from nexus.modules.conversation.domain.send_quota import (
     SendQuotaDecision,
     SendQuotaPolicy,
     SendRecord,
+    SendScope,
 )
 from nexus.shared.domain.errors import InvalidValueError
 
@@ -35,9 +36,14 @@ def decide(
     records: list[SendRecord],
     *,
     kind: SendKind = SendKind.PASSIVE,
+    scope: SendScope = SendScope.GROUP,
     config: SendQuotaConfig | None = None,
 ) -> SendQuotaDecision:
-    return SendQuotaPolicy(config).decide(records, kind=kind, now=NOW)
+    return SendQuotaPolicy(config).decide(records, kind=kind, scope=scope, now=NOW)
+
+
+def _three_per_hour() -> SendQuotaConfig:
+    return SendQuotaConfig(group_hourly=3, group_daily=100)
 
 
 # ------------------------------------------------------------------ 被动配额
@@ -53,7 +59,7 @@ def test_third_send_in_an_hour_is_allowed_when_limit_is_three() -> None:
     """上限 3 = "一小时最多 3 条"。已经发了 2 条时，第 3 条应当放行。"""
     records = [record(50), record(30)]
 
-    decision = decide(records)
+    decision = decide(records, config=_three_per_hour())
 
     assert decision.allowed is True
     assert decision.used_hourly == 2
@@ -63,7 +69,7 @@ def test_fourth_send_within_an_hour_is_blocked() -> None:
     """已经发了 3 条，再发就变 4 条，超过上限。"""
     records = [record(50), record(30), record(5)]
 
-    decision = decide(records)
+    decision = decide(records, config=_three_per_hour())
 
     assert decision.allowed is False
     assert decision.reason is QuotaReason.HOURLY_LIMIT
@@ -74,11 +80,11 @@ def test_messages_older_than_an_hour_do_not_count() -> None:
     """滚动窗口：61 分钟前的三条不占这个小时的额度。"""
     records = [record(61), record(90), record(120)]
 
-    assert decide(records).allowed is True
+    assert decide(records, config=_three_per_hour()).allowed is True
 
 
 def test_daily_limit_blocks_even_when_hourly_is_free() -> None:
-    config = SendQuotaConfig(passive_hourly=10, passive_daily=3)
+    config = SendQuotaConfig(group_hourly=10, group_daily=3)
     records = [record(600), record(500), record(400)]
 
     decision = decide(records, config=config)
@@ -88,7 +94,7 @@ def test_daily_limit_blocks_even_when_hourly_is_free() -> None:
 
 
 def test_messages_older_than_a_day_do_not_count() -> None:
-    config = SendQuotaConfig(passive_hourly=10, passive_daily=2)
+    config = SendQuotaConfig(group_hourly=10, group_daily=2)
     records = [record(60 * 25), record(60 * 30)]
 
     assert decide(records, config=config).allowed is True
@@ -102,10 +108,45 @@ def test_proactive_sends_count_against_the_hourly_cap() -> None:
         record(5, kind=SendKind.PROACTIVE),
     ]
 
-    decision = decide(records, kind=SendKind.PASSIVE)
+    decision = decide(records, kind=SendKind.PASSIVE, config=_three_per_hour())
 
     assert decision.allowed is False
     assert decision.reason is QuotaReason.HOURLY_LIMIT
+
+
+# ------------------------------------------------------- 私聊与群聊分开算账
+def test_direct_chat_is_not_silenced_after_three_replies() -> None:
+    """回归：私聊里一小时回第 4 句必须放行。
+
+    真实事故：一小时里回了 3 句之后，第 4 句被判 ``quota_exceeded``，
+    表现为"我问了好几句它只回一次"。根因是把群聊的刷屏上限套到了私聊上——
+    私聊里每句都是对方挑起来的，一小时内超过 3 句是对话，不是异常。
+    """
+    records = [record(50), record(30), record(5)]
+
+    decision = decide(records, scope=SendScope.DIRECT)
+
+    assert decision.allowed is True
+    assert decision.used_hourly == 3
+
+
+def test_same_records_split_by_scope() -> None:
+    """同一份流水，群聊该拦、私聊该放——这就是分轴的意义。"""
+    records = [record(m) for m in range(1, 13)]
+
+    assert decide(records, scope=SendScope.GROUP).allowed is False
+    assert decide(records, scope=SendScope.DIRECT).allowed is True
+
+
+def test_direct_daily_limit_still_bites() -> None:
+    """私聊放宽不等于不设界：一天的上限照样兜住回复风暴。"""
+    config = SendQuotaConfig(direct_hourly=100, direct_daily=5)
+    records = [record(600), record(500), record(400), record(300), record(200)]
+
+    decision = decide(records, scope=SendScope.DIRECT, config=config)
+
+    assert decision.allowed is False
+    assert decision.reason is QuotaReason.DAILY_LIMIT
 
 
 # ------------------------------------------------------------------ 主动配额
@@ -146,7 +187,15 @@ def test_passive_replies_do_not_consume_the_proactive_budget() -> None:
 
 # -------------------------------------------------------------------- 配置
 @pytest.mark.parametrize(
-    "field", ["passive_hourly", "passive_daily", "proactive_daily", "proactive_min_gap_minutes"]
+    "field",
+    [
+        "direct_hourly",
+        "direct_daily",
+        "group_hourly",
+        "group_daily",
+        "proactive_daily",
+        "proactive_min_gap_minutes",
+    ],
 )
 def test_negative_config_is_rejected(field: str) -> None:
     with pytest.raises(InvalidValueError):
@@ -155,7 +204,7 @@ def test_negative_config_is_rejected(field: str) -> None:
 
 def test_zero_means_never() -> None:
     """配额设 0 应当是"永不发送"，而不是"不限"——安全默认值必须是关。"""
-    decision = decide([], config=SendQuotaConfig(passive_hourly=0))
+    decision = decide([], config=SendQuotaConfig(group_hourly=0))
 
     assert decision.allowed is False
     assert decision.reason is QuotaReason.HOURLY_LIMIT
@@ -168,3 +217,11 @@ def test_decision_is_replayable() -> None:
     second = decide(records)
 
     assert first == second
+
+
+def test_daily_limit_is_not_below_hourly_limit() -> None:
+    """日上限低于小时上限等于把小时上限架空——那样调小时数不会有任何效果。"""
+    config = SendQuotaConfig()
+
+    assert config.direct_daily >= config.direct_hourly
+    assert config.group_daily >= config.group_hourly

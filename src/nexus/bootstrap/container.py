@@ -330,8 +330,10 @@ def build_container(
                 group_max_chars=settings.auto_reply_group_max_chars,
                 interest_min_terms=settings.interest_min_terms,
                 quota=SendQuotaConfig(
-                    passive_hourly=settings.send_quota_passive_hourly,
-                    passive_daily=settings.send_quota_passive_daily,
+                    direct_hourly=settings.send_quota_direct_hourly,
+                    direct_daily=settings.send_quota_direct_daily,
+                    group_hourly=settings.send_quota_group_hourly,
+                    group_daily=settings.send_quota_group_daily,
                     proactive_daily=settings.send_quota_proactive_daily,
                     proactive_min_gap_minutes=settings.send_quota_proactive_gap_minutes,
                 ),

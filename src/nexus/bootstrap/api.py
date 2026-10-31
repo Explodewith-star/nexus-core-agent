@@ -134,8 +134,10 @@ def create_app(
             "monthly_budget_micro_usd": app_container.settings.monthly_budget_micro_usd,
             # W2 发送护栏：能一眼看出"它现在被限额还是被作息拦着"
             "send_quota": {
-                "passive_hourly": app_container.settings.send_quota_passive_hourly,
-                "passive_daily": app_container.settings.send_quota_passive_daily,
+                "direct_hourly": app_container.settings.send_quota_direct_hourly,
+                "direct_daily": app_container.settings.send_quota_direct_daily,
+                "group_hourly": app_container.settings.send_quota_group_hourly,
+                "group_daily": app_container.settings.send_quota_group_daily,
                 "proactive_daily": app_container.settings.send_quota_proactive_daily,
                 "proactive_gap_minutes": app_container.settings.send_quota_proactive_gap_minutes,
             },

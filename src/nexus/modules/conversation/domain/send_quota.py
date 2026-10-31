@@ -1,8 +1,12 @@
 """发送配额（W2）。
 
 **为什么需要它**：通道侧已有的护栏（rhythm / 打字时延 / 发前硬校验）解决的是
-"单次像不像人"，解决不了"一天像不像人"。真人不会一小时回同一个人 5 次，
-而程序会——这恰好是最典型的风控特征。
+"单次像不像人"，解决不了"一天像不像人"。程序可以在对方每句话后面立刻跟一句，
+一小时跟二十句，而这个——不是单次发送的样子——才是最典型的风控特征。
+
+但"一小时二十句"是不是异常，取决于**在哪儿说**：私聊里那是正常聊天，群聊里
+那是刷屏。所以配额按 ``SendKind``（谁发起）× ``SendScope``（私聊/群聊）分账，
+见 ``SendScope`` 的说明。
 
 **为什么放在领域层**：判定必须是纯函数（``records + now -> decision``），
 不读时钟、不查库。配额这种东西一旦掺进 IO，就没法用单测覆盖"刚好第 3 条"
@@ -38,6 +42,23 @@ class SendKind(StrEnum):
     PROACTIVE = "proactive"
 
 
+class SendScope(StrEnum):
+    """这条消息发在哪种会话里。
+
+    配额必须分这个轴，而且和 ``SendKind`` 是两个正交的维度：
+
+    - 私聊里每一句都是对方挑起来的来回，一小时回二十句就是正常聊天；
+    - 群聊里一小时回二十句是刷屏。
+
+    把两者塞进同一个上限，只有两种结局：要么私聊被限制成哑巴，要么群聊
+    变成话痨。W2 首版正是踩了这个坑——``passive_hourly=3`` 意味着私聊
+    一小时只能说三句，实测时第四条直接被判 ``quota_exceeded``。
+    """
+
+    DIRECT = "direct"
+    GROUP = "group"
+
+
 class QuotaReason(StrEnum):
     OK = "ok"
     HOURLY_LIMIT = "hourly_limit"
@@ -64,26 +85,43 @@ class SendRecord(ValueObject):
 
 @dataclass(frozen=True, kw_only=True)
 class SendQuotaConfig(ValueObject):
-    """配额数值。默认值来自"真人不会这么干"的经验下限，不是拍出来的美观数字。
+    """配额数值。
 
-    被动上限刻意留得比直觉宽：被 @ 了不回才是 bug，配额是用来兜住
-    "回复风暴"（模型抽风、重试循环）的，不是用来压抑正常对话的。
+    全部围绕一个判据：**真人会不会这么干**。上限不是"美观数字"，是
+    "再往上就不像人"的界。被动上限刻意留得比直觉宽——被 @ 了不回才是 bug，
+    配额是用来兜住"回复风暴"（模型抽风、重试循环、分条后门）的，不是用来
+    压抑正常对话的。
+
+    私聊与群聊分开取值，理由见 ``SendScope``。私聊给到 300 条/小时：它已经高于
+    ``rhythm`` 档位能给出的持续速率（`natural` 约 100~180 条/小时），也就是说这个
+    数字实际不再约束行为，只剩"兜住回复风暴"的作用。真正管节奏的是通道侧的
+    拟人节流（sleep）与 `rate_guard`（丢弃），两者必须同口径，否则平台放宽了也白搭。
     """
 
-    passive_hourly: int = 3
-    passive_daily: int = 20
+    direct_hourly: int = 300
+    direct_daily: int = 1000
+    group_hourly: int = 10
+    group_daily: int = 30
     proactive_daily: int = 1
     proactive_min_gap_minutes: int = 120
 
     def __post_init__(self) -> None:
         for name in (
-            "passive_hourly",
-            "passive_daily",
+            "direct_hourly",
+            "direct_daily",
+            "group_hourly",
+            "group_daily",
             "proactive_daily",
             "proactive_min_gap_minutes",
         ):
             if getattr(self, name) < 0:
                 raise InvalidValueError(f"{name} 不能为负", value=getattr(self, name))
+
+    def passive_limits(self, scope: SendScope) -> tuple[int, int]:
+        """``(每小时, 每天)`` 两个上限。"""
+        if scope is SendScope.DIRECT:
+            return self.direct_hourly, self.direct_daily
+        return self.group_hourly, self.group_daily
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -114,6 +152,7 @@ class SendQuotaPolicy:
         records: Sequence[SendRecord],
         *,
         kind: SendKind,
+        scope: SendScope,
         now: datetime,
     ) -> SendQuotaDecision:
         """``records`` 必须是**同一个会话**的流水，由调用方保证。
@@ -121,32 +160,37 @@ class SendQuotaPolicy:
         策略不认识会话：它只回答"照这些流水看，现在还能不能再发一条"。
         让它自己去过滤会话会把"查哪些流水"的业务判断塞进领域层，
         而查询范围（窗口多长、要不要连主动一起算）本来就是调用方的决定。
+
+        ``scope`` 是强制的关键字参数，不给默认值：调用方必须明确回答
+        "这是私聊还是群聊"。默认成其中一个，等于把这个判断藏起来，
+        而藏起来的判断正是上一次把私聊限成三句的原因。
         """
         config = self._config
         in_hour = [r for r in records if r.sent_at > now - HOUR]
         in_day = [r for r in records if r.sent_at > now - DAY]
 
         if kind is SendKind.PASSIVE:
-            if len(in_hour) >= config.passive_hourly:
+            hourly_limit, daily_limit = config.passive_limits(scope)
+            if len(in_hour) >= hourly_limit:
                 return self._deny(
                     QuotaReason.HOURLY_LIMIT,
                     used_hourly=len(in_hour),
                     used_daily=len(in_day),
-                    limit=config.passive_hourly,
+                    limit=hourly_limit,
                 )
-            if len(in_day) >= config.passive_daily:
+            if len(in_day) >= daily_limit:
                 return self._deny(
                     QuotaReason.DAILY_LIMIT,
                     used_hourly=len(in_hour),
                     used_daily=len(in_day),
-                    limit=config.passive_daily,
+                    limit=daily_limit,
                 )
             return SendQuotaDecision(
                 allowed=True,
                 reason=QuotaReason.OK,
                 used_hourly=len(in_hour),
                 used_daily=len(in_day),
-                limit=config.passive_daily,
+                limit=daily_limit,
             )
 
         proactive = [r for r in in_day if r.kind is SendKind.PROACTIVE]

@@ -27,16 +27,26 @@ INSTANCE = "wx-test"
 
 
 class RecordingSender:
-    """``ok`` / ``retryable`` 可运行时切换，用于模拟不同失败语义。"""
+    """``ok`` / ``retryable`` / ``skipped`` 可运行时切换，用于模拟不同失败语义。"""
 
-    def __init__(self, *, ok: bool = True, detail: str = "fake", retryable: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        ok: bool = True,
+        detail: str = "fake",
+        retryable: bool = True,
+        skipped: bool = False,
+    ) -> None:
         self.calls: list[tuple[str, str]] = []
         self.ok = ok
         self.detail = detail
         self.retryable = retryable
+        self.skipped = skipped
 
     def send_text(self, conversation_id: str, text: str) -> SendResult:
         self.calls.append((conversation_id, text))
+        if self.skipped:
+            return SendResult(ok=False, detail="前台是全屏应用", skipped=True, retryable=True)
         return SendResult(ok=self.ok, detail=self.detail, dry_run=True, retryable=self.retryable)
 
 
@@ -111,7 +121,14 @@ def push(
     )
 
 
-def consumer(client: Redis, sender: RecordingSender, names: tuple[str, str]) -> ResponseConsumer:
+def consumer(
+    client: Redis,
+    sender: RecordingSender,
+    names: tuple[str, str],
+    *,
+    defer_retry_seconds: float = 15.0,
+    defer_max_seconds: float = 300.0,
+) -> ResponseConsumer:
     stream, group = names
     c = ResponseConsumer(
         client,
@@ -121,6 +138,8 @@ def consumer(client: Redis, sender: RecordingSender, names: tuple[str, str]) -> 
         consumer_name="c1",
         channel_instance_id=INSTANCE,
         block_ms=10,
+        defer_retry_seconds=defer_retry_seconds,
+        defer_max_seconds=defer_max_seconds,
     )
     c.ensure_group()
     return c
@@ -318,6 +337,110 @@ def test_failed_message_is_retried_on_next_run(client, names) -> None:  # type: 
     assert client.xpending(names[0], names[1])["pending"] == 0
 
 
+# ------------------------------------------------------ 全屏保护（跳过≠丢弃）
+
+
+def test_fullscreen_skip_is_not_acked_and_sent_on_retry(client, names) -> None:  # type: ignore[no-untyped-def]
+    """全屏保护生效时**不能 ACK**：那只是"现在不方便"，不是"这条没用了"。
+
+    回归用：这条路径原来在 skip 之后走到 ``sent_parts == 0`` 分支直接 ACK，
+    于是用户开着游戏问的话永远得不到回复，日志里只有一行 INFO——
+    模型调用白花、回复凭空消失，而且很难和"模型没生成"区分开。
+    """
+    sender = RecordingSender(skipped=True)
+    consumer_ = consumer(client, sender, names, defer_retry_seconds=0.0)
+    push(client, names[0], payload())
+
+    stats = consumer_.run_once()
+
+    assert stats.deferred == 1
+    assert stats.sent == 0
+    assert client.xpending(names[0], names[1])["pending"] == 1, "跳过绝不能被 ACK"
+
+    sender.skipped = False
+    stats = consumer_.run_once()
+
+    assert stats.sent == 1
+    assert sender.calls == [("chat-1", "先看 df -h 确认分区")] * 2
+    assert client.xpending(names[0], names[1])["pending"] == 0, "发出后才 ACK"
+
+
+def test_skip_retry_waits_between_attempts(client, names) -> None:  # type: ignore[no-untyped-def]
+    """重试间隔内的几轮不该反复去撞发送器，否则日志会被刷满。"""
+    sender = RecordingSender(skipped=True)
+    consumer_ = consumer(client, sender, names, defer_retry_seconds=60.0)
+    push(client, names[0], payload())
+
+    consumer_.run_once()
+    assert len(sender.calls) == 1
+
+    stats = consumer_.run_once()
+
+    assert stats.deferred == 1
+    assert len(sender.calls) == 1, "还没到重试时间就不该再调用发送"
+    assert client.xpending(names[0], names[1])["pending"] == 1
+
+
+def test_skip_is_given_up_after_deadline_with_warning(
+    client,
+    names,
+    caplog,  # type: ignore[no-untyped-def]
+) -> None:
+    """一直不方便发不能无限攒着：到点放弃，而且必须是 WARNING。
+
+    放弃本身可以接受（一条十分钟后才发出的聊天回复已经没意义），
+    但静默放弃不可接受——这正是原来那条路径的毛病。
+    """
+    import logging
+
+    sender = RecordingSender(skipped=True)
+    consumer_ = consumer(client, sender, names, defer_retry_seconds=0.0, defer_max_seconds=0.0)
+    push(client, names[0], payload())
+
+    with caplog.at_level(logging.WARNING):
+        consumer_.run_once()
+        stats = consumer_.run_once()
+
+    assert stats.skipped == 1
+    assert client.xpending(names[0], names[1])["pending"] == 0, "放弃时必须 ACK"
+    assert any("放弃这条已生成的回复" in record.message for record in caplog.records)
+
+
+def test_skip_after_partially_sent_resends_only_missing_parts(client, names) -> None:  # type: ignore[no-untyped-def]
+    """多段里第一段已发、第二段被跳过：重试只能补第二段。"""
+    sender = RecordingSender()
+    body = payload()
+    body["content_parts"] = [
+        {"type": "text", "text": "第一行"},
+        {"type": "text", "text": "第二行"},
+    ]
+    push(client, names[0], body)
+
+    calls = {"n": 0}
+    real_send = sender.send_text
+
+    def flaky(conversation_id: str, text: str) -> SendResult:
+        calls["n"] += 1
+        if calls["n"] == 2:  # 第二段遇到全屏
+            sender.calls.append((conversation_id, text))
+            return SendResult(ok=False, detail="全屏", skipped=True, retryable=True)
+        return real_send(conversation_id, text)
+
+    sender.send_text = flaky  # type: ignore[method-assign]
+    consumer_ = consumer(client, sender, names, defer_retry_seconds=0.0)
+
+    consumer_.run_once()
+    stats = consumer_.run_once()
+
+    assert stats.sent == 1
+    assert sender.calls == [
+        ("chat-1", "第一行"),
+        ("chat-1", "第二行"),  # 被跳过的那次
+        ("chat-1", "第二行"),  # 重试只补第二段
+    ]
+    assert client.xpending(names[0], names[1])["pending"] == 0
+
+
 # ------------------------------------------------------------------- 熔断
 
 
@@ -357,7 +480,11 @@ def test_rate_guard_caps_actual_sends_not_decisions(client, names) -> None:  # t
     平台的配额按 chat_actions 计数（一次决策一行），所以最后一道闸必须建在
     真正发送的一侧、按**实际条数**数。
     """
-    from nexus_channel_wechat.rate_guard import ConversationRateGuard, RateGuardConfig
+    from nexus_channel_wechat.rate_guard import (
+        ConversationRateGuard,
+        RateGuardConfig,
+        RateLimit,
+    )
 
     sender = RecordingSender()
     c = ResponseConsumer(
@@ -369,7 +496,12 @@ def test_rate_guard_caps_actual_sends_not_decisions(client, names) -> None:  # t
         channel_instance_id=INSTANCE,
         block_ms=10,
         rate_guard=ConversationRateGuard(
-            client, instance=INSTANCE, config=RateGuardConfig(per_minute=2, per_hour=10)
+            client,
+            instance=INSTANCE,
+            config=RateGuardConfig(
+                direct=RateLimit(per_minute=2, per_hour=10),
+                group=RateLimit(per_minute=2, per_hour=10),
+            ),
         ),
     )
     c.ensure_group()

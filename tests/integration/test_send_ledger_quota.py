@@ -14,7 +14,12 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from nexus.modules.conversation.domain.send_quota import SendKind, SendQuotaPolicy
+from nexus.modules.conversation.domain.send_quota import (
+    SendKind,
+    SendQuotaConfig,
+    SendQuotaPolicy,
+    SendScope,
+)
 from nexus.modules.conversation.infrastructure.repositories import SqlSendLedgerQuery
 from nexus.shared.infra.config import get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
@@ -131,16 +136,22 @@ async def test_other_conversations_never_leak_in(
     assert len(records) == 1
 
 
-async def test_three_sends_trip_the_hourly_cap(
+async def test_fourth_reply_in_a_group_trips_the_hourly_cap(
     session_factory: async_sessionmaker[AsyncSession], clean: None
 ) -> None:
-    """真库 → 真查询 → 真策略，走一遍完整链路。"""
+    """真库 → 真查询 → 真策略，走一遍完整链路。
+
+    上限显式配成 3，不跟默认值走：这条用例要钉住的是"刚好到上限"这个
+    边界，而默认值会随真实使用调整。
+    """
     for minutes in (50, 30, 10):
         await add_action(session_factory, occurred_at=NOW - timedelta(minutes=minutes))
 
     records = await SqlSendLedgerQuery(session_factory).recent_sends(
         conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
     )
-    decision = SendQuotaPolicy().decide(records, kind=SendKind.PASSIVE, now=NOW)
+    decision = SendQuotaPolicy(SendQuotaConfig(group_hourly=3)).decide(
+        records, kind=SendKind.PASSIVE, scope=SendScope.GROUP, now=NOW
+    )
 
     assert decision.allowed is False

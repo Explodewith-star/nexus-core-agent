@@ -58,7 +58,13 @@ class Settings(BaseSettings):
         default=True, description="入站消息是否自动触发回复生成（仍受参与策略与预算约束）"
     )
     auto_reply_interval_seconds: float = Field(
-        default=3.0, gt=0, description="两次回复生成之间的最小间隔，兼作通道限流的粗闸"
+        default=3.0,
+        gt=0,
+        description=(
+            "worker 扫描间隔：多久查一次有没有待回复消息。这是纯工程延迟，**不承担限流**"
+            "——发送频率由通道侧 rhythm 节流与平台发送配额分别把关，调小只让它更早"
+            "开始处理，不会让它发得更快。"
+        ),
     )
     auto_reply_lookback_seconds: int = Field(
         default=300,
@@ -94,13 +100,27 @@ class Settings(BaseSettings):
         le=23,
         description="静默时段终点（整点，左闭右开）。跨零点用 start > end 表示",
     )
-    send_quota_passive_hourly: int = Field(
-        default=3,
+    send_quota_direct_hourly: int = Field(
+        default=300,
         ge=0,
-        description="单会话每小时最多发几条（被动回复）。0 表示永不发送，不是不限",
+        description="**私聊**单会话每小时最多回几条。私聊每句都是对方挑起的来回，"
+        "收紧到个位数会让它变成哑巴。300 已高于 rhythm 档位能给出的持续速率"
+        "（natural 约 100~180 条/小时），即实际不再由它约束。0 表示永不发送，不是不限",
     )
-    send_quota_passive_daily: int = Field(
-        default=20, ge=0, description="单会话每 24 小时最多发几条（滚动窗口）"
+    send_quota_direct_daily: int = Field(
+        default=1000,
+        ge=0,
+        description="**私聊**单会话每 24 小时上限（滚动窗口）。必须大于每小时上限，"
+        "否则日上限会先把小时上限架空",
+    )
+    send_quota_group_hourly: int = Field(
+        default=10,
+        ge=0,
+        description="**群聊**单会话每小时最多回几条（被 @ 的被动回复）。"
+        "同样句数在私聊是聊天、在群里是刷屏，所以必须分开配",
+    )
+    send_quota_group_daily: int = Field(
+        default=30, ge=0, description="**群聊**单会话每 24 小时上限（滚动窗口）"
     )
     send_quota_proactive_daily: int = Field(
         default=1, ge=0, description="主动发言每天每群上限。比对被动回复严一个量级"

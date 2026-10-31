@@ -9,6 +9,7 @@
 以及将来任何新的多段发送路径。
 
 计数放在 Redis（通道已经在用），窗口是两个：1 分钟防连发、1 小时防刷量。
+上限按私聊/群聊分档：同一句数在私聊是聊天，在群里是刷屏。
 """
 
 from __future__ import annotations
@@ -22,15 +23,40 @@ LOGGER = logging.getLogger("nexus.channel.wechat.rate_guard")
 
 
 @dataclass(frozen=True)
-class RateGuardConfig:
-    #: 同一会话一分钟内最多发几条。真人打字有间隔，2 条已经是"连着说两句"。
-    per_minute: int = 3
-    #: 同一会话一小时内最多发几条。
-    per_hour: int = 12
+class RateLimit:
+    #: 窗口内最多几条。
+    per_minute: int
+    per_hour: int
 
     def __post_init__(self) -> None:
         if self.per_minute < 0 or self.per_hour < 0:
             raise ValueError("速率上限不能为负")
+
+
+#: 私聊：300 条/小时已高于 rhythm 档位能给出的持续速率（natural 约 100~180 条/时），
+#: 也就是说这道闸在私聊里实际不会先触发——它只负责兜住回复风暴。
+#: 但**必须与平台配额同口径**：只放宽平台侧的话，这里会在 40 条/小时就 ERROR 丢弃。
+DIRECT_LIMIT = RateLimit(per_minute=10, per_hour=300)
+#: 群聊：同样句数在群里就是刷屏，收紧一个量级。
+GROUP_LIMIT = RateLimit(per_minute=3, per_hour=12)
+
+#: 微信群的 chat_id 一律以这个后缀结尾（`xxx@chatroom`）。通道是微信专用的，
+#: 这个判据放在这里而不是从 payload 里取，是因为它就是"最后一道闸"—
+#: 不该依赖上游告诉它这是什么会话。
+GROUP_SUFFIX = "@chatroom"
+
+
+def is_group(conversation_id: str) -> bool:
+    return conversation_id.endswith(GROUP_SUFFIX)
+
+
+@dataclass(frozen=True)
+class RateGuardConfig:
+    direct: RateLimit = DIRECT_LIMIT
+    group: RateLimit = GROUP_LIMIT
+
+    def limit_for(self, conversation_id: str) -> RateLimit:
+        return self.group if is_group(conversation_id) else self.direct
 
 
 class ConversationRateGuard:
@@ -49,26 +75,27 @@ class ConversationRateGuard:
 
     def allow(self, conversation_id: str) -> bool:
         """只检查，不计数。真正发出后再调 :meth:`record`。"""
+        limit = self._config.limit_for(conversation_id)
         try:
             minute = self._count(self._minute_key(conversation_id))
             hour = self._count(self._hour_key(conversation_id))
         except redis.RedisError as exc:
             LOGGER.warning("速率检查失败，按允许处理：%s", exc)
             return True
-        if minute >= self._config.per_minute:
+        if minute >= limit.per_minute:
             LOGGER.error(
                 "会话速率超限（每分钟）：conversation=%s 已发 %d 条，上限 %d",
                 conversation_id,
                 minute,
-                self._config.per_minute,
+                limit.per_minute,
             )
             return False
-        if hour >= self._config.per_hour:
+        if hour >= limit.per_hour:
             LOGGER.error(
                 "会话速率超限（每小时）：conversation=%s 已发 %d 条，上限 %d",
                 conversation_id,
                 hour,
-                self._config.per_hour,
+                limit.per_hour,
             )
             return False
         return True
