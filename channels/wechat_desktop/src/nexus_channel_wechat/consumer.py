@@ -30,6 +30,7 @@ import redis
 from redis import Redis
 
 from nexus_channel_wechat.breaker import CircuitBreaker
+from nexus_channel_wechat.rate_guard import ConversationRateGuard
 from nexus_channel_wechat.sender import OutboundSender
 
 LOGGER = logging.getLogger("nexus.channel.wechat.consumer")
@@ -70,6 +71,7 @@ class ResponseConsumer:
         block_ms: int = 1000,
         sent_ttl_seconds: int = DEFAULT_SENT_TTL_SECONDS,
         breaker: CircuitBreaker | None = None,
+        rate_guard: ConversationRateGuard | None = None,
     ) -> None:
         self._redis = redis_client
         self._sender = sender
@@ -81,6 +83,9 @@ class ResponseConsumer:
         self._block_ms = block_ms
         self._sent_ttl = sent_ttl_seconds
         self._breaker = breaker or CircuitBreaker()
+        self._rate_guard = rate_guard or ConversationRateGuard(
+            redis_client, instance=channel_instance_id
+        )
         self.consumed = ConsumeStats()
 
     # ------------------------------------------------------------------ 组管理
@@ -180,8 +185,8 @@ class ResponseConsumer:
             return ConsumeStats(read=1, skipped=1)
 
         conversation_id = payload.get("conversation_id")
-        text = _extract_text(payload)
-        if not conversation_id or not text:
+        texts = _extract_texts(payload)
+        if not conversation_id or not texts:
             LOGGER.warning("响应缺少会话或正文，跳过：entry=%s", entry_id)
             self._ack(entry_id)
             return ConsumeStats(read=1, skipped=1)
@@ -198,14 +203,14 @@ class ResponseConsumer:
             return ConsumeStats(read=1, skipped=1)
 
         if not self._breaker.allow():
-            # ????**ACK ????**?????"???????"?
+            # 熔断中：**ACK 掉并丢弃**，故意不做"留着冷却后补发"。
             #
-            # ??????"??"???????????????????
-            # ???????????"??????????"??????
-            # ????????? 30 ???????????????????
-            # ??????????????????????????
+            # 留着看起来更"负责"，实际是给恢复瞬间埋一颗雷：冷却结束时
+            # 积压会一次性刷出去，而"冷却之后突然连发三条"正是最典型的
+            # 风控特征。何况一条 30 分钟后才发出的聊天回复本身已经没意义。
+            # 代价是丢一条已经生成好的回复——比触发风控便宜得多。
             LOGGER.error(
-                "???????????????conversation=%s entry=%s",
+                "熔断中，丢弃本条（不再补发）：conversation=%s entry=%s",
                 conversation_id,
                 entry_id,
             )
@@ -213,47 +218,88 @@ class ResponseConsumer:
             return ConsumeStats(read=1, skipped=1)
 
         previous = self._breaker.state
-        result = self._sender.send_text(str(conversation_id), text)
-        if result.skipped:
-            # "????"????????????????????
-            # ???????????????????
-            pass
-        elif result.ok:
-            self._breaker.record_success()
-        else:
-            self._breaker.record_failure()
+        sent_parts = 0
+        for index, text in enumerate(texts):
+            part_key = f"{response_id}#{index}" if response_id else ""
+            if part_key and self._was_sent(part_key):
+                # 崩溃/重投后重进：已经发出去的段绝不再发一遍
+                LOGGER.debug("该段已发送过，跳过：%s", part_key)
+                continue
+
+            # 最后一道闸：按**实际条数**限速。平台配额按"决策"计数，
+            # 分条一次决策会发 3 条，等于给配额开了个后门。
+            if not self._rate_guard.allow(str(conversation_id)):
+                LOGGER.error(
+                    "会话速率超限，丢弃本条（不再补发）：conversation=%s part=%d/%d",
+                    conversation_id,
+                    index + 1,
+                    len(texts),
+                )
+                self._ack(entry_id)
+                return ConsumeStats(read=1, skipped=1)
+
+            result = self._sender.send_text(str(conversation_id), text)
+            if result.skipped:
+                # 本轮跳过（全屏保护等）是护栏生效，不是通道坏了。
+                # 算成失败会让一次看视频就触发熔断。
+                break
+            if result.ok:
+                self._breaker.record_success()
+                self._rate_guard.record(str(conversation_id))
+            else:
+                self._breaker.record_failure()
+
+            if not result.ok and not result.retryable:
+                # 已操作发送但结果不明：ACK 掉，宁可少发一次也不发两遍。
+                # 必须 ERROR 级别留痕，这是一条需要人工核对的消息。
+                LOGGER.error(
+                    "发送结果不确定，已 ACK 防止重复（请人工确认是否送达）："
+                    "conversation=%s part=%d/%d detail=%s",
+                    conversation_id,
+                    index + 1,
+                    len(texts),
+                    result.detail,
+                )
+                self._ack(entry_id)
+                return ConsumeStats(read=1, failed=1)
+
+            if not result.ok:
+                LOGGER.error(
+                    "发送失败（不 ACK，留待重试）：conversation=%s part=%d/%d detail=%s",
+                    conversation_id,
+                    index + 1,
+                    len(texts),
+                    result.detail,
+                )
+                return ConsumeStats(read=1, failed=1)
+
+            if part_key:
+                self._remember_sent(part_key)
+            sent_parts += 1
+
         if self._breaker.state is not previous:
             LOGGER.error(
-                "????? %s -> %s????? %d ???? %ss?",
+                "发送熔断器 %s -> %s（连续失败 %d 次，冷却 %ss）",
                 previous,
                 self._breaker.state,
                 self._breaker.consecutive_failures,
                 self._breaker.cooldown_seconds,
             )
 
-        if not result.ok and not result.retryable:
-            # 已操作发送但结果不明：ACK 掉，宁可少发一次也不发两遍。
-            # 必须 ERROR 级别留痕，这是一条需要人工核对的消息。
-            LOGGER.error(
-                "发送结果不确定，已 ACK 防止重复（请人工确认是否送达）：conversation=%s detail=%s",
-                conversation_id,
-                result.detail,
-            )
+        if sent_parts == 0:
+            LOGGER.info("本轮未发送（跳过或已发过）：conversation=%s", conversation_id)
             self._ack(entry_id)
-            return ConsumeStats(read=1, failed=1)
-
-        if not result.ok:
-            LOGGER.error(
-                "发送失败（不 ACK，留待重试）：conversation=%s detail=%s",
-                conversation_id,
-                result.detail,
-            )
-            return ConsumeStats(read=1, failed=1)
+            return ConsumeStats(read=1, skipped=1)
 
         if response_id:
             self._remember_sent(response_id)
         self._ack(entry_id)
-        LOGGER.info("已发送 -> %s（%d 字）", conversation_id, len(text))
+        LOGGER.info(
+            "已发送 -> %s（%d 段，共 %d 字）",
+            conversation_id,
+            sent_parts,
+            sum(len(item) for item in texts),
+        )
         return ConsumeStats(read=1, sent=1)
 
     def _parse(self, raw: Any) -> dict[str, Any] | None:
@@ -296,17 +342,21 @@ class ResponseConsumer:
             LOGGER.warning("ACK 失败：%s", exc)
 
 
-def _extract_text(payload: dict[str, Any]) -> str:
-    """只拼接 text 类型的分段。媒体分段等到 P3-R2 接通再做。"""
+def _extract_texts(payload: dict[str, Any]) -> list[str]:
+    """取出要发的每一段文本。
+
+    **每段就是一条独立的微信消息**（W3 分条）：契约的 ``content_parts``
+    本来就是数组，以前只是一个元素所以看着像"拼成一条"。媒体分段等
+    P3-R2 接通再做，现在只取 ``text``。
+    """
     parts = payload.get("content_parts")
     if not isinstance(parts, list):
-        return ""
-    chunks = [
-        str(part["text"])
+        return []
+    return [
+        str(part["text"]).strip()
         for part in parts
         if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
     ]
-    return "\n".join(chunks).strip()
 
 
 def _is_expired(payload: dict[str, Any]) -> bool:

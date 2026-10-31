@@ -124,6 +124,8 @@ class ProduceResponseCommand:
     """
     budget_rules: AutonomyRules | None = None
     max_chars: int = 200
+    addressed_to: str = ""
+    """当前发言人在历史里的称呼（``成员2`` / ``对方``）。空串表示不标。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -185,6 +187,7 @@ class ProduceResponseHandler:
                         claims=verified.claims,
                         max_chars=command.max_chars,
                         quota=command.quota,
+                        addressed_to=command.addressed_to,
                     )
                 )
                 if not isinstance(outcome, Ok):
@@ -318,7 +321,10 @@ class ProduceResponseHandler:
                 message_id=command.message.message_id,
                 removed=list(removed),
             )
-            return replace(reply, draft=replace(draft, text=text)), verified.downgrades
+            return (
+                replace(reply, draft=replace(draft, text=text, parts=())),
+                verified.downgrades,
+            )
         if removed and not text:
             return (
                 replace(

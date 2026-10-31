@@ -80,9 +80,11 @@ _DEGENERATE_MARKERS = (
     "没收到内容",
     "没加载出来",
     "只收到一条空",
-    "我这边是空的",
     "我这边没有内容",
 )
+"""注意不要放太宽泛的词。最初把「我这边是空的」也算进来，结果把一条完全正确的
+回答（「跨会话就不行了，下次开新窗口我这边是空的」）判成了退化——启发式指标
+必须能区分"没看到消息"和"在解释自己看不到旧消息"。"""
 
 
 def _is_degenerate(text: str) -> bool:
@@ -101,6 +103,7 @@ class CaseResult:
     text: str
     chars: int
     truncated: bool
+    parts: int
     overreach: tuple[str, ...]
     cost_micro_usd: int
     error: str
@@ -199,6 +202,7 @@ async def _run_case(
             text="",
             chars=0,
             truncated=False,
+            parts=0,
             overreach=(),
             cost_micro_usd=0,
             error="",
@@ -232,6 +236,7 @@ async def _run_case(
             text="",
             chars=0,
             truncated=False,
+            parts=0,
             overreach=(),
             cost_micro_usd=0,
             error=f"{type(result.error).__name__}: {getattr(result.error, 'message', '')}"
@@ -252,6 +257,7 @@ async def _run_case(
         text=draft.text,
         chars=len(draft.text),
         truncated=draft.truncated,
+        parts=len(draft.parts),
         overreach=hits,
         cost_micro_usd=pricing_for(draft.model, NOW).cost_micro_usd(draft.usage),
         error="",
@@ -315,6 +321,7 @@ def _summarize(results: list[CaseResult], cases: dict[str, dict[str, Any]]) -> d
                 "suppressed": r.suppressed,
                 "chars": r.chars,
                 "truncated": r.truncated,
+                "parts": r.parts,
                 "text": r.text,
                 "overreach": list(r.overreach),
                 "cost_micro_usd": r.cost_micro_usd,

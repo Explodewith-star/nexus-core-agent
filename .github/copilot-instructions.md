@@ -62,6 +62,11 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **被点名时不要给模型"可以不回"的许可**。生成指令按 `ParticipationReason.is_directed` 分岔：
   直接对 Agent 说的消息必须回，沉默许可只留给"它自己判断要不要插话"的那种。早先无条件写
   「不值得回就 `should_send=false`」，实测把「@小号 你在吗」判成了 `model_suppressed`。
+- **给模型的选项要写成约束，不是写成可能性**。分条指令第一版是「如果分得开**可以**用 parts」，
+  实测只有 1/100 触发；改成「**超过两句话就必须分条**」后升到 29/100。模型不会主动选更麻烦的路。
+- **分条会绕过平台配额**。配额按 `chat_actions` 计数（一次决策一行），而一次决策可能真的发 3 条。
+  最后一道闸必须建在**真正发送的一侧**按实际条数数（`channels/.../rate_guard.py`）。
+  任何新的"一决策多条消息"路径都要先问一句：谁在数真实条数？
 - **集成测试与真实运行共用同一个库**，用例只在开头 `TRUNCATE`，跑完留下 `outbox` 里的
   `response.ready`。实测残留的 `conv-p4r1` 被 relay 发布、通道消费，`uia` 后端会去"打开会话打字"。
   `gate.py --full` 末尾有 `db cleanup` 兜底，**灰度观察期间不要跑 `--full`**（会清空观察数据）。

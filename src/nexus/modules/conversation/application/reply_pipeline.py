@@ -75,6 +75,8 @@ class ReplyPipelineCommand:
     必须逐条传：生成器是长生命周期单例，把上限固定在它身上会导致
     "响应里声明的 max_chars" 与实际截断长度不一致（曾经就是 400 vs 200）。
     """
+    addressed_to: str = ""
+    """当前发言人在历史里的称呼（``成员2`` / ``对方``）。空串表示不标。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -148,6 +150,7 @@ class ReplyPipeline:
                 recent_messages=command.recent_messages,
                 recalled_messages=command.recalled_messages,
                 max_chars=command.max_chars,
+                addressed_to=command.addressed_to,
             )
         )
         if not isinstance(generated, Ok):

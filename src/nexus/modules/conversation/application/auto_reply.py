@@ -329,18 +329,52 @@ def render_history(
 
     非文本消息（图片/语音/文件）渲染成占位符而不是丢弃：丢弃会让模型以为
     中间那段对话不存在，接话时逻辑断裂。
+
+    **为什么不用真实昵称**：群昵称要从群成员表读，而"遍历群成员"是反风控
+    清单上的敏感操作。编号已经足够让模型分清"谁在说"，真实姓名换来的只是
+    称呼上的亲切感，不值得为它多一个高危操作。
     """
     labels: dict[str, str] = {}
     lines: list[str] = []
     for item in messages:
-        if item.sender_channel_user_id == agent_id:
-            speaker = "我"
-        elif not conjunction_members:
-            speaker = "对方"
-        else:
-            speaker = labels.setdefault(item.sender_channel_user_id, f"成员{len(labels) + 1}")
+        speaker = _speaker_for(item.sender_channel_user_id, agent_id, labels, conjunction_members)
         lines.append(f"{speaker}: {_render_parts(item.content)}")
     return "\n".join(lines)
+
+
+def addressed_label(
+    messages: Sequence[HistoryMessage],
+    *,
+    agent_id: str,
+    sender_id: str,
+    conjunction_members: bool,
+) -> str:
+    """当前这条消息的发言人在历史里的称呼（``成员2`` / ``对方`` / ``你自己``）。
+
+    这是 W3「对谁说」的核心：历史里标了 ``成员1/成员2``，却不告诉模型
+    **现在是谁在说话**，它就只能笼统回应全场。实测群里三人对话时，模型会
+    把上一个人的观点当成当前提问的前提。
+
+    编号必须与 :func:`render_history` 用同一套规则、同一次遍历顺序，
+    否则会出现"历史里是成员2、提问里是成员1"的错位——那比不标更糟。
+    """
+    labels: dict[str, str] = {}
+    for item in messages:
+        _speaker_for(item.sender_channel_user_id, agent_id, labels, conjunction_members)
+    return _speaker_for(sender_id, agent_id, labels, conjunction_members)
+
+
+def _speaker_for(
+    sender_id: str,
+    agent_id: str,
+    labels: dict[str, str],
+    conjunction_members: bool,
+) -> str:
+    if sender_id == agent_id:
+        return "我"
+    if not conjunction_members:
+        return "对方"
+    return labels.setdefault(sender_id, f"成员{len(labels) + 1}")
 
 
 def render_recalled(messages: Sequence[RecalledMessage], *, agent_id: str) -> str:
@@ -415,6 +449,7 @@ def to_produce_command(
     forced_reply: str = "",
     evidence: tuple[EvidenceItem, ...] = (),
     quota: SendQuotaDecision | None = None,
+    addressed_to: str = "",
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -456,6 +491,7 @@ def to_produce_command(
         evidence=evidence,
         max_chars=config.max_chars_for(pending.conversation_kind),
         quota=quota,
+        addressed_to=addressed_to,
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
     )
@@ -562,6 +598,14 @@ class AutoReplyWorker:
             item, history_messages=history_messages, recalled_hits=recalled_hits
         )
         quota = await self._quota_decision(item, now)
+        # 群聊才标「谁在问」：私聊只有两个人，标了反而啰嗦
+        conjunction = item.conversation_kind is not ConversationKind.DIRECT
+        addressed = addressed_label(
+            history_messages,
+            agent_id=self._config.agent_channel_user_id,
+            sender_id=item.sender_channel_user_id,
+            conjunction_members=conjunction,
+        )
         command = to_produce_command(
             item,
             config=self._config,
@@ -570,6 +614,7 @@ class AutoReplyWorker:
             recalled=recalled,
             evidence=evidence,
             quota=quota,
+            addressed_to="" if item.conversation_kind is ConversationKind.DIRECT else addressed,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):

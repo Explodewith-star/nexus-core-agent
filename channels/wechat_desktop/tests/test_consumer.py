@@ -60,8 +60,13 @@ def names(client: Redis) -> Generator[tuple[str, str], None, None]:
     # 幂等键是 instance+response_id，跨用例/跨运行会残留，先清掉
     for key in client.scan_iter(f"nexus:sent:{INSTANCE}:*"):
         client.delete(key)
+    # 会话速率计数同样跨用例累积（都用 chat-1），不清会让后面的用例全被限流
+    for key in client.scan_iter(f"nexus:rate:{INSTANCE}:*"):
+        client.delete(key)
     yield stream, group
     client.delete(stream)
+    for key in client.scan_iter(f"nexus:rate:{INSTANCE}:*"):
+        client.delete(key)
 
 
 def payload(
@@ -137,7 +142,12 @@ def test_reply_is_sent_and_acked(client, names) -> None:  # type: ignore[no-unty
     assert pending["pending"] == 0
 
 
-def test_multiple_text_parts_are_joined(client, names) -> None:  # type: ignore[no-untyped-def]
+def test_multiple_text_parts_are_sent_one_by_one(client, names) -> None:  # type: ignore[no-untyped-def]
+    """多个 text part = 多条独立消息（W3 分条），不是拼成一条。
+
+    以前是 ``"\\n".join(...)``，于是"分条"在通道侧被悄悄合并回一大段——
+    模型分得再好也白分。
+    """
     sender = RecordingSender()
     body = payload()
     body["content_parts"] = [
@@ -148,7 +158,35 @@ def test_multiple_text_parts_are_joined(client, names) -> None:  # type: ignore[
 
     consumer(client, sender, names).run_once()
 
-    assert sender.calls == [("chat-1", "第一行\n第二行")]
+    assert sender.calls == [("chat-1", "第一行"), ("chat-1", "第二行")]
+
+
+def test_replay_does_not_resend_already_sent_parts(client, names) -> None:  # type: ignore[no-untyped-def]
+    """模拟"第一段发完、进程崩了"，重投时第一段不能再发一遍。
+
+    幂等键按段记（``response_id#0`` / ``#1``）就是为了这个：整条级别的幂等
+    在"发了一半"的场景下帮不上忙。
+    """
+    sender = RecordingSender()
+    body = payload()
+    body["content_parts"] = [
+        {"type": "text", "text": "甲"},
+        {"type": "text", "text": "乙"},
+    ]
+    push(client, names[0], body)
+    first = consumer(client, sender, names)
+    first.run_once()
+    assert len(sender.calls) == 2
+
+    # 清掉整条级别的标记，模拟"没来得及写整条标记就崩了"
+    client.delete(*[k for k in client.scan_iter("nexus:sent:*")])
+    client.set(f"nexus:sent:{INSTANCE}:{body['response_id']}#0", "1")
+
+    second = consumer(client, sender, names)
+    push(client, names[0], body)
+    second.run_once()
+
+    assert sender.calls == [("chat-1", "甲"), ("chat-1", "乙"), ("chat-1", "乙")]
 
 
 # ------------------------------------------------------------------ 路由与过滤
@@ -311,3 +349,34 @@ def test_breaker_stops_sending_after_repeated_failures(client, names) -> None:  
     # 前两条真的试过，第三条被熔断挡在门外
     assert len(sender.calls) == 2
     assert client.xpending(names[0], names[1])["pending"] == 0, "熔断期间也要 ACK，避免恢复时刷积压"
+
+
+def test_rate_guard_caps_actual_sends_not_decisions(client, names) -> None:  # type: ignore[no-untyped-def]
+    """分条是一扇绕过平台配额的后门：一次决策可能真的发出 3 条。
+
+    平台的配额按 chat_actions 计数（一次决策一行），所以最后一道闸必须建在
+    真正发送的一侧、按**实际条数**数。
+    """
+    from nexus_channel_wechat.rate_guard import ConversationRateGuard, RateGuardConfig
+
+    sender = RecordingSender()
+    c = ResponseConsumer(
+        client,
+        sender,
+        stream=names[0],
+        group=names[1],
+        consumer_name="c1",
+        channel_instance_id=INSTANCE,
+        block_ms=10,
+        rate_guard=ConversationRateGuard(
+            client, instance=INSTANCE, config=RateGuardConfig(per_minute=2, per_hour=10)
+        ),
+    )
+    c.ensure_group()
+    body = payload()
+    body["content_parts"] = [{"type": "text", "text": t} for t in ("甲", "乙", "丙", "丁")]
+    push(client, names[0], body)
+
+    c.run_once()
+
+    assert [call[1] for call in sender.calls] == ["甲", "乙"], "每分钟 2 条，第 3 段必须拦下"

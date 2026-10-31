@@ -340,6 +340,22 @@ async def test_outbox_payload_is_a_valid_canonical_response() -> None:
     json.dumps(payload)
 
 
+async def test_multi_part_reply_becomes_multiple_content_parts() -> None:
+    """W3 分条：一个 text part = 通道侧要单独发的一条消息。
+
+    契约本来就是数组，所以不需要改 schema——只是以前永远只有一个元素。
+    """
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(
+        json.dumps({"should_send": True, "parts": ["先清日志。", "再扩容。"], "reason": "ok"})
+    )
+
+    await handler(uow, llm).handle(command())
+
+    payload = uow.outbox.rows[0].payload
+    assert [p["text"] for p in payload["content_parts"]] == ["先清日志。", "再扩容。"]
+
+
 async def test_first_call_initialises_budget_and_second_reuses_it() -> None:
     uow = FakeUnitOfWork()
     subject = handler(uow, FakeLlm(ok_reply()))

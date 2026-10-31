@@ -58,6 +58,10 @@ _TOKENS_PER_CHAR = 1.6
 _JSON_OVERHEAD_TOKENS = 96
 #: 模型超出字数上限的余量倍数。理由见 :func:`output_token_budget`。
 _OVERSHOOT_FACTOR = 2.0
+#: 一条回复最多拆成几条发。**硬上限**：分条是"同会话连发"，与封号风险
+#: 直接冲突，3 段 + 段间节流 + 配额三层叠加才勉强安全。放宽这个数等于
+#: 把最外层的保护拆掉。
+MAX_REPLY_PARTS = 3
 
 
 def output_token_budget(max_chars: int, configured: int) -> int:
@@ -91,6 +95,12 @@ class ReplyDraft:
     suppressed: bool = False
     reason: str = ""
     truncated: bool = False
+    parts: tuple[str, ...] = ()
+    """分条发送的每一段（W3）。空元组表示按 ``text`` 单条发。
+
+    ``text`` 仍是全文（陈述核验、字数统计都基于它）；parts 只决定"怎么发"。
+    任何改写正文的环节都必须把 parts 清空，否则会发出被改过的旧分段。
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -109,6 +119,8 @@ class GenerateReplyCommand:
     memory: str = ""
     recent_messages: str = ""
     recalled_messages: str = ""
+    addressed_to: str = ""
+    """当前发言人在历史里的称呼（``成员2``）。空串表示不标。"""
     extra_instruction: str = ""
     max_chars: int | None = None
     """本条消息的字数上限。``None`` 表示用 ``ReplyGenerationConfig`` 的默认值。
@@ -187,18 +199,31 @@ class ReplyGenerator:
                 suppressed=parsed.suppressed,
                 reason=parsed.reason,
                 truncated=parsed.truncated,
+                parts=parsed.parts,
             )
         )
 
     def _instruction(self, command: GenerateReplyCommand, *, max_chars: int) -> str:
         body = (command.message_text or "").strip()
+        who = command.addressed_to.strip()
+        # 群聊里必须点明「现在是谁在问」。历史里标了 成员1/成员2 却不说是谁,
+        # 模型会笼统回应全场，甚至把上一个人的观点当成当前提问的前提。
+        opener = (
+            f"{who}这条消息（消息ID {command.message.message_id}）："
+            if who
+            else f"对方这条消息（消息ID {command.message.message_id}）："
+        )
         lines = [
-            f"对方这条消息（消息ID {command.message.message_id}）：",
+            opener,
             body if body else "（无文本内容，可能是图片、语音或表情）",
             f"回复理由：{command.decision.reason.value}",
             f"字数上限：{max_chars} 字。**必须真的控制在这个长度内**——写超的部分会被"
             "直接截掉，对方只会看到半句话。宁可少说一层意思，也不要写到一半被砍。",
             '输出 JSON：{"should_send": true/false, "reply": "...", "reason": "..."}',
+            "**超过两句话就必须分条**：改用 "
+            '{"should_send": true, "parts": ["第一段", "第二段"], "reason": "..."}，'
+            f"每段一到两句、最多 {MAX_REPLY_PARTS} 段。"
+            "真人在微信里不会把五六句话打成一大坨。只有一两句能说完的才用 reply。",
         ]
         if command.decision.reason.is_directed:
             lines.append(
@@ -223,6 +248,7 @@ class _ParsedReply:
     suppressed: bool
     reason: str
     truncated: bool
+    parts: tuple[str, ...] = ()
 
 
 def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _ParsedReply | None:
@@ -239,6 +265,12 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
     if not isinstance(should_send, bool):
         return None
 
+    raw_parts = payload.get("parts")
+    parts: tuple[str, ...] = ()
+    if isinstance(raw_parts, list):
+        segments = [item.strip() for item in raw_parts if isinstance(item, str) and item.strip()]
+        parts = tuple(segments[:MAX_REPLY_PARTS])
+
     reply = payload.get("reply", "")
     if not isinstance(reply, str):
         return None
@@ -246,7 +278,8 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
     reason = payload.get("reason", "")
     reason_text = reason.strip() if isinstance(reason, str) else ""
 
-    text = _normalize(reply)
+    # 分条时以 parts 为准，reply 只是兜底；两者都不给就等于空回复。
+    text = _normalize(reply or "\n".join(parts))
     if not should_send:
         return _ParsedReply(
             text="", suppressed=True, reason=reason_text or "model_declined", truncated=False
@@ -263,9 +296,20 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
         if cleaned and cleaned != text:
             text = cleaned
 
+    if finish_reason == "length":
+        parts = ()
+
     truncated_text, was_truncated = _truncate(text, max_chars)
+    if was_truncated:
+        # 截断改动了正文，原先的分条边界已无意义——并成一条发，
+        # 否则会出现"第一段完整、第二段被剪过"这种前后不一致。
+        parts = ()
     return _ParsedReply(
-        text=truncated_text, suppressed=False, reason=reason_text, truncated=was_truncated
+        text=truncated_text,
+        suppressed=False,
+        reason=reason_text,
+        truncated=was_truncated,
+        parts=parts,
     )
 
 

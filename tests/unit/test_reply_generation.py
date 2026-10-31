@@ -113,6 +113,55 @@ async def test_model_can_decline_to_reply() -> None:
     assert result.value.reason == "small_talk"
 
 
+async def test_parts_are_kept_for_multi_bubble_sending() -> None:
+    """W3 分条：模型给 parts 就按段发，text 仍是全文供核验使用。"""
+    llm = FakeLlm(
+        json.dumps({"should_send": True, "parts": ["先扩容。", "再看慢日志。"], "reason": "x"})
+    )
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.parts == ("先扩容。", "再看慢日志。")
+    assert result.value.text == "先扩容。\n再看慢日志。"
+
+
+async def test_parts_are_capped_at_three() -> None:
+    """段数是硬上限：分条等于同会话连发，与封号风险直接冲突。"""
+    llm = FakeLlm(
+        json.dumps({"should_send": True, "parts": ["一", "二", "三", "四", "五"], "reason": "x"})
+    )
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.parts == ("一", "二", "三")
+
+
+async def test_truncation_collapses_parts_into_one() -> None:
+    """被截断时并成一条发：否则会出现"第一段完整、第二段被剪过"的前后不一致。"""
+    llm = FakeLlm(
+        json.dumps(
+            {"should_send": True, "parts": ["第一句很长很长。", "第二句更长更长。"], "reason": "x"}
+        )
+    )
+
+    result = await generator(llm, max_chars=10).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.truncated is True
+    assert result.value.parts == ()
+
+
+async def test_single_reply_has_no_parts() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.parts == ()
+
+
 async def test_string_false_is_accepted() -> None:
     llm = FakeLlm('{"should_send": "false", "reply": "嗯", "reason": "x"}')
 

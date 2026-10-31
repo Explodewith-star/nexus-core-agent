@@ -141,8 +141,15 @@ def build_response(
         )
         return CanonicalResponse.model_validate(payload)
 
-    text = draft.text if negotiation is None else negotiation.text
-    payload["content_parts"] = [{"type": "text", "text": text}]
+    # 一个 text part 就是通道侧要单独发的一条消息（W3 分条）。
+    # 契约本来就是数组，所以这件事不需要改 schema——只是以前永远只有一个元素。
+    if negotiation is not None:
+        parts: tuple[str, ...] = (negotiation.text,)
+    elif draft.parts:
+        parts = draft.parts
+    else:
+        parts = (draft.text,)
+    payload["content_parts"] = [{"type": "text", "text": item} for item in parts]
     payload["delivery"] = _delivery(context.delivery, negotiation)
     payload["render"] = _render(context, negotiation)
     payload["audit"] = _audit(outcome, usage, latency_ms, provider, model, at=context.created_at)

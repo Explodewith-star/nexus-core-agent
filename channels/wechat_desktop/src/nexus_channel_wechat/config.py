@@ -52,9 +52,9 @@ class ChannelConfig:
     typing_speed_cps: float = 4.0
     #: 单条消息的模拟打字等待上限（秒），防止超长文本等到天荒地老。
     typing_max_seconds: float = 90.0
-    #: ????????????W2-7??
+    #: 连续失败多少次打开熔断（W2-7）。
     breaker_failures: int = 3
-    #: ??????????
+    #: 熔断冷却时长（秒）。
     breaker_cooldown_seconds: float = 1800.0
 
     def __post_init__(self) -> None:

@@ -21,6 +21,7 @@ import pytest
 from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     AutoReplyWorker,
+    addressed_label,
     render_history,
     to_produce_command,
 )
@@ -615,6 +616,36 @@ async def test_run_once_injects_history_before_current_message() -> None:
     assert "上一句" in produce.commands[0].recent_messages
     # 具体标签取决于会话类型（私聊=对方，群聊=成员N），这里只验"确实带上了发言人"。
     assert produce.commands[0].recent_messages.startswith(("对方", "成员"))
+
+
+def test_addressed_label_matches_history_numbering() -> None:
+    """当前发言人的称呼必须与历史里的编号一致。
+
+    历史里是「成员2」、提问里却是「成员1」，比不标更糟——模型会答错人。
+    """
+    messages = [
+        history_message("我住成都", sender="wxid_a"),
+        history_message("我住杭州", sender="wxid_b"),
+        history_message("知道了", sender=AGENT),
+    ]
+
+    first = addressed_label(messages, agent_id=AGENT, sender_id="wxid_a", conjunction_members=True)
+    second = addressed_label(messages, agent_id=AGENT, sender_id="wxid_b", conjunction_members=True)
+    self_label = addressed_label(
+        messages, agent_id=AGENT, sender_id=AGENT, conjunction_members=True
+    )
+
+    assert first == "成员1"
+    assert second == "成员2"
+    assert self_label == "我"
+
+
+def test_addressed_label_in_direct_chat_is_plain() -> None:
+    messages = [history_message("在吗", sender="wxid_a")]
+
+    label = addressed_label(messages, agent_id=AGENT, sender_id="wxid_a", conjunction_members=False)
+
+    assert label == "对方"
 
 
 def test_group_history_distinguishes_members() -> None:
