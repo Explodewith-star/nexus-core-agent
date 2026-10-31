@@ -43,6 +43,13 @@ _TABLES = (
     "channel_identities",
     "autonomy_budgets",
     "audit_log",
+    # 心智状态四张表。**必须在这里**：它们跨会话、按人存，不清的话
+    # "重置开发环境"之后她仍然记得上次测试时被冒犯过，症状是
+    # "刚建的库她还带着昨天的坏心情"。
+    "agent_moods",
+    "relationship_states",
+    "agent_thoughts",
+    "agent_reflections",
 )
 
 

@@ -123,4 +123,7 @@ def to_reply_command(body: ReplyRequestBody, *, now: datetime) -> ProduceRespons
         memory=body.memory,
         recent_messages=body.recent_messages,
         max_chars=body.max_chars,
+        # 调试入口也带上"谁在说"：不带的话 `/internal/replies` 永远建不出关系状态，
+        # 用它做手工验证的人会以为关系层没工作。生产路径由 worker 显式传批尾发送者。
+        channel_user_id=body.sender_channel_user_id,
     )

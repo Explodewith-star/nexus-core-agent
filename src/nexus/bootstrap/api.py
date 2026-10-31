@@ -151,6 +151,9 @@ def create_app(
                 "threshold": app_container.settings.interest_threshold,
                 "min_terms": app_container.settings.interest_min_terms,
             },
+            # 心智状态总开关。放在 /health 里是为了能一眼确认"她到底有没有状态"——
+            # 排查"回复怎么突然变冷了"时第一个要问的就是这个。
+            "mind_enabled": app_container.settings.mind_enabled,
         }
 
     return app
