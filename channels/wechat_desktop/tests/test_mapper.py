@@ -87,6 +87,21 @@ def test_non_text_message_gets_placeholder() -> None:
     assert event["content_parts"][0]["text"] == "[图片]"
 
 
+def test_markup_body_of_known_type_becomes_placeholder() -> None:
+    event = to_canonical_event(
+        raw(text='<msg><emoji fromusername="wxid_abc" /></msg>', msg_type="动画表情"),
+        config=CONFIG,
+    )
+
+    assert event["content_parts"][0]["text"] == "[表情]"
+
+
+def test_angle_brackets_in_plain_text_are_kept() -> None:
+    event = to_canonical_event(raw(text="<div> 标签怎么写", msg_type="文本"), config=CONFIG)
+
+    assert event["content_parts"][0]["text"] == "<div> 标签怎么写"
+
+
 def test_scope_omits_missing_workspace() -> None:
     config = ChannelConfig(tenant_id="t1", workspace_id=None)
 

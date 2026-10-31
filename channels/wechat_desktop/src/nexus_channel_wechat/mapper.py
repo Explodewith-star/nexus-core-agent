@@ -29,6 +29,7 @@ _PLACEHOLDERS: dict[str, str] = {
     "视频": "[视频]",
     "file": "[文件]",
     "文件/链接/卡片": "[链接]",
+    "位置": "[位置]",
     "emoji": "[表情]",
     "动画表情": "[表情]",
     "system": "[系统消息]",
@@ -126,7 +127,12 @@ def _content_parts(
         if appmsg.pat is not None:
             return _pat_parts(appmsg, config)
 
-    text = raw.text.strip() or _PLACEHOLDERS.get(raw.msg_type, "")
+    text = raw.text.strip()
+    if raw.msg_type in _PLACEHOLDERS and text.startswith("<"):
+        # 表情/卡片/位置这类消息的正文是 XML，直接透传会让模型读到
+        # ``<msg><emoji fromusername=...``；有占位符时以占位符为准。
+        text = ""
+    text = text or _PLACEHOLDERS.get(raw.msg_type, "")
     return [{"type": "text", "text": text}]
 
 

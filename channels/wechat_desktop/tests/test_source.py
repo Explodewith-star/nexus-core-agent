@@ -67,6 +67,17 @@ def test_backlog_older_than_window_is_skipped() -> None:
     assert [message.local_id for message in messages] == [2]
 
 
+def test_backlog_is_still_skipped_after_an_empty_first_round() -> None:
+    """首轮读不到消息时，第二轮不能把历史当成新消息重放。"""
+    now = int(time.time())
+    db = db_with([])
+    source = WechatDbSource(db, startup_backlog_seconds=60)
+    assert source.poll() == []
+
+    db._messages["c-group-1"] = [message_row(1, create_time=now - 10_000)]
+    assert source.poll() == []
+
+
 def test_cursor_prevents_reemission() -> None:
     now = int(time.time())
     db = db_with([message_row(1, create_time=now - 5), message_row(2, create_time=now - 1)])
@@ -175,6 +186,20 @@ def test_prefix_of_someone_else_is_not_stripped() -> None:
     source = WechatDbSource(db, startup_backlog_seconds=60)
 
     assert source.poll()[0].text == "wxid_other:\n正文"
+
+
+def test_system_messages_are_skipped() -> None:
+    now = int(time.time())
+    recall = message_row(9, create_time=now - 1, sender="")
+    recall["type"] = "系统消息"
+    recall["content"] = '<sysmsg type="revokemsg"><revokemsg>撤回了一条消息</revokemsg></sysmsg>'
+    normal = message_row(10, create_time=now - 1)
+    db = db_with([recall, normal], chat_id="12345@chatroom")
+    source = WechatDbSource(db, startup_backlog_seconds=60)
+
+    messages = source.poll()
+
+    assert [message.local_id for message in messages] == [10]
 
 
 # --------------------------------------------------------------------- @ 我

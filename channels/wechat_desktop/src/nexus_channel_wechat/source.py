@@ -30,6 +30,10 @@ _IGNORED_PREFIXES = ("gh_", "weixin", "fmessage", "medianote", "floatbottle")
 #: 看到"wxid_zmc0nknlz49h22:\n我们能做到吗"，也会污染记忆抽取的原文。
 _GROUP_SENDER_PREFIX = re.compile(r"\A(?P<sender>[A-Za-z0-9_\-@.]+):\r?\n")
 
+#: 系统事件（撤回通知、群公告变更等）。它们没有真实发言人，正文是
+#: ``<sysmsg>`` XML，当成用户消息上报会在历史里插进一个 ``unknown`` 发言人。
+_SYSTEM_TYPES = frozenset({"系统消息"})
+
 
 #: 包内自带的 vendor 副本。默认用它，与任何外部项目无关。
 BUNDLED_VENDOR = Path(__file__).resolve().parents[2] / "vendor"
@@ -123,7 +127,6 @@ class WechatDbSource:
         self._session_limit = session_limit
         self._message_limit = message_limit
         self._cursors: dict[str, int] = {}
-        self._primed = False
         self._self_names: tuple[str, ...] | None = None
 
     @classmethod
@@ -166,7 +169,13 @@ class WechatDbSource:
 
                 if cursor is not None and local_id <= cursor:
                     continue
-                if not self._primed and create_time and create_time < cutoff:
+                # 首次见到这个会话（还没有游标）才用回看窗口挡历史。原先靠一个全局
+                # ``_primed`` 标志，只要第一轮 poll 读了会话却读不到消息（微信刚启动
+                # 时解库会失败一两轮），标志就已置位，第二轮会把每个会话最近 25 条
+                # 历史整段当成新消息报上去——实测 50 分钟前的消息全被重放。
+                if cursor is None and create_time and create_time < cutoff:
+                    continue
+                if str(row.get("type") or "") in _SYSTEM_TYPES:
                     continue
 
                 out.append(
@@ -176,9 +185,7 @@ class WechatDbSource:
             if newest:
                 self._cursors[chat_id] = newest
 
-        self._primed = True
-        out.sort(key=lambda message: (message.create_time, message.local_id))
-        return out
+        return sorted(out, key=lambda message: (message.create_time, message.local_id))
 
     # ------------------------------------------------------------------ 内部
     def _read_messages(self, chat_id: str) -> list[dict[str, Any]]:
