@@ -41,6 +41,12 @@ INTEGRATION_STEP: tuple[str, Sequence[str]] = (
     ("-m", "pytest", "tests/integration", "-m", "integration and not live"),
 )
 
+#: 集成测试与真实运行共用同一个库，用例只在开头 TRUNCATE，跑完会留下
+#: ``outbox``/``chat_actions`` 里的构造数据。残留的 ``response.ready``
+#: 会被 relay 发布、通道消费后**真的去发**（`uia` 后端会打开会话打字），
+#: 所以在闸门末尾清一次，把"跑完 gate 之后的库状态"变成确定的空。
+CLEANUP_STEP: tuple[str, Sequence[str]] = ("db cleanup", ("scripts/db_clean.py",))
+
 
 @dataclass(frozen=True)
 class StepResult:
@@ -73,6 +79,7 @@ def main(argv: list[str]) -> int:
     steps = list(FAST_STEPS)
     if "--full" in argv:
         steps.append(INTEGRATION_STEP)
+        steps.append(CLEANUP_STEP)
 
     results: list[StepResult] = []
     for name, args in steps:
