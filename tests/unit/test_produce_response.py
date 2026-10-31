@@ -347,6 +347,51 @@ async def test_first_call_initialises_budget_and_second_reuses_it() -> None:
     assert uow.budgets.rows["conv-1"].energy < energy_after_first
 
 
+# ------------------------------------------------------- 字数上限透传（P4-R12）
+
+
+async def test_generation_truncates_at_the_configured_max_chars() -> None:
+    """``max_chars`` 必须真的传到生成器。
+
+    曾经是死参数：``ProduceResponseCommand.max_chars`` 只进了响应里的渲染提示，
+    生成器仍用它自己 config 的 200 截断，于是出现"响应声明 400、正文 200 字
+    被砍掉"的自相矛盾。实测真发时就是这么发现的——两段回复恰好 200/198 字。
+    """
+    long_text = "排查步骤" * 100
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": long_text}))
+    uow = FakeUnitOfWork()
+
+    result = value_of(await handler(uow, llm).handle(command(max_chars=30)))
+
+    draft = result.outcome.draft
+    assert draft is not None
+    assert len(draft.text) <= 30
+    assert draft.truncated is True
+
+
+async def test_generation_prompt_states_the_configured_limit() -> None:
+    """Prompt 里写的字数上限必须与真实截断阈值一致，否则模型按错的长度写。"""
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+    uow = FakeUnitOfWork()
+
+    value_of(await handler(uow, llm).handle(command(max_chars=777)))
+
+    prompt = "\n".join(m.content for m in llm.requests[0].messages)
+    assert "777 字" in prompt
+
+
+async def test_response_render_hint_matches_generation_limit() -> None:
+    """响应里的 ``render.max_chars`` 与真实截断阈值必须是同一个数。"""
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+    uow = FakeUnitOfWork()
+
+    result = value_of(await handler(uow, llm).handle(command(max_chars=333)))
+
+    render = result.response["render"]
+    assert isinstance(render, dict)
+    assert render["max_chars"] == 333
+
+
 # ---------------------------------------------------------------- 沉默路径
 
 

@@ -8,14 +8,28 @@ from __future__ import annotations
 
 
 class DomainError(Exception):
-    """所有领域错误的基类。"""
+    """所有领域错误的基类。
+
+    ``retryable`` 是**一等属性**而不是 context 里的随手字段：上层必须能
+    统一判断"这次失败重试有没有意义"。模型输出不合协议重试一万次也一样，
+    而网络抖动值得重试——把两者混为一谈会让同一条消息反复烧模型调用。
+    """
 
     code: str = "domain_error"
     http_status: int = 400
+    retryable: bool = False
 
-    def __init__(self, message: str | None = None, **context: object) -> None:
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        retryable: bool | None = None,
+        **context: object,
+    ) -> None:
         self.message = message or self.__class__.__doc__ or "领域规则冲突"
         self.context: dict[str, object] = dict(context)
+        if retryable is not None:
+            self.retryable = retryable
         super().__init__(self.message)
 
     def __str__(self) -> str:
@@ -68,7 +82,11 @@ class InsufficientBudgetError(DomainError):
 
 
 class LlmUnavailableError(DomainError):
-    """模型调用失败或不可用。上层应降级而非静默失败。"""
+    """模型调用失败或不可用。上层应降级而非静默失败。
+
+    是否重试由构造方决定（透传 ``LlmCallError.retryable``）：429/5xx/网络
+    抖动可重试；4xx 参数错误重试没有意义。
+    """
 
     code = "llm_unavailable"
     http_status = 503

@@ -3,8 +3,8 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-31  
-> 当前基线：**536 个测试全绿（主仓 366 unit+contract / 69 integration / 3 live，通道包 98），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 435（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
+> 当前基线：**543 个测试全绿（主仓 373 unit+contract / 69 integration / 3 live，通道包 98），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 442（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
 ---
@@ -489,6 +489,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **补齐拟人延迟（P3-R6），消除机器指纹**。用户实测发现大段回复来得太快。查证：191 字的回复从"收到消息"到"发出"全程 **4 秒**（2s 决策 + 1.8s 生成 + 剪贴板瞬间粘贴 191 字 + 0.35s 发送），而真人打 191 字要 2~5 分钟，且**每次延迟都不同**——"稳定"比"快"更致命。`rhythm` 的 calm 档管不到这里：它只控写动作间隔，而这条路径只有两个写动作，中间 `time.sleep(0.35)` 是 vendor 硬编码。补两层：**思考延迟**（收到→生成，随机 4~18s）+ **打字延迟**（发送前，`len/cps` 并 ±25% 抖动，默认 4 字/秒、上限 90s）。无法改成逐字输入（输入法状态不可控、候选词会出错、失败率陡增），只能靠粘贴前等待让整体时长接近真人。**这是故意变慢**，已写入 copilot-instructions 高危操作清单：用户抱怨"回得慢"时不能顺手调快 |
 | 2026-10-31 | **闭合 P4-R11 + P4-R10 + P4-R12：私聊能正常对话了**。用户实测发现私聊里说「晚上好啊」Agent 装死：`DEFAULT_RULES` 写死"你在群聊里答疑，只回答与工作、技术相关的具体问题"，模型据此判定"纯寒暄不值得回复"。人设必须分场景——私聊的社交语境不同，寒暄是期待被回应的开场白。新增 `GROUP_RULES` / `DIRECT_RULES` + `rules_for(kind)`。同时补上 `recent_messages`：此前恒为 `""`，模型看不到上一句，带指代的问题（"那要是清完还满呢"）只能靠猜。新增 `ConversationHistoryQuery`，只读、按 `(occurred_at, channel_sequence, message_id)` 元组取当前消息之前的历史，`render_history` 标 `我:` / `对方:` 让模型分得清谁说的。**踩了两个坑**：① 微信 `create_time` 只到秒，用 `occurred_at < before` 时同一秒内的上一条被一起排掉、历史永远为空；② 改成 `<=` + 排除当前 id 后，还没轮到处理的下一条反而进了历史（模型看到"未来的问题"，表现就是答非所问）。正解是完整三元组严格比较，且 `find_pending` 与历史查询必须用同一套排序键。`max_chars` 也从硬编码 200 变成配置项，默认 400（实测 191/198 字两次撞线被截断） |
 | 2026-10-31 | **闭合 P3-R7：发送后还原用户窗口**。vendor 的 `ensure_visible()` 为保证截图/OCR 拿到微信画面，会最小化挡住它的窗口，且**从不自动还原**（它的注释明确说批量发送时中途还原会重新挡住微信）。那是为批量发送做的取舍，而我们是"一条消息一次发送"——不还原的话用户每收到一条自动回复，VS Code/浏览器就被吞进任务栏。新增 `NEXUS_CHANNEL_RESTORE_FOREGROUND`（默认 true），在 `finally` 里调 `release_foreground(with_blockers=True)`，失败只记日志不影响"消息已发出"的判定。4 条测试（成功/抛异常/关闭开关/还原失败不改结果） |
+| 2026-10-31 | **真机复验 P4-R10/R11/R12 时抓到三个新 bug**（都是"代码看着对、跑起来不对"）：① **`max_chars` 是死参数**——它只进了响应里的 `render.max_chars`，生成器仍用自己 config 的 200 截断，于是出现"响应声明 400、正文被砍到 200"的自相矛盾；`ReplyPipelineCommand`/`GenerateReplyCommand` 都没有这个字段，一路断在中间。② **字数上限与 token 上限脱节**——放宽到 400 字但 `max_output_tokens` 仍是 400，模型写到一半被硬砍、JSON 半截、解析失败，同一条消息每秒重试一次连烧 4 次调用。新增 `output_token_budget()` 让两者联动（1 汉字 ≈ 1.6 token + 96 余量）。③ **不可重试的失败在无限重试**——`DomainError` 根本没有 `retryable` 属性（`LlmUnavailableError` 那个只是写进了 `context` 字典没人读）。把 `retryable` 提为一等属性（默认 False，透传 `LlmCallError.retryable`），worker 对不可重试的失败调新增的 `ProduceResponseHandler.abandon()` 写一条 `no_reply / generation_failed:<code>` 切断重试风暴；可重试的仍保持 pending。顺带处理 `finish_reason=length` 时的残句（实测真实回复以 `\n5.` 结尾，发出去就是"消息没写完"），只在被砍的情况下剪掉纯序号残行 |
 
 ---
 
@@ -544,6 +545,18 @@ uv run python -m nexus_channel_wechat
 
 **结论：`uia` 真发送路径已验证可用，包括拟人延迟。** `ensure_maximized` 删除后
 小窗口下同样能发——印证了 §9.4 第 1 条。
+
+**2026-10-31 09:5x 的补充复验（零风险，只起平台不起通道）**：注入三条事件模拟私聊，
+回复进 `outbox` 但不发送，直接看生成结果：
+
+| 输入 | 输出 | 结论 |
+|---|---|---|
+| 晚上好啊 | 「晚上好，什么事？」 | P4-R11 生效，不再当寒暄拒答 |
+| Redis 内存满了会怎样 | 361 字完整回答 | `max_chars` 生效（此前被砍到 200） |
+| 那要是清完还满呢 | 377 字，开头「清完还满，说明…」 | P4-R10 生效，明确承接上文 |
+
+这次复验同时抓出三个新 bug（`max_chars` 是死参数、字数与 token 上限脱节、不可重试的
+失败在无限重试），详见变更记录。
 
 复验方法（改动发送路径后重跑）：
 

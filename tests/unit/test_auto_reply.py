@@ -41,7 +41,7 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind
 from nexus.shared.application.result import Err, Ok
-from nexus.shared.domain.errors import InvalidValueError
+from nexus.shared.domain.errors import InvalidValueError, LlmUnavailableError
 
 NOW = datetime(2026, 10, 31, 0, 30, tzinfo=UTC)
 AGENT = "wxid_self"
@@ -80,10 +80,14 @@ class FakeSource:
 class FakeProduce:
     result: Any = None
     commands: list[Any] = field(default_factory=list)
+    abandoned: list[str] = field(default_factory=list)
 
     async def handle(self, command: Any) -> Any:
         self.commands.append(command)
         return self.result
+
+    async def abandon(self, command: Any, *, reason_code: str) -> None:
+        self.abandoned.append(reason_code)
 
 
 def pending(**overrides: object) -> PendingMessage:
@@ -525,16 +529,35 @@ async def test_run_once_reports_silent_decision() -> None:
     assert tick.error is None
 
 
-async def test_run_once_surfaces_failure_without_marking_handled() -> None:
-    """生成失败不写 chat_actions，消息保持 pending 等下轮重试。"""
+async def test_retryable_failure_keeps_message_pending() -> None:
+    """上游抖动（可重试）不能标记已处理，否则整条消息被静默吞掉。"""
     source = FakeSource(rows=[pending()])
-    produce = FakeProduce(result=Err(InvalidValueError("模型超时")))
+    produce = FakeProduce(
+        result=Err(LlmUnavailableError("模型 503", retryable=True)),
+    )
 
     tick = await worker(source, produce).run_once()
 
     assert tick.replied is False
-    assert tick.error is not None
-    assert tick.reason_code is None
+    assert tick.error == "llm_unavailable"
+    assert produce.abandoned == [], "可重试的失败不写 chat_actions，下轮再试"
+
+
+async def test_non_retryable_failure_is_abandoned_to_stop_retry_storm() -> None:
+    """模型输出不合协议重试一万次也一样，必须标记已决策切断重试。
+
+    实测：``max_chars`` 放宽到 400 但 ``max_output_tokens`` 仍是 400 时，
+    模型写到一半被砍、JSON 半截、解析失败，于是每秒重试一次、连烧 4 次调用。
+    """
+    source = FakeSource(rows=[pending()])
+    produce = FakeProduce(result=Err(InvalidValueError("模型输出不符合约定格式")))
+
+    tick = await worker(source, produce).run_once()
+
+    assert tick.replied is False
+    assert tick.error is None
+    assert tick.reason_code == "generation_failed:invalid_value"
+    assert produce.abandoned == ["generation_failed:invalid_value"]
 
 
 async def test_think_delay_is_applied_before_deciding() -> None:

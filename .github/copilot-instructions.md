@@ -57,6 +57,13 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   `find_pending` 与 `recent_messages` 必须用同一套排序键，否则"历史上界"与实际处理顺序错位。
 - **Agent 自己的回复不进 `messages` 表**，它靠通道**回采**微信本地库作为普通事件报上来。
   所以对话历史依赖通道回采；换掉通道时要确认它也会上报自己发出的消息，否则模型看不到自己说过什么。
+- **`max_chars` 与 `max_output_tokens` 必须联动**。只放宽字数上限会让模型写到一半被
+  token 上限硬砍，JSON 半截 → 解析失败 → `invalid_value` 反复重试烧调用。用
+  `application/reply.py::output_token_budget(max_chars, configured)`，不要直接传 `max_output_tokens`。
+- **`DomainError.retryable` 是失败语义的唯一开关**。默认 `False`：模型输出不合协议重试一万次
+  也一样。只有 `LlmUnavailableError(..., retryable=True)`（网络/429/5xx）才保持 pending 重试；
+  其余由 worker 调 `ProduceResponseHandler.abandon()` 写 `no_reply / generation_failed:<code>` 收尾。
+  新增错误类型时想清楚它该落在哪一侧。
 - **自引用外键必须 `deferrable=True, initially="DEFERRED"`**。否则 supersede/版本链无法在
   同一事务内完成（`fact_records.superseded_by` 就是因此改的）。
 - **新会话首次写消息：先 `conversations.save()` 再 `messages.add()`**。顺序反了直接

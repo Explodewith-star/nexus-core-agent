@@ -58,6 +58,12 @@ class ReplyPipelineCommand:
     memory: str = ""
     recent_messages: str = ""
     claims: tuple[Claim, ...] = ()
+    max_chars: int | None = None
+    """本条消息的字数上限，透传给生成器。``None`` 用生成器默认值。
+
+    必须逐条传：生成器是长生命周期单例，把上限固定在它身上会导致
+    "响应里声明的 max_chars" 与实际截断长度不一致（曾经就是 400 vs 200）。
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -105,6 +111,7 @@ class ReplyPipeline:
                 message_text=command.signal.text,
                 memory=command.memory,
                 recent_messages=command.recent_messages,
+                max_chars=command.max_chars,
             )
         )
         if not isinstance(generated, Ok):

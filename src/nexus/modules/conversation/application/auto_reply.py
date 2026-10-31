@@ -344,14 +344,24 @@ class AutoReplyWorker:
         await self._think_delay()
 
         history = await self._load_history(item)
-        result = await self._produce.handle(
-            to_produce_command(item, config=self._config, history=history)
-        )
+        command = to_produce_command(item, config=self._config, history=history)
+        result = await self._produce.handle(command)
         if isinstance(result, Err):
+            error = result.error
+            if error.retryable:
+                # 上游抖动：保持 pending，下一轮再试。静默吞消息比多花几次调用糟。
+                return AutoReplyTick(
+                    scanned=len(pending),
+                    message_id=item.message_id,
+                    error=error.code,
+                )
+            # 不可重试（如模型输出不合协议）：标记为已决策，切断重试风暴。
+            await self._produce.abandon(command, reason_code=f"generation_failed:{error.code}")
             return AutoReplyTick(
                 scanned=len(pending),
                 message_id=item.message_id,
-                error=result.error.code,
+                replied=False,
+                reason_code=f"generation_failed:{error.code}",
             )
         return AutoReplyTick(
             scanned=len(pending),

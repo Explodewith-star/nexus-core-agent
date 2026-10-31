@@ -139,6 +139,7 @@ class ProduceResponseHandler:
                         memory=command.memory,
                         recent_messages=command.recent_messages,
                         claims=verified.claims,
+                        max_chars=command.max_chars,
                     )
                 )
                 if not isinstance(outcome, Ok):
@@ -183,6 +184,37 @@ class ProduceResponseHandler:
                 downgrades=downgrades,
             )
         )
+
+    async def abandon(
+        self,
+        command: ProduceResponseCommand,
+        *,
+        reason_code: str,
+    ) -> None:
+        """把一条消息标记为"已决策：放弃"，**不生成任何回复**。
+
+        用途是切断重试风暴：生成失败若不可重试（例如模型输出不合 JSON 协议），
+        再试一百次也是同样的结果，只会按秒级节奏反复烧模型调用。此时写一条
+        ``no_reply`` 审计记录，``chat_actions`` 本身就是"这条我想过没有"的标记，
+        消息随即不再被扫到。
+
+        可重试的失败**不走这里**：上游抖动静默吞消息比多花几次调用糟糕得多。
+        """
+        try:
+            async with self._uow_factory() as uow:
+                await uow.actions.record(
+                    tenant_id=command.tenant_id,
+                    conversation_id=command.conversation_id,
+                    kind="no_reply",
+                    occurred_at=self._clock.now(),
+                    target_message_id=command.message.message_id,
+                    reason_code=reason_code,
+                )
+                await uow.commit()
+        except DomainError:
+            # 连审计都写不进去只能交给上层日志，绝不能因此抛出去
+            # ——否则调用方会以为"放弃"也失败了，可能触发另一轮重试。
+            return
 
 
 async def _load_state_and_budget(

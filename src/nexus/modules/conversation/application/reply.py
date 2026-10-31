@@ -52,6 +52,24 @@ class ReplyGenerationConfig(ValueObject):
             raise InvalidValueError("temperature 超出范围", value=self.temperature)
 
 
+#: 中文按 token 计的粗略系数（DeepSeek 分词器下 1 汉字 ≈ 1~1.5 token）。
+_TOKENS_PER_CHAR = 1.6
+#: JSON 外壳 + reason 字段的余量。
+_JSON_OVERHEAD_TOKENS = 96
+
+
+def output_token_budget(max_chars: int, configured: int) -> int:
+    """按字数上限推算输出 token 预算，确保上限真的能用满。
+
+    不这样做的后果实测过：``max_chars`` 改成 400、``max_output_tokens`` 仍是
+    400，模型写到一半被硬砍，输出的 JSON 是半截 → 解析失败 →
+    ``invalid_value`` 反复重试、反复烧调用。**字数上限与 token 上限必须联动**，
+    否则宽的字数上限反而让整条链路彻底失败。
+    """
+    needed = int(max_chars * _TOKENS_PER_CHAR) + _JSON_OVERHEAD_TOKENS
+    return max(configured, needed)
+
+
 @dataclass(frozen=True, kw_only=True)
 class ReplyDraft:
     """生成结果。``suppressed`` 表示模型判断不该发（协议内的沉默）。"""
@@ -81,6 +99,12 @@ class GenerateReplyCommand:
     memory: str = ""
     recent_messages: str = ""
     extra_instruction: str = ""
+    max_chars: int | None = None
+    """本条消息的字数上限。``None`` 表示用 ``ReplyGenerationConfig`` 的默认值。
+
+    必须能逐次覆盖：不同场景上限不同（私聊答疑需要比群聊更长），
+    而生成器是长生命周期的单例，把上限写死在它身上等于全局只能有一个值。
+    """
 
 
 class ReplyGenerator:
@@ -96,12 +120,15 @@ class ReplyGenerator:
 
     async def generate(self, command: GenerateReplyCommand) -> Result[ReplyDraft, DomainError]:
         config = self._config
+        # 逐条覆盖优先：命令带的上限是调用方对本场景的判断，
+        # 生成器 config 只是兜底默认值。
+        max_chars = command.max_chars if command.max_chars is not None else config.max_chars
         prompt = assemble_prompt(
             command.stable,
             DynamicBlocks(
                 memory=command.memory,
                 recent_messages=command.recent_messages,
-                instruction=self._instruction(command),
+                instruction=self._instruction(command, max_chars=max_chars),
             ),
         )
 
@@ -109,7 +136,7 @@ class ReplyGenerator:
             model=config.model,
             messages=prompt.messages,
             temperature=config.temperature,
-            max_output_tokens=config.max_output_tokens,
+            max_output_tokens=output_token_budget(max_chars, config.max_output_tokens),
             json_mode=True,
         )
 
@@ -120,7 +147,7 @@ class ReplyGenerator:
                 LlmUnavailableError("模型调用失败", detail=str(exc), retryable=exc.retryable)
             )
 
-        parsed = _parse(response.text, max_chars=config.max_chars)
+        parsed = _parse(response.text, max_chars=max_chars, finish_reason=response.finish_reason)
         if parsed is None:
             return Err(
                 InvalidValueError(
@@ -141,14 +168,13 @@ class ReplyGenerator:
             )
         )
 
-    def _instruction(self, command: GenerateReplyCommand) -> str:
-        config = self._config
+    def _instruction(self, command: GenerateReplyCommand, *, max_chars: int) -> str:
         body = (command.message_text or "").strip()
         lines = [
             f"对方这条消息（消息ID {command.message.message_id}）：",
             body if body else "（无文本内容，可能是图片、语音或表情）",
             f"回复理由：{command.decision.reason.value}",
-            f"字数上限：{config.max_chars} 字，超出会被截断。",
+            f"字数上限：{max_chars} 字，超出会被截断。",
             '输出 JSON：{"should_send": true/false, "reply": "...", "reason": "..."}',
             "如果这条消息不值得回复（例如只是寒暄、表情、或与你无关），should_send 设为 false。",
         ]
@@ -165,7 +191,7 @@ class _ParsedReply:
     truncated: bool
 
 
-def _parse(raw: str, *, max_chars: int) -> _ParsedReply | None:
+def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _ParsedReply | None:
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
@@ -196,10 +222,34 @@ def _parse(raw: str, *, max_chars: int) -> _ParsedReply | None:
             text="", suppressed=True, reason=reason_text or "empty_reply", truncated=False
         )
 
+    # 模型被 token 上限截断时，最后一句往往是半截（实测出现过只剩一个 "5."）。
+    # 这种残句发到真人那里看起来就是"消息没发完"，必须剪掉。
+    if finish_reason == "length":
+        cleaned = _drop_dangling_tail(text)
+        if cleaned and cleaned != text:
+            text = cleaned
+
     truncated_text, was_truncated = _truncate(text, max_chars)
     return _ParsedReply(
         text=truncated_text, suppressed=False, reason=reason_text, truncated=was_truncated
     )
+
+
+#: 只由序号/标点构成的行，例如 "5." "5、" "-" "•"。被砍断时它没有任何信息量。
+_DANGLING_LINE = re.compile(r"^\s*(?:[-*•]|\d+[.、)）]?)\s*$")
+
+
+def _drop_dangling_tail(text: str) -> str:
+    """剪掉末尾"只有序号没有内容"的行。
+
+    只在 ``finish_reason == "length"`` 时调用：那种情况下残句必然是被硬砍的，
+    留着它等于把"没写完"发给对方。正常结束的回复即便末行是 "5." 也不该动，
+    那是模型自己认为完整的输出。
+    """
+    lines = text.rstrip().split("\n")
+    while lines and _DANGLING_LINE.match(lines[-1]):
+        lines.pop()
+    return "\n".join(lines).strip()
 
 
 def _normalize(text: str) -> str:

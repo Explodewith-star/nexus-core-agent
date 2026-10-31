@@ -8,6 +8,7 @@ from nexus.modules.conversation.application.reply import (
     GenerateReplyCommand,
     ReplyGenerationConfig,
     ReplyGenerator,
+    output_token_budget,
 )
 from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
@@ -37,8 +38,9 @@ class FakeClock:
 
 
 class FakeLlm:
-    def __init__(self, outcome: str | Exception) -> None:
+    def __init__(self, outcome: str | Exception, *, finish_reason: str = "stop") -> None:
         self._outcome = outcome
+        self._finish_reason = finish_reason
         self.requests: list[LlmRequest] = []
 
     async def complete(self, request: LlmRequest) -> LlmResponse:
@@ -49,7 +51,7 @@ class FakeLlm:
             text=self._outcome,
             model=request.model,
             usage=USAGE,
-            finish_reason="stop",
+            finish_reason=self._finish_reason,
             latency_ms=42,
         )
 
@@ -188,7 +190,51 @@ async def test_request_uses_json_mode_and_config() -> None:
     assert request.json_mode is True
     assert request.model == "deepseek-flash"
     assert request.temperature == 0.8
-    assert request.max_output_tokens == 400
+    # token 预算按字数上限推算，不能低于 config 的值：
+    # 字数上限与 token 上限脱节会让模型写到一半被砍、JSON 半截、解析失败。
+    assert request.max_output_tokens == output_token_budget(200, 400)
+
+
+async def test_token_budget_scales_with_max_chars() -> None:
+    """字数上限调大时 token 预算必须跟着涨。
+
+    实测：max_chars 改成 400、token 预算仍是 400，模型写到一半被砍，
+    JSON 半截 → 解析失败 → 每条消息白烧好几次调用。
+    """
+    assert output_token_budget(400, 400) > 400
+    assert output_token_budget(800, 400) > output_token_budget(400, 400)
+    # 预算已经够大时不被压低
+    assert output_token_budget(10, 4000) == 4000
+
+
+async def test_truncated_output_drops_dangling_list_marker() -> None:
+    """被 token 上限砍断时，末尾只剩 "5." 的残行必须剪掉。
+
+    实测真实回复以 "\\n5." 结尾——发到微信里看起来就是"消息没写完"。
+    """
+    llm = FakeLlm(
+        json.dumps({"should_send": True, "reply": "三种原因：\n1. 碎片\n2. 大 key\n3. 从库\n5."}),
+        finish_reason="length",
+    )
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert not result.value.text.rstrip().endswith("5.")
+    assert "3. 从库" in result.value.text
+
+
+async def test_normal_stop_keeps_trailing_content_untouched() -> None:
+    """模型正常结束时即便末行像序号也不许动——那是它自己认为完整的输出。"""
+    llm = FakeLlm(
+        json.dumps({"should_send": True, "reply": "有两个原因：\n1. 碎片\n2."}),
+        finish_reason="stop",
+    )
+
+    result = await generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.text.rstrip().endswith("2.")
 
 
 async def test_system_prefix_is_stable_across_different_memory() -> None:
