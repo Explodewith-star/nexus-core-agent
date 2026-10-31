@@ -114,13 +114,17 @@ class Settings(BaseSettings):
         "否则日上限会先把小时上限架空",
     )
     send_quota_group_hourly: int = Field(
-        default=10,
+        default=150,
         ge=0,
         description="**群聊**单会话每小时最多回几条（被 @ 的被动回复）。"
-        "同样句数在私聊是聊天、在群里是刷屏，所以必须分开配",
+        "已高于 rhythm 档位能给出的持续速率（natural 约 100~180 条/时），"
+        "即实际不再由它约束——群聊的刷屏风险改由 rhythm 节流与主动配额兜",
     )
     send_quota_group_daily: int = Field(
-        default=30, ge=0, description="**群聊**单会话每 24 小时上限（滚动窗口）"
+        default=500,
+        ge=0,
+        description="**群聊**单会话每 24 小时上限（滚动窗口）。必须大于每小时上限，"
+        "否则日上限会先把小时上限架空",
     )
     send_quota_proactive_daily: int = Field(
         default=1, ge=0, description="主动发言每天每群上限。比对被动回复严一个量级"

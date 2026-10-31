@@ -100,8 +100,8 @@ class SendQuotaConfig(ValueObject):
 
     direct_hourly: int = 300
     direct_daily: int = 1000
-    group_hourly: int = 10
-    group_daily: int = 30
+    group_hourly: int = 150
+    group_daily: int = 500
     proactive_daily: int = 1
     proactive_min_gap_minutes: int = 120
 

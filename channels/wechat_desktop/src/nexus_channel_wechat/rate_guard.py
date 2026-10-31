@@ -37,8 +37,10 @@ class RateLimit:
 #: 也就是说这道闸在私聊里实际不会先触发——它只负责兜住回复风暴。
 #: 但**必须与平台配额同口径**：只放宽平台侧的话，这里会在 40 条/小时就 ERROR 丢弃。
 DIRECT_LIMIT = RateLimit(per_minute=10, per_hour=300)
-#: 群聊：同样句数在群里就是刷屏，收紧一个量级。
-GROUP_LIMIT = RateLimit(per_minute=3, per_hour=12)
+#: 群聊：同样高于 rhythm 的持续速率，即实际也不先触发。刷屏风险改由
+#: rhythm 节流（sleep，不丢弃）+ 平台主动配额（1 条/天/群）兜。
+#: 仍然保留一个比私聊更紧的每分钟上限——群里的连发比私聊更显眼。
+GROUP_LIMIT = RateLimit(per_minute=8, per_hour=150)
 
 #: 微信群的 chat_id 一律以这个后缀结尾（`xxx@chatroom`）。通道是微信专用的，
 #: 这个判据放在这里而不是从 payload 里取，是因为它就是"最后一道闸"—

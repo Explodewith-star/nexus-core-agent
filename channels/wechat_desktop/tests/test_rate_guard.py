@@ -31,15 +31,17 @@ def test_limit_is_picked_by_chat_type() -> None:
 
 
 def test_private_is_looser_than_group() -> None:
-    """私聊必须比群聊宽，否则"一小时只能说几句话"的哑巴问题会以另一种形式回来。"""
+    """私聊必须比群聊宽：私聊每句都是对方挑起的来回，群聊里连发更显眼。"""
     assert DIRECT_LIMIT.per_hour > GROUP_LIMIT.per_hour
     assert DIRECT_LIMIT.per_minute >= GROUP_LIMIT.per_minute
 
 
-def test_private_limit_stays_above_rhythm_ceiling() -> None:
-    """私聊上限必须高于 rhythm 档位能给出的持续速率，否则它就成了真正的瓶颈。
+def test_both_limits_stay_above_rhythm_ceiling() -> None:
+    """两侧上限都必须高于 rhythm 档位能给出的持续速率，否则它就成了真正的瓶颈。
 
     `rhythm.gate()` 是 sleep 不丢弃，`natural` 档 6 条/120 秒 + 冷却 30~75 秒，
-    持续速率大约 100~180 条/小时。护栏留在 40 条/小时会让用户撞上静默丢消息。
+    持续速率大约 100~180 条/小时。护栏留在几十条/小时会让用户撞上静默丢消息
+    ——这正是 2026-10-31 私聊那次事故的形状。
     """
     assert DIRECT_LIMIT.per_hour >= 180
+    assert GROUP_LIMIT.per_hour >= 100

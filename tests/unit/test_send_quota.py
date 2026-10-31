@@ -131,11 +131,21 @@ def test_direct_chat_is_not_silenced_after_three_replies() -> None:
 
 
 def test_same_records_split_by_scope() -> None:
-    """同一份流水，群聊该拦、私聊该放——这就是分轴的意义。"""
+    """同一份流水，群聊该拦、私聊该放——这就是分轴的意义。
+
+    上限在这里显式配，不跟默认值走：默认值会随真实使用调整（2026-10-31 就从
+    3/10 一路调到 150/300），而这条用例要钉住的是"两个 scope 走不同上限"这个机制。
+    """
+    config = SendQuotaConfig(
+        direct_hourly=50,
+        direct_daily=1000,
+        group_hourly=5,
+        group_daily=100,
+    )
     records = [record(m) for m in range(1, 13)]
 
-    assert decide(records, scope=SendScope.GROUP).allowed is False
-    assert decide(records, scope=SendScope.DIRECT).allowed is True
+    assert decide(records, scope=SendScope.GROUP, config=config).allowed is False
+    assert decide(records, scope=SendScope.DIRECT, config=config).allowed is True
 
 
 def test_direct_daily_limit_still_bites() -> None:
