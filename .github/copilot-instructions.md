@@ -65,6 +65,10 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **集成测试与真实运行共用同一个库**，用例只在开头 `TRUNCATE`，跑完留下 `outbox` 里的
   `response.ready`。实测残留的 `conv-p4r1` 被 relay 发布、通道消费，`uia` 后端会去"打开会话打字"。
   `gate.py --full` 末尾有 `db cleanup` 兜底，**灰度观察期间不要跑 `--full`**（会清空观察数据）。
+- **改 Prompt / 参与策略 / 字数上限之前必须跑 `uv run python scripts/eval_reply.py`**，
+  并与 `reports/eval-baseline.json` 对比。评估集第一版就跑出 3 个真问题，其中
+  `output_token_budget` 太紧会让 5% 的消息被静默丢弃（表现为"它不回我"）。
+  指标过了也要**点开几条文本看**——曾经指标全绿而模型在回答"这条我这边没有内容"。
 - **消息定序必须用 `(occurred_at, channel_sequence, message_id)` 三元组**。微信 `create_time`
   只到秒，同一秒内多条消息只靠时间无法定序：用 `<` 会把上一条一起排掉（历史永远为空），
   用 `<=` + 排除当前 id 会把**还没轮到**的下一条算进来（模型看到"未来的问题"就会答非所问）。

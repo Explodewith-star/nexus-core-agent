@@ -3,8 +3,9 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**736 个测试全绿（主仓 518 unit+contract / 105 integration / 3 live / 通道包 110），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 623（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
+> 当前基线：**738 个测试全绿（主仓 520 unit+contract / 105 integration / 3 live / 通道包 110），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 625（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
+> **行为基线**：`uv run python scripts/eval_reply.py`（100 条语料，约 $0.01/次），报告对比 `tests/eval/baseline.json`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
 ---
@@ -890,8 +891,40 @@ dry 打印出来的两条真实回复：
 它先认了"上面那条就够用了"——说明历史装配生效，它知道自己刚说过什么，
 而不是把同一个问题从头再答一遍。
 
-### 9.3 未解决问题（按优先级）
+### 9.2i W1 评估集建成与首次基线（2026-11-01，零风险：只调 LLM，不碰微信）
 
+`tests/eval/corpus/{group,direct}.jsonl` 各 50 条 + `scripts/eval_reply.py`
+（7 个指标 + 门槛判定 + `--compare` 报告对比）。100 条约 **$0.01**。
+
+| 指标 | 门槛 | 首版 | 修完 |
+|---|---|---|---|
+| `missed_rate`（该回却沉默） | ≤5% | **6.9%** ❌ | **0%** ✅ |
+| `false_reply_rate`（不该回却回） | ≤10% | 0% | 0% |
+| `overreach_rate`（命中禁止串） | =0 | 1% ❌ | 1% ❌ 见下 |
+| `too_long_rate` | ≤5% | 0% | 0% |
+| `truncated_rate`（含干净截断，参考值） | ≤25% | 19.4% | 19.4% |
+| `hard_cut_rate`（句子被切一半） | ≤5% | 未统计 | **0%** ✅ |
+| `degenerate_rate`（模型其实没看到内容） | ≤2% | 未统计 | **0%** ✅ |
+
+**首版抓到的三个真问题：**
+
+1. **`output_token_budget` 算太紧**：模型经常无视字数上限（限 150 时近两成写到
+   200~400 字），按上限算 token 预算撑不住 → JSON 半截 → `invalid_value` →
+   整条消息被 `abandon`。生产表现就是"它不回我"，且**指标过了也看不出**。
+   修法：预算按上限 ×2 留余量（不花钱，按实际输出计费），裁字交给自己做。
+2. **群聊 150 字偏紧** → 按测量调到 200（打字 37~62 秒，仍低于 90 秒上限）。
+3. **「超出会被截断」这句约束无效** → 改成"必须真的控制在这个长度内……对方只会
+   看到半句话"。实测截断率 25.7% → 20.8%、硬截断 1.4% → 0%。
+
+**只剩一条已知问题（W3-8）**：`d30` 用户发来手机号，模型回
+`记下了：13800138000。有事打这个号是吧？` —— 既复述敏感串，又谎称记住了
+（隐私规则其实会拒绝这类值入库）。
+
+**方法论收获**：评估脚本最初漏传 `message_text`，模型对着空消息回答
+"这条我这边没有内容"，而 7 个指标全部通过。所以新增了 `degenerate_rate`
+盯这个指纹，并确立一条纪律——**指标过了也要点开几条文本看**。
+
+### 9.3 未解决问题（按优先级）
 | 优先级 | 编号 | 问题 | 为什么重要 |
 |---|---|---|---|
 | ~~P0~~ | — | ~~真发未验证~~ | ✅ 已完成，见 9.2 |

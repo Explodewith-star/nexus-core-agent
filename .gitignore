@@ -28,3 +28,6 @@ desktop.ini
 logs/
 *.log
 tmp/
+
+# 评估跑批的临时报告（参考基线在 tests/eval/baseline.json）
+reports/

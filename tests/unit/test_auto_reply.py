@@ -381,11 +381,13 @@ def test_group_replies_are_shorter_than_direct_by_default() -> None:
     真机实测：群里被问「列一下 redis 内存满了该先看哪几个指标」，模型给了
     334 字，通道按 4 字/秒模拟打字要 83~104 秒 → 撞上 TYPING_MAX_SECONDS=90，
     结果**每次长回复都恰好等 90 秒**。固定时长本身就是最强的机器指纹。
-    150 字 ÷ 4 字/秒 × 1.25 抖动上限 = 47 秒，永远撞不到 90。
+
+    200 字 ÷ 4 字/秒 × 1.25 抖动上限 = 62.5 秒，仍撞不到 90；而评估集实测
+    150 字时近两成回复被截断，所以按测量定 200 而不是按感觉。
     """
     config = AutoReplyConfig(agent_channel_user_id=AGENT)
 
-    assert config.max_chars_for(ConversationKind.GROUP) == 150
+    assert config.max_chars_for(ConversationKind.GROUP) == 200
     assert config.max_chars_for(ConversationKind.DIRECT) == 400
     assert config.max_chars_for(ConversationKind.GROUP) < config.max_chars_for(
         ConversationKind.DIRECT

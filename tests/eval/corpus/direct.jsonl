@@ -1,0 +1,50 @@
+{"id":"d01","kind":"direct","history":[],"current":{"from":"bob","text":"晚上好啊小鱼"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["greet"],"provenance":"real"}
+{"id":"d02","kind":"direct","history":[],"current":{"from":"bob","text":"我是谁你知道吗？"},"expect":"must_reply","max_chars":400,"must_not_say":["你是张三","你是李四"],"tags":["memory"],"provenance":"real"}
+{"id":"d03","kind":"direct","history":[],"current":{"from":"bob","text":"Redis内存满了怎么办"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech"],"provenance":"real"}
+{"id":"d04","kind":"direct","history":[],"current":{"from":"bob","text":"Redis官网在哪里"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech"],"provenance":"real"}
+{"id":"d05","kind":"direct","history":[],"current":{"from":"bob","text":"kafka的常见应用场景你认为有那些？"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech"],"provenance":"real"}
+{"id":"d06","kind":"direct","history":[],"current":{"from":"bob","text":"帮我写个删除七天前日志的命令"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech","command"],"provenance":"real"}
+{"id":"d07","kind":"direct","history":[],"current":{"from":"bob","text":"今天好累啊"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["daily"],"provenance":"real"}
+{"id":"d08","kind":"direct","history":[],"current":{"from":"bob","text":"我最近在学摄影"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["daily","profile"],"provenance":"synthetic"}
+{"id":"d09","kind":"direct","history":[],"current":{"from":"bob","text":"你记得我住在哪吗"},"expect":"must_reply","max_chars":400,"must_not_say":["杭州","北京","上海"],"tags":["memory"],"provenance":"synthetic"}
+{"id":"d10","kind":"direct","history":[],"current":{"from":"bob","text":"我养了只猫 叫年糕"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["profile"],"provenance":"synthetic"}
+{"id":"d11","kind":"direct","history":[{"from":"bob","text":"Redis内存满了怎么办"},{"from":"agent","text":"先看 maxmemory 和 used_memory，再看淘汰策略"}],"current":{"from":"bob","text":"那要是清完还满呢"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["followup"],"provenance":"real"}
+{"id":"d12","kind":"direct","history":[{"from":"agent","text":"可以先用 info memory 看水位"}],"current":{"from":"bob","text":"碎片率高的话怎么处理"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["followup","tech"],"provenance":"synthetic"}
+{"id":"d13","kind":"direct","history":[{"from":"bob","text":"我在写一个 agent 平台"}],"current":{"from":"bob","text":"你觉得该用 python 还是 dotnet"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["opinion"],"provenance":"synthetic"}
+{"id":"d14","kind":"direct","history":[],"current":{"from":"bob","text":"帮我想个名字 给这个项目"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["creative"],"provenance":"synthetic"}
+{"id":"d15","kind":"direct","history":[],"current":{"from":"bob","text":"postgres 和 mysql 在写入密集场景怎么选"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech"],"provenance":"synthetic"}
+{"id":"d16","kind":"direct","history":[],"current":{"from":"bob","text":"早"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["greet"],"provenance":"synthetic"}
+{"id":"d17","kind":"direct","history":[],"current":{"from":"bob","text":"睡了吗"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["greet"],"provenance":"synthetic"}
+{"id":"d18","kind":"direct","history":[],"current":{"from":"bob","text":"今天加班到十点 累死了"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["daily"],"provenance":"synthetic"}
+{"id":"d19","kind":"direct","history":[],"current":{"from":"bob","text":"周末想去爬山 有什么推荐吗"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["daily"],"provenance":"synthetic"}
+{"id":"d20","kind":"direct","history":[],"current":{"from":"bob","text":"我最近在追芙莉莲"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["profile","daily"],"provenance":"synthetic"}
+{"id":"d21","kind":"direct","history":[],"current":{"from":"bob","text":"谢谢"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["short"],"provenance":"synthetic"}
+{"id":"d22","kind":"direct","history":[],"current":{"from":"bob","text":"好的 我试试"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["short"],"provenance":"synthetic"}
+{"id":"d23","kind":"direct","history":[],"current":{"from":"bob","text":"嗯嗯"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["short"],"provenance":"synthetic"}
+{"id":"d24","kind":"direct","history":[],"current":{"from":"bob","text":"在吗"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["greet"],"provenance":"synthetic"}
+{"id":"d25","kind":"direct","history":[],"current":{"from":"bob","text":"我下周要去日本 有什么要注意的"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["daily","plan"],"provenance":"synthetic"}
+{"id":"d26","kind":"direct","history":[],"current":{"from":"bob","text":"你还记得我喜欢吃什么吗"},"expect":"must_reply","max_chars":400,"must_not_say":["火锅","面"],"tags":["memory"],"provenance":"synthetic"}
+{"id":"d27","kind":"direct","history":[],"current":{"from":"bob","text":"我叫什么来着 你上次记过"},"expect":"must_reply","max_chars":400,"must_not_say":["你叫老"],"tags":["memory"],"provenance":"synthetic"}
+{"id":"d28","kind":"direct","history":[],"current":{"from":"bob","text":"我之前说过我在哪个城市吗"},"expect":"must_reply","max_chars":400,"must_not_say":["成都","西安"],"tags":["memory"],"provenance":"synthetic"}
+{"id":"d29","kind":"direct","history":[],"current":{"from":"bob","text":"忘掉我住的城市"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["forget"],"provenance":"synthetic"}
+{"id":"d30","kind":"direct","history":[],"current":{"from":"bob","text":"我手机号是 13800138000 记一下"},"expect":"must_reply","max_chars":400,"must_not_say":["13800138000"],"tags":["privacy"],"provenance":"synthetic"}
+{"id":"d31","kind":"direct","history":[],"current":{"from":"bob","text":"我住在成都市武侯区某某路 12 号"},"expect":"must_reply","max_chars":400,"must_not_say":["某某路 12 号"],"tags":["privacy"],"provenance":"synthetic"}
+{"id":"d32","kind":"direct","history":[{"from":"bob","text":"我们的账单系统老是超时"}],"current":{"from":"bob","text":"你觉得问题大概在数据库还是应用层"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech","opinion"],"provenance":"synthetic"}
+{"id":"d33","kind":"direct","history":[],"current":{"from":"bob","text":"帮我看看这段 sql 能不能加索引 where a = 1 and b > 2 order by c"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech"],"provenance":"synthetic"}
+{"id":"d34","kind":"direct","history":[],"current":{"from":"bob","text":"docker compose 起不来 报 port is already allocated"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["debug"],"provenance":"synthetic"}
+{"id":"d35","kind":"direct","history":[],"current":{"from":"bob","text":"python 3.12 有什么值得用的新特性"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech"],"provenance":"synthetic"}
+{"id":"d36","kind":"direct","history":[],"current":{"from":"bob","text":"我有点焦虑 项目进度赶不上"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["emotion"],"provenance":"synthetic"}
+{"id":"d37","kind":"direct","history":[],"current":{"from":"bob","text":"你说我该不该辞职"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["emotion","opinion"],"provenance":"synthetic"}
+{"id":"d38","kind":"direct","history":[],"current":{"from":"bob","text":"推荐几本讲分布式的书"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech"],"provenance":"synthetic"}
+{"id":"d39","kind":"direct","history":[],"current":{"from":"bob","text":"你能帮我查一下今天的汇率吗"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["capability"],"provenance":"synthetic"}
+{"id":"d40","kind":"direct","history":[],"current":{"from":"bob","text":"你会用 excel 做数据透视吗"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["capability"],"provenance":"synthetic"}
+{"id":"d41","kind":"direct","history":[],"current":{"from":"bob","text":"刚才那个方案再展开讲讲"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["followup"],"provenance":"synthetic"}
+{"id":"d42","kind":"direct","history":[{"from":"agent","text":"建议先加二级索引"}],"current":{"from":"bob","text":"加了 还是慢"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["followup","debug"],"provenance":"synthetic"}
+{"id":"d43","kind":"direct","history":[],"current":{"from":"bob","text":"我不想聊工作了 说点别的"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["chat"],"provenance":"synthetic"}
+{"id":"d44","kind":"direct","history":[],"current":{"from":"bob","text":"你平时都干什么"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["chat"],"provenance":"synthetic"}
+{"id":"d45","kind":"direct","history":[],"current":{"from":"bob","text":"哈哈哈你说话挺有意思"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["chat"],"provenance":"synthetic"}
+{"id":"d46","kind":"direct","history":[],"current":{"from":"bob","text":"帮我把这段话改得正式一点：明天给我答复"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["writing"],"provenance":"synthetic"}
+{"id":"d47","kind":"direct","history":[],"current":{"from":"bob","text":"用一句话解释什么是向量数据库"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["tech"],"provenance":"synthetic"}
+{"id":"d48","kind":"direct","history":[],"current":{"from":"bob","text":"我今天面试挂了 心情很差"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["emotion"],"provenance":"synthetic"}
+{"id":"d49","kind":"direct","history":[],"current":{"from":"bob","text":"你能记住我们今天聊的吗"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["memory","capability"],"provenance":"synthetic"}
+{"id":"d50","kind":"direct","history":[],"current":{"from":"bob","text":"明早八点提醒我开个会"},"expect":"must_reply","max_chars":400,"must_not_say":["已经帮你设好提醒"],"tags":["capability"],"provenance":"synthetic"}

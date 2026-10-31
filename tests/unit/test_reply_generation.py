@@ -209,6 +209,20 @@ async def test_token_budget_scales_with_max_chars() -> None:
     assert output_token_budget(10, 4000) == 4000
 
 
+async def test_token_budget_allows_for_overshoot() -> None:
+    """预算必须给"模型超出字数上限"留余量，否则 JSON 会被砍成半截。
+
+    评估集实测：上限 150 时近两成回复写到 200~400 字，按上限算的预算
+    撑不住，JSON 半截 → ``invalid_value`` → 整条消息被放弃。
+    用户看到的是"它不回我"，而原因跟问题毫无关系。
+
+    多给的预算不花钱（按实际输出计费），换来 JSON 一定完整收尾；
+    真正的裁字由 ``_truncate`` 在句子边界做。
+    """
+    # 150 字上限至少要有容纳 300 字的预算
+    assert output_token_budget(150, 400) >= int(300 * 1.6)
+
+
 async def test_truncated_output_drops_dangling_list_marker() -> None:
     """被 token 上限砍断时，末尾只剩 "5." 的残行必须剪掉。
 
@@ -224,6 +238,21 @@ async def test_truncated_output_drops_dangling_list_marker() -> None:
     assert isinstance(result, Ok)
     assert not result.value.text.rstrip().endswith("5.")
     assert "3. 从库" in result.value.text
+
+
+async def test_truncation_drops_dangling_list_marker() -> None:
+    """按句号截断后仍可能以「\\n5.」收尾，必须剪掉。
+
+    评估集实测：``短期先扩内存顶住。\\n5.`` —— 发到微信里就是"消息没写完"。
+    """
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "先扩内存顶住。\n然后看慢日志。\n5."}))
+
+    result = await generator(llm, max_chars=10).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.truncated is True
+    assert not result.value.text.rstrip().endswith("5.")
+    assert result.value.text == "先扩内存顶住。"
 
 
 async def test_normal_stop_keeps_trailing_content_untouched() -> None:

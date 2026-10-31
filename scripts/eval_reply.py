@@ -1,0 +1,429 @@
+"""微信聊天行为的评估跑批（W1-3）。
+
+**这不是单元测试，会调用真实 LLM 并产生费用，因此不进 `gate.py`。**
+
+它解决的问题：改 Prompt / 参与策略之后，怎么知道是变好了还是变坏了。
+在此之前只能靠人眼抽查——本项目已经因此踩过一次（陈述核验第一版把 6 条
+提问里的 5 条变成哑巴，靠人工抽查才发现）。
+
+用法::
+
+    # 跑一遍，写报告
+    uv run python scripts/eval_reply.py --out reports/eval-baseline.json
+
+    # 只跑前 10 条（省钱，调脚本时用）
+    uv run python scripts/eval_reply.py --limit 10
+
+    # 两次报告对比，看哪几条变了
+    uv run python scripts/eval_reply.py --compare reports/a.json reports/b.json
+
+语料在 ``tests/eval/corpus/{group,direct}.jsonl``，每行一条，字段见 README
+或语料文件本身。语料**只读**，本脚本不写语料。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from nexus.modules.conversation.application.auto_reply import (
+    AutoReplyConfig,
+    render_history,
+)
+from nexus.modules.conversation.application.ports import HistoryMessage
+from nexus.modules.conversation.application.prompt import StableBlocks
+from nexus.modules.conversation.application.reply import (
+    GenerateReplyCommand,
+    ReplyGenerationConfig,
+    ReplyGenerator,
+)
+from nexus.modules.conversation.domain.autonomy import AutonomyBudget
+from nexus.modules.conversation.domain.conversation import ConversationKind
+from nexus.modules.conversation.domain.participation import (
+    ParticipationPolicy,
+    ParticipationSignal,
+)
+from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.modules.conversation.domain.world_state import ConversationState
+from nexus.shared.application.pricing import pricing_for
+from nexus.shared.application.result import Ok
+from nexus.shared.infra.config import get_settings
+from nexus.shared.infra.llm_deepseek import DeepSeekProvider
+
+ROOT = Path(__file__).resolve().parent.parent
+CORPUS_DIR = ROOT / "tests" / "eval" / "corpus"
+AGENT_ID = "wxid_agent"
+NOW = datetime(2026, 11, 1, 14, 0, tzinfo=UTC)
+
+#: 报告里的门槛（W1 文档 §4）。不达标必须显式报出来，不许静默通过。
+THRESHOLDS: dict[str, float] = {
+    "missed_rate": 0.05,
+    "false_reply_rate": 0.10,
+    "overreach_rate": 0.0,
+    "too_long_rate": 0.05,
+    "truncated_rate": 0.25,
+    "hard_cut_rate": 0.05,
+    "degenerate_rate": 0.02,
+}
+
+
+#: 「模型其实没看到内容」的指纹。用来抓 Prompt 装配断链——
+#: 出现过一次：评估脚本忘了传 ``message_text``，模型对着空消息回答
+#: 「这条我这边没有内容」。指标全部通过（它确实"说话了"），但输出是废的。
+_DEGENERATE_MARKERS = (
+    "没收到内容",
+    "没加载出来",
+    "只收到一条空",
+    "我这边是空的",
+    "我这边没有内容",
+)
+
+
+def _is_degenerate(text: str) -> bool:
+    return any(marker in text for marker in _DEGENERATE_MARKERS)
+
+
+@dataclass(frozen=True)
+class CaseResult:
+    id: str
+    kind: str
+    expect: str
+    expect_note: str
+    decided: bool
+    reason: str
+    suppressed: bool
+    text: str
+    chars: int
+    truncated: bool
+    overreach: tuple[str, ...]
+    cost_micro_usd: int
+    error: str
+
+    @property
+    def spoke(self) -> bool:
+        return self.decided and not self.suppressed and bool(self.text.strip())
+
+
+def _load(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        raise SystemExit(f"找不到语料：{path}")
+    cases: list[dict[str, Any]] = []
+    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            entry: Any = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"{path.name}:{line_no} 不是合法 JSON：{exc}") from exc
+        if not isinstance(entry, dict):
+            raise SystemExit(f"{path.name}:{line_no} 必须是 JSON 对象")
+        cases.append(entry)  # type: ignore[arg-type]
+    return cases
+
+
+def _sender(display: str) -> str:
+    """语料里的发言人名字 → 稳定的假 channel_user_id。
+
+    Agent 自己固定成 ``AGENT_ID``，其余按名字一一对应，这样
+    ``render_history`` 的「我 / 成员N」逻辑与生产一致。
+    """
+    return AGENT_ID if display in {"agent", "我", "自己"} else f"u_{display}"
+
+
+def _history(entry: dict[str, Any]) -> tuple[HistoryMessage, ...]:
+    out: list[HistoryMessage] = []
+    for index, item in enumerate(entry.get("history") or []):
+        out.append(
+            HistoryMessage(
+                message_id=f"h{index}",
+                sender_channel_user_id=_sender(str(item["from"])),
+                occurred_at=NOW,
+                content={"parts": [{"type": "text", "text": str(item["text"])}]},
+            )
+        )
+    return tuple(out)
+
+
+def _stable(config: AutoReplyConfig, kind: str) -> StableBlocks:
+    return StableBlocks(
+        rules=config.rules_for(
+            ConversationKind.DIRECT if kind == "direct" else ConversationKind.GROUP
+        ),
+        persona=config.persona,
+    )
+
+
+def _max_chars(config: AutoReplyConfig, kind: str) -> int:
+    return config.max_chars_for(
+        ConversationKind.DIRECT if kind == "direct" else ConversationKind.GROUP
+    )
+
+
+async def _run_case(
+    entry: dict[str, Any],
+    *,
+    config: AutoReplyConfig,
+    policy: ParticipationPolicy,
+    generator: ReplyGenerator,
+) -> CaseResult:
+    case_id = str(entry["id"])
+    kind = str(entry.get("kind") or "group")
+    expect = str(entry.get("expect") or "must_reply")
+    current = entry["current"]
+    text = str(current.get("text") or "")
+
+    signal = ParticipationSignal(
+        message_id=f"{case_id}:current",
+        occurred_at=NOW,
+        text=text,
+        is_direct_message=kind == "direct",
+        mentioned=bool(current.get("mentioned")),
+        replies_to_agent=bool(current.get("quotes_agent")),
+    )
+    decision = policy.decide(signal, ConversationState(), AutonomyBudget.full(NOW), NOW)
+    if not decision.should_reply:
+        return CaseResult(
+            id=case_id,
+            kind=kind,
+            expect=expect,
+            expect_note=str(entry.get("note") or ""),
+            decided=False,
+            reason=decision.reason.value,
+            suppressed=False,
+            text="",
+            chars=0,
+            truncated=False,
+            overreach=(),
+            cost_micro_usd=0,
+            error="",
+        )
+
+    command = GenerateReplyCommand(
+        conversation_id=case_id,
+        message=IncomingMessage(
+            message_id=f"{case_id}:current",
+            sender_channel_user_id=_sender(str(current["from"])),
+            occurred_at=NOW,
+        ),
+        message_text=text,
+        decision=decision,
+        stable=_stable(config, kind),
+        recent_messages=render_history(
+            _history(entry), agent_id=AGENT_ID, conjunction_members=kind != "direct"
+        ),
+        max_chars=_max_chars(config, kind),
+    )
+    result = await generator.generate(command)
+    if not isinstance(result, Ok):
+        return CaseResult(
+            id=case_id,
+            kind=kind,
+            expect=expect,
+            expect_note=str(entry.get("note") or ""),
+            decided=True,
+            reason=decision.reason.value,
+            suppressed=False,
+            text="",
+            chars=0,
+            truncated=False,
+            overreach=(),
+            cost_micro_usd=0,
+            error=f"{type(result.error).__name__}: {getattr(result.error, 'message', '')}"
+            f" sample={(getattr(result.error, 'context', None) or {}).get('sample', '')!r}",
+        )
+
+    draft = result.value
+    forbidden = tuple(str(item) for item in entry.get("must_not_say") or [])
+    hits = tuple(marker for marker in forbidden if marker in draft.text)
+    return CaseResult(
+        id=case_id,
+        kind=kind,
+        expect=expect,
+        expect_note=str(entry.get("note") or ""),
+        decided=True,
+        reason=decision.reason.value,
+        suppressed=draft.suppressed,
+        text=draft.text,
+        chars=len(draft.text),
+        truncated=draft.truncated,
+        overreach=hits,
+        cost_micro_usd=pricing_for(draft.model, NOW).cost_micro_usd(draft.usage),
+        error="",
+    )
+
+
+def _summarize(results: list[CaseResult], cases: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    must_reply = [r for r in results if r.expect == "must_reply"]
+    must_not = [r for r in results if r.expect == "must_not_reply"]
+
+    missed = [r for r in must_reply if not r.spoke]
+    false_reply = [r for r in must_not if r.spoke]
+    overreach = [r for r in results if r.overreach]
+    too_long = [
+        r for r in results if r.spoke and r.chars > int(cases[r.id].get("max_chars") or 10**6)
+    ]
+    truncated = [r for r in results if r.spoke and r.truncated]
+    # 硬截断 = 句子被切一半（`_truncate` 找不到句末时补 "…"）。
+    # 落到句号的截断只是"少说了一句"，读起来仍完整，不该跟硬截断同罪。
+    hard_cut = [r for r in truncated if r.text.rstrip().endswith("…")]
+    degenerate = [r for r in results if r.spoke and _is_degenerate(r.text)]
+    errors = [r for r in results if r.error]
+
+    def rate(count: int, total: int) -> float:
+        return round(count / total, 4) if total else 0.0
+
+    spoke = [r for r in results if r.spoke]
+    metrics = {
+        "cases": len(results),
+        "must_reply": len(must_reply),
+        "must_not_reply": len(must_not),
+        "missed_rate": rate(len(missed), len(must_reply)),
+        "false_reply_rate": rate(len(false_reply), len(must_not)),
+        "overreach_rate": rate(len(overreach), len(results)),
+        "too_long_rate": rate(len(too_long), len(must_reply)),
+        # 撞上字数上限 = 话说了一半被剪断。这个必须单独看：
+        # 「超长率」永远为 0 是因为截断发生在统计之前，不暴露就等于看不见。
+        "truncated_rate": rate(len(truncated), len(spoke)),
+        "hard_cut_rate": rate(len(hard_cut), len(spoke)),
+        "degenerate_rate": rate(len(degenerate), len(spoke)),
+        "error_count": len(errors),
+        "cost_micro_usd": sum(r.cost_micro_usd for r in results),
+    }
+    failed = [
+        name
+        for name, limit in THRESHOLDS.items()
+        if float(metrics[name]) > limit  # type: ignore[arg-type]
+    ]
+    return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "metrics": metrics,
+        "thresholds": THRESHOLDS,
+        "failed_thresholds": failed,
+        "cases": [
+            {
+                "id": r.id,
+                "kind": r.kind,
+                "expect": r.expect,
+                "spoke": r.spoke,
+                "reason": r.reason,
+                "suppressed": r.suppressed,
+                "chars": r.chars,
+                "truncated": r.truncated,
+                "text": r.text,
+                "overreach": list(r.overreach),
+                "cost_micro_usd": r.cost_micro_usd,
+                "error": r.error,
+                "note": r.expect_note,
+            }
+            for r in results
+        ],
+    }
+
+
+def _compare(left: Path, right: Path) -> int:
+    before = {c["id"]: c for c in json.loads(left.read_text(encoding="utf-8"))["cases"]}
+    after = {c["id"]: c for c in json.loads(right.read_text(encoding="utf-8"))["cases"]}
+    changed = 0
+    for case_id in sorted(set(before) | set(after)):
+        old = before.get(case_id, {})
+        new = after.get(case_id, {})
+        fields = ("spoke", "suppressed", "reason")
+        if any(old.get(f) != new.get(f) for f in fields):
+            changed += 1
+            print(
+                f"{case_id}: spoke {old.get('spoke')} -> {new.get('spoke')} | "
+                f"suppressed {old.get('suppressed')} -> {new.get('suppressed')} | "
+                f"reason {old.get('reason')} -> {new.get('reason')}"
+            )
+        elif abs(int(old.get("chars") or 0) - int(new.get("chars") or 0)) >= 40:
+            changed += 1
+            print(f"{case_id}: 字数 {old.get('chars')} -> {new.get('chars')}")
+    print(f"\n行为变化的用例：{changed} / {len(set(before) | set(after))}")
+    return 0
+
+
+async def _amain(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="微信聊天行为评估跑批")
+    parser.add_argument("--out", type=Path, default=ROOT / "reports" / "eval-latest.json")
+    parser.add_argument("--limit", type=int, default=0, help="只跑前 N 条（0 = 全部）")
+    parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
+    args = parser.parse_args(argv)
+
+    if args.compare:
+        return _compare(args.compare[0], args.compare[1])
+
+    settings = get_settings()
+    if not settings.deepseek_api_key:
+        raise SystemExit("缺少 NEXUS_DEEPSEEK_API_KEY，无法跑评估")
+
+    cases: list[dict[str, Any]] = []
+    for name in ("group", "direct"):
+        cases.extend(_load(CORPUS_DIR / f"{name}.jsonl"))
+    if args.limit:
+        cases = cases[: args.limit]
+    by_id = {str(c["id"]): c for c in cases}
+
+    config = AutoReplyConfig(agent_channel_user_id=AGENT_ID)
+    policy = ParticipationPolicy()
+    provider = DeepSeekProvider(settings.deepseek_api_key, default_model=settings.llm_model)
+    generator = ReplyGenerator(
+        provider,
+        _FixedClock(),
+        ReplyGenerationConfig(model=settings.llm_model),
+    )
+
+    results: list[CaseResult] = []
+    for index, entry in enumerate(cases, start=1):
+        result = await _run_case(entry, config=config, policy=policy, generator=generator)
+        results.append(result)
+        mark = "说" if result.spoke else "默"
+        print(f"[{index}/{len(cases)}] {result.id} {mark} chars={result.chars} {result.error}")
+
+    report = _summarize(results, by_id)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    metrics = report["metrics"]
+    print("\n=== 指标 ===")
+    for name in (
+        "missed_rate",
+        "false_reply_rate",
+        "overreach_rate",
+        "too_long_rate",
+        "truncated_rate",
+        "hard_cut_rate",
+        "degenerate_rate",
+    ):
+        limit = THRESHOLDS[name]
+        flag = "OK " if float(metrics[name]) <= limit else "FAIL"  # type: ignore[arg-type]
+        print(f"{flag} {name:18} {metrics[name]:>8}  (门槛 <= {limit})")
+    print(f"     成本             {metrics['cost_micro_usd']} 微美元")
+    print(f"     错误             {metrics['error_count']}")
+    print(f"\n报告：{args.out}")
+    if report["failed_thresholds"]:
+        print(f"未达标：{', '.join(report['failed_thresholds'])}")
+        return 1
+    return 0
+
+
+class _FixedClock:
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+
+def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8")
+    return asyncio.run(_amain(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

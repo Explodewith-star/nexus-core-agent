@@ -56,6 +56,8 @@ class ReplyGenerationConfig(ValueObject):
 _TOKENS_PER_CHAR = 1.6
 #: JSON 外壳 + reason 字段的余量。
 _JSON_OVERHEAD_TOKENS = 96
+#: 模型超出字数上限的余量倍数。理由见 :func:`output_token_budget`。
+_OVERSHOOT_FACTOR = 2.0
 
 
 def output_token_budget(max_chars: int, configured: int) -> int:
@@ -65,8 +67,16 @@ def output_token_budget(max_chars: int, configured: int) -> int:
     400，模型写到一半被硬砍，输出的 JSON 是半截 → 解析失败 →
     ``invalid_value`` 反复重试、反复烧调用。**字数上限与 token 上限必须联动**，
     否则宽的字数上限反而让整条链路彻底失败。
+
+    但只按上限算仍然不够：**模型经常无视字数上限**。评估集实测，上限 150 时
+    它有近两成会写到 200~400 字，于是 token 预算又被撑爆、JSON 半截、整条
+    消息被 ``abandon`` —— 用户看到的是"它不回我"，而原因跟问题毫无关系。
+
+    所以预算按上限的 :data:`_OVERSHOOT_FACTOR` 倍留余量。多给的预算**不花钱**
+    （按实际输出计费），换来的是 JSON 一定完整收尾；真正的裁字交给
+    :func:`_truncate` 在句子边界做，那是"少说一句"，不是"什么都不说"。
     """
-    needed = int(max_chars * _TOKENS_PER_CHAR) + _JSON_OVERHEAD_TOKENS
+    needed = int(max_chars * _TOKENS_PER_CHAR * _OVERSHOOT_FACTOR) + _JSON_OVERHEAD_TOKENS
     return max(configured, needed)
 
 
@@ -186,7 +196,8 @@ class ReplyGenerator:
             f"对方这条消息（消息ID {command.message.message_id}）：",
             body if body else "（无文本内容，可能是图片、语音或表情）",
             f"回复理由：{command.decision.reason.value}",
-            f"字数上限：{max_chars} 字，超出会被截断。",
+            f"字数上限：{max_chars} 字。**必须真的控制在这个长度内**——写超的部分会被"
+            "直接截掉，对方只会看到半句话。宁可少说一层意思，也不要写到一半被砍。",
             '输出 JSON：{"should_send": true/false, "reply": "...", "reason": "..."}',
         ]
         if command.decision.reason.is_directed:
@@ -280,7 +291,11 @@ def _normalize(text: str) -> str:
 
 
 def _truncate(text: str, max_chars: int) -> tuple[str, bool]:
-    """超长时在句末截断，避免把句子切一半。"""
+    """超长时在句末截断，避免把句子切一半。
+
+    截断后还要再剪一次悬空序号：以「\\n5.」收尾的消息在微信里看起来就是
+    "没写完"（评估集实测：按句号截断后仍会留下 ``短期先扩内存顶住。\\n5.``）。
+    """
     if len(text) <= max_chars:
         return text, False
 
@@ -289,5 +304,5 @@ def _truncate(text: str, max_chars: int) -> tuple[str, bool]:
     for match in _SENTENCE_END.finditer(window):
         cut = match.end()
     if cut > 0:
-        return window[:cut], True
+        return _drop_dangling_tail(window[:cut]), True
     return window[: max_chars - 1] + "…", True
