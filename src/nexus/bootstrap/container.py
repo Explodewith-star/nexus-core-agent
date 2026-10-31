@@ -35,6 +35,7 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
 from nexus.modules.conversation.domain.send_quota import SendQuotaConfig
+from nexus.modules.conversation.infrastructure.interest import EmbeddingInterestScorer
 from nexus.modules.conversation.infrastructure.models import ConversationRow
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.conversation.infrastructure.repositories import (
@@ -194,7 +195,10 @@ def build_container(
                 quiet_hours=QuietHours(
                     start_hour=settings.quiet_hours_start,
                     end_hour=settings.quiet_hours_end,
-                )
+                ),
+                # W4 兴趣阈值：来自 scripts/calibrate_interest.py 的实测分布，
+                # 不是拍脑袋。真实画像攒起来之后要重新测一次。
+                group_interest_threshold=settings.interest_threshold,
             )
         ),
         generator=ReplyGenerator(
@@ -243,7 +247,7 @@ def build_container(
             ),
             max_entries=settings.embedding_cache_entries,
         )
-        if settings.recall_enabled and settings.siliconflow_api_key
+        if (settings.recall_enabled or settings.interest_open) and settings.siliconflow_api_key
         else None
     )
     reranker_provider = (
@@ -308,6 +312,15 @@ def build_container(
             forget_gate=forget_gate,
             budget=budget,
             send_ledger=SqlSendLedgerQuery(session_factory),
+            # W4 主动接话：默认整体关闭（interest_open=False）。
+            # 关着的时候连依赖都不注入，worker 里那条分支直接返回 0.0——
+            # 不是「配成 0 分」，而是「这条路径不存在」。
+            interest_profile=conversation_memory if settings.interest_open else None,
+            interest_scorer=(
+                EmbeddingInterestScorer(embedding_provider)
+                if settings.interest_open and embedding_provider is not None
+                else None
+            ),
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 lookback_seconds=settings.auto_reply_lookback_seconds,
@@ -315,6 +328,7 @@ def build_container(
                 recall_limit=settings.recall_limit,
                 max_chars=settings.auto_reply_max_chars,
                 group_max_chars=settings.auto_reply_group_max_chars,
+                interest_min_terms=settings.interest_min_terms,
                 quota=SendQuotaConfig(
                     passive_hourly=settings.send_quota_passive_hourly,
                     passive_daily=settings.send_quota_passive_daily,

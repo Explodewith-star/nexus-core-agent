@@ -338,6 +338,112 @@ async def test_directed_message_is_billed_as_passive() -> None:
     assert producer.commands[0].quota.allowed is True
 
 
+# ------------------------------------------------------------------ 兴趣分（W4）
+
+
+@dataclass
+class FakeInterestProfile:
+    terms: list[str] = field(default_factory=list)
+    asked: bool = False
+
+    async def interest_terms(self, **kwargs: object) -> Sequence[str]:
+        self.asked = True
+        return self.terms
+
+
+@dataclass
+class FakeInterestScorer:
+    value: float = 0.0
+    calls: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
+
+    async def score(self, *, text: str | None, terms: Sequence[str]) -> float:
+        self.calls.append((text or "", tuple(terms)))
+        return self.value
+
+
+def worker_with_interest(
+    *,
+    profile: FakeInterestProfile | None,
+    scorer: FakeInterestScorer | None,
+    config: AutoReplyConfig = CONFIG,
+    rows: list[PendingMessage] | None = None,
+) -> tuple[AutoReplyWorker, FakeProduce]:
+    producer = FakeProduce(result=silent())
+    return (
+        AutoReplyWorker(
+            source=FakeSource(rows=rows or [pending()]),
+            history=FakeHistory(),
+            produce=cast(ProduceResponseHandler, producer),
+            clock=FixedClock(),
+            config=config,
+            interest_profile=cast(Any, profile),
+            interest_scorer=cast(Any, scorer),
+        ),
+        producer,
+    )
+
+
+async def test_interest_is_computed_for_ambient_group_message() -> None:
+    profile = FakeInterestProfile(terms=["摄影", "骑行", "露营"])
+    scorer = FakeInterestScorer(value=0.83)
+
+    subject, producer = worker_with_interest(profile=profile, scorer=scorer)
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.83
+    assert scorer.calls and scorer.calls[0][1] == ("摄影", "骑行", "露营")
+
+
+async def test_interest_skipped_when_directly_addressed() -> None:
+    """被 @ 了就该回，没必要先证明"这事我关心"——省一次嵌入。"""
+    profile = FakeInterestProfile(terms=["摄影", "骑行", "露营"])
+    scorer = FakeInterestScorer(value=0.83)
+
+    subject, producer = worker_with_interest(
+        profile=profile,
+        scorer=scorer,
+        rows=[
+            pending(
+                content={
+                    "parts": [{"type": "text", "text": "你看下"}],
+                    "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                }
+            )
+        ],
+    )
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.0
+    assert scorer.calls == []
+
+
+async def test_thin_profile_does_not_score() -> None:
+    """画像只有一两条时不算分：用一个标签代表一个人，判断必然偏。"""
+    profile = FakeInterestProfile(terms=["摄影"])
+    scorer = FakeInterestScorer(value=0.83)
+
+    subject, producer = worker_with_interest(
+        profile=profile,
+        scorer=scorer,
+        config=AutoReplyConfig(
+            agent_channel_user_id=AGENT, think_delay_seconds=(0.0, 0.0), interest_min_terms=3
+        ),
+    )
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.0
+    assert scorer.calls == []
+
+
+async def test_no_interest_dependencies_means_zero() -> None:
+    """默认装配（interest_open=False）下这条路径不存在，分数恒 0。"""
+    subject, producer = worker_with_interest(profile=None, scorer=None)
+
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.0
+
+
 # -------------------------------------------------------------- 信号提取
 
 

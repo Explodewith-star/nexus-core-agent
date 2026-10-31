@@ -65,6 +65,18 @@ _LABELS: dict[Predicate, str] = {
 
 _ORDER_INDEX: Mapping[str, int] = {p.value: i for i, p in enumerate(_RENDER_ORDER)}
 
+#: 参与「兴趣分」的谓词（W4）。只放"他关心什么"这一类：
+#: 城市/职业/作息是稳定属性，跟"这条消息值不值得接"无关。
+_INTEREST_PREDICATES: frozenset[str] = frozenset(
+    {
+        Predicate.INTEREST.value,
+        Predicate.FANDOM.value,
+        Predicate.FAVORITE_FOOD.value,
+        Predicate.DISLIKE.value,
+        Predicate.PET.value,
+    }
+)
+
 
 def label_of(predicate: str) -> str:
     """谓词的中文标签。用于画像渲染和遗忘确认语。
@@ -175,6 +187,44 @@ class ConversationMemory:
             (f"fact:{fact.fact_id}", f"{label_of(fact.predicate)}：{fact.value}")
             for fact in ledger.facts
             if fact.status is FactStatus.ACTIVE
+        )
+
+    async def interest_terms(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+    ) -> tuple[str, ...]:
+        """这个人的兴趣词条（W4 用）。
+
+        **只取「他关心什么」那一类谓词**，不取城市/职业/作息：那些是稳定属性，
+        跟"这条消息值不值得接"无关。而 ``dislike`` 要算进去——有人在群里聊到
+        他明确讨厌的东西，那正是他会接话的时刻。
+
+        失败返回空元组（→ 兴趣分为 0 → 不主动说话）。宁可沉默，不要基于
+        半份画像去插话。
+        """
+        try:
+            identity_id = await self._identity.resolve(
+                tenant_id=tenant_id,
+                channel_type=channel_type,
+                channel_instance_id=channel_instance_id,
+                channel_user_id=channel_user_id,
+                seen_at=seen_at,
+            )
+            ledger = await self._facts.load_ledger(
+                tenant_id=tenant_id, subject_identity_id=identity_id
+            )
+        except Exception as exc:
+            LOGGER.warning("memory.interest_terms_failed", error=str(exc))
+            return ()
+        return tuple(
+            fact.value
+            for fact in ledger.facts
+            if fact.status is FactStatus.ACTIVE and fact.predicate in _INTEREST_PREDICATES
         )
 
     async def observe(

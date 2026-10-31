@@ -108,6 +108,22 @@ class Settings(BaseSettings):
     send_quota_proactive_gap_minutes: int = Field(
         default=120, ge=0, description="两次主动发言之间的最小间隔（分钟）"
     )
+    interest_open: bool = Field(
+        default=False,
+        description="是否允许「主动接话」（W4）。默认关：阈值未校准前放开等于让它在群里乱插嘴",
+    )
+    interest_min_terms: int = Field(
+        default=3,
+        ge=1,
+        description="画像里至少要有几条兴趣词条才计算兴趣分。太少等于用一个标签决定要不要说话",
+    )
+    interest_threshold: float = Field(
+        default=0.50,
+        ge=0.0,
+        le=1.0,
+        description="兴趣分阈值（W4）。默认值来自 scripts/calibrate_interest.py 的实测，"
+        "不是拍的：相关 0.488~0.763、不相关 0.349~0.490，0.50 能命中 9/10 相关且零误插",
+    )
 
     memory_enabled: bool = Field(
         default=True,

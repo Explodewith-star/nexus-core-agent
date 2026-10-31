@@ -237,6 +237,37 @@ class SendLedgerQuery(Protocol):
     ) -> Sequence[SendRecord]: ...
 
 
+class InterestScorer(Protocol):
+    """「这条消息和这个人的兴趣有多相关」，0~1（W4）。
+
+    **为什么要单独一个 Port**：判断"要不要主动插话"需要一个分数，而这个
+    分数不该由模型逐条打分——那会让**每一条**群消息都多烧一次调用，成本、
+    延迟、以及"每条都在判断"这个行为本身都更可疑。用本地 embedding 算
+    相似度，毫秒级、零额外调用。
+    """
+
+    async def score(self, *, text: str | None, terms: Sequence[str]) -> float: ...
+
+
+class InterestProfile(Protocol):
+    """某人的兴趣词条。由 knowledge 模块实现，组合根注入。
+
+    故意与 ``ConversationMemory`` 分开：那个协议已经有一堆 fake，往里加方法
+    会让每个 fake 都得"实现"一个它不关心的方法。用小协议换少踩一次
+    "AttributeError 只有运行时才炸"的坑。
+    """
+
+    async def interest_terms(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+    ) -> Sequence[str]: ...
+
+
 class EvidenceRepository(Protocol):
     """证据引用的存在性查询。
 

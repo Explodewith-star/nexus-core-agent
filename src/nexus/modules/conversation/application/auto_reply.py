@@ -45,6 +45,8 @@ from nexus.modules.conversation.application.ports import (
     EvidenceItem,
     HistoryCursor,
     HistoryMessage,
+    InterestProfile,
+    InterestScorer,
     MemoryForgetGate,
     PendingMessage,
     PendingMessageQuery,
@@ -153,6 +155,12 @@ class AutoReplyConfig:
     """发送配额（W2）。默认值见 ``SendQuotaConfig``。
 
     配成 0 表示"永不发送"，不是"不限"——安全默认值必须是关。
+    """
+
+    interest_min_terms: int = 3
+    """画像里至少要有几条兴趣词条才计算兴趣分（W4）。
+
+    只有一条"喜欢摄影"就决定要不要插话，等于用一个标签代表一个人。
     """
 
     def __post_init__(self) -> None:
@@ -450,6 +458,7 @@ def to_produce_command(
     evidence: tuple[EvidenceItem, ...] = (),
     quota: SendQuotaDecision | None = None,
     addressed_to: str = "",
+    interest_score: float = 0.0,
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -480,6 +489,7 @@ def to_produce_command(
             is_direct_message=is_direct,
             mentioned=_mentions(pending.content, agent_id),
             replies_to_agent=_quotes_agent(pending.content, agent_id),
+            interest_score=interest_score,
         ),
         stable=StableBlocks(
             rules=config.rules_for(pending.conversation_kind),
@@ -523,6 +533,8 @@ class AutoReplyWorker:
         forget_gate: MemoryForgetGate | None = None,
         budget: MonthlyBudgetExceeded | None = None,
         send_ledger: SendLedgerQuery | None = None,
+        interest_profile: InterestProfile | None = None,
+        interest_scorer: InterestScorer | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -536,6 +548,8 @@ class AutoReplyWorker:
         self._budget = budget
         self._send_ledger = send_ledger
         self._quota = SendQuotaPolicy(config.quota)
+        self._interest_profile = interest_profile
+        self._interest_scorer = interest_scorer
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
@@ -598,6 +612,7 @@ class AutoReplyWorker:
             item, history_messages=history_messages, recalled_hits=recalled_hits
         )
         quota = await self._quota_decision(item, now)
+        interest = await self._interest_decision(item)
         # 群聊才标「谁在问」：私聊只有两个人，标了反而啰嗦
         conjunction = item.conversation_kind is not ConversationKind.DIRECT
         addressed = addressed_label(
@@ -615,6 +630,7 @@ class AutoReplyWorker:
             evidence=evidence,
             quota=quota,
             addressed_to="" if item.conversation_kind is ConversationKind.DIRECT else addressed,
+            interest_score=interest,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -865,6 +881,39 @@ class AutoReplyWorker:
         directed = _is_directed(item, self._config.agent_channel_user_id)
         kind = SendKind.PASSIVE if directed else SendKind.PROACTIVE
         return self._quota.decide(records, kind=kind, now=now)
+
+    async def _interest_decision(self, item: PendingMessage) -> float:
+        """这条消息与「发言人自己的兴趣」的匹配度（W4）。
+
+        **只在群聊里算**：私聊的参与决策本来就走 directed 分支，兴趣分用不上，
+        白花一次嵌入。**未被直接点名时才算**同理——被 @ 了就该回，没有必要
+        先证明"这事我关心"。
+
+        任何一步缺失（没配画像、没配打分器、画像为空、嵌入失败）都返回 0.0，
+        即"不主动说话"。这不是保守，是唯一正确的默认：没有依据就不该插嘴。
+        """
+        if self._interest_profile is None or self._interest_scorer is None:
+            return 0.0
+        if _is_directed(item, self._config.agent_channel_user_id):
+            return 0.0
+        text = _text_of(item.content)
+        if not text:
+            return 0.0
+        try:
+            terms = await self._interest_profile.interest_terms(
+                tenant_id=item.tenant_id,
+                channel_type=item.channel_type,
+                channel_instance_id=item.channel_instance_id,
+                channel_user_id=item.sender_channel_user_id,
+                seen_at=item.occurred_at,
+            )
+            if len(terms) < self._config.interest_min_terms:
+                # 画像太薄：用一个标签代表一个人，判断必然偏。明确短路。
+                return 0.0
+            return await self._interest_scorer.score(text=text, terms=terms)
+        except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            structlog.get_logger(__name__).warning("auto_reply.interest_failed", error=str(exc))
+            return 0.0
 
     async def _observe(self, item: PendingMessage, history: str) -> None:
         """抽取本条消息里的事实。

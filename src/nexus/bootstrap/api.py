@@ -143,6 +143,12 @@ def create_app(
                 app_container.settings.quiet_hours_start,
                 app_container.settings.quiet_hours_end,
             ],
+            # W4 主动接话：默认关闭，开放前必须跑过 calibrate_interest
+            "interest": {
+                "open": app_container.settings.interest_open,
+                "threshold": app_container.settings.interest_threshold,
+                "min_terms": app_container.settings.interest_min_terms,
+            },
         }
 
     return app

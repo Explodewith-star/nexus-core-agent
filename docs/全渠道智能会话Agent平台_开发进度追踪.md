@@ -3,8 +3,8 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**791 个测试全绿（主仓 551 unit+contract / 113 integration / 3 live / 通道包 124），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 664（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
+> 当前基线：**806 个测试全绿（主仓 566 unit+contract / 113 integration / 3 live / 通道包 124），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 679（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **行为基线**：`uv run python scripts/eval_reply.py`（100 条语料，约 $0.01/次），报告对比 `tests/eval/baseline.json`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
@@ -990,6 +990,36 @@ dry 打印出来的两条真实回复：
 结果把一条**完全正确**的回答（「跨会话就不行了，下次开新窗口我这边是空的」）
 判成退化。指标词表必须能区分"没看到这条消息"和"在解释自己看不到旧消息"。
 
+### 9.2l W4 兴趣分（2026-11-01，零风险：代码默认关闭，只花了约 $0.001 的嵌入费用）
+
+**代码就绪，但 `NEXUS_INTEREST_OPEN=false` 默认关闭。** 关着时容器连依赖都不注入，
+worker 里那条分支根本不存在——不是"配成 0 分"，是"这条路径不存在"。
+
+| 组件 | 位置 | 验证 |
+|---|---|---|
+| 两个小 Port | `InterestScorer` / `InterestProfile`（`conversation/application/ports.py`） | 故意**不往 `ConversationMemory` 里加方法**：那会让每个 fake 都得实现一个它不关心的方法 |
+| 本地打分 | `EmbeddingInterestScorer`：消息与词条批量嵌入取最大余弦 | 11 条单测（空画像不调用供应商、负相关夹 0、失败归 0、词条上限） |
+| 兴趣词条 | knowledge `ConversationMemory.interest_terms()`：只取 interest/fandom/favorite_food/dislike/pet | — |
+| 校准工具 | `scripts/calibrate_interest.py` | 见下 |
+
+**阈值是测出来的，不是拍的**（真实 bge-m3，4 条假设画像 × 20 条群聊风格句子）：
+
+| 类别 | min | median | max |
+|---|---|---|---|
+| 相关 | 0.488 | 0.624 | 0.763 |
+| 不相关 | 0.349 | 0.451 | **0.490** |
+
+阈值定 **0.50**：命中 9/10 相关、**零误插**。原来拍脑袋的 0.6 会漏掉近三成
+相关消息——**"看起来保守"的阈值其实是"看起来像哑巴"**。
+
+**为什么不沿用模型打分的直觉**：每条群消息都问一次模型"这跟他兴趣相关吗"，
+成本×N、延迟×N，而且"每条都在判断"这个行为本身就是很机械的模式，
+偏偏发生在风控最敏感的时刻（正准备说话之前）。
+
+**还没做的（W4-5）**：需要真实画像才能测。当前 `active_facts=0`，
+`interest_min_terms=3` 意味着**兴趣分一直短路在 0**——开了也不会发生任何事。
+所以下一步不是写代码，是**让它被 @ 着跑几天把画像攒出来**。
+
 ### 9.3 未解决问题（按优先级）
 | 优先级 | 编号 | 问题 | 为什么重要 |
 |---|---|---|---|
@@ -1046,7 +1076,9 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 18. ✅ **W1 评估集**（[微信聊天功能开发清单 §4](全渠道智能会话Agent平台_微信聊天功能开发清单_W1-W4.md)）—— 改任何 Prompt 之前先有尺子
 19. ✅ **W2 发送护栏**（配额 / 作息 / 熔断）—— 复用 `chat_actions`，未建新表
 20. ✅ **W3 对谁说 + 分条**（含通道侧按实际条数限速）
-21. ▶ **W4 主动接话**（`interest_score` 真实来源，前置是画像非空）
+21. ✅ **W4 兴趣分代码就绪**（默认关闭，阈值 0.50 来自实测）
+22. ▶ **攒画像**：fishTest 群 @ 着跑几天，`fact_records` 到 5 条 ACTIVE 兴趣类事实
+23. ▶ **W4-5 灰度测量**：真实消息一致率 ≥ 70% 才开 `NEXUS_INTEREST_OPEN=true`
 22. ⏸ 社交观察表 / 知识摄取 —— 本期不做，见 W 文档 §9
 23. P6-R1 / P6-R2 Tracer 接进容器 + OTLP 验证
 ```
