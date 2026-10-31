@@ -215,6 +215,26 @@ async def test_empty_pool_is_stated_explicitly() -> None:
     assert "没有可用证据" in llm.last_request.messages[0].content
 
 
+async def test_prompt_excludes_the_assistant_own_identity() -> None:
+    """助手关于自己的说法必须被排除在抽取之外。
+
+    真机事故（2026-10-31）：人设接入「鲸鱼宝宝」后，群聊里被叫「肥鱼」回
+    「是鲸鱼宝宝啦」，抽取器把它判成"关于对方/本次对话的无据陈述"删掉，
+    于是群里看起来"默认被叫肥鱼"、私聊看起来会纠正——**同一套人设，行为不一致**，
+    实际是门禁在抽风（有时抽到有时抽不到）。极端情况下整条回复被删空 → no_reply。
+
+    自我称呼是角色设定，本来就没有证据可查，永远会判成无据。这条断言守的是
+    提示词里那句排除，**删了它这个人设的核心互动就没了**。
+    """
+    llm = StubLlm(payload())
+    await extract(llm, reply="随便说点什么")
+
+    assert llm.last_request is not None
+    system = llm.last_request.messages[0].content
+    assert "助手关于自己的说法" in system
+    assert "鲸鱼宝宝" in system, "要把这个具体误判写成例子，否则模型还是会抽"
+
+
 # ------------------------------------------------------------ 删除陈述
 
 

@@ -671,6 +671,18 @@ def test_rules_for_dispatches_on_kind() -> None:
     assert CONFIG.rules_for(ConversationKind.CHANNEL) == GROUP_RULES
 
 
+def test_group_rules_make_the_nickname_correction_a_requirement() -> None:
+    """群聊里「肥鱼→鲸鱼宝宝」必须写成**约束**，不能写成「可以」。
+
+    真机对比（2026-10-31）：私聊会纠正、群聊直接默认。第一版群聊写的是
+    "可以轻轻纠正一句"——按 W3 的老教训，给模型的选项写成可能性它就不执行
+    （分条指令第一版"可以用 parts"只触发 1/100）。
+    """
+    assert "必须" in GROUP_RULES
+    assert "鲸鱼宝宝" in GROUP_RULES
+    assert "可以轻轻纠正" not in GROUP_RULES
+
+
 def test_max_chars_is_carried_into_command() -> None:
     """字数上限必须走配置。硬编码 200 时实测回复 191/198 字反复撞线被截断。"""
     config = AutoReplyConfig(agent_channel_user_id=AGENT, max_chars=600, group_max_chars=120)
