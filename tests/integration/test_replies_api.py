@@ -140,7 +140,9 @@ async def test_directed_message_returns_sendable_reply(make_client) -> None:  # 
     assert body["blocked_reasons"] == []
     assert body["response"]["schema_version"] == "1.0"
     assert body["response"]["content_parts"][0]["text"] == body["reply_text"]
-    assert llm.calls == 1
+    # 两次模型调用：生成 1 次 + 陈述核验 1 次（P4-R3 开启后默认如此）。
+    # audit.model_calls 仍是一条记录，但用量是两次之和——记账宁可粗，不能少。
+    assert llm.calls == 2
 
     # 副作用：outbox 一条、chat_actions 一条
     assert await scalar(factory, "SELECT count(*) FROM outbox") == 1

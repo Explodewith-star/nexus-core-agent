@@ -113,6 +113,16 @@ class Settings(BaseSettings):
         description="进程内 embedding 缓存条数上限。一条消息会被嵌两次（查询 + 索引），"
         "缓存让第二次不花钱。无界缓存就是内存泄漏，所以必须有上限。",
     )
+    claim_check_enabled: bool = Field(
+        default=True,
+        description="从回复正文里抽陈述并绑证据（P4-R3）。关掉则证据门禁只看调用方"
+        "显式传入的 claims——自动回复路径上等于没有门禁。",
+    )
+    claim_allow_partial: bool = Field(
+        default=True,
+        description="部分证据的陈述是否放行。默认放行：聊天场景里因为一句半有依据的话"
+        "就整条不发，体验上等于突然不理人。",
+    )
     forget_gate_enabled: bool = Field(
         default=True,
         description="识别会话里的「忘掉我的某某」并先问确认。关闭后只能走 POST /internal/forget。",

@@ -142,6 +142,41 @@ class ConversationMemory:
             return ""
         return render_facts(ledger.facts)
 
+    async def evidence(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        display_name: str | None = None,
+    ) -> tuple[tuple[str, str], ...]:
+        """画像的「引用 + 文本」形态，供陈述核验做证据池。
+
+        只取 ACTIVE：被取代的旧值不该再被引用来支撑一句回复。
+        """
+        try:
+            identity_id = await self._identity.resolve(
+                tenant_id=tenant_id,
+                channel_type=channel_type,
+                channel_instance_id=channel_instance_id,
+                channel_user_id=channel_user_id,
+                seen_at=seen_at,
+                display_name=display_name,
+            )
+            ledger = await self._facts.load_ledger(
+                tenant_id=tenant_id, subject_identity_id=identity_id
+            )
+        except Exception as exc:
+            LOGGER.warning("memory.evidence_failed", error=str(exc))
+            return ()
+        return tuple(
+            (f"fact:{fact.fact_id}", f"{label_of(fact.predicate)}：{fact.value}")
+            for fact in ledger.facts
+            if fact.status is FactStatus.ACTIVE
+        )
+
     async def observe(
         self,
         *,

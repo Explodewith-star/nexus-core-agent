@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 
 from nexus.modules.conversation.application.ports import EvidenceRepository
@@ -64,10 +64,16 @@ async def verify_claims(
     *,
     repository: EvidenceRepository,
     conversation_id: str,
+    trusted_refs: Collection[str] = (),
 ) -> VerificationOutcome:
     """核验每条 claim 的证据引用，把验不过的降级为 ``UNSUPPORTED``。
 
     不变式：``downgrades`` 为空 ⟺ 所有需要证据的 claim 都通过了核验。
+
+    ``trusted_refs`` 是**已经由构造过程核验过**的引用（本轮证据池里的
+    ``fact:<id>`` 等）。它们不需要再查库——池是服务端从库里取出来喂给模型的，
+    模型引用池里的条目恰恰说明它没在编。``msg`` 引用仍会查库核对会话归属，
+    那是防"跨会话引用"的第二道闸，不因为池里有过就跳过。
     """
     if not claims:
         return VerificationOutcome(claims=(), downgrades=())
@@ -88,7 +94,7 @@ async def verify_claims(
         await repository.find_existing(all_refs, conversation_id=conversation_id)
         if all_refs
         else set()
-    )
+    ) | set(trusted_refs)
 
     verified: list[Claim] = []
     downgrades: list[Downgrade] = []

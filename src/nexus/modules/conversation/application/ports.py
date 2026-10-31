@@ -255,6 +255,20 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     outbox: OutboxRepository
 
 
+@dataclass(frozen=True, kw_only=True)
+class EvidenceItem:
+    """证据池里的一条：引用 + 可读文本。
+
+    池是**服务端构造**的——只放本轮真的喂给过模型的材料（最近对话、召回片段、
+    画像事实）。所以"引用在池里"这件事本身就是一层核验：模型不可能引用一条
+    我们没给它的材料。``verify_claims`` 仍会拿 ``msg`` 引用去查库核对会话归属，
+    那是第二道闸。
+    """
+
+    ref: str
+    text: str
+
+
 class ConversationMemory(Protocol):
     """对某人已有印象的读写。由 knowledge 模块实现，组合根注入。
 
@@ -276,6 +290,26 @@ class ConversationMemory(Protocol):
 
         **不得抛异常**：记忆是增强项，它坏了最多让回复变笨，
         不该让整条链路失败。实现方必须自己吞掉异常。
+        """
+        ...
+
+    async def evidence(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        display_name: str | None = None,
+    ) -> Sequence[tuple[str, str]]:
+        """同上，但返回 ``(ref, 文本)`` 列表，``ref`` 形如 ``fact:<fact_id>``。
+
+        为什么单独开一个方法而不是让 ``describe`` 返回结构：``describe`` 的输出
+        直接进 Prompt，格式改动会改变模型行为；而证据池只在开启陈述核验时才需要。
+        两者用途不同，混在一起会让"只想看画像"的调用方被迫多拿一堆东西。
+
+        同样**不得抛异常**，失败返回空序列。
         """
         ...
 

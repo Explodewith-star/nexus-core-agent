@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.application.auto_reply import AutoReplyConfig, AutoReplyWorker
+from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
 from nexus.modules.conversation.application.produce_response import ProduceResponseHandler
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
 from nexus.modules.conversation.application.reply import (
@@ -166,14 +167,21 @@ def build_container(
         generator=ReplyGenerator(
             resolved_llm, resolved_clock, ReplyGenerationConfig(model=settings.llm_model)
         ),
-        output_policy=OutputPolicy(),
+        output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
     )
 
     def uow_factory() -> Any:
         return SqlAlchemyUnitOfWork(session_factory)
 
     produce_handler = ProduceResponseHandler(
-        uow_factory=uow_factory, clock=resolved_clock, pipeline=pipeline
+        uow_factory=uow_factory,
+        clock=resolved_clock,
+        pipeline=pipeline,
+        claim_extractor=(
+            ClaimExtractor(resolved_llm, model=settings.llm_model)
+            if settings.claim_check_enabled and (bool(configured) or llm is not None)
+            else None
+        ),
     )
 
     # 记忆门面：身份解析来自 identity 模块（只经它的 api），事实存储在本模块。

@@ -109,6 +109,21 @@ class ReplyPipeline:
         self._generator = generator
         self._output_policy = output_policy
 
+    def evaluate_claims(
+        self,
+        *,
+        claims: tuple[Claim, ...],
+        scope: DisclosureScope,
+        sensitivity: Sensitivity,
+    ) -> OutputPolicyDecision:
+        """只跑门禁那一步。
+
+        给"回复已经生成、之后才拿到陈述核验结果"的场景用（P5-R6 的自动抽取）。
+        暴露成方法而不是让调用方自己 new 一个 ``OutputPolicy``：判定规则只能
+        有一份，两处各建一个迟早会漂。
+        """
+        return self._output_policy.evaluate(claims=claims, scope=scope, sensitivity=sensitivity)
+
     async def run(self, command: ReplyPipelineCommand) -> Result[ReplyOutcome, DomainError]:
         if command.forced_reply:
             return Ok(_forced_outcome(command))

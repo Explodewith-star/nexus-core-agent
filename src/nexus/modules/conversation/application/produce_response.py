@@ -25,13 +25,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
+import structlog
+
 from nexus.contracts.canonical_response import CanonicalResponse
+from nexus.modules.conversation.application.claim_extraction import (
+    ClaimExtractor,
+    drop_claims,
+)
 from nexus.modules.conversation.application.evidence import Downgrade, verify_claims
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
+    EvidenceItem,
+    EvidenceRepository,
     OutboxMessage,
 )
 from nexus.modules.conversation.application.prompt import StableBlocks
@@ -47,7 +55,10 @@ from nexus.modules.conversation.application.response import (
     total_cost_micro_usd,
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
-from nexus.modules.conversation.domain.output_policy import Claim, DisclosureScope
+from nexus.modules.conversation.domain.output_policy import (
+    Claim,
+    DisclosureScope,
+)
 from nexus.modules.conversation.domain.participation import ParticipationSignal
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import (
@@ -56,9 +67,19 @@ from nexus.modules.conversation.domain.world_state import (
     reduce,
 )
 from nexus.shared.application.clock import Clock
+from nexus.shared.application.llm import LlmUsage
 from nexus.shared.application.result import Err, Ok, Result
 from nexus.shared.domain.errors import DomainError
 from nexus.shared.domain.sensitivity import Sensitivity
+
+LOGGER = structlog.get_logger(__name__)
+
+UNSUPPORTED_CLAIMS_REASON = "unsupported_claims"
+"""陈述核验拦下整条回复时写进 ``draft.reason`` 的机器码。
+
+审计码要能区分「模型自己不想说」和「门禁拦下」：两者的排查方向完全相反
+（前者调 Prompt，后者看证据池与抽取范围）。
+"""
 
 DEFAULT_MODEL = "deepseek-flash"
 
@@ -87,9 +108,13 @@ class ProduceResponseCommand:
     recalled_messages: str = ""
     forced_reply: str = ""
     """由系统模板产生的回复，设置后**不再调用模型**。
-
     用途是遗忘确认这类"必须是确定性文案"的回复：让模型生成"要删吗"的问句，
     它可能在问句里自行判断该删哪些、甚至在没人确认时就说"已经删好了"。
+    """
+    evidence: tuple[EvidenceItem, ...] = ()
+    """本轮真的喂给过模型的材料（最近对话 / 召回片段 / 画像事实）。
+
+    陈述核验的证据池只从这里取：模型引用了池外的 id 就说明它在编。
     """
     budget_rules: AutonomyRules | None = None
     max_chars: int = 200
@@ -112,10 +137,13 @@ class ProduceResponseHandler:
         uow_factory: Callable[[], ConversationUnitOfWork],
         clock: Clock,
         pipeline: ReplyPipeline,
+        *,
+        claim_extractor: ClaimExtractor | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._pipeline = pipeline
+        self._claim_extractor = claim_extractor
 
     async def handle(
         self, command: ProduceResponseCommand
@@ -156,6 +184,10 @@ class ProduceResponseHandler:
                     return outcome
 
                 reply = outcome.value
+                reply, extra_downgrades = await self._verify_extracted_claims(
+                    command, reply, repository=uow.evidence
+                )
+                downgrades = (*downgrades, *extra_downgrades)
                 response = _assemble(command, reply, now)
                 sendable = reply.sendable
 
@@ -197,6 +229,113 @@ class ProduceResponseHandler:
                 budget_created=budget_created,
                 downgrades=downgrades,
             )
+        )
+
+    async def _verify_extracted_claims(
+        self,
+        command: ProduceResponseCommand,
+        reply: ReplyOutcome,
+        *,
+        repository: EvidenceRepository,
+    ) -> tuple[ReplyOutcome, tuple[Downgrade, ...]]:
+        """从回复正文里抽陈述、绑证据、重跑门禁（P5-R6 + P4-R5）。
+
+        为什么放在管道**之后**：抽取需要回复正文，而正文是管道生成的。
+        代价是门禁被判定两次（第一次用调用方给的 claims，第二次用抽出来的），
+        但两次用的是**同一个** ``OutputPolicy``，规则只有一份。
+
+        失败方向全部往"放行"一侧倒：
+        * 没配抽取器 / 正文为空 / 明确不是自动回复 → 原样返回；
+        * 抽取或核验出错 → 原样返回（等于没这层门禁），日志留痕；
+        * 只有真的抽到 unsupported 陈述才拦。
+        """
+        draft = reply.draft
+        if self._claim_extractor is None or draft is None or draft.suppressed:
+            return reply, ()
+        if not draft.text.strip():
+            return reply, ()
+        if command.claims:
+            # 调用方已经显式给了 claims（调试入口、或将来由上游核验过的路径），
+            # 再抽一遍既多花一次调用，也会让两套 claim 打架。显式优先。
+            return reply, ()
+
+        extraction = await self._claim_extractor.extract(
+            reply_text=draft.text, evidence=command.evidence
+        )
+        # 核验也是真实模型调用，用量必须并进来——否则成本核算会少算这一趟，
+        # 而 "cost_micro_usd 系统性偏低" 正是 P4-R8 要防的那种账。
+        reply = replace(
+            reply, draft=replace(draft, usage=_merge_usage(draft.usage, extraction.usage))
+        )
+        draft = reply.draft
+        assert draft is not None  # noqa: S101 - 上面刚构造出来
+
+        if not extraction.claims:
+            return reply, ()
+
+        trusted = {item.ref for item in command.evidence}
+        verified = await verify_claims(
+            extraction.claims,
+            repository=repository,
+            conversation_id=command.conversation_id,
+            trusted_refs=trusted,
+        )
+        policy = self._pipeline.evaluate_claims(
+            claims=verified.claims, scope=command.scope, sensitivity=command.sensitivity
+        )
+        LOGGER.info(
+            "claims.checked",
+            conversation_id=command.conversation_id,
+            message_id=command.message.message_id,
+            claims=len(verified.claims),
+            downgrades=[item.claim_id for item in verified.downgrades],
+            untrusted_refs=list(extraction.dropped_refs),
+            decision=policy.decision.value,
+        )
+        if policy.allowed:
+            return reply, verified.downgrades
+
+        # 验不过的陈述：把**那几句**删掉，其余照发（P4-R5）。
+        #
+        # 为什么不整条拦下：抽查实测，6 条真实提问里有 1 条因为抽取器误判
+        # 一句"你之前说过在学摄影"而整条被沉默——用户看到的是"它突然不理人"。
+        # 而删掉那一句既满足了"不说没依据的话"，也保住了回复的其余部分。
+        # 只有一句都留不下时才不发。
+        target_ids = set(policy.redacted_claim_ids) | set(policy.blocked_claim_ids)
+        offending = tuple(claim for claim in verified.claims if claim.claim_id in target_ids)
+        text, removed = drop_claims(draft.text, offending)
+        if removed and text:
+            LOGGER.info(
+                "claims.redacted",
+                conversation_id=command.conversation_id,
+                message_id=command.message.message_id,
+                removed=list(removed),
+            )
+            return replace(reply, draft=replace(draft, text=text)), verified.downgrades
+        if removed and not text:
+            return (
+                replace(
+                    reply,
+                    draft=replace(
+                        draft,
+                        suppressed=True,
+                        reason=UNSUPPORTED_CLAIMS_REASON,
+                    ),
+                ),
+                verified.downgrades,
+            )
+
+        # 连句子都定位不到（陈述是整段/跨句）：只能整条不发。
+        return (
+            replace(
+                reply,
+                draft=replace(
+                    draft,
+                    suppressed=True,
+                    reason=UNSUPPORTED_CLAIMS_REASON,
+                ),
+            ),
+            verified.downgrades,
         )
 
     async def abandon(
@@ -270,6 +409,20 @@ async def _advance(
     )
 
 
+def _merge_usage(base: LlmUsage, extra: LlmUsage) -> LlmUsage:
+    """把两趟调用的用量并成一条。
+
+    ``audit.model_calls`` 目前按"每次决策一条"组织，所以两次调用（生成 + 核验）
+    合成一条记录。代价是看不出各自占多少，好处是**总成本与 token 数是对的**——
+    记账宁可粗一点，也不能少记。
+    """
+    return LlmUsage(
+        input_tokens=base.input_tokens + extra.input_tokens,
+        cached_tokens=base.cached_tokens + extra.cached_tokens,
+        output_tokens=base.output_tokens + extra.output_tokens,
+    )
+
+
 def _assemble(
     command: ProduceResponseCommand, reply: ReplyOutcome, now: datetime
 ) -> CanonicalResponse:
@@ -319,6 +472,11 @@ def reason_code(reply: ReplyOutcome) -> str:
     if not reply.decision.should_reply:
         return reply.decision.reason.value
     if reply.draft is not None and reply.draft.suppressed:
+        # 「抽出来的陈述验不过被拦」和「模型自己不想说」必须分开记。
+        # 混成同一个码会让人以为模型在装死，而实际是门禁拦的——
+        # 两者排查方向完全相反。
+        if reply.draft.reason == UNSUPPORTED_CLAIMS_REASON:
+            return f"output_policy_blocked:{UNSUPPORTED_CLAIMS_REASON}"
         return "model_suppressed"
     if reply.policy is not None and not reply.policy.allowed:
         reasons = ",".join(reply.policy.reasons) or reply.policy.decision.value

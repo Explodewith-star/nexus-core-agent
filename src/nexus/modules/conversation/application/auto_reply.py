@@ -42,6 +42,7 @@ from nexus.modules.conversation.application.ports import (
     ConversationHistoryQuery,
     ConversationMemory,
     EpisodicRecall,
+    EvidenceItem,
     HistoryCursor,
     HistoryMessage,
     MemoryForgetGate,
@@ -296,6 +297,7 @@ def to_produce_command(
     memory: str = "",
     recalled: str = "",
     forced_reply: str = "",
+    evidence: tuple[EvidenceItem, ...] = (),
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -334,6 +336,7 @@ def to_produce_command(
         recent_messages=history,
         recalled_messages=recalled,
         forced_reply=forced_reply,
+        evidence=evidence,
         max_chars=config.max_chars,
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
@@ -423,11 +426,20 @@ class AutoReplyWorker:
                 reason_code=intercept.action,
             )
 
-        history, history_ids = await self._load_history(item)
+        history, history_messages = await self._load_history(item)
+        history_ids = tuple(message.message_id for message in history_messages)
         memory = await self._describe_memory(item)
-        recalled = await self._recall_messages(item, history_ids=history_ids)
+        recalled, recalled_hits = await self._recall_messages(item, history_ids=history_ids)
+        evidence = await self._evidence_pool(
+            item, history_messages=history_messages, recalled_hits=recalled_hits
+        )
         command = to_produce_command(
-            item, config=self._config, history=history, memory=memory, recalled=recalled
+            item,
+            config=self._config,
+            history=history,
+            memory=memory,
+            recalled=recalled,
+            evidence=evidence,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -484,14 +496,14 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning("auto_reply.forget_gate_failed", error=str(exc))
             return None
 
-    async def _load_history(self, item: PendingMessage) -> tuple[str, tuple[str, ...]]:
+    async def _load_history(self, item: PendingMessage) -> tuple[str, tuple[HistoryMessage, ...]]:
         """装配「最近对话」。失败只降级为空历史，不阻断回复。
 
         历史是增强项：查不到最多是"答得笨一点"，而抛异常会让这条消息
         一直停在 pending 反复重试，比答得笨糟得多。
 
-        同时返回消息 id：语义召回要把最近窗口里已经出现过的内容排除掉，
-        否则同一句话会在两段里各出现一次，模型容易当成"他说了两遍"。
+        同时把消息对象带出去：证据池要用它们的内容，语义召回要排除它们的 id。
+        再查一次既多一次往返，也会让两次快照可能不一致。
         """
         if self._config.history_limit <= 0:
             return "", ()
@@ -508,20 +520,22 @@ class AutoReplyWorker:
             return "", ()
         return (
             render_history(messages, agent_id=self._config.agent_channel_user_id),
-            tuple(message.message_id for message in messages),
+            tuple(messages),
         )
 
-    async def _recall_messages(self, item: PendingMessage, *, history_ids: tuple[str, ...]) -> str:
-        """语义召回「更早的相关对话」。失败降级为空串。
+    async def _recall_messages(
+        self, item: PendingMessage, *, history_ids: tuple[str, ...]
+    ) -> tuple[str, tuple[RecalledMessage, ...]]:
+        """语义召回「更早的相关对话」。失败降级为空。
 
         查询用当前这条消息的正文。没有正文（图片/语音）时不召回：拿
         "[图片]"去算相似度只会捞回一堆无关内容。
         """
         if self._recall is None or self._config.recall_limit <= 0:
-            return ""
+            return "", ()
         query = _text_of(item.content)
         if not query or is_low_information(query):
-            return ""
+            return "", ()
         try:
             found = await self._recall.recall(
                 tenant_id=item.tenant_id,
@@ -532,8 +546,59 @@ class AutoReplyWorker:
             )
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
             structlog.get_logger(__name__).warning("auto_reply.recall_failed", error=str(exc))
-            return ""
-        return render_recalled(found, agent_id=self._config.agent_channel_user_id)
+            return "", ()
+        hits = tuple(found)
+        return render_recalled(hits, agent_id=self._config.agent_channel_user_id), hits
+
+    async def _evidence_pool(
+        self,
+        item: PendingMessage,
+        *,
+        history_messages: tuple[HistoryMessage, ...],
+        recalled_hits: tuple[RecalledMessage, ...],
+    ) -> tuple[EvidenceItem, ...]:
+        """构造本轮证据池：只有**真的喂给过模型**的材料才进池。
+
+        为什么不把整个会话的历史都放进去：池是"模型可以说'我依据这个'"的白名单，
+        放进没喂过的材料等于允许它引用看不见的东西——那和没有核验是一回事。
+
+        失败一律返回空池（等于放弃核验），不阻断回复。
+        """
+        pool: list[EvidenceItem] = []
+        seen: set[str] = set()
+
+        for message in history_messages:
+            ref = f"msg:{message.message_id}"
+            if ref not in seen:
+                seen.add(ref)
+                pool.append(EvidenceItem(ref=ref, text=_render_parts(message.content)))
+
+        for hit in recalled_hits:
+            ref = f"msg:{hit.message_id}"
+            if ref not in seen:
+                seen.add(ref)
+                pool.append(EvidenceItem(ref=ref, text=hit.text))
+
+        if self._memory is not None:
+            try:
+                facts = await self._memory.evidence(
+                    tenant_id=item.tenant_id,
+                    channel_type=item.channel_type,
+                    channel_instance_id=item.channel_instance_id,
+                    channel_user_id=item.sender_channel_user_id,
+                    seen_at=item.occurred_at,
+                )
+            except Exception as exc:  # pragma: no cover - Port 约定不抛
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.evidence_memory_failed", error=str(exc)
+                )
+                facts = ()
+            for ref, text in facts:
+                if ref not in seen:
+                    seen.add(ref)
+                    pool.append(EvidenceItem(ref=ref, text=text))
+
+        return tuple(pool)
 
     async def _index(self, item: PendingMessage) -> None:
         """把这条消息写进向量索引，供以后召回。

@@ -151,6 +151,16 @@ class ReplyGenerator:
 
         parsed = _parse(response.text, max_chars=max_chars, finish_reason=response.finish_reason)
         if parsed is None:
+            # 空输出当作上游抖动，而不是"模型违反协议"。
+            #
+            # 实测：同一个问题偶尔会拿到 ``content=''``（供应商侧抖动或 token
+            # 被截断到空），若判成不可重试的 invalid_value，这条消息就被
+            # ``abandon`` 掉——用户看到的是"它不回我"，而原因跟问题毫无关系。
+            # 判成可重试会让它留在 pending 等下一轮，代价只是多一次调用。
+            if not response.text.strip():
+                return Err(
+                    LlmUnavailableError("模型返回空输出", retryable=True, reason="empty_completion")
+                )
             return Err(
                 InvalidValueError(
                     "模型输出不符合约定格式",
