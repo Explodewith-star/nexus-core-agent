@@ -126,10 +126,12 @@ class RerankHitError(RuntimeError):
     pass
 
 
-def message(local_id: int, body: str, *, seconds: int = 0) -> HistoryMessage:
+def message(
+    local_id: int, body: str, *, seconds: int = 0, sender: str = "wxid_friend"
+) -> HistoryMessage:
     return HistoryMessage(
         message_id=f"{CONVERSATION}:{local_id}",
-        sender_channel_user_id="wxid_friend",
+        sender_channel_user_id=sender,
         occurred_at=NOW + timedelta(seconds=seconds),
         content={"parts": [{"type": "text", "text": body}]},
     )
@@ -308,6 +310,39 @@ async def test_recall_is_scoped_to_conversation(factory) -> None:  # type: ignor
     hits = await recall.recall(tenant_id=TENANT, conversation_id="另一个会话", query="摄影")
 
     assert hits == ()
+
+
+async def test_group_recall_can_be_scoped_to_specific_speakers(factory) -> None:  # type: ignore[no-untyped-def]
+    """群里回答 A 时不能召回 B 说过的话。
+
+    不收窄的话，B 的消息会进证据池被当成"A 的陈述"的依据，既让核验误判通过，
+    也会让模型把 B 的情况安到 A 头上。
+    """
+    alice = message(1, "我最近在学摄影", seconds=0, sender="wxid_alice")
+    bob = message(2, "我在成都做建筑设计", seconds=60, sender="wxid_bob")
+    await _seed_messages(factory, alice, bob)
+    recall = SqlEpisodicRecall(factory, embedding=KeywordEmbedding())
+    await recall.index(tenant_id=TENANT, conversation_id=CONVERSATION, messages=(alice, bob))
+
+    to_alice = await recall.recall(
+        tenant_id=TENANT,
+        conversation_id=CONVERSATION,
+        query="我在哪工作",
+        senders=("wxid_alice",),
+        limit=5,
+    )
+
+    assert [hit.message_id for hit in to_alice] == ["conv-recall:1"]
+    assert all(hit.sender_channel_user_id == "wxid_alice" for hit in to_alice)
+
+    both = await recall.recall(
+        tenant_id=TENANT,
+        conversation_id=CONVERSATION,
+        query="我在哪工作",
+        senders=("wxid_alice", "wxid_bob"),
+        limit=5,
+    )
+    assert {hit.sender_channel_user_id for hit in both} == {"wxid_alice", "wxid_bob"}
 
 
 async def test_reranker_decides_final_order(factory) -> None:  # type: ignore[no-untyped-def]

@@ -418,6 +418,16 @@ class EpisodicRecall(Protocol):
         query: str,
         exclude_message_ids: Sequence[str] = (),
         limit: int = 5,
+        senders: Sequence[str] | None = None,
     ) -> Sequence[RecalledMessage]:
-        """按与 ``query`` 的语义相似度找更早的相关消息，按相关性降序。"""
+        """按与 ``query`` 的语义相似度找更早的相关消息，按相关性降序。
+
+        ``senders`` 用于**群聊**：只召回这些发言人说过的话。
+
+        为什么群聊必须按发言人收窄：召回结果会进两处——Prompt 的「更早的相关
+        对话」和陈述核验的证据池。不收窄的话，回答 A 时会召回 B 说过的话，
+        于是（a）模型把 B 的情况安到 A 头上（"你在成都吧"），
+        （b）B 那条消息还会被当成"A 的陈述"的证据，让核验误判通过。
+        私聊不需要收窄：会话里本来就只有两个发言人。
+        """
         ...

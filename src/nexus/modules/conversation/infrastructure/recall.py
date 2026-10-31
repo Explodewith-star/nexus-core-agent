@@ -98,6 +98,7 @@ _NEIGHBOURS_SQL = text(
     "AND e.model_id = :mi AND e.model_revision = :mr "
     "AND m.conversation_id = :c "
     "AND NOT (m.message_id = ANY(CAST(:exclude AS text[]))) "
+    "AND (:no_sender_filter OR m.sender_channel_user_id = ANY(CAST(:senders AS text[]))) "
     "ORDER BY e.embedding <=> CAST(:q AS vector) "
     "LIMIT :k"
 )
@@ -221,6 +222,7 @@ class SqlEpisodicRecall:
         query: str,
         exclude_message_ids: Sequence[str] = (),
         limit: int = 5,
+        senders: Sequence[str] | None = None,
     ) -> Sequence[RecalledMessage]:
         if self._embedding is None or limit <= 0 or not query.strip():
             return ()
@@ -246,6 +248,8 @@ class SqlEpisodicRecall:
             "q": query_vector,
             "k": candidates,
             "exclude": list(exclude_message_ids),
+            "no_sender_filter": not senders,
+            "senders": list(senders) if senders else [""],
         }
 
         try:

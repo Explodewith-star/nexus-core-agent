@@ -454,7 +454,29 @@ async def test_run_once_injects_history_before_current_message() -> None:
     assert history.calls[0]["cursor"].message_id == "conv-1:1"
     assert history.calls[0]["cursor"].occurred_at == NOW
     assert history.calls[0]["limit"] == CONFIG.history_limit
-    assert produce.commands[0].recent_messages == "对方: 上一句"
+    assert "上一句" in produce.commands[0].recent_messages
+    # 具体标签取决于会话类型（私聊=对方，群聊=成员N），这里只验"确实带上了发言人"。
+    assert produce.commands[0].recent_messages.startswith(("对方", "成员"))
+
+
+def test_group_history_distinguishes_members() -> None:
+    """群聊里全员标"对方"会让模型把不同人的事当成同一个人。
+
+    私聊保持 ``对方``：那里只有一个对方，编号只是噪音。
+    """
+    messages = [
+        history_message("我住成都", sender="wxid_a"),
+        history_message("我住杭州", sender="wxid_b"),
+        history_message("知道了", sender=AGENT),
+    ]
+
+    direct = render_history(messages, agent_id=AGENT)
+    group = render_history(messages, agent_id=AGENT, conjunction_members=True)
+
+    assert direct.count("对方:") == 2
+    assert "成员1: 我住成都" in group
+    assert "成员2: 我住杭州" in group
+    assert "我: 知道了" in group
 
 
 async def test_history_disabled_when_limit_is_zero() -> None:
@@ -512,11 +534,13 @@ class FakeRecall:
         query: str,
         exclude_message_ids: Sequence[str] = (),
         limit: int = 5,
+        senders: Sequence[str] | None = None,
     ) -> Sequence[RecalledMessage]:
         self.recall_calls.append(
             {
                 "conversation_id": conversation_id,
                 "query": query,
+                "senders": None if senders is None else tuple(senders),
                 "exclude": tuple(exclude_message_ids),
                 "limit": limit,
             }
@@ -599,6 +623,32 @@ async def test_recall_skipped_for_low_information_message() -> None:
 
     assert recall.recall_calls == []
     assert produce.commands[0].recalled_messages == ""
+
+
+async def test_group_recall_is_scoped_to_the_speaker() -> None:
+    """群里回答 A 时不能召回 B 说过的话。
+
+    召回结果会进证据池，B 的消息被当成"A 的陈述"的证据时核验会误判通过，
+    模型也会把 B 的情况安到 A 头上。
+    """
+    recall = FakeRecall(hits=[recalled("别人的一句话")])
+    produce = FakeProduce(result=sendable())
+    group_item = pending(conversation_kind=ConversationKind.GROUP, sender_channel_user_id="u1")
+
+    await worker(FakeSource(rows=[group_item]), produce, recall=recall).run_once()
+
+    assert recall.recall_calls[0]["senders"] == ("u1", AGENT)
+
+
+async def test_direct_recall_has_no_sender_filter() -> None:
+    """私聊只有两个发言人，加过滤是白增一层条件。"""
+    recall = FakeRecall(hits=[])
+    produce = FakeProduce(result=sendable())
+    direct_item = pending(conversation_kind=ConversationKind.DIRECT)
+
+    await worker(FakeSource(rows=[direct_item]), produce, recall=recall).run_once()
+
+    assert recall.recall_calls[0]["senders"] is None
 
 
 async def test_recall_disabled_when_limit_is_zero() -> None:

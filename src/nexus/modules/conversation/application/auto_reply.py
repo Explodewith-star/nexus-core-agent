@@ -264,18 +264,34 @@ def _quotes_agent(content: Mapping[str, Any], agent_id: str) -> bool:
     )
 
 
-def render_history(messages: Sequence[HistoryMessage], *, agent_id: str) -> str:
+def render_history(
+    messages: Sequence[HistoryMessage],
+    *,
+    agent_id: str,
+    conjunction_members: bool = False,
+) -> str:
     """把历史消息渲染成 Prompt 的「最近对话」段。
 
     为什么要标 ``我`` / ``对方``：模型必须能区分"这话是谁说的"。只给一串
     裸文本时，它会把 Agent 自己上一轮的答案当成用户的提问再答一遍。
 
+    ``conjunction_members=True`` 用于**群聊**：那里不止一个"对方"，全员都标
+    ``对方`` 会让模型把不同人的事当成同一个人的。按首次出现顺序编号成
+    ``成员1`` / ``成员2``……编号只在本次 Prompt 内保持一致即可——模型不需要
+    跨轮稳定，只需要在本轮不混人。
+
     非文本消息（图片/语音/文件）渲染成占位符而不是丢弃：丢弃会让模型以为
     中间那段对话不存在，接话时逻辑断裂。
     """
+    labels: dict[str, str] = {}
     lines: list[str] = []
     for item in messages:
-        speaker = "我" if item.sender_channel_user_id == agent_id else "对方"
+        if item.sender_channel_user_id == agent_id:
+            speaker = "我"
+        elif not conjunction_members:
+            speaker = "对方"
+        else:
+            speaker = labels.setdefault(item.sender_channel_user_id, f"成员{len(labels) + 1}")
         lines.append(f"{speaker}: {_render_parts(item.content)}")
     return "\n".join(lines)
 
@@ -556,6 +572,20 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning("auto_reply.forget_gate_failed", error=str(exc))
             return None
 
+    def _recall_senders(self, item: PendingMessage) -> tuple[str, ...] | None:
+        """群聊要按发言人收窄召回；私聊不需要。
+
+        私聊里会话就只有两个发言人，"按发言人过滤"和"不滤"等价，多一层条件
+        只是白增加一次参数绑定。群里则必须收窄——否则回答 A 时会召回 B 说过的话。
+        """
+        if item.conversation_kind is ConversationKind.DIRECT:
+            return None
+        senders = [item.sender_channel_user_id]
+        agent = self._config.agent_channel_user_id
+        if agent and agent not in senders:
+            senders.append(agent)
+        return tuple(senders)
+
     async def _load_history(self, item: PendingMessage) -> tuple[str, tuple[HistoryMessage, ...]]:
         """装配「最近对话」。失败只降级为空历史，不阻断回复。
 
@@ -579,7 +609,12 @@ class AutoReplyWorker:
             )
             return "", ()
         return (
-            render_history(messages, agent_id=self._config.agent_channel_user_id),
+            render_history(
+                messages,
+                agent_id=self._config.agent_channel_user_id,
+                # 群聊里可能有多个发言人，全员标"对方"会让模型混人。
+                conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+            ),
             tuple(messages),
         )
 
@@ -603,6 +638,9 @@ class AutoReplyWorker:
                 query=query,
                 exclude_message_ids=(*history_ids, item.message_id),
                 limit=self._config.recall_limit,
+                # 群里只召回「当前发言人 + 我自己」说过的话：别人的话进了
+                # 证据池，会把 B 的情况安到 A 头上，还会让核验误判通过。
+                senders=self._recall_senders(item),
             )
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
             structlog.get_logger(__name__).warning("auto_reply.recall_failed", error=str(exc))
