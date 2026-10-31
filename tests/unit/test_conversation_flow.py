@@ -212,8 +212,19 @@ class FakeNudges:
 
 
 @dataclass
+class FakeMindRepo:
+    """只实现 ``NudgeResponder`` 用到的那一个方法（冷落判定）。"""
+
+    relationship: Any = None
+
+    async def load_relationship(self, *, agent_id: str, channel_user_id: str) -> Any:
+        return self.relationship
+
+
+@dataclass
 class FakeUow:
     nudges: FakeNudges = field(default_factory=FakeNudges)
+    mind: FakeMindRepo = field(default_factory=FakeMindRepo)
 
     async def __aenter__(self) -> FakeUow:
         return self
@@ -391,3 +402,105 @@ class TestExemptionList:
     @pytest.mark.parametrize("raw", [None, "", "   ", 42])
     def test_garbage_input_is_safe(self, raw: object) -> None:
         assert exemption_reason(raw) is None
+
+
+class TestForcedReplySendable:
+    """系统模板回复必须真的能发出去。
+
+    真机事故：拍一拍连拍三次，日志里清清楚楚记着 `nudge_reply`，
+    但用户一条都没收到。根因是 ``ReplyOutcome.sendable`` 无条件要求
+    ``policy is not None``，而 forced reply 跳过门禁、根本没有 policy。
+    同一个 bug 也吞掉了遗忘确认（"要不要删"从来没问出口）。
+    """
+
+    def outcome(self, **overrides: Any) -> Any:
+        from nexus.modules.conversation.application.reply import ReplyDraft
+        from nexus.modules.conversation.application.reply_pipeline import ReplyOutcome
+        from nexus.modules.conversation.domain.participation import (
+            ParticipationDecision,
+            ParticipationReason,
+        )
+        from nexus.shared.application.llm import LlmUsage
+
+        base: dict[str, Any] = {
+            "decision": ParticipationDecision(
+                should_reply=True,
+                reason=ParticipationReason.DIRECT_MESSAGE,
+                message_id="m1",
+                estimated_cost=0,
+                confidence=1.0,
+            ),
+            "draft": ReplyDraft(text="手都拍红了", model="system", usage=LlmUsage(), latency_ms=0),
+            "system_action": True,
+        }
+        base.update(overrides)
+        return ReplyOutcome(**base)
+
+    def test_system_action_is_sendable_without_policy(self) -> None:
+        assert self.outcome().sendable is True
+
+    def test_suppressed_system_action_is_not_sendable(self) -> None:
+        from nexus.modules.conversation.application.reply import ReplyDraft
+        from nexus.shared.application.llm import LlmUsage
+
+        draft = ReplyDraft(text="", model="system", usage=LlmUsage(), latency_ms=0, suppressed=True)
+        assert self.outcome(draft=draft).sendable is False
+
+    def test_model_reply_still_requires_policy(self) -> None:
+        """只有系统模板可以跳过门禁；模型生成的回复必须过 policy。"""
+        assert self.outcome(system_action=False).sendable is False
+
+
+class TestStonewallRespectsNudge:
+    async def test_nudge_ignored_while_stonewalling(self) -> None:
+        """她说"暂时不想理他"，就不该因为被拍一下立刻冒出可爱回复。
+
+        那会让人格看起来不一致，而且正好是"越哄越来劲"的负向激励。
+        """
+        from nexus.modules.conversation.domain.mind import Relationship
+
+        uow = FakeUow()
+        uow.mind.relationship = Relationship(
+            interaction_count=3,
+            stonewalled_until=NOW + timedelta(minutes=10),
+        )
+        decision = await decide(uow)
+        assert decision.verdict is NudgeVerdict.STONEWALLED
+        assert decision.text == ""
+        assert uow.nudges.rows[-1]["responded"] is False
+
+    async def test_nudge_works_again_after_stonewall_expires(self) -> None:
+        from nexus.modules.conversation.domain.mind import Relationship
+
+        uow = FakeUow()
+        uow.mind.relationship = Relationship(
+            interaction_count=3,
+            stonewalled_until=NOW - timedelta(minutes=1),
+        )
+        decision = await decide(uow)
+        assert decision.verdict is NudgeVerdict.REPLY
+
+
+class TestMentionsOther:
+    def test_mentioning_someone_else_blocks_continuation(self) -> None:
+        """他转头 @ 了别人，那是在跟别人说话——她插嘴就是抢话。"""
+        decision = ParticipationPolicy(ParticipationConfig()).decide(
+            signal(mentions_other=True),
+            ConversationState(),
+            AutonomyBudget.full(NOW),
+            NOW,
+            turn=TurnContext(last_agent_reply_at=NOW - timedelta(minutes=1), partner_id="u1"),
+        )
+        assert decision.should_reply is False
+        assert decision.reason is ParticipationReason.NO_SIGNAL
+
+    def test_mentioning_her_still_wins(self) -> None:
+        """同时 @ 了她和别人 → 仍然算在叫她。"""
+        decision = ParticipationPolicy(ParticipationConfig()).decide(
+            signal(mentioned=True),
+            ConversationState(),
+            AutonomyBudget.full(NOW),
+            NOW,
+            turn=TurnContext(last_agent_reply_at=NOW - timedelta(minutes=1), partner_id="u1"),
+        )
+        assert decision.should_reply is True

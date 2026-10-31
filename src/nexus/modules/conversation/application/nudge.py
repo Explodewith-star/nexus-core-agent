@@ -65,6 +65,7 @@ class NudgeVerdict(StrEnum):
     DECLINE = "decline"  # 拍太多次了，玩笑式拒收
     THROTTLED = "throttled"  # 刚回过，这次忽略（不发声）
     DAILY_CAP = "daily_cap"  # 日额度用尽，忽略（不发声）
+    STONEWALLED = "stonewalled"  # 她正在冷落这个人，不回应拍一拍
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -116,7 +117,11 @@ class NudgeResponder:
         try:
             async with self._uow_factory() as uow:
                 decision = await self._decide_in(uow, agent_id, channel_user_id, moment)
-                if decision.verdict in {NudgeVerdict.THROTTLED, NudgeVerdict.DAILY_CAP}:
+                if decision.verdict in {
+                    NudgeVerdict.THROTTLED,
+                    NudgeVerdict.DAILY_CAP,
+                    NudgeVerdict.STONEWALLED,
+                }:
                     # 忽略也要留痕：否则"她为什么不理我的拍"永远查不出来。
                     await uow.nudges.record(
                         agent_id=agent_id,
@@ -149,6 +154,14 @@ class NudgeResponder:
         now: datetime,
     ) -> NudgeDecision:
         config = self._config
+        # 0. 冷落中：她说了"暂时不想理他"，就不该因为被拍一下立刻冒出可爱回复。
+        #    那会让人格看起来不一致，而且正好是"越哄越来劲"的负向激励。
+        relationship = await uow.mind.load_relationship(
+            agent_id=agent_id, channel_user_id=channel_user_id
+        )
+        if relationship is not None and relationship.is_stonewalling(now=now):
+            return NudgeDecision(verdict=NudgeVerdict.STONEWALLED)
+
         recent = await uow.nudges.recent_user_nudges(
             agent_id=agent_id,
             channel_user_id=channel_user_id,

@@ -188,6 +188,12 @@ class ParticipationSignal(ValueObject):
     mentioned: bool = False
     replies_to_agent: bool = False
     addressed_to_agent: bool = False
+    mentions_other: bool = False
+    """这条消息 @ 了**别人**（不是她）。
+
+    **对话延续必须被它打断**：她在跟 A 聊，A 转头 @ 了 B——那是在跟 B 说话，
+    她插嘴就是抢话。这条是"不 @ 也能接上"那个功能的必要刹车。
+    """
     interest_score: float = 0.0
     nudged: bool = False
     """这条消息是"拍一拍"，且目标是她。"""
@@ -308,9 +314,12 @@ class ParticipationPolicy:
 
         # 对话延续：她刚回过这个人，他接着说。**归入 directed**，
         # 理由见 ``ParticipationReason.CONTINUATION`` 的说明。
+        #
+        # 但 ``mentions_other`` 时必须失效：他转头 @ 了别人，那是在跟别人说话。
         continuation = (
             turn is not None
             and not signal.is_directed
+            and not signal.mentions_other
             and is_continuation(
                 speaker_id=signal.sender_id or "",
                 now=now,

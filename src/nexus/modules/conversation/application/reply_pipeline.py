@@ -110,11 +110,20 @@ class ReplyOutcome:
 
     @property
     def sendable(self) -> bool:
-        """唯一的发送判据。"""
+        """唯一的发送判据。
+
+        **系统模板回复不要求 ``policy``**：门禁校验的是"模型有没有编造事实"，
+        而 ``system_action`` 的正文是我们自己写死的文案（遗忘确认、拍一拍短回应），
+        不含任何事实陈述。第一版这里无条件要求 `policy is not None`，
+        于是**所有 forced reply 都发不出去**——真机上表现为"拍了三次一次没理"、
+        "问要不要删，它答应了但从来没问出口"，而日志里明明记着 `nudge_reply`。
+        """
         if not self.decision.should_reply:
             return False
         if self.draft is None or self.draft.suppressed:
             return False
+        if self.system_action:
+            return True
         return self.policy is not None and self.policy.allowed
 
 

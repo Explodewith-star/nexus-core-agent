@@ -483,8 +483,11 @@ class ConversationMemory(Protocol):
         channel_user_id: str,
         seen_at: datetime,
         display_name: str | None = None,
+        include_sensitive: bool = True,
     ) -> str:
         """返回拼进 Prompt 的「已知信息」文本；没有任何记忆时返回空串。
+
+        ``include_sensitive=False`` 时不注入"不便公开"的那几类事实（群聊用）。
 
         **不得抛异常**：记忆是增强项，它坏了最多让回复变笨，
         不该让整条链路失败。实现方必须自己吞掉异常。

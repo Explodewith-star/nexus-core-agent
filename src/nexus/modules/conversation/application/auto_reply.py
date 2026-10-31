@@ -368,6 +368,18 @@ def _is_directed(item: PendingMessage, agent_id: str) -> bool:
     )
 
 
+def _mentions_other(content: Mapping[str, Any], agent_id: str) -> bool:
+    """这条消息 @ 了别人（有 @ 但都不是她）。
+
+    **只用来给"对话延续"踩刹车**：她跟 A 聊着，A 转头 @ 了 B，
+    她就不该接——那是抢话。原来的文案里写了这条规则，但代码里没实现。
+    """
+    mentions = content.get("mentions")
+    if not isinstance(mentions, list) or not mentions:
+        return False
+    return not _mentions(content, agent_id)
+
+
 def _is_nudge(item: PendingMessage) -> bool:
     """这条消息是不是"拍一拍"。
 
@@ -777,6 +789,7 @@ def to_produce_command(
             replies_to_agent=replies_to_agent,
             interest_score=interest_score,
             nudged=nudged,
+            mentions_other=_mentions_other(pending.content, agent_id),
         ),
         stable=StableBlocks(
             rules=config.rules_for(pending.conversation_kind),
@@ -1355,7 +1368,13 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning("auto_reply.index_failed", error=str(exc))
 
     async def _describe_memory(self, item: PendingMessage) -> str:
-        """取「关于这个人的已知信息」。失败降级为空串。"""
+        """取「关于这个人的已知信息」。失败降级为空串。
+
+        **群聊只灌能公开的那几类事实**（B 方案）：关于这个人的事实按
+        ``channel_user_id`` 存、跨群跨私聊共享，所以"她在私聊里知道的"
+        默认会流到群里。``include_sensitive`` 是唯一的闸门，见
+        ``knowledge.GROUP_VISIBLE_PREDICATES``。
+        """
         if self._memory is None:
             return ""
         try:
@@ -1365,6 +1384,7 @@ class AutoReplyWorker:
                 channel_instance_id=item.channel_instance_id,
                 channel_user_id=item.sender_channel_user_id,
                 seen_at=item.occurred_at,
+                include_sensitive=item.conversation_kind is ConversationKind.DIRECT,
             )
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
             structlog.get_logger(__name__).warning(

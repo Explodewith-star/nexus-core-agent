@@ -65,6 +65,43 @@ _LABELS: dict[Predicate, str] = {
 
 _ORDER_INDEX: Mapping[str, int] = {p.value: i for i, p in enumerate(_RENDER_ORDER)}
 
+#: **群里可以说的事实**（跨会话记忆的隐私边界，M11 后续）。
+#:
+#: 背景：关于这个人的事实本来就按人存、跨群与私聊共享（这是需求），
+#: 于是她在私聊里知道的事**在群里也会被注入**。哪些能说、哪些不能说，
+#: 判据只有一个：**这句话在一个有陌生人的群里说出来，会不会让当事人尴尬。**
+#:
+#: * 可以说：职业、兴趣、爱吃什么、讨厌什么、追的圈子、宠物、MBTI、星座、称呼
+#:   —— 这些都是他会在饭桌上自己讲的
+#: * 不能说：所在城市、老家、年龄段、作息、近期计划
+#:   —— 单独看无害，但拼起来就是可识别的画像；而「他下个月要辞职」这类计划
+#:   被第三方听到，是真会造成损失的
+#:
+#: **默认拒绝**：新加谓词如果忘了放进这张表，群里就不会注入它。
+#: 宁可她在群里少记得一点，也不要替用户泄露。
+GROUP_VISIBLE_PREDICATES: frozenset[Predicate] = frozenset(
+    {
+        Predicate.NICKNAME,
+        Predicate.OCCUPATION,
+        Predicate.MBTI,
+        Predicate.ZODIAC,
+        Predicate.INTEREST,
+        Predicate.FANDOM,
+        Predicate.FAVORITE_FOOD,
+        Predicate.DISLIKE,
+        Predicate.PET,
+    }
+)
+
+
+def is_group_visible(predicate: str) -> bool:
+    """这个谓词能不能在有第三方的地方说。未知谓词一律视为不可说。"""
+    try:
+        return Predicate(predicate) in GROUP_VISIBLE_PREDICATES
+    except ValueError:
+        return False
+
+
 #: 参与「兴趣分」的谓词（W4）。只放"他关心什么"这一类：
 #: 城市/职业/作息是稳定属性，跟"这条消息值不值得接"无关。
 _INTEREST_PREDICATES: frozenset[str] = frozenset(
@@ -90,12 +127,18 @@ def label_of(predicate: str) -> str:
         return predicate
 
 
-def render_facts(facts: tuple[FactRecord, ...]) -> str:
+def render_facts(facts: tuple[FactRecord, ...], *, group_visible_only: bool = False) -> str:
     """把当前有效事实渲染成一段文本。没有事实时返回空串。
 
     只渲染 ACTIVE：SUPERSEDED 是历史，混进来会让模型以为旧偏好仍然成立。
+
+    ``group_visible_only``：在有第三方的地方（群聊）只灌能公开的那几类。
+    跨会话记忆的隐私边界就在这一个参数上——事实本来就按人跨会话共享，
+    所以"她在私聊里知道的"会自然流到群里；这张白名单是唯一闸门。
     """
     active = [fact for fact in facts if fact.status is FactStatus.ACTIVE]
+    if group_visible_only:
+        active = [fact for fact in active if is_group_visible(fact.predicate)]
     if not active:
         return ""
     ordered = sorted(active, key=lambda f: _ORDER_INDEX.get(f.predicate, len(_ORDER_INDEX)))
@@ -136,7 +179,13 @@ class ConversationMemory:
         channel_user_id: str,
         seen_at: datetime,
         display_name: str | None = None,
+        include_sensitive: bool = True,
     ) -> str:
+        """``include_sensitive=False`` 时不灌"不便公开"的那几类事实（群聊用）。
+
+        注意这是**唯一**的跨会话隐私闸门：关于这个人的事实按 ``channel_user_id``
+        存，所以在私聊里知道的事默认会出现在群里。见 ``GROUP_VISIBLE_PREDICATES``。
+        """
         try:
             identity_id = await self._identity.resolve(
                 tenant_id=tenant_id,
@@ -152,7 +201,7 @@ class ConversationMemory:
         except Exception as exc:
             LOGGER.warning("memory.describe_failed", error=str(exc))
             return ""
-        return render_facts(ledger.facts)
+        return render_facts(ledger.facts, group_visible_only=not include_sensitive)
 
     async def evidence(
         self,
