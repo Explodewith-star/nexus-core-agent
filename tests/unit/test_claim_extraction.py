@@ -215,6 +215,51 @@ async def test_empty_pool_is_stated_explicitly() -> None:
     assert "没有可用证据" in llm.last_request.messages[0].content
 
 
+async def test_self_subject_claim_is_ignored_even_without_support() -> None:
+    """关于助手自己的陈述一律不认，哪怕抽取器说它「无据」。
+
+    真机事故（2026-10-31 连续两次）：人设里"被叫肥鱼要纠正"，回复
+    「是鲸鱼宝宝啦」被抽成无据陈述 → 按句删掉 → 私聊看着会纠正、群聊看着默认，
+    极端情况整条删空变成不理人。提示词里已经写了排除项，但小模型抽风式误判
+    （三次里两次），所以这一层必须是**代码兜底**。
+
+    门禁保护的是**用户**的事实，不是助手怎么称呼自己。
+    """
+    llm = StubLlm(
+        payload(
+            {
+                "subject": "self",
+                "text": "是鲸鱼宝宝啦",
+                "refs": [],
+                "supported": False,
+            }
+        )
+    )
+
+    outcome = await extract(llm, reply="是鲸鱼宝宝啦")
+
+    assert outcome.claims == (), "自我称呼不该进陈述列表"
+
+
+async def test_peer_subject_claim_without_support_is_still_flagged() -> None:
+    """兜底不能顺手把真该拦的也放过去。"""
+    llm = StubLlm(
+        payload(
+            {
+                "subject": "peer",
+                "text": "你上个月搬到成都了",
+                "refs": [],
+                "supported": False,
+            }
+        )
+    )
+
+    outcome = await extract(llm, reply="你上个月搬到成都了吧")
+
+    assert len(outcome.claims) == 1
+    assert outcome.claims[0].verification is ClaimVerification.UNSUPPORTED
+
+
 async def test_prompt_excludes_the_assistant_own_identity() -> None:
     """助手关于自己的说法必须被排除在抽取之外。
 
@@ -278,6 +323,35 @@ def test_drop_claims_tolerates_whitespace_differences() -> None:
 
     assert "Redis" not in rebuilt
     assert removed
+
+
+def test_drop_claims_removes_only_the_offending_line_of_a_multi_part_draft() -> None:
+    """分条草稿里删一句不能连带删掉整条。
+
+    真机事故（2026-10-31）：人设要求"不要每句都打句号"，草稿于是变成两行无标点的
+    短句。旧实现只按句号切句，两行被当成一整句，删掉"你都问第几遍了"连
+    "是鲸鱼宝宝啦"一起没了 → 整条 no_reply，用户看到的是"它又不理人"。
+    """
+    text = "是鲸鱼宝宝啦\n你都问第几遍了，还没问够啊"
+
+    rebuilt, removed = drop_claims(text, [_claim("你都问第几遍了，还没问够啊")])
+
+    assert rebuilt == "是鲸鱼宝宝啦", "只删掉出问题那一行"
+    assert removed == ("你都问第几遍了，还没问够啊",)
+
+
+def test_drop_claims_falls_back_to_sentences_for_cross_line_claims() -> None:
+    """跨行的陈述按行匹配不到，必须退回按句删——否则会漏删。
+
+    退回按句时**宁可多删**：一句话里既有无关内容又有不可信陈述，整句一起删。
+    这是刻意的失败方向（漏删一条不可信陈述比多删一句话糟）。
+    """
+    text = "第一行放点别的\nRedis 8\n默认开启了 AOF\n第三行"
+
+    rebuilt, removed = drop_claims(text, [_claim("Redis 8 默认开启了 AOF")])
+
+    assert "Redis" not in rebuilt
+    assert removed, "跨行陈述也必须删得掉"
 
 
 @pytest.mark.parametrize("claims", [(), ()])

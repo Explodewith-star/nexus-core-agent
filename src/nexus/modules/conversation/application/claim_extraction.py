@@ -51,6 +51,14 @@ MAX_CLAIMS = 8
 #: 一条陈述的文本最少这么长。太短的（"是的""好的"）不可能是事实性陈述。
 MIN_CLAIM_CHARS = 4
 
+#: ``subject`` 取这个值表示"关于助手自己"。抽取器可以不返回该字段（向后兼容），
+#: 返回时必须由代码忽略这类陈述——见 ``ClaimExtractor.extract`` 里的说明。
+SELF_SUBJECT = "self"
+
+#: 句末标点。既用来切句，也用来判断"这一行是不是本身就是一段"。
+_SENTENCE_END = re.compile(r"(?<=[。！？!?])")
+_HAS_SENTENCE_END = re.compile(r"[。！？!?]")
+
 _SYSTEM_PROMPT = """你在核查一条助手回复里，哪些内容是在断言关于对方本人、或本次对话里发生过的事。
 
 **只挑这两类：**
@@ -68,7 +76,13 @@ _SYSTEM_PROMPT = """你在核查一条助手回复里，哪些内容是在断言
 - 寒暄、共情、道歉、追问
 
 输出 JSON：
-{"claims": [{"text": "回复里的原句片段", "refs": ["msg:xxx"], "supported": true}]}
+{"claims": [{"subject": "peer|self|conversation", "text": "原句片段",
+             "refs": ["msg:xxx"], "supported": true}]}
+
+`subject` 是你判定的**陈述主体**：
+- `peer` —— 关于对方本人的事实
+- `self` —— 关于助手自己（称呼、身份、身体、情绪、刚才在做什么）
+- `conversation` —— 本次对话里发生过的事
 
 规则：
 - `refs` **只能**从下面证据清单里的 ref 中选择，不许自己编造 id
@@ -162,6 +176,17 @@ class ClaimExtractor:
                 # 认了会凭空拦一条好回复。
                 continue
 
+            if str(raw.get("subject") or "").strip().lower() == SELF_SUBJECT:
+                # **代码兜底，不只靠提示词**：关于助手自己的话（称呼、身份、情绪）
+                # 没有证据可查，判成无据后会把整句删掉——而"是鲸鱼宝宝啦"这种
+                # 自我介绍恰恰是人设的核心互动。实测提示词里写了排除项，小模型
+                # 仍会抽风式误判（三次里两次抽到），所以这一层必须是代码。
+                #
+                # 门禁的职责是保护**用户**的事实不被编造；助手怎么称呼自己
+                # 不属于这个范畴，误放行的代价只是它说了句关于自己的傻话。
+                LOGGER.debug("claims.self_subject_ignored", text=text)
+                continue
+
             refs = _refs_of(raw.get("refs"))
             kept = tuple(ref for ref in refs if ref in pool)
             dropped.extend(ref for ref in refs if ref not in pool)
@@ -236,15 +261,20 @@ def _render_pool(evidence: Sequence[EvidenceItem]) -> str:
 def drop_claims(text: str, claims: Sequence[Claim]) -> tuple[str, tuple[str, ...]]:
     """把指定陈述从正文里删掉（P4-R5 的 REDACT 落地）。
 
-    按句切分再按陈述匹配，而不是直接字符串替换：直接替换会把一句话削成
+    按**行**再按**句**两遍切分，而不是直接字符串替换：直接替换会把一句话削成
     残缺片段（"先查 bigkeys，然后扩容" 删掉后半句剩个逗号）。整句删掉更难读，
     但至少不会产生语法断裂的碎片。
 
-    只在句末标点处切分，不在换行处切：一条陈述经常跨行，按换行切会让陈述在
-    两段里各剩一半、哪段都不匹配，于是删不掉。代价是无标点的多行内容会被当成
-    一句、删除时连带多删——这是刻意选的失败方向：宁可多删，不要漏删。
+    **为什么先按行**：换行在我们这条链路里不是排版折行，而是**分条的分段边界**
+    （W3 用 ``\\n`` 分隔多段回复），所以"一行一句"正是草稿的常见形态。只按句号
+    切会出事——人设要求"不要每句都打句号"之后，两行无标点的话会被当成一整句，
+    删一句等于删全部，整条回复直接变沉默。实测抓到过：草稿「是鲸鱼宝宝啦/
+    你都问第几遍了」因为第二行被判无据，连第一行一起被删光。
 
-    返回（新正文，实际删掉的陈述文本）。
+    **为什么还要第二遍按句**：模型会把长句折行，一条陈述可能横跨两行，按行切
+    两段都不匹配就删不掉了。此时退回按句切，宁可多删，不要漏删。
+
+    返回（新正文，实际删掉的片段）。
     """
     if not text or not claims:
         return text, ()
@@ -252,24 +282,39 @@ def drop_claims(text: str, claims: Sequence[Claim]) -> tuple[str, tuple[str, ...
     if not targets:
         return text, ()
 
-    kept: list[str] = []
     removed: list[str] = []
-    # 只在句末标点处切分，**不在换行处切**：一条陈述经常跨行（模型会把长句
-    # 折行），按换行切会让陈述在两段里各剩一半、哪段都不匹配，于是删不掉。
-    # 代价是无句末标点的多行列表会被当成一句，删的时候会连带多删——
-    # 这是刻意的：宁可多删，也不要漏删一条不可信陈述。
-    for sentence in re.split(r"(?<=[。！？!?])", text):
+    pending = list(targets)
+    kept: list[str] = []
+    for line in text.split("\n"):
+        normalized = _normalize(line)
+        hits = [target for target in pending if normalized and target in normalized]
+        # 只有**本身就是一段**的行才整行删：带句末标点的行可能是好几句话挤在一起，
+        # 整行删会连带删掉无关内容（早先的写法在这里把整条回复删光过）。
+        if hits and not _HAS_SENTENCE_END.search(line):
+            removed.append(line.strip())
+            for hit in hits:
+                pending.remove(hit)
+            continue
+        kept.append(line)
+
+    if not pending:
+        return "\n".join(kept).strip(), tuple(item for item in removed if item)
+
+    # 第二遍：跨行的陈述按句切。
+    out: list[str] = []
+    for sentence in _SENTENCE_END.split("\n".join(kept)):
         normalized = _normalize(sentence)
         if not normalized:
             continue
-        if any(target in normalized for target in targets):
+        if any(target in normalized for target in pending):
             removed.append(sentence.strip())
             continue
-        kept.append(sentence)
+        out.append(sentence)
+
+    removed = [item for item in removed if item]
     if not removed:
         return text, ()
-
-    rebuilt = "".join(kept).strip()
+    rebuilt = "".join(out).strip()
     # 全删光时返回空串，由调用方决定不发——不能返回半句残话。
     return rebuilt, tuple(removed)
 
