@@ -17,6 +17,7 @@ UIA 锚点。任何一件失效，症状都是"发送静默失败"或"发到别�
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
 from typing import Any
@@ -131,11 +132,54 @@ def _check_db(wx: Any) -> tuple[Any | None, list[CheckResult]]:
         results.append(
             CheckResult("读取自身账号", True, INFO, f"wxid={username} nick={nick or '(空)'}")
         )
+        results.append(_check_nickname(nick))
     else:
         results.append(
             CheckResult("读取自身账号", False, BLOCKER, "拿不到 wxid，无法识别 @ 与自身消息")
         )
     return db, results
+
+
+def _check_nickname(nick: str) -> CheckResult:
+    """人设里自称的名字必须和真实昵称对得上。
+
+    昵称是**账号事实**（在微信客户端里设的），人设得绕着它写。对不上的症状是
+    群里有人叫他名字、它却应另一个名字——不报错、不影响发送，只是当场穿帮。
+
+    只 WARN：改名要走微信客户端，不该因此拒绝启动。
+    """
+    expected = _expected_display_name()
+    if not expected or not nick:
+        return CheckResult("昵称与人设一致", True, INFO, "未配置期望昵称，跳过")
+    if nick == expected:
+        return CheckResult("昵称与人设一致", True, INFO, nick)
+    return CheckResult(
+        "昵称与人设一致",
+        False,
+        WARNING,
+        f"配置期望「{expected}」，实际「{nick}」——人设里的自称会对不上",
+    )
+
+
+def _expected_display_name() -> str:
+    """读 ``NEXUS_AGENT_DISPLAY_NAME``。
+
+    通道不读平台的 ``Settings``（它是独立进程、独立依赖），这里只按同名
+    环境变量取值；取不到就不检查，而不是自己编一个默认值去比对。
+    """
+    for key in ("NEXUS_AGENT_DISPLAY_NAME",):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    env_file = os.environ.get("NEXUS_ENV_FILE", ".env")
+    try:
+        with open(env_file, encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("NEXUS_AGENT_DISPLAY_NAME="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        return ""
+    return ""
 
 
 def _check_read(db: Any) -> CheckResult:

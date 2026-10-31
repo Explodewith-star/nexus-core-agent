@@ -54,6 +54,17 @@ class Settings(BaseSettings):
         description="Agent 在渠道侧的身份（微信通道填 self_wxid）。"
         "留空时自动回复不启动——无法把自己发的消息排除掉，会自问自答。",
     )
+    agent_persona_file: str = Field(
+        default="config/personas/ds_whale.md",
+        description="人设文件路径（相对仓库根或绝对路径）。人设是**内容**不是代码："
+        "它会被反复改，改它不该改 Python、不该重跑类型检查，所以放可 diff 的 markdown。"
+        "文件缺失时回退到内置默认人设并打 ERROR——不阻断启动，但绝不允许静默回退",
+    )
+    agent_display_name: str = Field(
+        default="我真的不是肥鱼",
+        description="账号昵称。人设里自称这个名字，通道启动自检拿它和真实微信昵称比对；"
+        "不一致只 WARN（昵称是账号事实，人设要绕着它写，而不是反过来）",
+    )
     auto_reply_enabled: bool = Field(
         default=True, description="入站消息是否自动触发回复生成（仍受参与策略与预算约束）"
     )

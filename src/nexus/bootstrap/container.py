@@ -15,6 +15,7 @@ from redis.asyncio import Redis
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from nexus.bootstrap.persona import load_persona
 from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     AutoReplyWorker,
@@ -323,6 +324,7 @@ def build_container(
             ),
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
+                persona=load_persona(settings.agent_persona_file),
                 lookback_seconds=settings.auto_reply_lookback_seconds,
                 history_limit=settings.auto_reply_history_limit,
                 recall_limit=settings.recall_limit,
