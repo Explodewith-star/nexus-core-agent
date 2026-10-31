@@ -79,7 +79,12 @@ class Settings(BaseSettings):
         ge=0,
         description="Prompt 里装配多少条历史消息。0 关闭（模型看不到上文）。",
     )
-    auto_reply_max_chars: int = Field(default=400, gt=0, description="单条回复字数上限")
+    auto_reply_max_chars: int = Field(default=400, gt=0, description="单条回复字数上限（私聊）")
+    auto_reply_group_max_chars: int = Field(
+        default=150,
+        gt=0,
+        description="群聊单条回复字数上限。必须比私聊短：群里的长段落在字数和打字时延上都露馅",
+    )
 
     memory_enabled: bool = Field(
         default=True,

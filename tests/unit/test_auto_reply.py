@@ -366,11 +366,36 @@ def test_rules_for_dispatches_on_kind() -> None:
 
 def test_max_chars_is_carried_into_command() -> None:
     """字数上限必须走配置。硬编码 200 时实测回复 191/198 字反复撞线被截断。"""
-    config = AutoReplyConfig(agent_channel_user_id=AGENT, max_chars=600)
+    config = AutoReplyConfig(agent_channel_user_id=AGENT, max_chars=600, group_max_chars=120)
 
-    command = to_produce_command(pending(), config=config)
+    direct = to_produce_command(pending(conversation_kind=ConversationKind.DIRECT), config=config)
+    group = to_produce_command(pending(conversation_kind=ConversationKind.GROUP), config=config)
 
-    assert command.max_chars == 600
+    assert direct.max_chars == 600
+    assert group.max_chars == 120
+
+
+def test_group_replies_are_shorter_than_direct_by_default() -> None:
+    """群聊上限必须短于私聊，且不能让打字时延撞上 90s 上限。
+
+    真机实测：群里被问「列一下 redis 内存满了该先看哪几个指标」，模型给了
+    334 字，通道按 4 字/秒模拟打字要 83~104 秒 → 撞上 TYPING_MAX_SECONDS=90，
+    结果**每次长回复都恰好等 90 秒**。固定时长本身就是最强的机器指纹。
+    150 字 ÷ 4 字/秒 × 1.25 抖动上限 = 47 秒，永远撞不到 90。
+    """
+    config = AutoReplyConfig(agent_channel_user_id=AGENT)
+
+    assert config.max_chars_for(ConversationKind.GROUP) == 150
+    assert config.max_chars_for(ConversationKind.DIRECT) == 400
+    assert config.max_chars_for(ConversationKind.GROUP) < config.max_chars_for(
+        ConversationKind.DIRECT
+    )
+    assert config.max_chars_for(ConversationKind.GROUP) / 4.0 * 1.25 < 90.0
+
+
+def test_group_max_chars_must_be_positive() -> None:
+    with pytest.raises(ValueError):
+        AutoReplyConfig(agent_channel_user_id=AGENT, group_max_chars=0)
 
 
 # ------------------------------------------------------------ 对话历史

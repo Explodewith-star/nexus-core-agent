@@ -112,8 +112,21 @@ class AutoReplyConfig:
     """
 
     max_chars: int = 400
-    """单条回复字数上限。默认 400 而不是 200：实测技术类回答经常撞 200
-    上限被截断，200 更适合闲聊而不是答疑。"""
+    """单条回复字数上限（默认场景，通常是私聊）。默认 400 而不是 200：实测
+    技术类回答经常撞 200 上限被截断，200 更适合闲聊而不是答疑。"""
+
+    group_max_chars: int = 150
+    """群聊的字数上限，必须比私聊短。
+
+    真机实测：群里被问「帮我列一下 redis 内存满了该先看哪几个指标」，模型
+    给了 334 字。那不只是"看着像公众号"——通道侧按 4 字/秒模拟打字，
+    334 字要等 83~104 秒，撞上 ``TYPING_MAX_SECONDS=90`` 的上限，于是
+    **每次长回复都恰好等 90 秒**。固定时长本身就是最强的机器指纹
+    （见 ``vendor/wechatauto/rhythm.py``），而且用户会以为它没收到消息。
+
+    150 字约等于 3~5 句，正好是微信群里一次说话的合理长度，
+    同时在打字延迟上也永远撞不到上限。
+    """
 
     think_delay_seconds: tuple[float, float] = (4.0, 18.0)
     """看到消息到开始生成之间的随机等待。
@@ -140,10 +153,16 @@ class AutoReplyConfig:
             raise ValueError("recall_limit 不能为负")
         if self.max_chars <= 0:
             raise ValueError("max_chars 必须为正")
+        if self.group_max_chars <= 0:
+            raise ValueError("group_max_chars 必须为正")
 
     def rules_for(self, kind: ConversationKind) -> str:
         """按会话类型选人设。私聊与群聊的社交语境完全不同，不能共用一份。"""
         return self.direct_rules if kind is ConversationKind.DIRECT else self.group_rules
+
+    def max_chars_for(self, kind: ConversationKind) -> int:
+        """按会话类型选字数上限。群聊必须短，理由见 ``group_max_chars``。"""
+        return self.max_chars if kind is ConversationKind.DIRECT else self.group_max_chars
 
 
 class MonthlyBudgetExceeded:
@@ -406,7 +425,7 @@ def to_produce_command(
         recalled_messages=recalled,
         forced_reply=forced_reply,
         evidence=evidence,
-        max_chars=config.max_chars,
+        max_chars=config.max_chars_for(pending.conversation_kind),
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
     )

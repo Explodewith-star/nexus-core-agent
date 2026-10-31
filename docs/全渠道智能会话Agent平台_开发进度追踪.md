@@ -3,8 +3,8 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**734 个测试全绿（主仓 516 unit+contract / 105 integration / 3 live / 通道包 110），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 621（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
+> 当前基线：**736 个测试全绿（主仓 518 unit+contract / 105 integration / 3 live / 通道包 110），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 623（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
 ---
@@ -839,6 +839,37 @@ dry 打印出来的两条真实回复：
 **顺带清理**：系统消息（撤回通知等）不再当用户消息上报；表情/卡片正文是 XML 时
 取占位符，不再把 `<msg><emoji fromusername=...` 塞进 Prompt。
 
+### 9.2h 群聊 L2「被 @ 才回」真发实测（2026-10-31 12:42~12:45，真机微信，`SEND_BACKEND=uia`）
+
+启动自检全绿（`UIA 引擎可用，当前会话=fishTest`、`UIA 控件树已就绪`、`结论：可发送`），
+`rhythm=calm`。
+
+| 发的消息 | 判定 | 它真的发出去的 | 下发耗时 |
+|---|---|---|---|
+| `@我真的不是肥鱼 在吗？` | `reply` / `direct_mention` | `在，啥事？`（5 字） | 3.4s |
+| `@我真的不是肥鱼 帮我列一下redis内存满了该先看哪几个指标` | `reply` / `direct_mention` | 334 字的分点清单 | **92.0s** |
+
+**发前硬校验确实生效**：`_ensure_target_chat` 要求 `current_chat() == 'fishTest'`，
+切不过去就放弃发送，绝不往"当前打开的窗口"里打字。`group_id_to_name` 能把
+`45019369125@chatroom` 解析成 `fishTest`（私聊 `wxid_zmc0nknlz49h22` 解析成 `+`，
+这个名字拿去搜索很容易歧义，靠硬校验兜底）。
+
+**抓到的真问题：群聊回复太长，导致打字时延恒定 90 秒。**
+
+334 字 ÷ 4 字/秒 = 83.5 秒，×1.25 抖动上限 = 104 秒 > `TYPING_MAX_SECONDS=90`，
+于是被夹到 **恰好 90 秒**。固定时长本身就是最强的机器指纹（`rhythm.py` 文档字符串的
+原始教训就是"每次都是 2~3 秒"），而且用户会以为它没收到消息。
+
+根因是 `max_chars=400` 是**全局唯一值**，群聊和私聊共用。已改成按会话类型分岔：
+
+| 场景 | 上限 | 打字时延（4 字/秒 × 0.75~1.25） |
+|---|---|---|
+| 群聊 | **150** | 28~47 秒，永远撞不到 90 |
+| 私聊 | 400 | 到达上限才截断，答疑仍然够长 |
+
+**自己发出去的消息回采正常**：`在，啥事？` 与那段清单都以 `sender=wxid_nnl7suo7iwyd22`
+重新入库，`find_pending` 正确排除、没有对它们再决策（否则就是自问自答死循环）。
+
 ### 9.3 未解决问题（按优先级）
 
 | 优先级 | 编号 | 问题 | 为什么重要 |
@@ -906,7 +937,7 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 | 级别 | `SEND_BACKEND` | 触发条件 | 观察什么 | 升不上去的信号 |
 |---|---|---|---|---|
 | ~~L1 只看不回~~ | `dry` | 所有群消息都会决策 | ✅ **已通过**，见 9.2g | — |
-| L2 被 @ 才回 | `uia` | `mentions` 命中（`@我真的不是肥鱼`）或引用 Agent 的话 | 回复质量、拟人延迟、`/internal/stats` 成本 | 一条消息被回两次、或回了别人问的事 |
+| ~~L2 被 @ 才回~~ | `uia` | `mentions` 命中（`@我真的不是肥鱼`）或引用 Agent 的话 | ✅ **已通过真发**，见 9.2h | — |
 | L3 主动参与 | `uia` | `interest_score >= 0.6` | 会不会在不该说话时插嘴 | ⚠️ **现在不可能发生**：`interest_score` 全库恒 0，L3 需先补信号来源 |
 
 **L1/L2 起步命令**（两个终端，先起平台再起通道）：

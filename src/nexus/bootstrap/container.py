@@ -303,6 +303,7 @@ def build_container(
                 history_limit=settings.auto_reply_history_limit,
                 recall_limit=settings.recall_limit,
                 max_chars=settings.auto_reply_max_chars,
+                group_max_chars=settings.auto_reply_group_max_chars,
                 think_delay_seconds=(
                     settings.auto_reply_think_delay_min_seconds,
                     settings.auto_reply_think_delay_max_seconds,
