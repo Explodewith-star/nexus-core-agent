@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**714 个测试全绿（主仓 508 unit+contract / 105 integration / 3 live / 通道包 98），9 条分层契约 KEPT**  
+> 当前基线：**722 个测试全绿（主仓 508 unit+contract / 105 integration / 3 live / 通道包 106），9 条分层契约 KEPT**  
 > `gate.py --full` 自动跑 613（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
@@ -597,10 +597,23 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 代码全部已提交并推送（`main` → `origin/main`），**无未提交改动**。最新提交 `1e481aa`。
 平台服务与微信通道都已停止；Redis / Postgres 容器仍在运行。
 
-**群聊测试的前置修复已完成**（`fix(P5-R2,P4-R10)`）：群聊召回现在按发言人收窄，
-历史按「成员1/成员2」编号，A 说过的话不会串给 B。目标测试群已定位：
-**`fishTest` → `45019369125@chatroom`**（3 人）。同账号另一个群「西安桌游gogo」
-（`57171225270@chatroom`）是真实群，**不要加白名单**。
+**群聊测试的前置修复已完成**（两个提交）：
+
+- `fix(P5-R2,P4-R10)` — 群聊召回按发言人收窄、历史按「成员1/成员2」编号，
+  A 说过的话不会串给 B。
+- `fix(P3-R7)` — 群消息剥掉 `wxid_xxx:\n` 发送者前缀；`@` 改为按**昵称**识别
+  （微信正文里 `@` 渲染成 `@李孬蛋\u2005`，从不出现 wxid）。
+
+**目标测试群已定位**：`fishTest` → `45019369125@chatroom`（3 人）。
+
+| 群成员 | wxid | 昵称 |
+|---|---|---|
+| 群主（大号） | `wxid_zmc0nknlz49h22` | `+` |
+| 另一个真人 | `wxid_vjxd2y9fhbd422` | `李孬蛋` |
+| **小号（Agent 自身）** | `wxid_nnl7suo7iwyd22` | `我真的不是肥鱼` |
+
+同账号另一个群「西安桌游gogo」（`57171225270@chatroom`）是**真实群**，
+**不要**加进白名单，也不要在那里做任何实验。
 
 重启（两个终端）：
 
@@ -617,10 +630,11 @@ uv run python -m nexus_channel_wechat
 
 | 配置 | 值 | 含义 |
 |---|---|---|
-| `NEXUS_CHANNEL_SEND_BACKEND` | `uia` | **真实发送**。改回 `dry` 只打印不发 |
-| `NEXUS_CHANNEL_WHITELIST` | `wxid_zmc0nknlz49h22` | 只采集与大号的私聊（填的是会话 chat_id） |
+| `NEXUS_CHANNEL_SEND_BACKEND` | `dry` | **只看不回**。改 `uia` 才真发 |
+| `NEXUS_CHANNEL_WHITELIST` | `wxid_zmc0nknlz49h22,45019369125@chatroom` | 大号私聊 + fishTest 群（填的是会话 chat_id） |
 | `NEXUS_CHANNEL_SELF_WXID` | `wxid_nnl7suo7iwyd22` | 小号（Agent 自身） |
 | `NEXUS_AGENT_CHANNEL_USER_ID` | `wxid_nnl7suo7iwyd22` | 平台侧排除"自己发的消息"，为空则不启动 worker |
+| `NEXUS_MONTHLY_BUDGET_MICRO_USD` | `5000000` | 月预算 $5 上限，跑飞了会自动停生成 |
 | `NEXUS_AUTO_REPLY_*` | 默认 | 间隔 3s / 回看 300s / 思考延迟 4~18s |
 
 ### 9.2 验证真发（✅ 已于 2026-10-31 01:26 完成）
@@ -829,12 +843,45 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 8. ✅ P5-R0/R1/R4 记忆治理（受控谓词 + 身份解析 + 抽取 + 画像注入）
 9. ✅ TD-7 `OutboxRelay` 加 `SKIP LOCKED`
 10. ✅ P5-R2/R3 向量检索 + rerank（情节记忆进 Prompt）
-11. ✅ P5-R5 遗忘执行器（`POST /internal/forget`）
+11. ✅ P5-R5 遗忘执行器（POST /internal/forget）
 12. ✅ 会话内触发遗忘（先问后删）
 13. ✅ P5-R6 / P4-R3 / P4-R5 陈述抽取与证据绑定
 14. ✅ P6-R3 / P6-R6 成本聚合 + 月度预算闸 + trace 串联
-15. P6-R1 / P6-R2 Tracer 接进容器 + OTLP 验证
-16. P6-R4 评估集           —— 这轮踩的坑（抽取范围过宽）正是没评估集才靠人眼发现
+15. ✅ 群聊跨人修复（召回按发言人收窄 + 历史按成员编号）
+16. ✅ 群消息发送者前缀 + @ 按昵称识别
+17. ▶ 真机群聊灰度：dry（只看不回）→ 看 reason_code 分布 → uia（只 @ 才回）
+18. P6-R4 评估集           —— 这轮踩的坑（抽取范围过宽）正是没评估集才靠人眼发现
+19. 群聊主动参与（interest_score 目前恒 0，先要给它一个真实来源）
+20. P6-R1 / P6-R2 Tracer 接进容器 + OTLP 验证
+```
+
+### 9.6 群聊灰度的分级计划（2026-11-01 起）
+
+**总原则：每一级都只在 `fishTest` 群、只在大号在场时进行；升一级之前先看上一级的
+`chat_actions.reason_code` 分布是否合理。**
+
+| 级别 | `SEND_BACKEND` | 触发条件 | 观察什么 | 升不上去的信号 |
+|---|---|---|---|---|
+| L1 只看不回 | `dry` | 所有群消息都会决策 | `reason_code` 分布：没被 @ 时应为 `no_signal`；被 @ 时应为 `direct_mention`；引用 Agent 话时应为 `reply_to_agent` | 大量 `invalid_value` / `generation_failed:*` |
+| L2 被 @ 才回 | `uia` | `mentions` 命中（`@我真的不是肥鱼`）或引用 Agent 的话 | 回复质量、拟人延迟、`/internal/stats` 成本 | 一条消息被回两次、或回了别人问的事 |
+| L3 主动参与 | `uia` | `interest_score >= 0.6` | 会不会在不该说话时插嘴 | ⚠️ **现在不可能发生**：`interest_score` 全库恒 0，L3 需先补信号来源 |
+
+**L1/L2 起步命令**（两个终端，先起平台再起通道）：
+
+```powershell
+# 1. 平台
+uv run uvicorn nexus.bootstrap.api:create_app --factory --host 127.0.0.1 --port 8000 --log-level info
+
+# 2. 通道（在 channels/wechat_desktop 下）
+uv run python -m nexus_channel_wechat
+```
+
+**看结果**：
+
+```powershell
+curl "http://127.0.0.1:8000/internal/stats?tenant_id=t1&days=1"
+# 逐条追：decision.reason_code / model_reason / cost
+curl "http://127.0.0.1:8000/internal/trace/45019369125@chatroom:<local_id>"
 ```
 
 **P3-R2（媒体下载）与 P7（官方通道）不建议现在做。** 桌面微信通道的天花板是封号而不是功能，在它上面做深度优化收益会随账号风险一起蒸发；P7 需要企业认证，没有认证动不了。
