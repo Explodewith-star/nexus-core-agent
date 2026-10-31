@@ -82,6 +82,10 @@ class ReplyPipelineCommand:
     """这批一共几条消息（W5 消息聚合）。>1 时 Prompt 要求"一起回一条，别逐条回"。"""
     mind: str = ""
     """此刻的状态文本（时段 / 心情 / 熟络 / 反思 / 表达策略）。空串表示不注入。"""
+    preference: str = ""
+    """这条消息命中了她哪条口味、她会怎么反应。空串表示没命中。"""
+    extra_instruction: str = ""
+    """追加到「本轮要求」末尾的一段话（P5 的主动开口用它说明"为什么现在说话"）。"""
     collect_thought: bool = False
     """是否要求模型产出 ``thought`` / ``feeling``。由组合根按 ``mind_enabled`` 决定。
 
@@ -185,6 +189,8 @@ class ReplyPipeline:
                 addressed_to=command.addressed_to,
                 batch_size=command.batch_size,
                 mind=command.mind,
+                preference=command.preference,
+                extra_instruction=command.extra_instruction,
                 collect_thought=command.collect_thought,
             )
         )

@@ -47,13 +47,15 @@ from nexus.modules.conversation.application.ports import (
     EvidenceItem,
     HistoryCursor,
     HistoryMessage,
-    InterestProfile,
-    InterestScorer,
     MemoryForgetGate,
     PendingMessage,
     PendingMessageQuery,
     RecalledMessage,
     SendLedgerQuery,
+)
+from nexus.modules.conversation.application.preference import (
+    PreferenceService,
+    PreferenceSnapshot,
 )
 from nexus.modules.conversation.application.produce_response import (
     ProduceResponseCommand,
@@ -66,6 +68,7 @@ from nexus.modules.conversation.application.prompt import (
     GROUP_RULES,
     StableBlocks,
 )
+from nexus.modules.conversation.domain.hanging import detect, follow_up_instruction
 from nexus.modules.conversation.domain.participation import (
     ParticipationSignal,
     TurnContext,
@@ -97,6 +100,22 @@ class AutoReplyConfig:
     lookback_seconds: int = 300
     batch_limit: int = 1
     persona: str = DEFAULT_PERSONA
+    follow_up_enabled: bool = False
+    """是否允许她主动接起悬着的话头（P5）。**默认关**，见 ``_follow_up_once``。"""
+    follow_up_open_loop: bool = True
+    """是否允许她回头提自己说过的"下次聊"。只在私聊生效。"""
+    follow_up_lookback: timedelta = timedelta(days=3)
+    """往回想多久。超过三天的问句现在接一句只会让人莫名其妙。"""
+    follow_up_limit: int = 10
+    """一轮最多检查几个会话。主动开口要慢，不要一次扫一遍通讯录。"""
+    interest_open: bool = False
+    """群里「没人点她也可能开口」。默认关：阈值未灰度前放开等于让她乱插嘴。
+
+    它只影响**参与决策**。偏好命中注入不受它控制——被 @ 时同样要知道
+    这句话踩没踩她的雷。"""
+    preferences: str = ""
+    """种子偏好的静态描述（进稳定前缀）。长出来的偏好**不能**放这里——
+    它会随互动变化，放进前缀等于每轮都破缓存。"""
 
     group_rules: str = GROUP_RULES
     """群聊人设：答疑为主，只接与工作、技术相关的具体问题。
@@ -162,7 +181,6 @@ class AutoReplyConfig:
     配成 0 表示"永不发送"，不是"不限"——安全默认值必须是关。
     """
 
-    interest_min_terms: int = 3
     """画像里至少要有几条兴趣词条才计算兴趣分（W4）。
 
     只有一条"喜欢摄影"就决定要不要插话，等于用一个标签代表一个人。
@@ -746,6 +764,8 @@ def to_produce_command(
     channel_user_id: str | None = None,
     turn: TurnContext | None = None,
     nudged: bool = False,
+    preference: str = "",
+    follow_up: str = "",
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -790,10 +810,13 @@ def to_produce_command(
             interest_score=interest_score,
             nudged=nudged,
             mentions_other=_mentions_other(pending.content, agent_id),
+            # 有 follow_up 说明这一轮是她自己挑起的（P5），不是对方找她。
+            proactive=bool(follow_up),
         ),
         stable=StableBlocks(
             rules=config.rules_for(pending.conversation_kind),
             persona=config.persona,
+            preferences=config.preferences,
         ),
         recent_messages=history,
         recalled_messages=recalled,
@@ -809,6 +832,8 @@ def to_produce_command(
         memory=memory,
         channel_user_id=channel_user_id,
         turn=turn,
+        preference=preference,
+        follow_up=follow_up,
     )
 
 
@@ -838,10 +863,9 @@ class AutoReplyWorker:
         forget_gate: MemoryForgetGate | None = None,
         budget: MonthlyBudgetExceeded | None = None,
         send_ledger: SendLedgerQuery | None = None,
-        interest_profile: InterestProfile | None = None,
-        interest_scorer: InterestScorer | None = None,
         reflection: ReflectionRunner | None = None,
         nudge: NudgeResponder | None = None,
+        preferences: PreferenceService | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -855,12 +879,12 @@ class AutoReplyWorker:
         self._budget = budget
         self._send_ledger = send_ledger
         self._quota = SendQuotaPolicy(config.quota)
-        self._interest_profile = interest_profile
-        self._interest_scorer = interest_scorer
         #: ``None`` = 不做反思。反思是**后台增强**，没有它回复照样工作。
         self._reflection = reflection
         #: ``None`` = 拍一拍走普通决策（不特殊处理）。
         self._nudge = nudge
+        #: ``None`` = 她没有偏好（不主动插话）。
+        self._preferences = preferences
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
@@ -878,7 +902,9 @@ class AutoReplyWorker:
             limit=self._config.batch_limit,
         )
         if not pending:
-            return AutoReplyTick()
+            # 没有待决策的消息 = 没有人刚找她。这正是"她可以自己开口"的时机
+            # （P5）——话头悬着没人接，才是真人补位的时候，而不是"到点了"。
+            return await self._follow_up_once(now)
 
         # 一次只处理最早的那个**轮次**：并发决定会让多条回复同时涌向通道，
         # 那正是风控最敏感的模式。注意「一次」的单位是轮次不是消息（W5）：
@@ -924,7 +950,17 @@ class AutoReplyWorker:
             item, history_messages=history_messages, recalled_hits=recalled_hits
         )
         quota = await self._quota_decision(item, now)
-        interest = await self._interest_decision(item)
+        snapshot = await self._preference_snapshot(item)
+        # 命中分同时用于两件事：参与决策（要不要开口）与注入（她会怎么反应）。
+        interest = (
+            snapshot.hit.score
+            if self._config.interest_open
+            and snapshot.hit is not None
+            and self._preferences is not None
+            and self._preferences.should_chime_in(snapshot.hit)
+            else 0.0
+        )
+        preference_hint = snapshot.render_hint()
         # 群聊才标「谁在问」：私聊只有两个人，标了反而啰嗦
         conjunction = item.conversation_kind is not ConversationKind.DIRECT
         batch_text = ""
@@ -970,6 +1006,7 @@ class AutoReplyWorker:
             # 从**已经装配好**的历史里算，不额外查库。
             turn=derive_turn_context(history_messages, agent_id=self._config.agent_channel_user_id),
             nudged=_is_nudge(item),
+            preference=preference_hint,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -1393,7 +1430,7 @@ class AutoReplyWorker:
             return ""
 
     async def _quota_decision(
-        self, item: PendingMessage, now: datetime
+        self, item: PendingMessage, now: datetime, *, force_proactive: bool = False
     ) -> SendQuotaDecision | None:
         """查最近 24 小时的发送流水，判定现在还能不能再发。
 
@@ -1417,7 +1454,9 @@ class AutoReplyWorker:
         # 主动/被动由"对方有没有直接找我"决定，而不是由调用方猜：
         # 私聊与 @ 都是对方挑起的，其余都是 Agent 自己想插话。
         directed = _is_directed(item, self._config.agent_channel_user_id)
-        kind = SendKind.PASSIVE if directed else SendKind.PROACTIVE
+        # ``force_proactive``：主动接话头时，那条旧消息在私聊里本来算 directed，
+        # 但这一轮是她自己挑起的，必须计主动额度（比被动严一个量级）。
+        kind = SendKind.PASSIVE if directed and not force_proactive else SendKind.PROACTIVE
         scope = (
             SendScope.DIRECT
             if item.conversation_kind is ConversationKind.DIRECT
@@ -1425,38 +1464,95 @@ class AutoReplyWorker:
         )
         return self._quota.decide(records, kind=kind, scope=scope, now=now)
 
-    async def _interest_decision(self, item: PendingMessage) -> float:
-        """这条消息与「发言人自己的兴趣」的匹配度（W4）。
+    async def _follow_up_once(self, now: datetime) -> AutoReplyTick:
+        """看有没有悬着的话头值得她补一句（P5）。
 
-        **只在群聊里算**：私聊的参与决策本来就走 directed 分支，兴趣分用不上，
-        白花一次嵌入。**未被直接点名时才算**同理——被 @ 了就该回，没有必要
-        先证明"这事我关心"。
+        **默认关闭**（``AutoReplyConfig.follow_up_enabled=False``）：主动开口是
+        最容易被判"机器"的行为，必须先在私聊上灰度、确认配额与措辞都对，
+        再考虑放开。关着时这条路径不查库、不花一次调用。
 
-        任何一步缺失（没配画像、没配打分器、画像为空、嵌入失败）都返回 0.0，
-        即"不主动说话"。这不是保守，是唯一正确的默认：没有依据就不该插嘴。
+        **只在私聊**：群聊里没人说话是常态，主动抛话题是最强的机器指纹
+        （P 系列文档 §6.4 明确不做）。
         """
-        if self._interest_profile is None or self._interest_scorer is None:
-            return 0.0
+        if not self._config.follow_up_enabled:
+            return AutoReplyTick()
+
+        try:
+            threads = await self._source.find_open_threads(
+                since=now - self._config.follow_up_lookback,
+                limit=self._config.follow_up_limit,
+            )
+        except Exception as exc:  # pragma: no cover - 只读查询兜底
+            structlog.get_logger(__name__).warning("auto_reply.open_threads_failed", error=str(exc))
+            return AutoReplyTick(error="open_threads_failed")
+
+        agent_id = self._config.agent_channel_user_id
+        for item in threads:
+            from_agent = item.sender_channel_user_id == agent_id
+            if from_agent and not self._config.follow_up_open_loop:
+                continue
+            thread = detect(
+                _text_of(item.content),
+                from_agent=from_agent,
+                since=item.occurred_at,
+                now=now,
+                # 群聊里的"回头聊"不算欠账（SQL 已只返回私聊，这里是第二道）。
+                allow_open_loop=self._config.follow_up_open_loop,
+            )
+            if thread is None:
+                continue
+
+            quota = await self._quota_decision(item, now, force_proactive=True)
+            if quota is not None and not quota.allowed:
+                # 额度用完了：不是"这条不能发"，而是"今天已经主动过了"。
+                # 静默跳过即可，不写 chat_actions——额度明天会恢复。
+                continue
+
+            command = to_produce_command(
+                item,
+                config=self._config,
+                quota=quota,
+                channel_user_id=item.sender_channel_user_id,
+                # 主动开口不需要偏好命中：它已经由"话头悬着"驱动。
+                follow_up=follow_up_instruction(thread, is_direct=True),
+            )
+            result = await self._produce.handle(command)
+            if isinstance(result, Err):
+                return AutoReplyTick(scanned=len(threads), error=result.error.code)
+            if result.value.sendable:
+                return AutoReplyTick(scanned=len(threads), message_id=item.message_id)
+            # 她决定不接这一句是正常的（"答不上来就别开口"）。继续看下一个话头。
+
+        return AutoReplyTick(scanned=len(threads))
+
+    async def _preference_snapshot(self, item: PendingMessage) -> PreferenceSnapshot:
+        """这条消息命中了她的哪条口味（A3/A4）。
+
+        **只在"没人点她"时才算**：被 @ 了就该回，没有必要先证明"这事我关心"，
+        白花一次嵌入。
+
+        **与旧实现的关键区别**：旧版算的是"这条消息与**发言人自己**兴趣的
+        相似度"——那条判据从设计上就不成立（群里 A 聊他自己喜欢的摄影，
+        她凭什么插话？）。真人是「这事**我也**在乎」才接话，所以现在打的
+        是她自己的偏好。
+
+        任何一步缺失都退回"她什么都不在乎"，**不抛异常**：偏好是增强项，
+        没有依据就不该插嘴。
+        """
+        if self._preferences is None:
+            return PreferenceSnapshot()
         if _is_directed(item, self._config.agent_channel_user_id):
-            return 0.0
+            return PreferenceSnapshot()
         text = _text_of(item.content)
         if not text:
-            return 0.0
+            return PreferenceSnapshot()
         try:
-            terms = await self._interest_profile.interest_terms(
-                tenant_id=item.tenant_id,
-                channel_type=item.channel_type,
-                channel_instance_id=item.channel_instance_id,
-                channel_user_id=item.sender_channel_user_id,
-                seen_at=item.occurred_at,
+            return await self._preferences.load(
+                agent_id=self._config.agent_channel_user_id, text=text
             )
-            if len(terms) < self._config.interest_min_terms:
-                # 画像太薄：用一个标签代表一个人，判断必然偏。明确短路。
-                return 0.0
-            return await self._interest_scorer.score(text=text, terms=terms)
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
-            structlog.get_logger(__name__).warning("auto_reply.interest_failed", error=str(exc))
-            return 0.0
+            structlog.get_logger(__name__).warning("auto_reply.preference_failed", error=str(exc))
+            return PreferenceSnapshot()
 
     async def _observe(self, item: PendingMessage, history: str) -> None:
         """抽取本条消息里的事实。

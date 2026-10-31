@@ -110,10 +110,16 @@ DEFAULT_PERSONA = "人格：直接、简短，不说客套话。"
 
 @dataclass(frozen=True, kw_only=True)
 class StableBlocks:
-    """稳定前缀。同一 Agent 实例生命周期内不应变化。"""
+    """稳定前缀。同一 Agent 实例生命周期内不应变化。
+
+    ``preferences`` 只放**种子**偏好（"我爱吃火锅"这类固定口味）。
+    长出来的偏好**绝不能**进来——它随互动变化，放进前缀会让前缀每轮都变，
+    上下文缓存全灭（命中价是未命中的 1/50）。
+    """
 
     rules: str
     persona: str
+    preferences: str = ""
     tool_contract: str = ""
 
     def render(self) -> str:
@@ -121,7 +127,10 @@ class StableBlocks:
             raise InvalidValueError("稳定区缺少 rules")
         if not self.persona.strip():
             raise InvalidValueError("稳定区缺少 persona")
-        parts = [block.strip() for block in (self.rules, self.persona, self.tool_contract)]
+        parts = [
+            block.strip()
+            for block in (self.rules, self.persona, self.preferences, self.tool_contract)
+        ]
         return SEPARATOR.join(part for part in parts if part)
 
 
@@ -138,6 +147,12 @@ class DynamicBlocks:
     memory: str = ""
     recent_messages: str = ""
     recalled_messages: str = ""
+    preference: str = ""
+    """这条消息和她的口味的**关系**（命中了什么、她会怎么反应）。
+
+    放在「最近对话」之后、「本轮要求」之前：它是"这条消息对你的意义"，
+    读历史时用得上，但不能挤在历史前面（那会让模型以为它是事件本身）。
+    """
     instruction: str = ""
 
 
@@ -171,6 +186,7 @@ def assemble_prompt(stable: StableBlocks, dynamic: DynamicBlocks) -> AssembledPr
         # 否则模型会把很久以前的事当成刚发生的。
         (f"## 更早的相关对话\n{dynamic.recalled_messages}", dynamic.recalled_messages),
         (f"## 最近对话\n{dynamic.recent_messages}", dynamic.recent_messages),
+        (f"## 这条消息对你的意义\n{dynamic.preference}", dynamic.preference),
         (f"## 本轮要求\n{dynamic.instruction}", dynamic.instruction),
     ]
     user = SEPARATOR.join(text for text, raw in sections if raw.strip()) or "（无新消息）"

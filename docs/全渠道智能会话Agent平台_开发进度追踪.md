@@ -2,9 +2,9 @@
 
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
-> 最后更新：2026-11-01  
-> 当前基线：**959 个测试全绿（主仓 695 unit+contract / 128 integration / 3 live / 通道包 133），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 679（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
+> 最后更新：2026-11-03  
+> 当前基线：**1090 个测试全绿（主仓 824 unit+contract / 137 integration / 3 live / 通道包 133），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 961（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **行为基线**：`uv run python scripts/eval_reply.py`（100 条语料，约 $0.01/次），报告对比 `tests/eval/baseline.json`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
@@ -600,6 +600,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **W5 调研成文**：对照 OpenClaw（debounce 2000ms / whatsapp 5000 / telegram 300ms、媒体立即 flush、控制指令绕过）、Chatwoot Captain（延迟 job + 执行时跳过过期任务）、n8n debounce 节点（Max Wait Time / Max Messages / Redis Lua 原子）、AstrBot combine-messages（指令不合并）、语音 agent endpointing（静默阈值 + max wait + 语义端点检测），提炼出六条被独立验证的规则，写成《微信聊天功能开发清单_W5》 |
 | 2026-11-02 | **W6 心智模型 M1–M6 落地：让她「一直是她」**。新增 4 张表（`agent_moods` / `relationship_states` / `agent_thoughts` / `agent_reflections`，迁移 0005，与 `fact_records` **物理隔离**）、`domain/mind.py`（`Mood`/`Relationship`/`TimeBand`/`settle`/`feel`/`ReflectionGate`，全部纯函数可重放）、`application/mind.py`（`MindService` / `MindSnapshot.render` / `ReflectionWriter` / `ReflectionRunner`）。状态走**动态段**（`## 此刻的你` 排在记忆与历史之前），稳定前缀一个字不加，缓存不受影响。心情与关系由模型在同一次调用里顺带自评的 `feeling`（闭集六值）驱动——关键词猜情绪误判率太高，而多一个字段是零额外调用零额外延迟；代码仍掌握全部边界（闭集、增量表、衰减、只影响怎么说不影响发不发）。`thought` 与回复同一次产出、落 `agent_thoughts`、**永不进 outbox**。真模型探针（`scripts/probe_mind.py`）抓到两处「看起来对、跑起来空转」：① 增量 0.08~0.18 太小，四轮挑衅后注入文本**逐字相同**，等于注入空气 —— 提到 0.12~0.30 并把 `explain()` 从三档拆到 valence 五档 × patience 四档；② 耐心 4h 半衰期会让**一个人**的气污染她对**所有人**的态度（迁怒），改为 90 分钟。修完：生人 `在啊` vs 熟人 `在。/ 你倒是冒头了，这几天没声没息的`；挑衅四轮 `neutral→annoyed→annoyed→warmed` 且注入文本逐轮变化。M2（记忆流重要性）**本期未做** —— 先证明有收益再动贵的链路。662→664 unit+contract、119→126 集成 |
 | 2026-11-02 | **M7–M11 心智模型第二阶段落地：从「有状态」到「有社交」**。真机连测（16 次决策、13 条独白）暴露三件事：① 心情被线性累加打到 `(-1.0, 1.0, 0.0)`，每轮注入「已经很不耐烦了」，用户原话是「回答很生硬，氛围很冷」；② 群聊里她答完一句，对方追问「你生气了吗」因为没 @ 就完全不理；③ 拍一拍 sender 是 `unknown`、正文是「有人拍了拍你」，被当低信息量系统消息整条丢掉。改法：**心情从「增量累加」改成「朝目标点做指数移动平均 + 习惯化」**（依据 ALMA 分层情感模型的饱和与习惯化机制），`annoyed` 的渐近线是 −0.45，`-1.0` 从结构上不可达；新增**表达策略层** `CopingStyle`（阴阳 / 卖萌装委屈 / 短怼 / 冷落），注入的是「烦了该怎么表现」而不是「你有多烦」，并明确禁止用冷场表达情绪；`attitude`（12h，跟着 wxid 走）与 `warmth`（7d）分轴，表达强度 `severity = 0.7×对他的态度 + 0.3×我的心情`，**心情差不会迁怒朋友**；对话粘性用邻接对规则（同一人 / 10 分钟 / 3 连轮 / 别人被 @ 时不接），`derive_turn_context` 从已装配历史算、不额外查库；拍一拍走模板池零模型调用，额度落 `nudge_log`（5 分钟/人、30 次/天、≥3 次转玩笑拒收，且**模板去钱化**——原稿的收费玩笑有交易隐喻风险）；反思输入改成**按人跨所有会话聚合**（事实本来就跨会话，缺的一直是反思）；证据门禁加**四类禁入清单**（自我状态 / 玩笑反讽 / 自我称呼 / 对对方情绪的推测）。实现中被真跑纠正三处：档位粒度又落在不可达区间（怼一次和两次注入同一句话）、`ATTITUDE_ALPHA=0.5` 让一句道歉把态度从 −0.39 翻到 +0.10、拍一拍不能往 `SystemPart` 加字段（`additionalProperties:false`）。真模型探针四轮：coping 前三轮 warm、第四轮 tease_back，**无一轮变冷、无误入 stonewall**；第三轮独白「刚才冲我那股劲儿原来是外面受的气，行吧，那也不能白冲我」。664→695 unit+contract、126→128 集成、通道 128→133 |
+| 2026-11-03 | **P1–P5「她自己的偏好」与主动发起落地：她终于有「我是谁」**。查证发现现有的兴趣分**语义本身是错的**——`interest_terms(channel_user_id=发送者)` 算的是「这条消息和**发言人**在乎的东西有多像」，可群里 A 聊他自己喜欢的摄影，她凭什么插话？真人是「这事**我也**在乎」才接话。于是①偏好分家：用户画像回答"他是谁"（`fact_records`，进证据池），她的偏好回答"我是谁"（`config/preferences/ds_whale.json` 种子 + `agent_preferences` 长出来的，迁移 0007，**永不进证据池**）；②兴趣分换主体，喜欢项走 embedding 逐条取 max，厌恶项改走**字面模式**；③G1–G5 五道闸门防回音室（新偏好只能来自「别人推荐 + 她当时 pleased/warmed」，她自己的话不算——这是命门）；④`domain/hanging.py` 检测悬着的话头，私聊可主动补一句。**真机实测推翻了方案里的两处结论**：阈值 0.58 是假的（那轮"最高分"其实是厌恶项的分，喜欢项从未胜出），真实分布是相关 0.698~0.791 / 不相关 0.481~0.581，正确阈值 **0.64**；厌恶项不能用 embedding——`你在干嘛呢` 被判成 0.696 的「被问是不是 AI」、`这道题好难啊` 被判成 0.673 的「被当工具」，这不是阈值能修的，是"第二人称句子和关于她的话在向量空间里本来就挨得近"。还抓到一个只有真 probe 才看得见的 bug：`tuple(str(list))` 把 `topics` 拆成了单个字符，**单测和 mypy 全绿**，只有真 embedding 的分数乱飘才暴露。真模型探针：连问五次「你喜欢吃什么」，4/4 落到具体口味（火锅牛油 + 芝士蛋糕），第四次回「这都第五遍问啦，你是不是根本没在听我说话」——有脾气，不是 FAQ。P5 默认关闭（`NEXUS_FOLLOW_UP_ENABLED=false`），群聊主动开口仍不做。785→824 unit+contract、128→137 集成、mypy 112→174 文件 |
 
 ---
 
@@ -1154,9 +1155,10 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 18. ✅ **W1 评估集**（[微信聊天功能开发清单 §4](全渠道智能会话Agent平台_微信聊天功能开发清单_W1-W4.md)）—— 改任何 Prompt 之前先有尺子
 19. ✅ **W2 发送护栏**（配额 / 作息 / 熔断）—— 复用 `chat_actions`，未建新表
 20. ✅ **W3 对谁说 + 分条**（含通道侧按实际条数限速）
-21. ✅ **W4 兴趣分代码就绪**（默认关闭，阈值 0.50 来自实测）
-22. ▶ **攒画像**：fishTest 群 @ 着跑几天，`fact_records` 到 5 条 ACTIVE 兴趣类事实
-23. ▶ **W4-5 灰度测量**：真实消息一致率 ≥ 70% 才开 `NEXUS_INTEREST_OPEN=true`
+21. ✅ **W4 兴趣分换主体**（`NEXUS_INTEREST_THRESHOLD=0.64`，实测定的；旧的"发言人画像相似度"语义已删除）
+22. ✅ **P1–P5 她自己的偏好**（[方案](全渠道智能会话Agent平台_偏好与主动发起_P1-P5.md)）—— 种子偏好（3 喜欢 / 6 厌恶）+ `agent_preferences` 长出来的偏好 + 悬着话头检测。**喜欢用 embedding、厌恶用字面模式**（实测：embedding 会把"你在干嘛呢"判成 0.696 的"被问是不是 AI"）。G1 拒绝自我繁殖是命门
+23. ▶ **偏好灰度**：`NEXUS_INTEREST_OPEN=true` 只对白名单群开,看 `chat_actions.reason_code=interest_match` 的实际命中文本一周
+24. ▶ **P5 主动发起**：`NEXUS_FOLLOW_UP_ENABLED=true`（默认关）先在私聊跑一周，确认措辞与配额
 22. ⏸ 社交观察表 / 知识摄取 —— 本期不做，见 W 文档 §9
 22. ✅ **M0–M6 心智模型**（[设计方案](全渠道智能会话Agent平台_心智模型设计方案_M1-M6.md)）—— 让鲸鱼"一直是她"而不是"每轮重演"。M1/M3/M4/M5/M6 已落地并过真模型探针；**M2（记忆流重要性）留待 M0 指标在真机跑出基线后再决定**，因为它要动抽取链路
 22. ✅ **M7–M11 心智模型第二阶段**（[设计方案](全渠道智能会话Agent平台_心智模型第二阶段_M7-M11.md)）—— 真机连测发现"有状态"不等于"会表达/会社交"：心情被打到 `(-1.0, 1.0, 0.0)` 导致氛围冰点、群里不 @ 就不接话、拍一拍装死。已落地：情绪动力学重写（目标点 EMA + 习惯化 + 半衰期收紧）、表达策略层（阴阳/卖萌/短怼，**永不冷场**）、对话粘性（10 分钟 / 3 连轮）、拍一拍（模板短回应 + 落库额度 + 玩笑拒收）、反思跨会话、门禁四类禁入清单

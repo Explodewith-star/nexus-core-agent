@@ -182,11 +182,39 @@ class Settings(BaseSettings):
         description="画像里至少要有几条兴趣词条才计算兴趣分。太少等于用一个标签决定要不要说话",
     )
     interest_threshold: float = Field(
-        default=0.50,
+        default=0.64,
         ge=0.0,
         le=1.0,
-        description="兴趣分阈值（W4）。默认值来自 scripts/calibrate_interest.py 的实测，"
-        "不是拍的：相关 0.488~0.763、不相关 0.349~0.490，0.50 能命中 9/10 相关且零误插",
+        description="**她自己的偏好**与这条消息的相似度阈值。0.64 是 bge-m3 实测的"
+        "空档中点：相关 5/5 落在 0.698~0.791，不相关 6/6 落在 0.481~0.581。"
+        "**注意这个模型的底噪很高**（完全不相关的两句中文也有 0.4~0.55），"
+        "所以阈值不能凭直觉往低处调。**不要退回 0.50**：那是旧「相似度合并重心」"
+        "打法校准出来的，词一多重心就糊，0.50 会把一半不相关的话判成命中",
+    )
+    follow_up_enabled: bool = Field(
+        default=False,
+        description="是否允许她主动接起悬着的话头（P5）。**默认关**：主动开口是最容易"
+        "被判机器的行为，先在私聊灰度确认措辞与配额，再考虑放开。群聊主动开口本期不做",
+    )
+    preference_enabled: bool = Field(
+        default=True,
+        description="她的偏好系统总开关（打分 + 注入）。关掉等于她没有口味，"
+        "但仍会读种子文件——只是不注入也不用于主动接话",
+    )
+    preference_file: str = Field(
+        default="config/preferences/ds_whale.json",
+        description="种子偏好文件路径。改完不需要重启就能生效的是它的**内容**，"
+        "路径本身要重启。文件缺失会打 ERROR 并降级为「没有偏好」，不会崩",
+    )
+    preference_weight_threshold: float = Field(
+        default=0.30,
+        ge=0.0,
+        le=1.0,
+        description="命中强度 × 偏好强度的二阶门槛。挡住「擦边相关但她其实不太在乎」的",
+    )
+    preference_learn_enabled: bool = Field(
+        default=True,
+        description="是否允许她「长出新爱好」。关掉则只用种子文件里的口味",
     )
 
     memory_enabled: bool = Field(

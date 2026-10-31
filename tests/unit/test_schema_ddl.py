@@ -27,6 +27,7 @@ EXPECTED_TABLES = {
     "chat_actions",
     # conversation · 心智状态（M1-M6）
     "agent_moods",
+    "agent_preferences",
     "relationship_states",
     "agent_thoughts",
     "agent_reflections",

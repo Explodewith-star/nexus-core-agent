@@ -16,6 +16,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from nexus.bootstrap.persona import load_persona
+from nexus.bootstrap.preferences import load_preferences
 from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     AutoReplyWorker,
@@ -30,6 +31,10 @@ from nexus.modules.conversation.application.mind import (
     ReflectionWriter,
 )
 from nexus.modules.conversation.application.nudge import NudgeConfig, NudgeResponder
+from nexus.modules.conversation.application.preference import (
+    PreferenceConfig,
+    PreferenceService,
+)
 from nexus.modules.conversation.application.produce_response import ProduceResponseHandler
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
 from nexus.modules.conversation.application.reply import (
@@ -44,8 +49,8 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
 from nexus.modules.conversation.domain.send_quota import SendQuotaConfig
-from nexus.modules.conversation.infrastructure.interest import EmbeddingInterestScorer
 from nexus.modules.conversation.infrastructure.models import ConversationRow
+from nexus.modules.conversation.infrastructure.preference import EmbeddingPreferenceMatcher
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.conversation.infrastructure.repositories import (
     SqlConversationHistoryQuery,
@@ -220,31 +225,6 @@ def build_container(
     def uow_factory() -> Any:
         return SqlAlchemyUnitOfWork(session_factory)
 
-    produce_handler = ProduceResponseHandler(
-        uow_factory=uow_factory,
-        clock=resolved_clock,
-        pipeline=pipeline,
-        claim_extractor=(
-            ClaimExtractor(resolved_llm, model=settings.llm_model)
-            if settings.claim_check_enabled and (bool(configured) or llm is not None)
-            else None
-        ),
-        # 心智状态：心情随每轮演化、关系按人积累、独白落库。
-        # agent_id 用渠道身份（没有就用 "self"）：它只是心情行的主键，
-        # 不参与任何身份判定。
-        mind=(
-            MindService(
-                MindConfig(
-                    enabled=settings.mind_enabled,
-                    agent_id=settings.agent_channel_user_id or "self",
-                    utc_offset_hours=settings.mind_utc_offset_hours,
-                )
-            )
-            if settings.mind_enabled
-            else None
-        ),
-    )
-
     # 记忆门面：身份解析来自 identity 模块（只经它的 api），事实存储在本模块。
     # 传入 llm=None 时不建抽取器，只保留读取能力。
     conversation_memory = build_conversation_memory(
@@ -254,6 +234,14 @@ def build_container(
         model=settings.llm_model,
         extractor_enabled=settings.memory_enabled,
     )
+
+    # 她自己的口味：种子（文件）+ 长出来的（库）。**与用户画像分家**——
+    # 画像回答"他是谁"，进证据池；口味回答"我是谁"，永不进证据池。
+    #
+    # 种子在这里算一次静态文本，之后每轮逐字相同 → 进稳定前缀不破缓存。
+    seed_preferences = load_preferences(settings.preference_file)
+    seed_preferences_text = "\n".join(item.statement for item in seed_preferences if item.statement)
+    preference_service: PreferenceService | None = None
 
     # 向量能力：Embedding 与 Rerank 走硅基流动（DR-002）。缺 Key 时整块降级为
     # 空实现——召回返回空、索引不写入，对话与记忆抽取照常。不能因为"没有向量
@@ -271,7 +259,8 @@ def build_container(
             ),
             max_entries=settings.embedding_cache_entries,
         )
-        if (settings.recall_enabled or settings.interest_open) and settings.siliconflow_api_key
+        if (settings.recall_enabled or settings.interest_open or settings.preference_enabled)
+        and settings.siliconflow_api_key
         else None
     )
     reranker_provider = (
@@ -321,6 +310,47 @@ def build_container(
         clock=resolved_clock,
     )
 
+    if settings.preference_enabled and seed_preferences:
+        preference_service = PreferenceService(
+            uow_factory,
+            seed_preferences,
+            EmbeddingPreferenceMatcher(embedding_provider)
+            if embedding_provider is not None
+            else None,
+            resolved_clock,
+            PreferenceConfig(
+                interest_threshold=settings.interest_threshold,
+                weight_threshold=settings.preference_weight_threshold,
+                learn_enabled=settings.preference_learn_enabled,
+            ),
+        )
+
+    produce_handler = ProduceResponseHandler(
+        uow_factory=uow_factory,
+        clock=resolved_clock,
+        pipeline=pipeline,
+        claim_extractor=(
+            ClaimExtractor(resolved_llm, model=settings.llm_model)
+            if settings.claim_check_enabled and (bool(configured) or llm is not None)
+            else None
+        ),
+        # 心智状态：心情随每轮演化、关系按人积累、独白落库。
+        # agent_id 用渠道身份（没有就用 "self"）：它只是心情行的主键，
+        # 不参与任何身份判定。
+        mind=(
+            MindService(
+                MindConfig(
+                    enabled=settings.mind_enabled,
+                    agent_id=settings.agent_channel_user_id or "self",
+                    utc_offset_hours=settings.mind_utc_offset_hours,
+                )
+            )
+            if settings.mind_enabled
+            else None
+        ),
+        preferences=preference_service,
+    )
+
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
     # 发出去的消息当新入站消息再回一遍。这里不抛错——本地只做接入调试时
     # 关掉自动回复是合理用法——但会在 /health 里显式暴露未就绪。
@@ -352,15 +382,10 @@ def build_container(
             forget_gate=forget_gate,
             budget=budget,
             send_ledger=SqlSendLedgerQuery(session_factory),
-            # W4 主动接话：默认整体关闭（interest_open=False）。
-            # 关着的时候连依赖都不注入，worker 里那条分支直接返回 0.0——
-            # 不是「配成 0 分」，而是「这条路径不存在」。
-            interest_profile=conversation_memory if settings.interest_open else None,
-            interest_scorer=(
-                EmbeddingInterestScorer(embedding_provider)
-                if settings.interest_open and embedding_provider is not None
-                else None
-            ),
+            # 她自己的口味：种子来自 config/preferences/*.json，长出来的在
+            # agent_preferences 表。**这不是用户画像**——画像回答"他是谁"，
+            # 口味回答"我是谁"。
+            preferences=preference_service,
             reflection=reflection_runner,
             # 拍一拍：独立分支，模板短回应，不调模型。见 application/nudge.py。
             nudge=(
@@ -380,7 +405,9 @@ def build_container(
                 recall_limit=settings.recall_limit,
                 max_chars=settings.auto_reply_max_chars,
                 group_max_chars=settings.auto_reply_group_max_chars,
-                interest_min_terms=settings.interest_min_terms,
+                interest_open=settings.interest_open,
+                follow_up_enabled=settings.follow_up_enabled,
+                preferences=seed_preferences_text,
                 quota=SendQuotaConfig(
                     direct_hourly=settings.send_quota_direct_hourly,
                     direct_daily=settings.send_quota_direct_daily,

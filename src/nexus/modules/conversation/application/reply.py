@@ -114,6 +114,13 @@ class ReplyDraft:
     "边想边说"本来就该是同一件事。代价是独白只有一次机会，写不写得出
     取决于模型——所以它是锦上添花，任何环节读不到它都必须能继续。
     """
+    noticed: str = ""
+    """对方**提到的、让她有点心动的那样具体东西**（P4 的候选来源）。
+
+    只在她这轮确实被取悦时才用于"长出新爱好"（G1），而且必须能在对方原话里
+    找到——见 ``application/preference.py`` 的校验。**空串是常态**：
+    大多数对话里没有值得记下来的新东西。宁可一直空着，也不要记错。
+    """
     feeling: str = "neutral"
     """这一轮让她什么感觉，取值见 ``domain.mind.Appraisal``。
 
@@ -141,6 +148,8 @@ class GenerateReplyCommand:
     recalled_messages: str = ""
     mind: str = ""
     """此刻的状态（时段 / 心情 / 熟络 / 反思）。空串表示不注入。"""
+    preference: str = ""
+    """这条消息与她口味的关系。空串表示没命中。"""
     addressed_to: str = ""
     """当前发言人在历史里的称呼（``成员2``）。空串表示不标。"""
     batch_size: int = 1
@@ -187,6 +196,7 @@ class ReplyGenerator:
             command.stable,
             DynamicBlocks(
                 mind=command.mind,
+                preference=command.preference,
                 memory=command.memory,
                 recent_messages=command.recent_messages,
                 recalled_messages=command.recalled_messages,
@@ -240,6 +250,7 @@ class ReplyGenerator:
                 parts=parsed.parts,
                 thought=parsed.thought,
                 feeling=parsed.feeling,
+                noticed=parsed.noticed,
             )
         )
 
@@ -286,14 +297,18 @@ class ReplyGenerator:
             # 必须写清楚"不会发出去"，否则模型会把独白写进 reply 里。
             lines += [
                 '输出 JSON：{"should_send": true/false, "thought": "...", "feeling": "...", '
-                '"reply": "...", "reason": "..."}',
+                '"noticed": "...", "reply": "...", "reason": "..."}',
                 "`thought`：你心里那一下的真实反应，一到两句口语，**不会发给任何人**，"
                 "所以不用客套、不用解释、可以刻薄。不要写「用户」「对话」「需要回复」这类词。",
                 "`feeling`：这一轮给你的感觉，只能从这几个里挑一个——"
                 "neutral / pleased / warmed / annoyed / hurt / tired。",
+                "`noticed`：对方提到了某样**具体的东西**（一道菜、一个地方、一种玩的东西），"
+                "而你确实被说动了，就把那样东西的名字写在这里，两到六个字、只写名词"
+                "（例：火锅、露营、螺蛳粉）。**没有就留空字符串**——这是常态，"
+                "不要为了填而填，也不要写你说过的东西。",
             ]
             parts_shape = (
-                '{"should_send": true, "thought": "...", "feeling": "...", '
+                '{"should_send": true, "thought": "...", "feeling": "...", "noticed": "...", '
                 '"parts": ["第一段", "第二段"], "reason": "..."}'
             )
         else:
@@ -330,6 +345,7 @@ class _ParsedReply:
     parts: tuple[str, ...] = ()
     thought: str = ""
     feeling: str = "neutral"
+    noticed: str = ""
 
 
 def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _ParsedReply | None:
@@ -365,6 +381,8 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
     thought_text = " ".join(raw_thought.split())[:200] if isinstance(raw_thought, str) else ""
     raw_feeling = payload.get("feeling", "neutral")
     feeling_text = raw_feeling.strip().lower() if isinstance(raw_feeling, str) else "neutral"
+    raw_noticed = payload.get("noticed", "")
+    noticed_text = raw_noticed.strip()[:24] if isinstance(raw_noticed, str) else ""
 
     # 分条时以 parts 为准，reply 只是兜底；两者都不给就等于空回复。
     text = _normalize(reply or "\n".join(parts))
@@ -376,6 +394,7 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
             truncated=False,
             thought=thought_text,
             feeling=feeling_text,
+            noticed=noticed_text,
         )
     if not text:
         return _ParsedReply(
@@ -385,6 +404,7 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
             truncated=False,
             thought=thought_text,
             feeling=feeling_text,
+            noticed=noticed_text,
         )
 
     # 模型被 token 上限截断时，最后一句往往是半截（实测出现过只剩一个 "5."）。
@@ -410,6 +430,7 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
         parts=parts,
         thought=thought_text,
         feeling=feeling_text,
+        noticed=noticed_text,
     )
 
 

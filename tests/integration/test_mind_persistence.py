@@ -57,7 +57,7 @@ async def clean(
             await s.execute(
                 text(
                     "TRUNCATE agent_moods, relationship_states, agent_thoughts, "
-                    "agent_reflections, nudge_log"
+                    "agent_reflections, nudge_log, agent_preferences"
                 )
             )
             await s.commit()

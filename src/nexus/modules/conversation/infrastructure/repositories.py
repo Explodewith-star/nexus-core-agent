@@ -32,6 +32,10 @@ from nexus.modules.conversation.domain.mind import (
     ReflectionScope,
     Relationship,
 )
+from nexus.modules.conversation.domain.preference import (
+    LearnedPreference,
+    PreferenceState,
+)
 from nexus.modules.conversation.domain.send_quota import SendKind, SendRecord
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
@@ -41,6 +45,7 @@ from nexus.modules.conversation.domain.value_objects import (
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.modules.conversation.infrastructure.models import (
     AgentMoodRow,
+    AgentPreferenceRow,
     AgentReflectionRow,
     AgentThoughtRow,
     AutonomyBudgetRow,
@@ -302,6 +307,79 @@ class SqlPendingMessageQuery:
         async with self._session_factory() as session:
             rows = (await session.execute(stmt)).all()
 
+        return [
+            PendingMessage(
+                message_id=row.message_id,
+                conversation_id=row.conversation_id,
+                tenant_id=row.tenant_id,
+                workspace_id=row.workspace_id,
+                channel_type=row.channel_type,
+                channel_instance_id=row.channel_instance_id,
+                conversation_kind=ConversationKind(row.kind),
+                sender_channel_user_id=row.sender_channel_user_id,
+                occurred_at=row.occurred_at,
+                content=row.content or {},
+                channel_sequence=row.channel_sequence,
+            )
+            for row in rows
+        ]
+
+    async def find_open_threads(self, *, since: datetime, limit: int) -> Sequence[PendingMessage]:
+        """每个私聊会话的最后一条消息（P5 的话头检测入口）。
+
+        用窗口函数 ``row_number()`` 取每个会话的第一名，而不是"先取所有消息
+        再在 Python 里挑最后一条"：后者要遍历整个会话历史，消息一多就退化成
+        全表拉取。（也没用 Postgres 的 ``DISTINCT ON``——同样的效果，但窗口
+        函数不依赖方言，也不会踩 ``distinct()`` 的弃用告警。）
+
+        **定序键必须与 ``find_pending`` / ``recent_messages`` 完全一致**
+        （``occurred_at, channel_sequence, message_id``）：微信 ``create_time``
+        只到秒，同一秒内的两条消息只靠时间取"最后一条"会取错，
+        于是"她以为对方最后说的是上一句"。
+        """
+        ordered = (
+            select(
+                MessageRow.message_id,
+                MessageRow.conversation_id,
+                MessageRow.sender_channel_user_id,
+                MessageRow.occurred_at,
+                MessageRow.channel_sequence,
+                MessageRow.content,
+                ConversationRow.tenant_id,
+                ConversationRow.workspace_id,
+                ConversationRow.channel_type,
+                ConversationRow.channel_instance_id,
+                ConversationRow.kind,
+            )
+            .join(ConversationRow, ConversationRow.conversation_id == MessageRow.conversation_id)
+            .where(ConversationRow.kind == "direct")
+            .where(MessageRow.sender_channel_user_id.is_not(None))
+        ).subquery()
+        ranked = select(
+            ordered,
+            func.row_number()
+            .over(
+                partition_by=ordered.c.conversation_id,
+                order_by=(
+                    ordered.c.occurred_at.desc(),
+                    func.coalesce(ordered.c.channel_sequence, -1).desc(),
+                    ordered.c.message_id.desc(),
+                ),
+            )
+            .label("rank"),
+        ).subquery()
+        stmt = (
+            select(ranked)
+            .where(ranked.c.rank == 1)
+            .where(ranked.c.occurred_at >= since)
+            .order_by(ranked.c.occurred_at)
+            .limit(limit)
+        )
+
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        # "这句话是不是她说的"留给领域层判定：仓储不做业务判断。
         return [
             PendingMessage(
                 message_id=row.message_id,
@@ -827,3 +905,115 @@ class SqlPersonMessageQuery:
             )
             for row in reversed(rows)
         ]
+
+
+class SqlPreferenceRepository:
+    """长出来的偏好。见 ``PreferenceRepository`` 端口说明。
+
+    **G1（拒绝自我繁殖）不在这里实现**：本仓储只能拿到调用方给它的
+    ``endorser``，而"endorser 必须是别人"这件事由应用层判定（它有 sender 信息）。
+    刻意不在这一层猜：把"是不是她自己说的"这种判断放进仓储，
+    会让数据层依赖业务语义，也难测。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def active(self, agent_id: str) -> Sequence[LearnedPreference]:
+        statement = (
+            select(AgentPreferenceRow)
+            .where(
+                AgentPreferenceRow.agent_id == agent_id,
+                AgentPreferenceRow.state != PreferenceState.ARCHIVED.value,
+            )
+            .order_by(AgentPreferenceRow.strength.desc())
+        )
+        rows = (await self._session.execute(statement)).scalars().all()
+        return [
+            LearnedPreference(
+                pref_id=row.topic_key,
+                topic=row.topic,
+                state=PreferenceState(row.state),
+                strength=row.strength,
+                endorsers=tuple(row.endorsers or ()),
+            )
+            for row in rows
+        ]
+
+    async def candidates(
+        self, agent_id: str, *, since: datetime
+    ) -> Sequence[tuple[str, tuple[str, ...], int]]:
+        statement = select(
+            AgentPreferenceRow.topic_key,
+            AgentPreferenceRow.endorsers,
+            AgentPreferenceRow.seen_count,
+        ).where(
+            AgentPreferenceRow.agent_id == agent_id,
+            AgentPreferenceRow.state != PreferenceState.ARCHIVED.value,
+            AgentPreferenceRow.last_seen_at >= since,
+        )
+        rows = (await self._session.execute(statement)).all()
+        return [(row[0], tuple(row[1] or ()), int(row[2])) for row in rows]
+
+    async def record_candidate(
+        self,
+        *,
+        agent_id: str,
+        topic_key: str,
+        topic: str,
+        endorser: str,
+        occurred_at: datetime,
+    ) -> None:
+        row = await self._session.get(AgentPreferenceRow, (agent_id, topic_key))
+        if row is None:
+            self._session.add(
+                AgentPreferenceRow(
+                    agent_id=agent_id,
+                    topic_key=topic_key,
+                    topic=topic,
+                    state=PreferenceState.CURIOUS.value,
+                    strength=0.3,
+                    endorsers=[endorser],
+                    seen_count=1,
+                    first_seen_at=occurred_at,
+                    last_seen_at=occurred_at,
+                )
+            )
+            await self._session.flush()
+            return
+
+        # 同一话题再次被提到：累加推荐人（去重），更新次数与时间。
+        endorsers = list(dict.fromkeys([*(row.endorsers or []), endorser]))
+        row.endorsers = endorsers
+        row.seen_count = row.seen_count + 1
+        row.last_seen_at = occurred_at
+
+    async def promote(self, *, agent_id: str, topic_key: str, state: str, strength: float) -> None:
+        row = await self._session.get(AgentPreferenceRow, (agent_id, topic_key))
+        if row is None:
+            return
+        row.state = state
+        row.strength = max(0.0, min(1.0, strength))
+
+    async def decay(
+        self, *, agent_id: str, now: datetime, half_life_days: int, archive_days: int
+    ) -> int:
+        """按"多久没人提起"降权/归档。返回归档条数。
+
+        **必须有衰减**：没有衰减的偏好像单向棘轮，只会越来越多、越来越强，
+        最后她"什么都喜欢"——那等于没有偏好。
+        """
+        statement = select(AgentPreferenceRow).where(
+            AgentPreferenceRow.agent_id == agent_id,
+            AgentPreferenceRow.state != PreferenceState.ARCHIVED.value,
+        )
+        rows = (await self._session.execute(statement)).scalars().all()
+        archived = 0
+        for row in rows:
+            idle_days = (now - row.last_seen_at).days
+            if idle_days >= archive_days:
+                row.state = PreferenceState.ARCHIVED.value
+                archived += 1
+            elif idle_days >= half_life_days:
+                row.strength = max(0.05, row.strength * 0.5)
+        return archived

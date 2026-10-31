@@ -19,6 +19,7 @@ from nexus.modules.conversation.domain.mind import (
     Reflection,
     Relationship,
 )
+from nexus.modules.conversation.domain.preference import LearnedPreference
 from nexus.modules.conversation.domain.send_quota import SendRecord
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
@@ -183,6 +184,18 @@ class PendingMessageQuery(Protocol):
 
         ``exclude_sender`` 用于滤掉 Agent 自己发的消息。允许为 None 只是
         为了测试方便；生产路径上必须传自身渠道身份，否则会自问自答。
+        """
+        ...
+
+    async def find_open_threads(self, *, since: datetime, limit: int) -> Sequence[PendingMessage]:
+        """每个会话的**最后一条**消息，只要它还是"话头的最末端"（P5）。
+
+        与 ``find_pending`` 的区别是**不看决策过没有**：主动发起恰恰是针对
+        那些已经决定过"不回"的消息——当时没答，现在回头看它是不是还悬着。
+
+        **只返回私聊**（``kind='direct'``）。群聊主动开口是最容易被判机器的
+        行为，本期不做（见 P 系列文档 §6.4）。过滤放在 SQL 里而不是上层：
+        让"什么会话能被主动开口"只有一个事实来源。
         """
         ...
 
@@ -419,7 +432,10 @@ class AgentReflectionRepository(Protocol):
 
 
 class MindContext(Protocol):
-    """心智状态需要的**最小**上下文：心情/关系仓储 + 反思仓储。
+    """心智状态需要的**最小**上下文：心情/关系仓储、反思仓储。
+
+    偏好仓储**刻意不在这里**：``PreferenceService`` 需要的是整个工作单元
+    （它要 ``commit``），收窄到这块协议只会让两边都不好用。
 
     刻意不收整个 ``ConversationUnitOfWork``：``MindService`` 只用这两块，
     把参数收窄之后单元测试可以用轻量替身，而不必伪造一个完整事务上下文
@@ -434,6 +450,68 @@ class MindContext(Protocol):
 
     @property
     def reflections(self) -> AgentReflectionRepository: ...
+
+
+class PreferenceMatcher(Protocol):
+    """「这条消息和**她**的偏好有多相关」，按偏好逐条打分。
+
+    **与 ``InterestScorer`` 的关键区别**：后者算的是"和**发送者**的兴趣有多像"，
+    语义是错的（群里 A 聊他自己喜欢的摄影，她凭什么插话？）。
+    这条算的是"和**她自己**的偏好有多像"。
+
+    **必须逐条返回，不能只返回一个总分**：调用方要按"命中强度 × 偏好强度"
+    加权，还要知道命中的是喜欢还是讨厌——两者的语气指引完全不同。
+    """
+
+    async def score_groups(
+        self, *, text: str | None, groups: Mapping[str, Sequence[str]]
+    ) -> dict[str, float]: ...
+
+
+class PreferenceRepository(Protocol):
+    """长出来的偏好（``agent_preferences``）。
+
+    **种子偏好不走这里**：那是设定（文件），这是经历（表）。
+    """
+
+    async def active(self, agent_id: str) -> Sequence[LearnedPreference]:
+        """``curious`` + ``like`` 两类，按强度降序。归档的不返回。"""
+        ...
+
+    async def candidates(
+        self, agent_id: str, *, since: datetime
+    ) -> Sequence[tuple[str, tuple[str, ...], int]]:
+        """``(topic_key, endorsers, seen_count)``——给 G2 交叉验证用。"""
+        ...
+
+    async def record_candidate(
+        self,
+        *,
+        agent_id: str,
+        topic_key: str,
+        topic: str,
+        endorser: str,
+        occurred_at: datetime,
+    ) -> None:
+        """记一次"某人推荐了某样东西"。
+
+        **``endorser`` 必须是别人**（``sender != agent``）。这是防回音室的
+        第一道闸门 G1，由调用方保证。
+        """
+        ...
+
+    async def promote(
+        self, *, agent_id: str, topic_key: str, state: str, strength: float
+    ) -> None: ...
+
+    async def decay(
+        self, *, agent_id: str, now: datetime, half_life_days: int, archive_days: int
+    ) -> int:
+        """按"多久没人提起"降权/归档。返回归档条数。
+
+        ``now`` 由调用方传入而不是仓储自己读时钟：可重放、可测。
+        """
+        ...
 
 
 class ConversationUnitOfWork(UnitOfWork, Protocol):
@@ -451,6 +529,7 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     thoughts: AgentThoughtRepository
     reflections: AgentReflectionRepository
     nudges: NudgeLedger
+    preferences: PreferenceRepository
 
 
 @dataclass(frozen=True, kw_only=True)

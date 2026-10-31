@@ -145,11 +145,16 @@ def create_app(
                 app_container.settings.quiet_hours_start,
                 app_container.settings.quiet_hours_end,
             ],
-            # W4 主动接话：默认关闭，开放前必须跑过 calibrate_interest
+            # 主动接话（群聊）。默认关闭，开放前必须跑过 calibrate_interest
             "interest": {
                 "open": app_container.settings.interest_open,
                 "threshold": app_container.settings.interest_threshold,
-                "min_terms": app_container.settings.interest_min_terms,
+            },
+            # 她自己的口味：关掉这个她的回复会变得没有主见（"都行"）。
+            "preferences": {
+                "enabled": app_container.settings.preference_enabled,
+                "file": app_container.settings.preference_file,
+                "learn": app_container.settings.preference_learn_enabled,
             },
             # 心智状态总开关。放在 /health 里是为了能一眼确认"她到底有没有状态"——
             # 排查"回复怎么突然变冷了"时第一个要问的就是这个。

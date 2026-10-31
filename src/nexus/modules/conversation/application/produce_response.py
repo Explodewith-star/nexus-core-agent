@@ -43,6 +43,7 @@ from nexus.modules.conversation.application.ports import (
     EvidenceRepository,
     OutboxMessage,
 )
+from nexus.modules.conversation.application.preference import PreferenceService
 from nexus.modules.conversation.application.prompt import StableBlocks
 from nexus.modules.conversation.application.reply_pipeline import (
     ReplyOutcome,
@@ -158,6 +159,18 @@ class ProduceResponseCommand:
     该被记住的人"，由调用方明确指定比隐式推导可靠。
     """
 
+    follow_up: str = ""
+    """她自己挑起的这一轮（P5）：为什么要现在开口。
+
+    非空即表示**没有新消息**——她回头看了一个悬着的话头。它会作为
+    额外指令进入提示词，同时让参与策略走 ``FOLLOW_UP`` 分支、额度计主动。
+    """
+    preference: str = ""
+    """这条消息命中了她哪条口味、她会怎么反应。由 worker 算好传入。
+
+    为什么由 worker 算：它已经读了这条消息的正文，而且参与决策也要用同一个
+    分数。在 produce_response 里再算一次会多一次 embedding 调用。
+    """
     turn: TurnContext | None = None
     """这个会话里"上一轮是谁在跟她说"。对话延续判定要它（第二阶段）。
 
@@ -186,11 +199,14 @@ class ProduceResponseHandler:
         *,
         claim_extractor: ClaimExtractor | None = None,
         mind: MindService | None = None,
+        preferences: PreferenceService | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._pipeline = pipeline
         self._claim_extractor = claim_extractor
+        #: ``None`` = 她没有偏好系统，不会长出新爱好（也不注入命中）。
+        self._preferences = preferences
         #: ``None`` = 没接入心智状态，回复与引入之前逐字节一致。
         self._mind = mind
 
@@ -244,6 +260,8 @@ class ProduceResponseHandler:
                         addressed_to=command.addressed_to,
                         batch_size=command.batch_size,
                         mind=snapshot.render() if snapshot is not None else "",
+                        preference=command.preference,
+                        extra_instruction=command.follow_up,
                         # 总开关同时决定"要不要产出独白"：关掉时提示词逐字回到
                         # 引入之前，这样它才真的能用来隔离问题。
                         collect_thought=snapshot is not None,
@@ -304,6 +322,7 @@ class ProduceResponseHandler:
                         spoke=sendable,
                         text=command.signal.text,
                     )
+                await self._learn_preference(command, reply, now)
 
                 await uow.commit()
         except DomainError as error:
@@ -318,6 +337,39 @@ class ProduceResponseHandler:
                 downgrades=downgrades,
             )
         )
+
+    async def _learn_preference(
+        self,
+        command: ProduceResponseCommand,
+        reply: ReplyOutcome,
+        now: datetime,
+    ) -> None:
+        """P4：她这轮被打动了、且对方真的推荐了某样东西 → 记一次候选。
+
+        **位置在 outbox 之后、commit 之前**：学不到爱好不该影响回复发出去；
+        但它要和这一轮在同一个事务里提交，否则"她当时是什么感觉"和
+        "她因此喜欢上了什么"会脱节。
+
+        **G1 在这里的第二重实现**：``endorser`` 取的是**发送者**，
+        她自己的消息根本进不到这条路径（她的回复走通道回采，那时
+        ``sender == agent``，``PreferenceService.observe`` 会直接拒绝）。
+        """
+        if self._preferences is None or reply.draft is None:
+            return
+        candidate = reply.draft.noticed.strip()
+        if not candidate:
+            return
+        try:
+            await self._preferences.observe(
+                agent_id=command.channel_user_id or "",
+                candidate=candidate,
+                endorser=command.message.sender_channel_user_id,
+                now=now,
+                source_text=command.signal.text,
+                feeling=reply.draft.feeling,
+            )
+        except Exception as exc:  # pragma: no cover - 学习是增强项
+            LOGGER.warning("preference.learn_failed", error=str(exc))
 
     async def _verify_extracted_claims(
         self,

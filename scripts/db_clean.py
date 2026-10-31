@@ -47,6 +47,8 @@ _TABLES = (
     # "重置开发环境"之后她仍然记得上次测试时被冒犯过，症状是
     # "刚建的库她还带着昨天的坏心情"。
     "agent_moods",
+    # 她长出来的口味。不清的话"重置环境"之后她仍然带着上一轮的爱好。
+    "agent_preferences",
     "relationship_states",
     "agent_thoughts",
     "agent_reflections",

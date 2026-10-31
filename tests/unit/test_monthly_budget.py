@@ -124,6 +124,10 @@ class StubSource:
         self.calls += 1
         return ()
 
+    async def find_open_threads(self, *, since, limit):  # type: ignore[no-untyped-def]
+        # 主动接话头默认关闭，这条路径在预算用例里不该被走到。
+        raise AssertionError("预算用例不该触发主动接话")
+
 
 class StubHistory:
     async def recent_messages(self, *, conversation_id, cursor, limit):  # type: ignore[no-untyped-def]

@@ -121,9 +121,14 @@ async def _seed(session_factory: async_sessionmaker[AsyncSession]) -> None:
     async with session_factory() as session:
         await session.execute(
             text(
+                # 实例 id 必须与真实数据错开：``uq_channel_identities_external`` 是
+                # (tenant, instance, user) 唯一，而开发机上有一条真实平台写入的
+                # ('t1', 'wx-1', 'wxid_x')。用 ``ON CONFLICT DO NOTHING`` 时那条冲突
+                # 会让本次插入被**静默跳过**，随后 fact_records 直接 FK 失败——
+                # 症状是"单独跑全过、真机上跑过之后再跑就红"。
                 "INSERT INTO channel_identities (identity_id, tenant_id, channel_type, "
                 "channel_instance_id, channel_user_id, display_name, first_seen_at, last_seen_at) "
-                "VALUES (:i, :t, 'wechat_desktop', 'wx-1', 'wxid_x', '小鱼', :n, :n) "
+                "VALUES (:i, :t, 'wechat_desktop', 'wx-forget', 'wxid_x', '小鱼', :n, :n) "
                 "ON CONFLICT DO NOTHING"
             ),
             {"i": IDENTITY, "t": TENANT, "n": NOW},
@@ -172,8 +177,8 @@ async def _seed(session_factory: async_sessionmaker[AsyncSession]) -> None:
         await session.execute(
             text(
                 "INSERT INTO conversations (conversation_id, tenant_id, channel_type, "
-                "channel_instance_id, kind, title) VALUES (:c, :t, 'wechat_desktop', 'wx-1', "
-                "'direct', '测试')"
+                "channel_instance_id, kind, title) VALUES (:c, :t, 'wechat_desktop', "
+                "'wx-forget', 'direct', '测试')"
             ),
             {"c": CONVERSATION, "t": TENANT},
         )

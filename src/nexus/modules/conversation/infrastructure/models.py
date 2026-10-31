@@ -24,7 +24,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from nexus.shared.infra.db import Base
@@ -330,4 +330,36 @@ class NudgeLogRow(Base):
     __table_args__ = (
         Index("ix_nudge_log_user_time", "agent_id", "channel_user_id", "occurred_at"),
         Index("ix_nudge_log_time", "agent_id", "occurred_at"),
+    )
+
+
+class AgentPreferenceRow(Base):
+    """她从互动里**长出来**的偏好。
+
+    与种子偏好（``config/preferences/*.json``）分开：那是设定，这是经历。
+    与 ``fact_records`` 物理隔离：那是"用户说过的事实"，要能进证据池；
+    她的偏好是她自己的，混进去会让门禁拿"她爱吃火锅"去核验她的话。
+    """
+
+    __tablename__ = "agent_preferences"
+
+    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    topic_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    topic: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(Text, nullable=False)
+    strength: Mapped[float] = mapped_column(Float, nullable=False)
+    #: 推荐过这个东西的**人**（去重）。≥2 个不同的人推荐过才转正——
+    #: 一个人重复三次只是他自己的爱好。
+    endorsers: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, server_default=text("'{}'::text[]")
+    )
+    seen_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("strength >= 0 AND strength <= 1", name="ck_pref_strength"),
+        CheckConstraint("seen_count >= 1", name="ck_pref_seen_positive"),
+        CheckConstraint("state IN ('curious', 'like', 'archived')", name="ck_pref_state"),
+        Index("ix_agent_preferences_state", "agent_id", "state", "last_seen_at"),
     )

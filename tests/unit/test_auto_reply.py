@@ -32,6 +32,9 @@ from nexus.modules.conversation.application.ports import (
     PendingMessage,
     RecalledMessage,
 )
+from nexus.modules.conversation.application.preference import (
+    PreferenceSnapshot,
+)
 from nexus.modules.conversation.application.produce_response import (
     ProduceResponseHandler,
     ProduceResponseResult,
@@ -41,6 +44,12 @@ from nexus.modules.conversation.application.reply_pipeline import ReplyOutcome
 from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
     ParticipationReason,
+)
+from nexus.modules.conversation.domain.preference import (
+    Preference,
+    PreferenceHit,
+    PreferenceKind,
+    PreferenceState,
 )
 from nexus.modules.conversation.domain.send_quota import (
     QuotaReason,
@@ -103,6 +112,10 @@ class FakeSource:
     ) -> Sequence[PendingMessage]:
         self.calls.append({"since": since, "exclude_sender": exclude_sender, "limit": limit})
         return self.rows[:limit]
+
+    async def find_open_threads(self, *, since: datetime, limit: int) -> Sequence[PendingMessage]:
+        self.calls.append({"open_threads_since": since, "limit": limit})
+        return []
 
 
 @dataclass
@@ -404,33 +417,51 @@ async def test_directed_message_is_billed_as_passive() -> None:
     assert producer.commands[0].quota.allowed is True
 
 
-# ------------------------------------------------------------------ 兴趣分（W4）
+# ------------------------------------------------------- 她自己的口味（P 系列）
 
 
 @dataclass
-class FakeInterestProfile:
-    terms: list[str] = field(default_factory=list)
-    asked: bool = False
+class FakePreferenceService:
+    """只做三件事：给出命中、判断值不值得开口、记下被问过什么。"""
 
-    async def interest_terms(self, **kwargs: object) -> Sequence[str]:
-        self.asked = True
-        return self.terms
+    hit: PreferenceHit | None = None
+    chimed: bool = True
+    texts: list[str | None] = field(default_factory=list)
 
+    async def load(self, *, agent_id: str, text: str | None) -> PreferenceSnapshot:
+        self.texts.append(text)
+        return PreferenceSnapshot(seeds=HOTPOT, hit=self.hit)
 
-@dataclass
-class FakeInterestScorer:
-    value: float = 0.0
-    calls: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
-
-    async def score(self, *, text: str | None, terms: Sequence[str]) -> float:
-        self.calls.append((text or "", tuple(terms)))
-        return self.value
+    def should_chime_in(self, hit: PreferenceHit | None) -> bool:
+        return self.chimed and hit is not None
 
 
-def worker_with_interest(
+HOTPOT = (
+    Preference(
+        pref_id="hotpot",
+        kind=PreferenceKind.LIKE,
+        strength=0.9,
+        topics=("火锅",),
+        statement="你爱吃火锅",
+        behaviour="眼睛一亮，主动追问吃什么锅底",
+        boundary="别把话题硬拽回火锅，聊完就过去",
+        state=PreferenceState.LIKE,
+    ),
+)
+
+
+def _hotpot_hit(score: float = 0.71) -> PreferenceHit:
+    return PreferenceHit(
+        pref_id="hotpot",
+        kind=PreferenceKind.LIKE,
+        score=score,
+        strength=0.9,
+    )
+
+
+def worker_with_preferences(
     *,
-    profile: FakeInterestProfile | None,
-    scorer: FakeInterestScorer | None,
+    service: FakePreferenceService | None,
     config: AutoReplyConfig = CONFIG,
     rows: list[PendingMessage] | None = None,
 ) -> tuple[AutoReplyWorker, FakeProduce]:
@@ -442,32 +473,42 @@ def worker_with_interest(
             produce=cast(ProduceResponseHandler, producer),
             clock=FixedClock(),
             config=config,
-            interest_profile=cast(Any, profile),
-            interest_scorer=cast(Any, scorer),
+            preferences=cast(Any, service),
         ),
         producer,
     )
 
 
-async def test_interest_is_computed_for_ambient_group_message() -> None:
-    profile = FakeInterestProfile(terms=["摄影", "骑行", "露营"])
-    scorer = FakeInterestScorer(value=0.83)
+OPEN_CONFIG = AutoReplyConfig(
+    agent_channel_user_id=AGENT,
+    think_delay_seconds=(0.0, 0.0),
+    merge_quiet_seconds=0.0,
+    interest_open=True,
+)
 
-    subject, producer = worker_with_interest(profile=profile, scorer=scorer)
+
+async def test_preference_hit_drives_interest_score() -> None:
+    """主动接话的分现在来自**她自己的口味**，不是发言人的画像。
+
+    旧实现打的是「这条消息与发言人兴趣的相似度」，从设计上就不成立：
+    群里 A 聊他自己喜欢的摄影，她凭什么插话。
+    """
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(service=service, config=OPEN_CONFIG)
     await subject.run_once()
 
-    assert producer.commands[0].signal.interest_score == 0.83
-    assert scorer.calls and scorer.calls[0][1] == ("摄影", "骑行", "露营")
+    assert producer.commands[0].signal.interest_score == 0.71
+    assert service.texts  # 确实拿消息正文去打了分
 
 
-async def test_interest_skipped_when_directly_addressed() -> None:
+async def test_preference_skipped_when_directly_addressed() -> None:
     """被 @ 了就该回，没必要先证明"这事我关心"——省一次嵌入。"""
-    profile = FakeInterestProfile(terms=["摄影", "骑行", "露营"])
-    scorer = FakeInterestScorer(value=0.83)
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
 
-    subject, producer = worker_with_interest(
-        profile=profile,
-        scorer=scorer,
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=OPEN_CONFIG,
         rows=[
             pending(
                 content={
@@ -480,37 +521,160 @@ async def test_interest_skipped_when_directly_addressed() -> None:
     await subject.run_once()
 
     assert producer.commands[0].signal.interest_score == 0.0
-    assert scorer.calls == []
+    assert service.texts == []
 
 
-async def test_thin_profile_does_not_score() -> None:
-    """画像只有一两条时不算分：用一个标签代表一个人，判断必然偏。"""
-    profile = FakeInterestProfile(terms=["摄影"])
-    scorer = FakeInterestScorer(value=0.83)
+async def test_interest_closed_means_zero_even_with_hit() -> None:
+    """interest_open=False 时不主动开口——灰度开关不能靠"分数刚好不够高"来兜。"""
+    service = FakePreferenceService(hit=_hotpot_hit(0.95))
 
-    subject, producer = worker_with_interest(
-        profile=profile,
-        scorer=scorer,
-        config=AutoReplyConfig(
-            agent_channel_user_id=AGENT,
-            think_delay_seconds=(0.0, 0.0),
-            interest_min_terms=3,
-            merge_quiet_seconds=0.0,
-        ),
+    subject, producer = worker_with_preferences(service=service)
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.0
+
+
+async def test_below_threshold_hit_does_not_count() -> None:
+    service = FakePreferenceService(hit=_hotpot_hit(0.95), chimed=False)
+
+    subject, producer = worker_with_preferences(service=service, config=OPEN_CONFIG)
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.0
+
+
+async def test_no_preference_service_means_zero() -> None:
+    """没装偏好服务（preference_enabled=False）时这条路径不存在，分数恒 0。"""
+    subject, producer = worker_with_preferences(service=None, config=OPEN_CONFIG)
+
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.0
+
+
+async def test_hit_renders_into_dynamic_block_but_not_stable() -> None:
+    """命中信息进动态段，**不进稳定前缀**——种子里才允许有常量。
+
+    长出来的偏好与命中每轮都可能变，放进前缀等于每轮破一次缓存
+    （命中价是未命中的 1/50）。
+    """
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+    subject, producer = worker_with_preferences(service=service, config=OPEN_CONFIG)
+
+    await subject.run_once()
+
+    assert producer.commands[0].preference != ""
+    assert producer.commands[0].preference not in CONFIG.preferences
+
+
+# ------------------------------------------------- 主动接话头（P5）
+
+
+FOLLOW_UP_CONFIG = replace(
+    CONFIG,
+    follow_up_enabled=True,
+    follow_up_lookback=timedelta(days=3),
+    follow_up_limit=10,
+)
+
+
+@dataclass
+class FakeThreadSource:
+    rows: list[PendingMessage] = field(default_factory=list)
+    open_calls: int = 0
+
+    async def find_pending(
+        self, *, since: datetime, exclude_sender: str | None, limit: int
+    ) -> Sequence[PendingMessage]:
+        return []
+
+    async def find_open_threads(self, *, since: datetime, limit: int) -> Sequence[PendingMessage]:
+        self.open_calls += 1
+        return self.rows[:limit]
+
+
+def old_message(text: str, *, sender: str = "u1", minutes: int = 60) -> PendingMessage:
+    return PendingMessage(
+        message_id="conv-1:9",
+        conversation_id="conv-1",
+        tenant_id="t1",
+        workspace_id=None,
+        channel_type="wechat_desktop",
+        channel_instance_id="wx-1",
+        conversation_kind=ConversationKind.DIRECT,
+        sender_channel_user_id=sender,
+        occurred_at=NOW - timedelta(minutes=minutes),
+        content={"parts": [{"type": "text", "text": text}]},
     )
-    await subject.run_once()
-
-    assert producer.commands[0].signal.interest_score == 0.0
-    assert scorer.calls == []
 
 
-async def test_no_interest_dependencies_means_zero() -> None:
-    """默认装配（interest_open=False）下这条路径不存在，分数恒 0。"""
-    subject, producer = worker_with_interest(profile=None, scorer=None)
+def worker_with_threads(
+    *, rows: list[PendingMessage], config: AutoReplyConfig = FOLLOW_UP_CONFIG
+) -> tuple[AutoReplyWorker, FakeProduce, FakeThreadSource]:
+    producer = FakeProduce(result=silent())
+    source = FakeThreadSource(rows=rows)
+    worker = AutoReplyWorker(
+        source=cast(Any, source),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=config,
+    )
+    return worker, producer, source
 
-    await subject.run_once()
 
-    assert producer.commands[0].signal.interest_score == 0.0
+async def test_follow_up_disabled_never_queries() -> None:
+    """默认关闭时必须**连库都不查**——一个"关掉了但还在扫"的开关不是开关。"""
+    worker, producer, source = worker_with_threads(
+        rows=[old_message("你在干嘛呀")],
+        config=replace(CONFIG, follow_up_enabled=False),
+    )
+
+    await worker.run_once()
+
+    assert source.open_calls == 0
+    assert producer.commands == []
+
+
+async def test_hung_question_triggers_proactive_turn() -> None:
+    worker, producer, _ = worker_with_threads(rows=[old_message("你在干嘛呀")])
+
+    await worker.run_once()
+
+    assert producer.commands
+    command = producer.commands[0]
+    assert command.signal.proactive is True
+    assert command.follow_up
+    assert "你在干嘛呀" in command.follow_up
+
+
+async def test_plain_statement_does_not_trigger() -> None:
+    worker, producer, _ = worker_with_threads(rows=[old_message("今天天气不错")])
+
+    await worker.run_once()
+
+    assert producer.commands == []
+
+
+async def test_agent_own_closing_triggers_open_loop() -> None:
+    """她上次说「回头聊」然后再没下文——这条只可能来自她自己的消息。"""
+    worker, producer, _ = worker_with_threads(
+        rows=[old_message("我先去忙了，下次聊", sender=AGENT, minutes=60 * 24 * 3)]
+    )
+
+    await worker.run_once()
+
+    assert producer.commands
+    assert "下次聊" in producer.commands[0].follow_up
+
+
+async def test_recent_message_is_too_soon_for_follow_up() -> None:
+    """刚安静几分钟就自己接一句，是最像机器的行为。"""
+    worker, producer, _ = worker_with_threads(rows=[old_message("你在干嘛呀", minutes=1)])
+
+    await worker.run_once()
+
+    assert producer.commands == []
 
 
 # -------------------------------------------------------------- 信号提取

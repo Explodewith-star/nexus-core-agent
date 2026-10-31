@@ -105,6 +105,13 @@ class ParticipationReason(StrEnum):
     #: 主动发言被配额或最小间隔拦住。与 ``QUOTA_EXCEEDED`` 分开，因为
     #: 调参时要知道"是它想插嘴但被拦了"还是"对方找它但发太多"。
     PROACTIVE_SUPPRESSED = "proactive_suppressed"
+    #: **她自己接起一个悬着的话头**（P5）。没有新消息、没人点她，
+    #: 是她看见一个话头悬着没人接，自己补了一句。
+    #:
+    #: 与 ``INTEREST_MATCH`` 的区别是"有没有新消息"：那个是有人刚说话、
+    #: 她判断值不值得插；这个是**没有新消息**，她回头看。
+    #: 归入非 directed——它计的是主动额度，风控上看待得比被动回复重一个量级。
+    FOLLOW_UP = "follow_up"
 
     @property
     def is_directed(self) -> bool:
@@ -197,6 +204,12 @@ class ParticipationSignal(ValueObject):
     interest_score: float = 0.0
     nudged: bool = False
     """这条消息是"拍一拍"，且目标是她。"""
+    proactive: bool = False
+    """这一轮**没有新消息**，是她自己决定接起一个悬着的话头（P5）。
+
+    置 ``True`` 时 ``message_id`` 指向她接的那条旧消息，``text`` 是那条消息
+    的正文——生成时要用它当上下文，所以不是空的。
+    """
 
     @property
     def is_directed(self) -> bool:
@@ -306,6 +319,25 @@ class ParticipationPolicy:
                 else ParticipationReason.PROACTIVE_SUPPRESSED
             )
             return self._deny(signal, reason, cost)
+
+        # 她自己接起悬着的话头（P5）。**配额与冷落照常生效**——
+        # 主动开口是最容易被判"机器"的行为，这里不能有特例。
+        if signal.proactive:
+            if stonewalled or hostility >= 2:
+                return self._deny(signal, ParticipationReason.STONEWALLED, cost)
+            if self._is_quiet(now):
+                return self._deny(signal, ParticipationReason.QUIET_HOURS, cost)
+            if is_low_information(signal.text):
+                return self._deny(signal, ParticipationReason.LOW_INFORMATION, cost)
+            if not budget.can_afford(cost):
+                return self._deny(signal, ParticipationReason.BUDGET_EXHAUSTED, cost)
+            return ParticipationDecision(
+                should_reply=True,
+                reason=ParticipationReason.FOLLOW_UP,
+                message_id=signal.message_id,
+                estimated_cost=cost,
+                confidence=0.7,
+            )
 
         # 极端言行触发的暂时冷落。**只拦非硬指向的消息**：
         # @ 她、引用她、私聊仍然要回——冷落不等于装死。
