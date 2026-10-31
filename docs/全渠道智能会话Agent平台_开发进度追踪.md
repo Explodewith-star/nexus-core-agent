@@ -2,9 +2,9 @@
 
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
-> 最后更新：2026-10-31  
-> 当前基线：**706 个测试全绿（主仓 505 unit+contract / 104 integration / 3 live / 通道包 98），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 450（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
+> 最后更新：2026-11-01  
+> 当前基线：**714 个测试全绿（主仓 508 unit+contract / 105 integration / 3 live / 通道包 98），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 613（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
 ---
@@ -592,10 +592,15 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 > 这一节是给「下次打开这个仓库的人」（包括未来的自己）看的。
 > 先读完再动手，能省掉至少半小时的重复排查。
 
-### 9.1 当前状态（2026-10-31 收工）
+### 9.1 当前状态（2026-11-01 收工）
 
-代码全部已提交并推送（`main` → `origin/main`），**无未提交改动**。
+代码全部已提交并推送（`main` → `origin/main`），**无未提交改动**。最新提交 `1e481aa`。
 平台服务与微信通道都已停止；Redis / Postgres 容器仍在运行。
+
+**群聊测试的前置修复已完成**（`fix(P5-R2,P4-R10)`）：群聊召回现在按发言人收窄，
+历史按「成员1/成员2」编号，A 说过的话不会串给 B。目标测试群已定位：
+**`fishTest` → `45019369125@chatroom`**（3 人）。同账号另一个群「西安桌游gogo」
+（`57171225270@chatroom`）是真实群，**不要加白名单**。
 
 重启（两个终端）：
 

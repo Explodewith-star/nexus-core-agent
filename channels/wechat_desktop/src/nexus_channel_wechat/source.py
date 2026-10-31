@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 import time
 from pathlib import Path
@@ -23,6 +24,11 @@ LOGGER = logging.getLogger("nexus.channel.wechat.source")
 
 #: 公众号/系统账号前缀，通道层直接忽略
 _IGNORED_PREFIXES = ("gh_", "weixin", "fmessage", "medianote", "floatbottle")
+
+#: 群消息正文的发送者前缀，形如 ``wxid_abc:\n`` 或 ``12345@chatroom:\n``。
+#: 微信只在**别人**发的群消息上加这个前缀（自己发的没有），直接透传会让模型
+#: 看到"wxid_zmc0nknlz49h22:\n我们能做到吗"，也会污染记忆抽取的原文。
+_GROUP_SENDER_PREFIX = re.compile(r"\A(?P<sender>[A-Za-z0-9_\-@.]+):\r?\n")
 
 
 #: 包内自带的 vendor 副本。默认用它，与任何外部项目无关。
@@ -58,6 +64,20 @@ def load_wechatauto(vendor_path: str = "") -> ModuleType:
     import wechatauto  # 必须在 sys.path 调整后导入
 
     return cast(ModuleType, wechatauto)
+
+
+def _strip_group_sender_prefix(content: str, sender_id: str) -> str:
+    """去掉群消息正文开头的 ``发送者:\\n`` 前缀。
+
+    只在前缀**确实是本条发送者**时才剥，避免误伤正文本身以
+    ``something:\\n`` 开头的情况（例如人自己打的「注意:\\n」）。
+    """
+    if not sender_id:
+        return content
+    match = _GROUP_SENDER_PREFIX.match(content)
+    if match is None or match.group("sender") != sender_id:
+        return content
+    return content[match.end() :]
 
 
 class FixtureSource:
@@ -104,6 +124,7 @@ class WechatDbSource:
         self._message_limit = message_limit
         self._cursors: dict[str, int] = {}
         self._primed = False
+        self._self_names: tuple[str, ...] | None = None
 
     @classmethod
     def open(cls, vendor_path: str = "", **kwargs: Any) -> WechatDbSource:
@@ -171,18 +192,52 @@ class WechatDbSource:
     def _to_raw(
         self, row: dict[str, Any], *, chat_id: str, chat_name: str, is_group: bool
     ) -> RawMessage:
-        content = str(row.get("content") or "")
+        sender_id = str(row.get("sender_username") or "")
+        content = _strip_group_sender_prefix(str(row.get("content") or ""), sender_id)
         return RawMessage(
             chat_id=chat_id,
             chat_name=chat_name,
             is_group=is_group,
-            sender_id=str(row.get("sender_username") or ""),
+            sender_id=sender_id,
             sender_name=str(row.get("nick_name") or ""),
             local_id=int(row.get("local_id") or 0),
             create_time=int(row.get("create_time") or 0),
             text=content,
             msg_type=str(row.get("type") or "text"),
-            mentions_me=bool(self._self_wxid) and f"@{self._self_wxid}" in content,
+            mentions_me=self._mentions_self(content, sender_id),
             quotes_me=bool(self._self_wxid) and self._self_wxid in content,
             raw_content=content,
         )
+
+    def _self_display_names(self) -> tuple[str, ...]:
+        """本账号在 @ 列表里可能出现的名字。
+
+        微信的 `@` 在正文里渲染成 **昵称**（``@我真的不是肥鱼``）而不是 wxid，
+        只比 wxid 永远命中不了。群昵称与备注都算上以覆盖改名过的情况。
+        """
+        if self._self_names is not None:
+            return self._self_names
+        names: list[str] = []
+        try:
+            info = self._db.get_self_info() or {}
+        except Exception as exc:
+            LOGGER.debug("读取自身信息失败：%s", exc)
+            info = {}
+        for key in ("nick_name", "remark"):
+            value = str(info.get(key) or "").strip()
+            if value and value not in names:
+                names.append(value)
+        self._self_names = tuple(names)
+        return self._self_names
+
+    def _mentions_self(self, content: str, sender_id: str) -> bool:
+        if not self._self_wxid or sender_id == self._self_wxid:
+            return False
+        if f"@{self._self_wxid}" in content:
+            return True
+        for name in self._self_display_names():
+            # 微信在 @ 名字后面插 U+2005 窄空格，用它或空白/结尾做边界，
+            # 否则「@肥鱼干」会误判成 @ 了「肥鱼」。
+            if re.search(rf"@{re.escape(name)}(?=\s|\u2005|$)", content):
+                return True
+        return False

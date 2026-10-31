@@ -11,16 +11,22 @@ class FakeDb:
         self,
         sessions: list[dict[str, Any]],
         messages: dict[str, list[dict[str, Any]]],
+        *,
+        self_info: dict[str, Any] | None = None,
     ) -> None:
         self.wxid = "wxid_bot"
         self._sessions = sessions
         self._messages = messages
+        self._self_info = self_info or {}
 
     def get_sessions(self, limit: int = 60) -> list[dict[str, Any]]:
         return self._sessions[:limit]
 
     def get_messages(self, chat_id: str, limit: int = 25) -> list[dict[str, Any]]:
         return self._messages.get(chat_id, [])[:limit]
+
+    def get_self_info(self) -> dict[str, Any]:
+        return self._self_info
 
 
 def message_row(local_id: int, *, create_time: int, sender: str = "wxid_a") -> dict[str, Any]:
@@ -135,3 +141,91 @@ def test_message_text_and_sender_are_mapped() -> None:
     assert message.sender_id == "wxid_zzz"
     assert message.text == "消息 7"
     assert message.msg_type == "文本"
+
+
+# ---------------------------------------------------------------- 群消息前缀
+def test_group_sender_prefix_is_stripped() -> None:
+    now = int(time.time())
+    row = message_row(9, create_time=now - 1, sender="wxid_zzz")
+    row["content"] = "wxid_zzz:\n我们能做到吗"
+    db = db_with([row], chat_id="12345@chatroom")
+    source = WechatDbSource(db, startup_backlog_seconds=60)
+
+    message = source.poll()[0]
+
+    assert message.text == "我们能做到吗"
+    assert message.raw_content == "我们能做到吗"
+
+
+def test_self_message_without_prefix_is_untouched() -> None:
+    now = int(time.time())
+    row = message_row(9, create_time=now - 1, sender="wxid_bot")
+    row["content"] = "链路已握手"
+    db = db_with([row], chat_id="12345@chatroom")
+    source = WechatDbSource(db, self_wxid="wxid_bot", startup_backlog_seconds=60)
+
+    assert source.poll()[0].text == "链路已握手"
+
+
+def test_prefix_of_someone_else_is_not_stripped() -> None:
+    now = int(time.time())
+    row = message_row(9, create_time=now - 1, sender="wxid_zzz")
+    row["content"] = "wxid_other:\n正文"
+    db = db_with([row], chat_id="12345@chatroom")
+    source = WechatDbSource(db, startup_backlog_seconds=60)
+
+    assert source.poll()[0].text == "wxid_other:\n正文"
+
+
+# --------------------------------------------------------------------- @ 我
+def _db_with_mention(content: str, *, sender: str = "wxid_zzz") -> FakeDb:
+    now = int(time.time())
+    row = message_row(11, create_time=now - 1, sender=sender)
+    row["content"] = content
+    return FakeDb(
+        sessions=[{"username": "12345@chatroom", "nick_name": "技术群"}],
+        messages={"12345@chatroom": [row]},
+        self_info={"username": "wxid_bot", "nick_name": "肥鱼", "remark": ""},
+    )
+
+
+def test_mention_by_nickname_is_detected() -> None:
+    source = WechatDbSource(
+        _db_with_mention("@肥鱼\u2005你看这个"), self_wxid="wxid_bot", startup_backlog_seconds=60
+    )
+
+    assert source.poll()[0].mentions_me is True
+
+
+def test_mention_by_remark_is_detected() -> None:
+    db = _db_with_mention("@老鱼 你在吗")
+    db._self_info = {"username": "wxid_bot", "nick_name": "肥鱼", "remark": "老鱼"}
+    source = WechatDbSource(db, self_wxid="wxid_bot", startup_backlog_seconds=60)
+
+    assert source.poll()[0].mentions_me is True
+
+
+def test_longer_nickname_is_not_a_mention() -> None:
+    source = WechatDbSource(
+        _db_with_mention("@肥鱼干 你好"), self_wxid="wxid_bot", startup_backlog_seconds=60
+    )
+
+    assert source.poll()[0].mentions_me is False
+
+
+def test_own_message_is_never_a_mention() -> None:
+    source = WechatDbSource(
+        _db_with_mention("@肥鱼 自问自答", sender="wxid_bot"),
+        self_wxid="wxid_bot",
+        startup_backlog_seconds=60,
+    )
+
+    assert source.poll()[0].mentions_me is False
+
+
+def test_mention_by_wxid_still_works() -> None:
+    source = WechatDbSource(
+        _db_with_mention("@wxid_bot 帮忙看下"), self_wxid="wxid_bot", startup_backlog_seconds=60
+    )
+
+    assert source.poll()[0].mentions_me is True
