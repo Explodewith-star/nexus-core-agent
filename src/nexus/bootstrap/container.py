@@ -12,10 +12,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from nexus.modules.conversation.application.auto_reply import AutoReplyConfig, AutoReplyWorker
+from nexus.modules.conversation.application.auto_reply import (
+    AutoReplyConfig,
+    AutoReplyWorker,
+    MonthlyBudgetExceeded,
+)
 from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
 from nexus.modules.conversation.application.produce_response import ProduceResponseHandler
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
@@ -137,6 +141,25 @@ def _make_ensure_conversation(
     return ensure_conversation
 
 
+async def _month_cost(session_factory: async_sessionmaker[AsyncSession]) -> int:
+    """本月累计模型成本（微美元）。
+
+    不按租户过滤：当前是单租户部署，所有事件都落在同一个 ``tenant_id`` 上。
+    多租户时这里必须改成按租户聚合——否则一个租户的花费会掐掉别人的额度。
+    """
+    async with session_factory() as session:
+        return int(
+            (
+                await session.execute(
+                    text(
+                        "SELECT coalesce(sum(cost_micro_usd), 0) FROM chat_actions "
+                        "WHERE occurred_at >= date_trunc('month', now())"
+                    )
+                )
+            ).scalar_one()
+        )
+
+
 def build_container(
     settings: Settings | None = None,
     *,
@@ -251,6 +274,15 @@ def build_container(
         else None
     )
 
+    # 月度成本闸：预算没有后果就只是装饰。查间隔默认 5 分钟——
+    # 每条消息都跑一次月度 SUM 等于给每次回复加一次聚合查询。
+    budget = MonthlyBudgetExceeded(
+        lambda: _month_cost(session_factory),
+        limit_micro_usd=settings.monthly_budget_micro_usd,
+        interval_seconds=settings.budget_check_interval_seconds,
+        clock=resolved_clock,
+    )
+
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
     # 发出去的消息当新入站消息再回一遍。这里不抛错——本地只做接入调试时
     # 关掉自动回复是合理用法——但会在 /health 里显式暴露未就绪。
@@ -264,6 +296,7 @@ def build_container(
             memory=conversation_memory,
             recall=episodic_recall,
             forget_gate=forget_gate,
+            budget=budget,
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 lookback_seconds=settings.auto_reply_lookback_seconds,
@@ -277,6 +310,14 @@ def build_container(
             ),
         )
 
+    # 月度成本闸：预算没有后果就只是装饰。查间隔默认 5 分钟——
+    # 每条消息都跑一次月度 SUM 等于给每次回复加一次聚合查询。
+    budget = MonthlyBudgetExceeded(
+        lambda: _month_cost(session_factory),
+        limit_micro_usd=settings.monthly_budget_micro_usd,
+        interval_seconds=settings.budget_check_interval_seconds,
+        clock=resolved_clock,
+    )
     return Container(
         settings=settings,
         engine=engine,

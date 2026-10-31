@@ -123,6 +123,17 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **系统模板回复（遗忘确认这类）也要写 `chat_actions`**。它走 pipeline 的
   `forced_reply` 分支，仍然过 `ProduceResponseHandler`——绕过它就会让这条消息被
   反复重扫、反复问一遍。
+- **陈述核验只守「关于对方 / 本次对话」的断言，不要扩到技术判断**。第一版把
+  "具体数字、版本号、命令、错误码"也算成需要证据的陈述，实测让它写一条删除日志的
+  命令时抽出 8 条全无据可依、整条回复被拦。这类判断在本产品里没有可查语料
+  （没有文档库），永远无法满足——把闸门架在永远满足不了的地方等于把 Agent 变哑巴。
+- **核验用完的 token 要并进 `draft.usage`**。它是一次真实模型调用，不并进去
+  `cost_micro_usd` 会系统性少算一整趟，正是 P4-R8 要防的错账。
+- **空模型输出判可重试，不要判 `invalid_value`**。实测同一问题偶发拿到
+  `content=''`，判成不可重试就被 `abandon` 掉，用户看到"它不回我"而原因跟问题无关。
+- **可观测查询放在 `bootstrap/observability.py`**，不要塞进某个模块的 interface：
+  它天然跨 `chat_actions` / `fact_records` / `audit_log`，硬塞进任一模块都会让那个
+  模块知道别人的表。trace 用 `message_id` join 还原端到端，**不需要加 trace_id 列**。
 - **测试文件名不能跨目录重名**。`tests/unit/x.py` 与 `tests/integration/x.py` 同时存在会让
   mypy 报 "Duplicate module"，且 `pytest` 收集行为不确定。
 - **跑集成测试前必须停掉本地平台服务**。服务的 outbox relay 每秒扫 `outbox` 表，与测试的

@@ -32,6 +32,8 @@ from fastapi import FastAPI
 
 from nexus import __version__
 from nexus.bootstrap.container import Container, build_container
+from nexus.bootstrap.observability import ObservabilityService
+from nexus.bootstrap.observability import build_router as build_observability_router
 from nexus.modules.conversation.interface.http import InternalApi, build_router
 from nexus.modules.knowledge.interface.http import ForgetApi
 from nexus.modules.knowledge.interface.http import build_router as build_forget_router
@@ -109,6 +111,15 @@ def create_app(
         build_forget_router(ForgetApi(executor=app_container.forget_executor)),
         prefix="/internal",
     )
+    app.include_router(
+        build_observability_router(
+            ObservabilityService(
+                session_factory=app_container.session_factory,
+                monthly_budget_micro_usd=app_container.settings.monthly_budget_micro_usd,
+            )
+        ),
+        prefix="/internal",
+    )
 
     @app.get("/health", tags=["ops"])
     async def health() -> dict[str, object]:
@@ -119,6 +130,8 @@ def create_app(
             "relay_enabled": enable_relay,
             "auto_reply_ready": enable_auto_reply and app_container.auto_reply_worker is not None,
             "recall_ready": app_container.episodic_recall.enabled,
+            "forget_gate_ready": app_container.forget_gate is not None,
+            "monthly_budget_micro_usd": app_container.settings.monthly_budget_micro_usd,
         }
 
     return app

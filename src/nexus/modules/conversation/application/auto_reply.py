@@ -33,7 +33,7 @@ import contextlib
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import structlog
@@ -144,6 +144,59 @@ class AutoReplyConfig:
     def rules_for(self, kind: ConversationKind) -> str:
         """按会话类型选人设。私聊与群聊的社交语境完全不同，不能共用一份。"""
         return self.direct_rules if kind is ConversationKind.DIRECT else self.group_rules
+
+
+class MonthlyBudgetExceeded:
+    """月度成本闸。
+
+    Port 形状刻意只有一个方法：worker 只需要知道"这个月还能不能花钱"，
+    不需要认识 ``chat_actions`` 表或成本怎么算。
+
+    检查有间隔（默认 5 分钟）：每条消息都跑一次月度 SUM 等于给每次回复加一次
+    聚合查询，而预算本来就是个慢变量。
+    """
+
+    def __init__(
+        self,
+        spent: Callable[[], Awaitable[int]],
+        *,
+        limit_micro_usd: int,
+        interval_seconds: float,
+        clock: Clock,
+    ) -> None:
+        self._spent = spent
+        self._limit = limit_micro_usd
+        self._interval = interval_seconds
+        self._clock = clock
+        self._checked_at: datetime | None = None
+        self._exceeded = False
+
+    @property
+    def enabled(self) -> bool:
+        return self._limit > 0
+
+    async def allows(self) -> bool:
+        if not self.enabled:
+            return True
+        now = self._clock.now()
+        if (
+            self._checked_at is not None
+            and (now - self._checked_at).total_seconds() < self._interval
+        ):
+            return not self._exceeded
+        self._checked_at = now
+        try:
+            used = await self._spent()
+        except Exception as exc:  # 查不到成本不该让回复停摆
+            structlog.get_logger(__name__).warning("budget.check_failed", error=str(exc))
+            self._exceeded = False
+            return True
+        self._exceeded = used >= self._limit
+        if self._exceeded:
+            structlog.get_logger(__name__).warning(
+                "budget.monthly_exceeded", used_micro_usd=used, limit_micro_usd=self._limit
+            )
+        return not self._exceeded
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -367,6 +420,7 @@ class AutoReplyWorker:
         memory: ConversationMemory | None = None,
         recall: EpisodicRecall | None = None,
         forget_gate: MemoryForgetGate | None = None,
+        budget: MonthlyBudgetExceeded | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -377,12 +431,18 @@ class AutoReplyWorker:
         self._memory = memory
         self._recall = recall
         self._forget_gate = forget_gate
+        self._budget = budget
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
 
     async def run_once(self) -> AutoReplyTick:
         now = self._clock.now()
+        # 预算闸在扫描之前：这个月已经超了就别再花钱生成。
+        # 消息保持 pending 不写 chat_actions——等下个月自动恢复，
+        # 而超期的消息本来就会被 lookback 自然淘汰。
+        if self._budget is not None and not await self._budget.allows():
+            return AutoReplyTick(error="budget_exhausted")
         pending = await self._source.find_pending(
             since=now - timedelta(seconds=self._config.lookback_seconds),
             exclude_sender=self._config.agent_channel_user_id,

@@ -123,6 +123,17 @@ class Settings(BaseSettings):
         description="部分证据的陈述是否放行。默认放行：聊天场景里因为一句半有依据的话"
         "就整条不发，体验上等于突然不理人。",
     )
+    monthly_budget_micro_usd: int = Field(
+        default=0,
+        ge=0,
+        description="月度模型成本上限（微美元）。0 = 不限制。超限后自动回复停止生成，"
+        "并在 /internal/stats 里标记 exceeded——预算没有后果就只是装饰。",
+    )
+    budget_check_interval_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description="多久查一次月度成本。每条消息都查一次等于给每次回复加一次聚合查询。",
+    )
     forget_gate_enabled: bool = Field(
         default=True,
         description="识别会话里的「忘掉我的某某」并先问确认。关闭后只能走 POST /internal/forget。",
