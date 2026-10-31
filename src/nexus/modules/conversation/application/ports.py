@@ -255,6 +255,14 @@ class SendLedgerQuery(Protocol):
         self, *, conversation_id: str, since: datetime
     ) -> Sequence[SendRecord]: ...
 
+    async def count_proactive(self, *, since: datetime) -> int:
+        """**跨所有会话**的主动发言条数（全局兜底额度用）。
+
+        与 ``recent_sends`` 分开而不是加个参数：两者的作用域不同，
+        混成一个方法会让"这次查的是哪个群"变成第 N 个隐式约定。
+        """
+        ...
+
 
 class InterestScorer(Protocol):
     """「这条消息和这个人的兴趣有多相关」，0~1（W4）。

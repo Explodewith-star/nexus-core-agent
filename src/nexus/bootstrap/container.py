@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from redis.asyncio import Redis
@@ -406,6 +407,10 @@ def build_container(
                 max_chars=settings.auto_reply_max_chars,
                 group_max_chars=settings.auto_reply_group_max_chars,
                 interest_open=settings.interest_open,
+                interest_shadow=settings.interest_shadow,
+                interest_alive_window=timedelta(minutes=settings.interest_alive_minutes),
+                interest_alive_min_messages=settings.interest_alive_min_messages,
+                proactive_max_chars=settings.proactive_group_max_chars,
                 follow_up_enabled=settings.follow_up_enabled,
                 preferences=seed_preferences_text,
                 quota=SendQuotaConfig(
@@ -415,6 +420,7 @@ def build_container(
                     group_daily=settings.send_quota_group_daily,
                     proactive_daily=settings.send_quota_proactive_daily,
                     proactive_min_gap_minutes=settings.send_quota_proactive_gap_minutes,
+                    proactive_global_daily=settings.send_quota_proactive_global_daily,
                 ),
                 think_delay_seconds=(
                     settings.auto_reply_think_delay_min_seconds,

@@ -104,6 +104,10 @@ class AutoReplyConfig:
     """是否允许她主动接起悬着的话头（P5）。**默认关**，见 ``_follow_up_once``。"""
     follow_up_open_loop: bool = True
     """是否允许她回头提自己说过的"下次聊"。只在私聊生效。"""
+    interest_alive_window: timedelta = timedelta(minutes=30)
+    """群聊判"还热着"的时间窗。"""
+    interest_alive_min_messages: int = 2
+    """窗内至少几条别人发的消息才算"有人在聊"（含当前这条）。"""
     follow_up_lookback: timedelta = timedelta(days=3)
     """往回想多久。超过三天的问句现在接一句只会让人莫名其妙。"""
     follow_up_limit: int = 10
@@ -149,6 +153,20 @@ class AutoReplyConfig:
     技术类回答经常撞 200 上限被截断，200 更适合闲聊而不是答疑。"""
 
     group_max_chars: int = 200
+    proactive_max_chars: int = 40
+    """**主动插话**的字数上限，比群聊被动回复更短。
+
+    真人水群就是一两句（"我也想吃！牛油锅还是清汤？" 14 字）。而字数不只
+    影响观感，还直接影响**打字时长**：4 字/秒下 40 字约 20 秒，180 字要 60 秒
+    以上——"这个人打字怎么这么久"本身就是机器指纹。
+    """
+    interest_shadow: bool = True
+    """影子模式：命中只记账、**不发送**。
+
+    **默认 ``True`` 是刻意选的失败方向**：如果你打开了 ``interest_open``
+    却忘了配这一项，得到的是"她判断了但没说"（可回滚、可审查），
+    而不是"她按一套没验证过的标准在群里开口了"（不可撤回）。
+    """
     """群聊的字数上限，必须比私聊短。
 
     真机实测：群里被问「帮我列一下 redis 内存满了该先看哪几个指标」，模型
@@ -230,6 +248,8 @@ class AutoReplyConfig:
             raise ValueError("max_chars 必须为正")
         if self.group_max_chars <= 0:
             raise ValueError("group_max_chars 必须为正")
+        if self.proactive_max_chars <= 0:
+            raise ValueError("proactive_max_chars 必须为正")
         if self.merge_quiet_seconds < 0:
             raise ValueError("merge_quiet_seconds 不能为负")
         if self.merge_max_wait_seconds < 0:
@@ -766,6 +786,8 @@ def to_produce_command(
     nudged: bool = False,
     preference: str = "",
     follow_up: str = "",
+    proactive: bool = False,
+    shadow: bool = False,
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -822,7 +844,11 @@ def to_produce_command(
         recalled_messages=recalled,
         forced_reply=forced_reply,
         evidence=evidence,
-        max_chars=config.max_chars_for(pending.conversation_kind),
+        max_chars=(
+            config.proactive_max_chars
+            if proactive
+            else config.max_chars_for(pending.conversation_kind)
+        ),
         quota=quota,
         addressed_to=addressed_to,
         merged_message_ids=tuple(item.message_id for item in batch),
@@ -834,6 +860,7 @@ def to_produce_command(
         turn=turn,
         preference=preference,
         follow_up=follow_up,
+        shadow=shadow,
     )
 
 
@@ -952,14 +979,25 @@ class AutoReplyWorker:
         quota = await self._quota_decision(item, now)
         snapshot = await self._preference_snapshot(item)
         # 命中分同时用于两件事：参与决策（要不要开口）与注入（她会怎么反应）。
+        # 注意"被拦住"只影响**要不要开口**，不影响注入：那条消息 @ 了别人时
+        # 她不该插嘴，但如果里面踩了她的雷，她仍然该知道自己被踩了。
+        blocker = self._chime_in_blocker(item, history_messages, now=now)
         interest = (
             snapshot.hit.score
             if self._config.interest_open
+            and blocker is None
             and snapshot.hit is not None
             and self._preferences is not None
             and self._preferences.should_chime_in(snapshot.hit)
             else 0.0
         )
+        if blocker is not None and snapshot.hit is not None and self._config.interest_open:
+            structlog.get_logger(__name__).info(
+                "auto_reply.chime_in_blocked",
+                reason=blocker,
+                pref=snapshot.hit.pref_id,
+                score=round(snapshot.hit.score, 3),
+            )
         preference_hint = snapshot.render_hint()
         # 群聊才标「谁在问」：私聊只有两个人，标了反而啰嗦
         conjunction = item.conversation_kind is not ConversationKind.DIRECT
@@ -1007,6 +1045,9 @@ class AutoReplyWorker:
             turn=derive_turn_context(history_messages, agent_id=self._config.agent_channel_user_id),
             nudged=_is_nudge(item),
             preference=preference_hint,
+            # 有命中分 = 这一轮是"她自己想说话"，不是对方找她。
+            proactive=interest > 0.0,
+            shadow=interest > 0.0 and self._config.interest_shadow,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -1457,12 +1498,29 @@ class AutoReplyWorker:
         # ``force_proactive``：主动接话头时，那条旧消息在私聊里本来算 directed，
         # 但这一轮是她自己挑起的，必须计主动额度（比被动严一个量级）。
         kind = SendKind.PASSIVE if directed and not force_proactive else SendKind.PROACTIVE
+
+        # **跨会话**的主动总次数。单群上限只能保证"她在一个群里不吵"，
+        # 群一多就会线性放大，而主动发言量恰好是风控重点看的维度。
+        # 查不到就当没超（``None``）：读不到总量不该让她一句话都不敢说，
+        # 单群额度与 rhythm 节流仍然是有效护栏。
+        global_proactive: int | None = None
+        if kind is SendKind.PROACTIVE:
+            try:
+                global_proactive = await self._send_ledger.count_proactive(
+                    since=now - timedelta(hours=24)
+                )
+            except Exception as exc:  # 仓储异常 / 旧替身没有这个方法，都退回"不检查"
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.global_proactive_failed", error=str(exc)
+                )
         scope = (
             SendScope.DIRECT
             if item.conversation_kind is ConversationKind.DIRECT
             else SendScope.GROUP
         )
-        return self._quota.decide(records, kind=kind, scope=scope, now=now)
+        return self._quota.decide(
+            records, kind=kind, scope=scope, now=now, global_proactive_used=global_proactive
+        )
 
     async def _follow_up_once(self, now: datetime) -> AutoReplyTick:
         """看有没有悬着的话头值得她补一句（P5）。
@@ -1524,6 +1582,51 @@ class AutoReplyWorker:
             # 她决定不接这一句是正常的（"答不上来就别开口"）。继续看下一个话头。
 
         return AutoReplyTick(scanned=len(threads))
+
+    def _chime_in_blocker(
+        self, item: PendingMessage, history_messages: Sequence[HistoryMessage], *, now: datetime
+    ) -> str | None:
+        """除了"她关心这个话题"，还要过这几关才允许主动插话。
+
+        返回拦截原因（写日志用），``None`` 表示可以插。**四条都是真机上
+        会被骂的行为**，不是洁癖：
+
+        * ``mentions_other`` —— 那条消息 @ 了别人，是在跟别人说话。她插进
+          两个人正在进行的对话里，比接错话题更招人烦。
+        * ``group_not_alive`` —— 群里 6 小时没人说话，她突然接一句旧话题。
+          这证明她一直在盯着屏幕等人提到火锅，比"答得不自然"更像机器。
+        * 被 @ 时不走这条路（``_preference_snapshot`` 已返回空快照）。
+        """
+        agent_id = self._config.agent_channel_user_id
+        text = _text_of(item.content)
+        if not text:
+            return "empty_text"
+        if _mentions_other(item.content, agent_id):
+            return "mentions_other"
+        if item.conversation_kind is not ConversationKind.DIRECT and not self._group_is_alive(
+            history_messages, now=now
+        ):
+            return "group_not_alive"
+        return None
+
+    def _group_is_alive(self, history_messages: Sequence[HistoryMessage], *, now: datetime) -> bool:
+        """群里现在有人在聊吗。
+
+        **含当前这条消息**：历史查询是按 ``< cursor`` 取的，不含它，
+        所以这里要 ``+1``。要求"最近 30 分钟内至少 2 条别人发的消息"，
+        等于"除了这一句，还有人在说话"。
+
+        判据刻意用确定性规则而不是模型判断：这条链路上任何一次额外的
+        模型调用都会变成延迟和成本，而"群里热不热"用时间窗就够准。
+        """
+        cutoff = now - self._config.interest_alive_window
+        others = 1  # 当前这条，发送者是别人（她自己的消息会被 find_pending 排除）
+        for message in history_messages:
+            if message.sender_channel_user_id == self._config.agent_channel_user_id:
+                continue
+            if message.occurred_at >= cutoff:
+                others += 1
+        return others >= self._config.interest_alive_min_messages
 
     async def _preference_snapshot(self, item: PendingMessage) -> PreferenceSnapshot:
         """这条消息命中了她的哪条口味（A3/A4）。

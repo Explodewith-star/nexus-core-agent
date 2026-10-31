@@ -105,6 +105,97 @@ async def test_interest_match_is_billed_as_proactive(
     assert kinds == [SendKind.PASSIVE.value, SendKind.PROACTIVE.value]
 
 
+async def test_follow_up_is_billed_as_proactive(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    """P5 主动接话头也必须算主动额度。
+
+    这里漏过一次：账本原先只认 ``interest_match``，于是 ``follow_up`` 被记成
+    被动，``proactive_daily=1`` 永远数不到它——症状是"她一天之内反复主动找你"，
+    而配额日志显示一切正常。
+    """
+    await add_action(
+        session_factory,
+        occurred_at=NOW - timedelta(minutes=5),
+        reason_code="follow_up",
+    )
+
+    records = await SqlSendLedgerQuery(session_factory).recent_sends(
+        conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
+    )
+
+    assert [r.kind.value for r in records] == [SendKind.PROACTIVE.value]
+
+
+async def test_continuation_is_not_billed_as_proactive(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    """对话延续不算主动：那是对方挑起的对话，且它自己有 3 连轮硬上限。"""
+    await add_action(
+        session_factory,
+        occurred_at=NOW - timedelta(minutes=5),
+        reason_code="continuation",
+    )
+
+    records = await SqlSendLedgerQuery(session_factory).recent_sends(
+        conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
+    )
+
+    assert [r.kind.value for r in records] == [SendKind.PASSIVE.value]
+
+
+async def test_count_proactive_spans_all_conversations(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    """全局兜底额度必须跨会话计数。
+
+    只数当前会话的话，这条上限永远不会触发——而它存在的理由正是
+    "群变多了以后总量不该线性放大"。
+    """
+    for other in ("conv-a", "conv-b", "conv-c"):
+        await add_action(
+            session_factory,
+            occurred_at=NOW - timedelta(minutes=5),
+            reason_code="interest_match",
+            conversation_id=other,
+        )
+    await add_action(session_factory, occurred_at=NOW - timedelta(minutes=5))
+
+    total = await SqlSendLedgerQuery(session_factory).count_proactive(
+        since=NOW - timedelta(hours=24)
+    )
+
+    assert total == 3
+
+
+async def test_count_proactive_ignores_shadow_and_no_reply(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    """影子记录与"决定不回"都不能算进主动额度。
+
+    影子模式一条都没真发；如果它占额度，观察期一过、切到真发时
+    额度已经被虚拟的发完了。
+    """
+    await add_action(
+        session_factory,
+        occurred_at=NOW - timedelta(minutes=5),
+        kind="no_reply",
+        reason_code="interest_shadow",
+    )
+    await add_action(
+        session_factory,
+        occurred_at=NOW - timedelta(minutes=5),
+        kind="no_reply",
+        reason_code="interest_match",
+    )
+
+    total = await SqlSendLedgerQuery(session_factory).count_proactive(
+        since=NOW - timedelta(hours=24)
+    )
+
+    assert total == 0
+
+
 async def test_rows_outside_the_window_are_excluded(
     session_factory: async_sessionmaker[AsyncSession], clean: None
 ) -> None:

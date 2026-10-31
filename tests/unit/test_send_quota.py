@@ -38,12 +38,65 @@ def decide(
     kind: SendKind = SendKind.PASSIVE,
     scope: SendScope = SendScope.GROUP,
     config: SendQuotaConfig | None = None,
+    global_proactive: int | None = None,
 ) -> SendQuotaDecision:
-    return SendQuotaPolicy(config).decide(records, kind=kind, scope=scope, now=NOW)
+    return SendQuotaPolicy(config).decide(
+        records,
+        kind=kind,
+        scope=scope,
+        now=NOW,
+        global_proactive_used=global_proactive,
+    )
 
 
 def _three_per_hour() -> SendQuotaConfig:
     return SendQuotaConfig(group_hourly=3, group_daily=100)
+
+
+# --------------------------------------------------- 全局主动上限（兜底）
+
+
+def test_global_cap_blocks_even_when_this_group_is_clean() -> None:
+    """单群额度干净，但跨所有会话的主动总量触顶 → 仍然要拦。
+
+    单群 1 次/天只能保证她在一个群里不吵；群一多就会线性放大，
+    而主动发言量恰好是风控重点看的维度。
+    """
+    config = SendQuotaConfig(proactive_daily=1, proactive_global_daily=15)
+
+    decision = decide([], kind=SendKind.PROACTIVE, config=config, global_proactive=15)
+
+    assert decision.allowed is False
+    assert decision.reason is QuotaReason.PROACTIVE_GLOBAL_LIMIT
+
+
+def test_global_cap_allows_just_below_the_line() -> None:
+    config = SendQuotaConfig(proactive_daily=1, proactive_global_daily=15)
+
+    decision = decide([], kind=SendKind.PROACTIVE, config=config, global_proactive=14)
+
+    assert decision.allowed is True
+    assert decision.reason is QuotaReason.OK
+
+
+def test_global_cap_does_not_affect_passive_replies() -> None:
+    """全局上限只管她**自己冒出来**的话。被 @ 该回还是得回。"""
+    config = SendQuotaConfig(proactive_daily=1, proactive_global_daily=15)
+
+    decision = decide(
+        [], kind=SendKind.PASSIVE, config=config, global_proactive=999, scope=SendScope.GROUP
+    )
+
+    assert decision.allowed is True
+
+
+def test_global_cap_skipped_when_caller_did_not_count() -> None:
+    """``None`` = 调用方没查（测试 / 调试入口），跳过全局检查。"""
+    config = SendQuotaConfig(proactive_daily=1, proactive_global_daily=15)
+
+    decision = decide([], kind=SendKind.PROACTIVE, config=config, global_proactive=None)
+
+    assert decision.allowed is True
 
 
 # ------------------------------------------------------------------ 被动配额

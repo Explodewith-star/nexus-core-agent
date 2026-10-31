@@ -395,6 +395,31 @@ def error_of(result: object) -> DomainError:
 # ---------------------------------------------------------------- 正常路径
 
 
+async def test_shadow_writes_no_outbox_and_no_budget() -> None:
+    """影子模式：正文照生成，但**不发、不扣预算、不推进会话状态**。
+
+    这三件事必须一起做。只挡 outbox 而不挡 ``_advance`` 的后果是：
+    她其实没说话，系统却记成"刚说过" → 后面 20 秒冷却把真正的回复也拦掉。
+    """
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+
+    result = value_of(await handler(uow, llm).handle(command(shadow=True)))
+
+    assert llm.requests, "影子模式仍然要生成正文——否则看不到她会怎么说"
+    assert result.sendable is False
+    assert uow.outbox.rows == [], "影子模式绝不能写 outbox"
+    assert "conv-1" not in uow.budgets.rows or uow.budgets.rows["conv-1"].energy == 100
+    assert (
+        uow.states.rows.get("conv-1") is None or uow.states.rows["conv-1"].last_agent_action is None
+    )
+
+    action = uow.actions.rows[-1]
+    assert action.kind == "no_reply", "影子不能记成 reply——那会白吃掉主动额度"
+    assert action.reason_code == "interest_shadow"
+    assert action.model_reason and action.model_reason.startswith("would_say:")
+
+
 async def test_sendable_reply_spends_budget_and_writes_outbox() -> None:
     uow = FakeUnitOfWork()
     llm = FakeLlm(ok_reply())

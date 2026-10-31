@@ -149,6 +149,12 @@ def create_app(
             "interest": {
                 "open": app_container.settings.interest_open,
                 "threshold": app_container.settings.interest_threshold,
+                # 影子模式必须一眼可见：排查"她明明命中了怎么没说话"时
+                # 第一个要看的就是它。
+                "shadow": app_container.settings.interest_shadow,
+                "alive_minutes": app_container.settings.interest_alive_minutes,
+                "proactive_max_chars": app_container.settings.proactive_group_max_chars,
+                "proactive_global_daily": app_container.settings.send_quota_proactive_global_daily,
             },
             # 她自己的口味：关掉这个她的回复会变得没有主见（"都行"）。
             "preferences": {

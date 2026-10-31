@@ -513,8 +513,16 @@ class SqlSendLedgerQuery:
     配额是照着"对话时间轴"限流，不是照着入库时间。
     """
 
-    #: 主动发言的唯一理由码。``ParticipationReason.INTEREST_MATCH`` 的取值。
-    _PROACTIVE_REASON = "interest_match"
+    #: 主动发言的理由码集合（``ParticipationReason`` 的取值）。
+    #:
+    #: **每加一条"没人点她也开口"的决策路径，都必须加进这个集合**，
+    #: 否则那条路径的发言会被账本记成被动，``proactive_daily`` 永远数不到它，
+    #: 额度形同虚设。P5 的 ``follow_up`` 就漏过一次——症状是"她一天之内
+    #: 反复主动找你"，而配额日志显示一切正常。
+    #:
+    #: 不含 ``continuation``：那是"跟她聊天的人继续说"，属于对方挑起的对话，
+    #: 且它自己有 3 连轮硬上限，不该占主动额度。
+    _PROACTIVE_REASONS = frozenset({"interest_match", "follow_up"})
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
@@ -536,12 +544,29 @@ class SqlSendLedgerQuery:
                 sent_at=row.occurred_at,
                 kind=(
                     SendKind.PROACTIVE
-                    if row.reason_code == self._PROACTIVE_REASON
+                    if row.reason_code in self._PROACTIVE_REASONS
                     else SendKind.PASSIVE
                 ),
             )
             for row in rows
         ]
+
+    async def count_proactive(self, *, since: datetime) -> int:
+        """跨所有会话的主动发言条数。
+
+        判定口径与 ``recent_sends`` **完全一致**（同一个理由码集合、同一个
+        ``kind='reply'`` 前提）——两处口径不一致的后果是"单群说没超、
+        全局说超了"，或者反过来，排查时会耗掉一整天。
+        """
+        stmt = (
+            select(func.count())
+            .select_from(ChatActionRow)
+            .where(ChatActionRow.kind == "reply")
+            .where(ChatActionRow.reason_code.in_(self._PROACTIVE_REASONS))
+            .where(ChatActionRow.occurred_at >= since)
+        )
+        async with self._session_factory() as session:
+            return int((await session.execute(stmt)).scalar_one())
 
 
 class SqlEvidenceRepository:

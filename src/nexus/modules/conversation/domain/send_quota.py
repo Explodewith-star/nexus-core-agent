@@ -65,6 +65,11 @@ class QuotaReason(StrEnum):
     DAILY_LIMIT = "daily_limit"
     PROACTIVE_DAILY_LIMIT = "proactive_daily_limit"
     PROACTIVE_TOO_SOON = "proactive_too_soon"
+    #: 全局（跨所有会话）主动发言触顶。``PROACTIVE_DAILY_LIMIT`` 是"这个群"，
+    #: 这个是"所有群加起来"。两者的关系是：单群限制决定她在一个群里多活跃，
+    #: 全局限制负责**防止"多加几个群就线性放大"**——主动发言量是风控重点
+    #: 关注的维度，它不该随群数量悄悄涨上去。
+    PROACTIVE_GLOBAL_LIMIT = "proactive_global_limit"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -104,6 +109,9 @@ class SendQuotaConfig(ValueObject):
     group_daily: int = 500
     proactive_daily: int = 1
     proactive_min_gap_minutes: int = 120
+    #: 跨所有会话的每日主动总次数上限。取 15 而不是 3：真实约束是单群 1 次/天，
+    #: 这一条只是**兜底**，防止"群数量增加"把总量放大成不可控。
+    proactive_global_daily: int = 15
 
     def __post_init__(self) -> None:
         for name in (
@@ -154,6 +162,7 @@ class SendQuotaPolicy:
         kind: SendKind,
         scope: SendScope,
         now: datetime,
+        global_proactive_used: int | None = None,
     ) -> SendQuotaDecision:
         """``records`` 必须是**同一个会话**的流水，由调用方保证。
 
@@ -164,6 +173,10 @@ class SendQuotaPolicy:
         ``scope`` 是强制的关键字参数，不给默认值：调用方必须明确回答
         "这是私聊还是群聊"。默认成其中一个，等于把这个判断藏起来，
         而藏起来的判断正是上一次把私聊限成三句的原因。
+
+        ``global_proactive_used`` 是**跨所有会话**的主动发言数，由调用方查好传进来
+        （本类不读 IO）。``None`` 表示调用方没查，跳过全局检查——只有测试与
+        调试入口会这么做，生产路径必须传。
         """
         config = self._config
         in_hour = [r for r in records if r.sent_at > now - HOUR]
@@ -191,6 +204,17 @@ class SendQuotaPolicy:
                 used_hourly=len(in_hour),
                 used_daily=len(in_day),
                 limit=daily_limit,
+            )
+
+        if (
+            global_proactive_used is not None
+            and global_proactive_used >= config.proactive_global_daily
+        ):
+            return self._deny(
+                QuotaReason.PROACTIVE_GLOBAL_LIMIT,
+                used_hourly=len(in_hour),
+                used_daily=len(in_day),
+                limit=config.proactive_global_daily,
             )
 
         proactive = [r for r in in_day if r.kind is SendKind.PROACTIVE]

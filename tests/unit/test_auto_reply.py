@@ -253,9 +253,14 @@ def worker_with_sleep(
 @dataclass
 class FakeSendLedger:
     records: list[Any] = field(default_factory=list)
+    #: 跨会话的主动总量。默认 0 表示"今天还没主动说过话"。
+    proactive_total: int = 0
 
     async def recent_sends(self, *, conversation_id: str, since: datetime) -> Sequence[Any]:
         return [r for r in self.records if r.sent_at >= since]
+
+    async def count_proactive(self, *, since: datetime) -> int:
+        return self.proactive_total
 
 
 def sent_record(minutes_ago: int, kind: SendKind = SendKind.PASSIVE) -> SendRecord:
@@ -375,6 +380,9 @@ async def test_ledger_failure_falls_open_not_closed() -> None:
         async def recent_sends(self, *, conversation_id: str, since: datetime) -> Sequence[Any]:
             raise RuntimeError("db down")
 
+        async def count_proactive(self, *, since: datetime) -> int:
+            raise RuntimeError("db down")
+
     producer = FakeProduce(result=silent())
     worker_with_broken = AutoReplyWorker(
         source=FakeSource(rows=[pending()]),
@@ -459,17 +467,36 @@ def _hotpot_hit(score: float = 0.71) -> PreferenceHit:
     )
 
 
+def alive_history(minutes: int = 5, sender: str = "u2") -> FakeHistory:
+    """让群"还热着"：一条 ``minutes`` 分钟前别人发的消息。
+
+    群聊主动插话要求"最近 30 分钟内至少 2 条别人的消息（含当前这条）"，
+    所以历史里必须有至少一条，否则会被 ``group_not_alive`` 拦掉。
+    """
+    return FakeHistory(
+        rows=[
+            HistoryMessage(
+                message_id="conv-1:0",
+                sender_channel_user_id=sender,
+                occurred_at=NOW - timedelta(minutes=minutes),
+                content={"parts": [{"type": "text", "text": "刚吃完"}]},
+            )
+        ]
+    )
+
+
 def worker_with_preferences(
     *,
     service: FakePreferenceService | None,
     config: AutoReplyConfig = CONFIG,
     rows: list[PendingMessage] | None = None,
+    history: FakeHistory | None = None,
 ) -> tuple[AutoReplyWorker, FakeProduce]:
     producer = FakeProduce(result=silent())
     return (
         AutoReplyWorker(
             source=FakeSource(rows=rows or [pending()]),
-            history=FakeHistory(),
+            history=history if history is not None else alive_history(),
             produce=cast(ProduceResponseHandler, producer),
             clock=FixedClock(),
             config=config,
@@ -675,6 +702,158 @@ async def test_recent_message_is_too_soon_for_follow_up() -> None:
     await worker.run_once()
 
     assert producer.commands == []
+
+
+# --------------------------------------------- 主动插话的四道闸门（B/C/D/E）
+
+
+async def test_mentions_other_blocks_chiming_in() -> None:
+    """那条消息 @ 了别人 → 她不该插嘴。
+
+    典型场景：A 发「@张三 晚上吃火锅去不」。火锅命中分很高，但张三还没回话，
+    她先插一句「我也想去」就是**插进别人正在进行的一对一对话**——
+    这比接错话题更招人烦。
+    """
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=OPEN_CONFIG,
+        rows=[
+            pending(
+                content={
+                    "parts": [{"type": "text", "text": "@张三 晚上吃火锅去不"}],
+                    "mentions": [{"kind": "user", "channel_user_id": "u2"}],
+                }
+            )
+        ],
+    )
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.0
+
+
+async def test_dead_group_blocks_chiming_in() -> None:
+    """群里 6 小时没人说话，她不该突然接一句旧话题。
+
+    这证明她一直在盯着屏幕等人提到火锅——比"答得不自然"更像机器。
+    """
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=OPEN_CONFIG,
+        history=alive_history(minutes=360),
+    )
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == 0.0
+
+
+async def test_direct_conversation_skips_alive_check() -> None:
+    """私聊没有"群里热不热"这回事，不该被它拦住。"""
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=OPEN_CONFIG,
+        rows=[pending(conversation_kind=ConversationKind.DIRECT)],
+        history=FakeHistory(),
+    )
+    await subject.run_once()
+
+    # 私聊本来就走 directed 分支，兴趣分不参与决策——这里验的是
+    # 它不会因为"群不热"被额外打断，所以信号照常（0 分是私聊的正常值）。
+    assert producer.commands[0].signal.is_direct_message is True
+
+
+async def test_proactive_turn_uses_shorter_char_limit() -> None:
+    """主动插话的字数上限必须比被动回复紧得多（默认 40 vs 200）。"""
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(service=service, config=OPEN_CONFIG)
+    await subject.run_once()
+
+    assert producer.commands[0].max_chars == OPEN_CONFIG.proactive_max_chars
+    assert producer.commands[0].max_chars < OPEN_CONFIG.group_max_chars
+
+
+async def test_passive_reply_keeps_group_char_limit() -> None:
+    """被 @ 时用群聊正常上限——那是"回答问题"，可以长。"""
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=OPEN_CONFIG,
+        rows=[
+            pending(
+                content={
+                    "parts": [{"type": "text", "text": "你看下"}],
+                    "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                }
+            )
+        ],
+    )
+    await subject.run_once()
+
+    assert producer.commands[0].max_chars == OPEN_CONFIG.group_max_chars
+
+
+# ------------------------------------------------------- 影子模式
+
+
+async def test_shadow_marks_proactive_turn_as_shadow() -> None:
+    """``interest_shadow=True`` 时，她自己想开口的那一轮必须带 shadow 标记。
+
+    落地效果是"判断照做、正文照生成、但不发送"——这样既能拿到她会说什么，
+    又不会在群里说出任何一句没验证过的话。
+    """
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=replace(OPEN_CONFIG, interest_shadow=True),
+    )
+    await subject.run_once()
+
+    assert producer.commands[0].shadow is True
+
+
+async def test_shadow_off_means_real_send() -> None:
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=replace(OPEN_CONFIG, interest_shadow=False),
+    )
+    await subject.run_once()
+
+    assert producer.commands[0].shadow is False
+
+
+async def test_passive_reply_is_never_shadowed() -> None:
+    """被 @ 的回复本来就要发，影子模式不该把它也吞掉。
+
+    这条很关键：影子只针对"她自己想开口"的那一档。如果把它做成全局不发，
+    开了影子就等于她整个人失声。
+    """
+    service = FakePreferenceService(hit=_hotpot_hit(0.71))
+
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=replace(OPEN_CONFIG, interest_shadow=True),
+        rows=[
+            pending(
+                content={
+                    "parts": [{"type": "text", "text": "你看下"}],
+                    "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                }
+            )
+        ],
+    )
+    await subject.run_once()
+
+    assert producer.commands[0].shadow is False
 
 
 # -------------------------------------------------------------- 信号提取

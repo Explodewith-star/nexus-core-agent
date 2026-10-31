@@ -172,6 +172,36 @@ class Settings(BaseSettings):
     send_quota_proactive_gap_minutes: int = Field(
         default=120, ge=0, description="两次主动发言之间的最小间隔（分钟）"
     )
+    interest_shadow: bool = Field(
+        default=True,
+        description="影子模式：命中只记账不发送（reason_code=interest_shadow）。"
+        "默认 True 是刻意的失败方向——打开了 interest_open 却忘了配这一项时，"
+        "得到的是「她判断了但没说」（可回滚、可审查），而不是"
+        "「她按未验证的标准在群里开口了」（不可撤回）",
+    )
+    interest_alive_minutes: int = Field(
+        default=30,
+        ge=0,
+        description="群聊判「还热着」的时间窗（分钟）。群里 6 小时没人说话时"
+        "她突然接一句旧话题，是最强的机器指纹",
+    )
+    interest_alive_min_messages: int = Field(
+        default=2,
+        ge=1,
+        description="上述窗口内至少几条别人发的消息才算「有人在聊」（含当前这条）",
+    )
+    proactive_group_max_chars: int = Field(
+        default=40,
+        gt=0,
+        description="主动插话的字数上限，比群聊被动回复（200）严得多。"
+        "字数直接影响打字时长：4 字/秒下 40 字约 20 秒，180 字要 60 秒以上",
+    )
+    send_quota_proactive_global_daily: int = Field(
+        default=15,
+        ge=0,
+        description="跨所有会话每天主动发言总次数上限。单群 1 次/天之外的兜底："
+        "防止「多拉几个群」把主动发言总量线性放大——那是风控重点看的维度",
+    )
     interest_open: bool = Field(
         default=False,
         description="是否允许「主动接话」（W4）。默认关：阈值未校准前放开等于让它在群里乱插嘴",

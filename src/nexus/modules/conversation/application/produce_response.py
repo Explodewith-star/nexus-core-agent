@@ -79,6 +79,9 @@ from nexus.shared.domain.sensitivity import Sensitivity
 LOGGER = structlog.get_logger(__name__)
 
 UNSUPPORTED_CLAIMS_REASON = "unsupported_claims"
+#: 影子模式下"本来会发"的审计码。用独立理由码而不是复用 ``interest_match``：
+#: 审查时要能一条 SQL 只捞影子记录，混在一起就分不清哪些是真发过的。
+SHADOW_REASON = "interest_shadow"
 """陈述核验拦下整条回复时写进 ``draft.reason`` 的机器码。
 
 审计码要能区分「模型自己不想说」和「门禁拦下」：两者的排查方向完全相反
@@ -159,6 +162,18 @@ class ProduceResponseCommand:
     该被记住的人"，由调用方明确指定比隐式推导可靠。
     """
 
+    shadow: bool = False
+    """影子模式：**判断照做、正文照生成，但不发送**。
+
+    只有"她自己想开口"（兴趣命中）时才用得上。目的是在零风险下拿到
+    「她本来打算在群里接哪句话、会怎么接」的原文——只看命中率数字没有
+    说服力，看原文才能判断阈值和措辞对不对。
+
+    落地方式：不写 outbox、不推进会话状态（``last_agent_action``），
+    ``chat_actions`` 记 ``kind='no_reply'`` + ``reason_code='interest_shadow'``，
+    并把打算说的话写进 ``model_reason``。**不能记成 ``kind='reply'``**——
+    那会让发送账本把它算成真的说了一句，把主动额度白白吃掉。
+    """
     follow_up: str = ""
     """她自己挑起的这一轮（P5）：为什么要现在开口。
 
@@ -279,7 +294,10 @@ class ProduceResponseHandler:
                 )
                 downgrades = (*downgrades, *extra_downgrades)
                 response = _assemble(command, reply, now)
-                sendable = reply.sendable
+                # 影子模式只拦"本来会真的发出去"的那一档：被规则或门禁
+                # 拦下的回复本来就不发，加影子标记只会把审计搞乱。
+                shadowed = command.shadow and reply.sendable
+                sendable = reply.sendable and not shadowed
 
                 if sendable:
                     await _advance(uow, command, state, budget, reply, now)
@@ -290,8 +308,8 @@ class ProduceResponseHandler:
                     kind="reply" if sendable else "no_reply",
                     occurred_at=now,
                     target_message_id=reply.decision.message_id,
-                    reason_code=reason_code(reply),
-                    model_reason=suppression_reason(reply),
+                    reason_code=SHADOW_REASON if shadowed else reason_code(reply),
+                    model_reason=(_shadow_note(reply) if shadowed else suppression_reason(reply)),
                     cost_micro_usd=total_cost_micro_usd(
                         response.audit.model_dump() if response.audit is not None else {}
                     ),
@@ -689,6 +707,17 @@ def reason_code(reply: ReplyOutcome) -> str:
         reasons = ",".join(reply.policy.reasons) or reply.policy.decision.value
         return f"output_policy_blocked:{reasons}"
     return reply.decision.reason.value
+
+
+def _shadow_note(reply: ReplyOutcome) -> str:
+    """把"她本来打算说的那句话"存进 ``model_reason``。
+
+    这个字段本来是给"模型自己拒说的理由"用的自由文本，影子记录借它一用：
+    存的是自由文本、不需要聚合、事后要能读，性质一致。**理由码
+    （``reason_code``）仍然严格是闭集机器码**，两者不能混。
+    """
+    text = reply.draft.text if reply.draft is not None else ""
+    return f"would_say: {text}"
 
 
 def suppression_reason(reply: ReplyOutcome) -> str | None:
