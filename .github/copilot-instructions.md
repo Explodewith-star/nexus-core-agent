@@ -61,6 +61,9 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **被点名时不要给模型"可以不回"的许可**。生成指令按 `ParticipationReason.is_directed` 分岔：
   直接对 Agent 说的消息必须回，沉默许可只留给"它自己判断要不要插话"的那种。早先无条件写
   「不值得回就 `should_send=false`」，实测把「@小号 你在吗」判成了 `model_suppressed`。
+- **集成测试与真实运行共用同一个库**，用例只在开头 `TRUNCATE`，跑完留下 `outbox` 里的
+  `response.ready`。实测残留的 `conv-p4r1` 被 relay 发布、通道消费，`uia` 后端会去"打开会话打字"。
+  `gate.py --full` 末尾有 `db cleanup` 兜底，**灰度观察期间不要跑 `--full`**（会清空观察数据）。
 - **消息定序必须用 `(occurred_at, channel_sequence, message_id)` 三元组**。微信 `create_time`
   只到秒，同一秒内多条消息只靠时间无法定序：用 `<` 会把上一条一起排掉（历史永远为空），
   用 `<=` + 排除当前 id 会把**还没轮到**的下一条算进来（模型看到"未来的问题"就会答非所问）。

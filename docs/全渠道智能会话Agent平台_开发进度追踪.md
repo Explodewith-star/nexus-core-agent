@@ -491,6 +491,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | **TD-2** | ~~微信通道未处理 `appmsg` XML 结构~~ | ✅ 已解决（P3-R3） | — |
 | **TD-3** | ~~`OutboxRelay` 未接线（类已完成，无调用方）~~ | ✅ 已解决（P4-R6） | — |
 | ~~**TD-7**~~ | ~~`OutboxRelay._claim_batch` 用裸 `SELECT`，没有 `FOR UPDATE SKIP LOCKED`，多实例会重复投递~~ | ✅ **已闭合**（整批在一个事务里「加锁领取 → 投递 → 标记」，`SKIP LOCKED` 让并发实例各拿各的；新增并发测试） | — |
+| ~~**TD-8**~~ | ~~集成测试与真实运行共用同一个库，用例只在开头 `TRUNCATE`，跑完残留 `outbox` 里的 `response.ready`~~ | ✅ **已闭合**（`scripts/db_clean.py` + `gate.py --full` 末尾的 `db cleanup` 步骤）。实测残留的 `conv-p4r1` 被 relay 发布、通道消费，dry 打印成 `[dry] -> conv-p4r1: 先清日志。` | 根治要独立测试库，现在是"跑完闸门库必定为空" |
 | **TD-4** | 未实现 OTel 埋点 | 无跨服务 trace | P6 |
 | **TD-5** | 成本记账只有原始数据，无聚合与告警 | 无法评估真实花费 | P4-R8 |
 | **TD-6** | **托管 CI 不可用，已用本地闸门替代**。Gitee Go 的 `build@python` 插件仅支持 Python 2.7/3.6/3.7/3.8/3.9（CentOS 8.3 镜像），项目锁 3.12；且共享 runner 无 Docker，集成测试无法运行。**决策（2026-10-30）：删除 `.workflow/ci.yml`，改由 `scripts/gate.py` 承担「本地 CI」** | pre-commit 可被 `--no-verify` 绕过；`gate.py` 靠自觉执行，无强制力 | 出现第二名开发者 / 需要强制 PR 校验时，改用 GitHub Actions 镜像仓或自托管 runner |
@@ -911,12 +912,18 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 **L1/L2 起步命令**（两个终端，先起平台再起通道）：
 
 ```powershell
+# 0. 跑过 gate.py --full 之后必须先清库（那一步会自动清，这里只是提醒）：
+uv run python scripts/db_clean.py
+
 # 1. 平台
 uv run uvicorn nexus.bootstrap.api:create_app --factory --host 127.0.0.1 --port 8000 --log-level info
 
 # 2. 通道（在 channels/wechat_desktop 下）
 uv run python -m nexus_channel_wechat
 ```
+
+⚠️ **灰度观察期间不要跑 `gate.py --full`**：它末尾的 `db cleanup` 会清空开发库，
+观察中的历史与 `chat_actions` 审计链会一起消失。日常改代码用不带 `--full` 的那条。
 
 **看结果**：
 
