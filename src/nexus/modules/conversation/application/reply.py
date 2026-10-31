@@ -150,6 +150,14 @@ class GenerateReplyCommand:
     "当成一次请求、只回一条"——按 W3 的经验，给模型的选项要写成**约束**，
     写成可能性它不会遵守（分条指令第一版"可以用 parts"只触发 1/100）。
     """
+    collect_thought: bool = True
+    """是否要求模型额外产出 ``thought`` / ``feeling``（M5）。
+
+    **必须能关**，而且关掉时指令要逐字回到没有这两个字段的版本：否则
+    ``mind_enabled=false`` 这个总开关就失去意义——提示词变了、输出形状变了，
+    "关掉之后和引入之前一样"这句话就不成立，也就无法用它隔离"是不是心智模型
+    让回复变差"。关掉时 ``thought`` 也不会落库。
+    """
     extra_instruction: str = ""
     max_chars: int | None = None
     """本条消息的字数上限。``None`` 表示用 ``ReplyGenerationConfig`` 的默认值。
@@ -272,16 +280,28 @@ class ReplyGenerator:
             f"回复理由：{command.decision.reason.value}",
             f"字数上限：{max_chars} 字。**必须真的控制在这个长度内**——写超的部分会被"
             "直接截掉，对方只会看到半句话。宁可少说一层意思，也不要写到一半被砍。",
-            '输出 JSON：{"should_send": true/false, "thought": "...", "feeling": "...", '
-            '"reply": "...", "reason": "..."}',
-            "`thought`：你心里那一下的真实反应，一到两句口语，**不会发给任何人**，"
-            "所以不用客套、不用解释、可以刻薄。不要写「用户」「对话」「需要回复」这类词。",
-            "`feeling`：这一轮给你的感觉，只能从这几个里挑一个——"
-            "neutral / pleased / warmed / annoyed / hurt / tired。",
+        ]
+        if command.collect_thought:
+            # thought / feeling 是"顺便说一句你此刻的状态"，不是新任务。
+            # 必须写清楚"不会发出去"，否则模型会把独白写进 reply 里。
+            lines += [
+                '输出 JSON：{"should_send": true/false, "thought": "...", "feeling": "...", '
+                '"reply": "...", "reason": "..."}',
+                "`thought`：你心里那一下的真实反应，一到两句口语，**不会发给任何人**，"
+                "所以不用客套、不用解释、可以刻薄。不要写「用户」「对话」「需要回复」这类词。",
+                "`feeling`：这一轮给你的感觉，只能从这几个里挑一个——"
+                "neutral / pleased / warmed / annoyed / hurt / tired。",
+            ]
+            parts_shape = (
+                '{"should_send": true, "thought": "...", "feeling": "...", '
+                '"parts": ["第一段", "第二段"], "reason": "..."}'
+            )
+        else:
+            lines.append('输出 JSON：{"should_send": true/false, "reply": "...", "reason": "..."}')
+            parts_shape = '{"should_send": true, "parts": ["第一段", "第二段"], "reason": "..."}'
+        lines += [
             "**超过两句话就必须分条**：改用 "
-            '{"should_send": true, "thought": "...", "feeling": "...", '
-            '"parts": ["第一段", "第二段"], "reason": "..."}，'
-            f"每段一到两句、最多 {MAX_REPLY_PARTS} 段。"
+            f"{parts_shape}，每段一到两句、最多 {MAX_REPLY_PARTS} 段。"
             "真人在微信里不会把五六句话打成一大坨。只有一两句能说完的才用 reply。",
         ]
         if command.decision.reason.is_directed:

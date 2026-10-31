@@ -81,6 +81,11 @@ class ReplyPipelineCommand:
     """这批一共几条消息（W5 消息聚合）。>1 时 Prompt 要求"一起回一条，别逐条回"。"""
     mind: str = ""
     """此刻的状态文本（时段 / 心情 / 熟络 / 反思）。空串表示不注入。"""
+    collect_thought: bool = False
+    """是否要求模型产出 ``thought`` / ``feeling``。由组合根按 ``mind_enabled`` 决定。
+
+    默认 ``False``：HTTP 调试入口这类不经心智模型的调用方保持原来的输出契约。
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -157,6 +162,7 @@ class ReplyPipeline:
                 addressed_to=command.addressed_to,
                 batch_size=command.batch_size,
                 mind=command.mind,
+                collect_thought=command.collect_thought,
             )
         )
         if not isinstance(generated, Ok):

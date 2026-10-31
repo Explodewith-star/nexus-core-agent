@@ -230,6 +230,9 @@ class ProduceResponseHandler:
                         addressed_to=command.addressed_to,
                         batch_size=command.batch_size,
                         mind=snapshot.render() if snapshot is not None else "",
+                        # 总开关同时决定"要不要产出独白"：关掉时提示词逐字回到
+                        # 引入之前，这样它才真的能用来隔离问题。
+                        collect_thought=snapshot is not None,
                     )
                 )
                 if not isinstance(outcome, Ok):
@@ -271,7 +274,7 @@ class ProduceResponseHandler:
                     )
 
                 # 独白与状态**在 outbox 之后**：它们再重要也不能让回复发不出去。
-                await _record_thought(uow, command, reply, now)
+                await _record_thought(uow, command, reply, now, enabled=self._mind is not None)
                 if self._mind is not None and reply.draft is not None:
                     await self._mind.observe(
                         uow,
@@ -446,8 +449,18 @@ async def _record_thought(
     command: ProduceResponseCommand,
     reply: ReplyOutcome,
     now: datetime,
+    *,
+    enabled: bool,
 ) -> None:
-    """把内心独白落库。**空独白不落行**——占位空行只会让"她想过什么"变成噪音。"""
+    """把内心独白落库。
+
+    ``enabled=False``（心智模型总开关关掉）时**不写**：那时候提示词里根本没要求
+    产出 thought，硬写只会写空行；更重要的是关掉之后要能做到"库里一个字都不多"，
+    否则"关掉心智模型"这件事在数据上就不可验证。
+    空独白同样不落行——占位空行只会让"她想过什么"变成噪音。
+    """
+    if not enabled:
+        return
     draft = reply.draft
     if draft is None or not draft.thought.strip():
         return
