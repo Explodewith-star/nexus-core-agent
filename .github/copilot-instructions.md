@@ -51,6 +51,16 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   改发送路径时不要再去动窗口几何，那只会平白抢走用户的窗口。
 - **后台任务有两个（outbox relay + auto reply），共享一个 `stop` Event**。加第三个任务时沿用
   同一模式：`asyncio.create_task` + `stop.wait()` 可提前唤醒 + `finally` 里 cancel 并 await。
+- **微信群聊的 `@` 在正文里是昵称，不是 wxid**（实测 `@李孬蛋\u2005`）。只比 `@<self_wxid>`
+  永远命中不了，`mentions_me` 恒 False。别名的来源是 `get_self_info()` 的昵称/备注，
+  边界用 U+2005 或空白。同理**别人发的群消息正文带 `wxid_xxx:\n` 前缀**（自己发的不带），
+  不剥掉会让模型和记忆抽取都吃到 wxid。
+- **`ParticipationSignal.interest_score` 全库恒 0（阈值 0.6），所以 Agent 在群里只会在被 @ /
+  被引用时开口**。"群里怎么不理人"不要往阈值或策略上找原因——先确认这条消息有没有真的
+  带上 `mentions`。要在群里主动水群，必须先给 interest 一个真实来源。
+- **被点名时不要给模型"可以不回"的许可**。生成指令按 `ParticipationReason.is_directed` 分岔：
+  直接对 Agent 说的消息必须回，沉默许可只留给"它自己判断要不要插话"的那种。早先无条件写
+  「不值得回就 `should_send=false`」，实测把「@小号 你在吗」判成了 `model_suppressed`。
 - **消息定序必须用 `(occurred_at, channel_sequence, message_id)` 三元组**。微信 `create_time`
   只到秒，同一秒内多条消息只靠时间无法定序：用 `<` 会把上一条一起排掉（历史永远为空），
   用 `<=` + 排除当前 id 会把**还没轮到**的下一条算进来（模型看到"未来的问题"就会答非所问）。

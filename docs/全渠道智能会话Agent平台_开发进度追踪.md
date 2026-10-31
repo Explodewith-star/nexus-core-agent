@@ -3,8 +3,8 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**722 个测试全绿（主仓 508 unit+contract / 105 integration / 3 live / 通道包 106），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 613（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
+> 当前基线：**734 个测试全绿（主仓 516 unit+contract / 105 integration / 3 live / 通道包 110），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 621（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
 ---
@@ -797,6 +797,47 @@ reranker 的第一名被排到最后（问"你家宠物"时最相关的"猫打�
 | `GET /internal/trace/不存在:1` | 404 `trace_not_found`（不返回全 null 的空壳） |
 | `GET /health` | 新增 `forget_gate_ready` / `monthly_budget_micro_usd` |
 
+### 9.2g 群聊 L1「只看不回」实测（2026-10-31 12:24~12:31，真机微信，`SEND_BACKEND=dry`）
+
+目标群 `fishTest`（3 人），小号 `wxid_nnl7suo7iwyd22`，全程 dry，**没有一条真的发出去**。
+
+| 发的消息 | `kind` | `reason_code` | 结论 |
+|---|---|---|---|
+| `今天天气不错`（不 @） | no_reply | `no_signal` | ✅ 不插嘴 |
+| `嗯` | no_reply | `low_information` | ✅ |
+| `@我真的不是肥鱼 你在吗？` | reply | `direct_mention` | ✅（修好后） |
+| `@我真的不是肥鱼 你还记得我叫什么吗？` | reply | `direct_mention` | ✅ 诚实说不知道 |
+
+dry 打印出来的两条真实回复：
+
+```text
+[dry] -> 45019369125@chatroom: 在。不过说实话没想起来你是谁，提示一下？
+[dry] -> 45019369125@chatroom: 不记得了，你直接说名字吧，我这记性不行
+```
+
+成本：218 / 214 微美元一条（含记忆与历史）。
+
+**这一轮抓到 3 个只有真机才暴露的问题（都已修）：**
+
+1. **首轮读不到消息 → 历史被当新消息重放。** 通道启动后前两轮解库失败，
+   `_primed` 照样置位，第二轮把每个白名单会话最近 25 条历史（最老 50 分钟前）
+   整段上报。回看窗口判定改成"这个会话还没有游标"，按会话而不按全局标志。
+2. **群消息正文带 `wxid_xxx:\n` 前缀**（别人发的才有，自己发的没有），原样透传会让
+   模型读到 `wxid_zmc0nknlz49h22:\n我们能做到吗`，记忆抽取的 `text_snippet` 也被污染。
+3. **`@` 在正文里是昵称不是 wxid**（`@李孬蛋\u2005`）。原先只比 `@self_wxid`，
+   群聊 `mentions_me` 永远 False —— 配合 `interest_score` 恒 0，Agent 在群里根本不开口。
+
+另有两个 prompt 层缺陷：
+
+4. **被 @ 了还给了模型"可以不回"的许可。** 生成指令里无条件写着
+   「如果只是寒暄、与你无关，should_send 设为 false」，于是 `@… 你在吗` 被判成
+   `model_suppressed`。现在按 `ParticipationReason.is_directed` 分岔：被点名必须回。
+5. **群聊人设是"只回答工作、技术相关的具体问题"**，等于把它变成答疑机器人，
+   与"水群"目标相反。改成"像群里一个正常人那样说话"，判不判断说话留给策略层。
+
+**顺带清理**：系统消息（撤回通知等）不再当用户消息上报；表情/卡片正文是 XML 时
+取占位符，不再把 `<msg><emoji fromusername=...` 塞进 Prompt。
+
 ### 9.3 未解决问题（按优先级）
 
 | 优先级 | 编号 | 问题 | 为什么重要 |
@@ -816,6 +857,7 @@ reranker 的第一名被排到最后（问"你家宠物"时最相关的"猫打�
 | ~~P4~~ | ~~P6-R3 / P6-R6~~ | ~~成本聚合与 trace 串联~~ | ✅ 已闭合（`/internal/stats` + `/internal/trace/{id}` + 月度预算闸） |
 | P5 | **P6-R1 / P6-R2** | Tracer 未接进容器；OTLP exporter 未验证 | 不阻塞功能，但出问题时只能翻日志 |
 | P5 | **P6-R4** | 没有评估集，改 Prompt 只能靠人眼抽查 | 这轮就因此踩了"抽取范围过宽"的坑 |
+| P4 | **兴趣信号缺失** | `ParticipationSignal.interest_score` 全库恒 0（阈值 0.6） | 群里"主动水群"永远不可能发生，只有被 @ / 被引用才回；要做 L3 必须先补信号来源 |
 
 ### 9.4 三个不要再踩的坑
 
@@ -862,7 +904,7 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 
 | 级别 | `SEND_BACKEND` | 触发条件 | 观察什么 | 升不上去的信号 |
 |---|---|---|---|---|
-| L1 只看不回 | `dry` | 所有群消息都会决策 | `reason_code` 分布：没被 @ 时应为 `no_signal`；被 @ 时应为 `direct_mention`；引用 Agent 话时应为 `reply_to_agent` | 大量 `invalid_value` / `generation_failed:*` |
+| ~~L1 只看不回~~ | `dry` | 所有群消息都会决策 | ✅ **已通过**，见 9.2g | — |
 | L2 被 @ 才回 | `uia` | `mentions` 命中（`@我真的不是肥鱼`）或引用 Agent 的话 | 回复质量、拟人延迟、`/internal/stats` 成本 | 一条消息被回两次、或回了别人问的事 |
 | L3 主动参与 | `uia` | `interest_score >= 0.6` | 会不会在不该说话时插嘴 | ⚠️ **现在不可能发生**：`interest_score` 全库恒 0，L3 需先补信号来源 |
 
