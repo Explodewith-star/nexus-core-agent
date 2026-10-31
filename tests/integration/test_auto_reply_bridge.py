@@ -138,6 +138,8 @@ def worker_for(
     *,
     lookback: int = 300,
     history_limit: int = 12,
+    merge_quiet: float = 0.0,
+    merge_max_messages: int = 5,
 ) -> AutoReplyWorker:
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(ParticipationConfig()),
@@ -159,6 +161,10 @@ def worker_for(
             history_limit=history_limit,
             # 拟人延迟对断言无意义，只在单元测试里用注入的 sleep 验证
             think_delay_seconds=(0.0, 0.0),
+            # 默认关掉聚合，保持既有用例"一条消息一条回复"的前提；
+            # 要验证聚合的用例显式传一个很小的静默窗。
+            merge_quiet_seconds=merge_quiet,
+            merge_max_messages=merge_max_messages,
         ),
     )
 
@@ -295,6 +301,80 @@ async def test_direct_message_is_directed_without_mention(factory) -> None:  # t
 
     assert tick.replied is True
     assert tick.reason_code == "direct_message"
+
+
+# -------------------------------------------------- W5 消息聚合（读完整再回）
+
+
+async def test_burst_becomes_one_reply_and_three_ledger_rows(factory) -> None:  # type: ignore[no-untyped-def]
+    """连发 3 条 → 1 次生成、1 条回复、3 行审计。
+
+    两个都容易写错、而且写错后很难察觉的点：
+
+    * **每条消息都必须有一行 ``chat_actions``**，否则 ``find_pending`` 会把它们
+      再挑出来重判一遍，同一条消息反复烧模型调用；
+    * **只有批尾那行是 ``reply``**，其余是 ``merged``——配额按 ``kind='reply'``
+      计数，给每条都写 ``reply`` 会让"合并 3 条"被记成消耗 3 次。
+    """
+    llm = StubLlm()
+    await ingest(
+        factory,
+        event(local_id=11, text_body="我想问下"),
+        event(local_id=12, text_body="服务器磁盘满了"),
+        event(local_id=13, text_body="怎么处理"),
+    )
+
+    tick = await worker_for(factory, llm, merge_quiet=0.01).run_once()
+
+    assert llm.calls == 1, "一批只生成一次"
+    assert tick.message_id == f"{CONVERSATION_ID}:13", "回复对象是批尾"
+    assert tick.covered == (
+        f"{CONVERSATION_ID}:13",
+        f"{CONVERSATION_ID}:11",
+        f"{CONVERSATION_ID}:12",
+    )
+    assert tick.merged == 2
+
+    kinds = await action_kinds(factory)
+    assert kinds.count("reply:direct_mention") == 1
+    assert kinds.count("merged:merged_into:conv-auto:13") == 2
+    assert await outbox_types(factory) == ["response.ready"], "一次生成只投递一条回复"
+
+    # 配额只认 reply 行：这一步错了，用户会重新遇到"我问了好几句它只回一次"
+    reply_rows = await rows(factory, "SELECT count(*) AS n FROM chat_actions WHERE kind = 'reply'")
+    assert reply_rows[0].n == 1
+
+
+async def test_merged_messages_are_not_pending_afterwards(factory) -> None:  # type: ignore[no-untyped-def]
+    """合并过的消息不能再出现在待处理队列里——否则会被无限重判。"""
+    llm = StubLlm()
+    await ingest(
+        factory,
+        event(local_id=21, text_body="一"),
+        event(local_id=22, text_body="二"),
+    )
+    worker = worker_for(factory, llm, merge_quiet=0.01)
+    await worker.run_once()
+
+    second = await worker.run_once()
+
+    assert second.message_id is None, "没有剩余待处理消息"
+    assert llm.calls == 1, "第二轮不能再调一次模型"
+
+
+async def test_turn_overflow_is_recorded_not_dropped(factory) -> None:  # type: ignore[no-untyped-def]
+    """超过单批上限的消息记 ``merged_overflow``：它们是"这条我想过没有"的标记。"""
+    llm = StubLlm()
+    await ingest(
+        factory,
+        *[event(local_id=30 + index, text_body=f"第{index}句") for index in range(1, 4)],
+    )
+
+    await worker_for(factory, llm, merge_quiet=0.01, merge_max_messages=2).run_once()
+
+    kinds = await action_kinds(factory)
+    assert "merged:merged_overflow" in kinds
+    assert len(kinds) == 3, "批内每条都要留痕，一条都不能少"
 
 
 # ------------------------------------------------------------ 对话历史装配

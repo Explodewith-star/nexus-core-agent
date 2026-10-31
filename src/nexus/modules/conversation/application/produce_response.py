@@ -84,6 +84,13 @@ UNSUPPORTED_CLAIMS_REASON = "unsupported_claims"
 
 DEFAULT_MODEL = "deepseek-flash"
 
+MERGED_REASON_PREFIX = "merged_into:"
+"""被合并进另一条消息的回复里（W5）。后缀是真正发送的那条消息 ID。"""
+
+MERGED_OVERFLOW_REASON = "merged_overflow"
+"""超出单批上限、被这一批挤掉。与 ``merged_into:`` 分开：前者是"我读过但没纳入"，
+后者是"我把它算在这次回复里"——排查"为什么这句话没被回答"时，两者结论完全不同。"""
+
 
 @dataclass(frozen=True, kw_only=True)
 class ProduceResponseCommand:
@@ -126,6 +133,21 @@ class ProduceResponseCommand:
     max_chars: int = 200
     addressed_to: str = ""
     """当前发言人在历史里的称呼（``成员2`` / ``对方``）。空串表示不标。"""
+    merged_message_ids: tuple[str, ...] = ()
+    """这一次回复**同时覆盖**的同批消息（W5 消息聚合）。
+
+    必须写 ``kind='merged'`` 行：``find_pending`` 靠"这条消息有没有
+    ``chat_actions`` 行"判断决策过没有，漏写一条就会被反复重判、反复烧调用。
+    不计入发送配额——配额只数 ``kind='reply'``。
+    """
+    overflow_message_ids: tuple[str, ...] = ()
+    """超出单批上限、被这一批**挤掉**的消息（``merged_overflow``）。
+
+    它们同样要留痕，否则会立刻变成下一批重新处理。审计上要能和正常合并区分开：
+    "我读过它但没纳入这次回复"和"我把它算在这次回复里"是两件事。
+    """
+    batch_size: int = 1
+    """本批一共几条消息。>1 时 Prompt 会明确要求"一起回一条，别逐条回"。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -188,6 +210,7 @@ class ProduceResponseHandler:
                         max_chars=command.max_chars,
                         quota=command.quota,
                         addressed_to=command.addressed_to,
+                        batch_size=command.batch_size,
                     )
                 )
                 if not isinstance(outcome, Ok):
@@ -216,6 +239,7 @@ class ProduceResponseHandler:
                         response.audit.model_dump() if response.audit is not None else {}
                     ),
                 )
+                await _record_merged(uow, command, now)
 
                 if sendable:
                     await uow.outbox.add(
@@ -376,6 +400,7 @@ class ProduceResponseHandler:
                     target_message_id=command.message.message_id,
                     reason_code=reason_code,
                 )
+                await _record_merged(uow, command, self._clock.now())
                 await uow.commit()
         except DomainError:
             # 连审计都写不进去只能交给上层日志，绝不能因此抛出去
@@ -462,6 +487,39 @@ def _assemble(
         latency_ms=0 if draft is None else draft.latency_ms,
         model=DEFAULT_MODEL if draft is None else draft.model,
     )
+
+
+async def _record_merged(
+    uow: ConversationUnitOfWork, command: ProduceResponseCommand, now: datetime
+) -> None:
+    """给「同批但不需要单独回复」的消息留痕（W5 消息聚合）。
+
+    没有这一步，那些消息会一直停在 pending：``find_pending`` 的反连接只问
+    "有没有 ``chat_actions`` 行"，不看 ``kind``。合并之后它们的行由这一条回复
+    代写——这也正是"一次决策覆盖多条消息"在审计上的表达。
+
+    只写 ``merged``，绝不写 ``reply``：配额按 ``kind='reply'`` 计数，给每条都写
+    ``reply`` 会让"合并 5 条"被记成消耗 5 次，等于把配额白缩 5 倍。
+    """
+    primary = command.message.message_id
+    for message_id in command.merged_message_ids:
+        await uow.actions.record(
+            tenant_id=command.tenant_id,
+            conversation_id=command.conversation_id,
+            kind="merged",
+            occurred_at=now,
+            target_message_id=message_id,
+            reason_code=f"{MERGED_REASON_PREFIX}{primary}",
+        )
+    for message_id in command.overflow_message_ids:
+        await uow.actions.record(
+            tenant_id=command.tenant_id,
+            conversation_id=command.conversation_id,
+            kind="merged",
+            occurred_at=now,
+            target_message_id=message_id,
+            reason_code=MERGED_OVERFLOW_REASON,
+        )
 
 
 def reason_code(reply: ReplyOutcome) -> str:

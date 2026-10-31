@@ -85,6 +85,24 @@ class Settings(BaseSettings):
         ge=0,
         description="Prompt 里装配多少条历史消息。0 关闭（模型看不到上文）。",
     )
+    auto_reply_merge_quiet_seconds: float = Field(
+        default=1.5,
+        ge=0,
+        description="消息聚合静默窗（W5）：这个会话安静这么久才算「这一批说完了」。"
+        "必须不大于 think_delay 下限，否则等于给每条回复都加延迟。0 表示关闭聚合",
+    )
+    auto_reply_merge_max_wait_seconds: float = Field(
+        default=10.0,
+        ge=0,
+        description="消息聚合硬上限（W5）：对方一直不停发，到这个时间也必须先回一次。"
+        "没有它，一个连续刷屏的用户能让它永远不开口",
+    )
+    auto_reply_merge_max_messages: int = Field(
+        default=5,
+        ge=1,
+        description="单批最多合并几条（W5），超了取最后 N 条。"
+        "一个人刷 20 句时人也只回最后几句的要点",
+    )
     auto_reply_max_chars: int = Field(default=400, gt=0, description="单条回复字数上限（私聊）")
     auto_reply_group_max_chars: int = Field(
         default=200,

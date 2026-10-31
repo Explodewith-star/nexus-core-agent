@@ -121,6 +121,13 @@ class GenerateReplyCommand:
     recalled_messages: str = ""
     addressed_to: str = ""
     """当前发言人在历史里的称呼（``成员2``）。空串表示不标。"""
+    batch_size: int = 1
+    """这批一共几条消息（W5 消息聚合）。
+
+    ``>1`` 时 ``message_text`` 是整批按顺序渲染的结果，指令里必须明确要求
+    "当成一次请求、只回一条"——按 W3 的经验，给模型的选项要写成**约束**，
+    写成可能性它不会遵守（分条指令第一版"可以用 parts"只触发 1/100）。
+    """
     extra_instruction: str = ""
     max_chars: int | None = None
     """本条消息的字数上限。``None`` 表示用 ``ReplyGenerationConfig`` 的默认值。
@@ -206,16 +213,37 @@ class ReplyGenerator:
     def _instruction(self, command: GenerateReplyCommand, *, max_chars: int) -> str:
         body = (command.message_text or "").strip()
         who = command.addressed_to.strip()
+        size = command.batch_size
         # 群聊里必须点明「现在是谁在问」。历史里标了 成员1/成员2 却不说是谁,
         # 模型会笼统回应全场，甚至把上一个人的观点当成当前提问的前提。
-        opener = (
-            f"{who}这条消息（消息ID {command.message.message_id}）："
-            if who
-            else f"对方这条消息（消息ID {command.message.message_id}）："
-        )
+        if size > 1:
+            opener = (
+                f"{who}刚才连续发了 {size} 条消息，按时间顺序如下"
+                f"（最后一条消息ID {command.message.message_id}）："
+                if who
+                else f"对方刚才连续发了 {size} 条消息，按时间顺序如下"
+                f"（最后一条消息ID {command.message.message_id}）："
+            )
+            batch_line = (
+                f"**把这 {size} 条当成一次请求，只回一条**：不要逐条回，"
+                "也不要把对方说过的话再复述一遍。"
+                "如果里面其实是几件互不相关的事，用 parts 分不超过 3 段分别答，"
+                "但仍然是一次发送。对方话没说完的，按他最后的意思接。"
+            )
+        else:
+            opener = (
+                f"{who}这条消息（消息ID {command.message.message_id}）："
+                if who
+                else f"对方这条消息（消息ID {command.message.message_id}）："
+            )
+            batch_line = ""
         lines = [
             opener,
             body if body else "（无文本内容，可能是图片、语音或表情）",
+        ]
+        if batch_line:
+            lines.append(batch_line)
+        lines += [
             f"回复理由：{command.decision.reason.value}",
             f"字数上限：{max_chars} 字。**必须真的控制在这个长度内**——写超的部分会被"
             "直接截掉，对方只会看到半句话。宁可少说一层意思，也不要写到一半被砍。",

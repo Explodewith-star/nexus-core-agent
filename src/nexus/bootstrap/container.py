@@ -341,6 +341,10 @@ def build_container(
                     settings.auto_reply_think_delay_min_seconds,
                     settings.auto_reply_think_delay_max_seconds,
                 ),
+                # W5 消息聚合：等这个会话安静下来，把连发的几条并成一次回复
+                merge_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
+                merge_max_wait_seconds=settings.auto_reply_merge_max_wait_seconds,
+                merge_max_messages=settings.auto_reply_merge_max_messages,
             ),
         )
 

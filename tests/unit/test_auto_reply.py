@@ -23,6 +23,7 @@ from nexus.modules.conversation.application.auto_reply import (
     AutoReplyWorker,
     addressed_label,
     render_history,
+    select_turn,
     to_produce_command,
 )
 from nexus.modules.conversation.application.ports import (
@@ -1206,3 +1207,236 @@ async def test_run_forever_stops_promptly_when_event_is_set() -> None:
     await asyncio.wait_for(task, timeout=2)
 
     assert source.calls, "首轮应立即扫描一次"
+
+
+# ------------------------------------------------- W5 消息聚合（读完整再回）
+
+
+def burst(*texts: str, **overrides: object) -> list[PendingMessage]:
+    """同一会话里连续发出的若干条消息，批尾是最后一条。"""
+    rows = []
+    for index, text in enumerate(texts):
+        base: dict[str, object] = {
+            "message_id": f"conv-1:{index + 1}",
+            "content": {"parts": [{"type": "text", "text": text}], "mentions": []},
+            "channel_sequence": index + 1,
+        }
+        base.update(overrides)
+        rows.append(pending(**base))
+    return rows
+
+
+def test_select_turn_keeps_only_the_same_conversation() -> None:
+    """跨会话合并会让 A 群的上下文被拿去回答 B 群。"""
+    rows = [
+        *burst("第一句"),
+        pending(message_id="conv-2:9", conversation_id="conv-2"),
+    ]
+
+    turn = select_turn(rows, head=rows[0], agent_id=AGENT, max_messages=5)
+
+    assert [item.message_id for item in turn.items] == ["conv-1:1"]
+
+
+def test_select_turn_stops_at_first_undirected_message_in_a_group() -> None:
+    """群里 ``@`` 之后别人聊自己的事，不该被当成"要回答的内容"。"""
+    rows = [
+        pending(
+            message_id="conv-1:1",
+            content={
+                "parts": [{"type": "text", "text": "你看下这个"}],
+                "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+            },
+        ),
+        pending(message_id="conv-1:2", sender_channel_user_id="u2"),  # 没点它
+        pending(
+            message_id="conv-1:3",
+            content={
+                "parts": [{"type": "text", "text": "再看这个"}],
+                "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+            },
+        ),
+    ]
+
+    turn = select_turn(rows, head=rows[0], agent_id=AGENT, max_messages=5)
+
+    assert [item.message_id for item in turn.items] == ["conv-1:1"]
+
+
+def test_select_turn_keeps_every_message_in_a_private_chat() -> None:
+    """私聊里没有"别人在聊自己的事"，整批都要读。"""
+    rows = burst("你看下", "服务器", "磁盘满了怎么处理", conversation_kind=ConversationKind.DIRECT)
+
+    turn = select_turn(rows, head=rows[0], agent_id=AGENT, max_messages=5)
+
+    assert len(turn) == 3
+
+
+def test_select_turn_keeps_the_last_n_and_reports_the_rest_as_dropped() -> None:
+    """一个人刷 7 句：取最后 5 条，更早的进 ``dropped`` 而不是悄悄丢掉。"""
+    rows = burst(
+        *[f"第{index}句" for index in range(1, 8)], conversation_kind=ConversationKind.DIRECT
+    )
+
+    turn = select_turn(rows, head=rows[0], agent_id=AGENT, max_messages=5)
+
+    assert [item.message_id for item in turn.items] == [
+        "conv-1:3",
+        "conv-1:4",
+        "conv-1:5",
+        "conv-1:6",
+        "conv-1:7",
+    ]
+    assert turn.dropped == ("conv-1:1", "conv-1:2")
+
+
+async def test_burst_produces_one_generation_for_the_whole_turn() -> None:
+    """连发 3 条只生成一次，正文是整批、批尾是回复对象。
+
+    这就是「连着答采访」的正解：模型先把对方说的全部看完，再回一条。
+    """
+    source = FakeSource(
+        rows=burst(
+            "我想问下", "服务器磁盘满了", "怎么处理", conversation_kind=ConversationKind.DIRECT
+        )
+    )
+    produce = FakeProduce(result=silent())
+
+    await worker(source, produce).run_once()
+
+    assert len(produce.commands) == 1, "一批只允许一次生成"
+    command = produce.commands[0]
+    assert command.batch_size == 3
+    assert command.message.message_id == "conv-1:3", "回的是批尾（最新那条）"
+    assert command.merged_message_ids == ("conv-1:1", "conv-1:2")
+    assert command.signal.text == "我想问下\n服务器磁盘满了\n怎么处理"
+
+
+async def test_single_message_does_not_trigger_a_merge_wait() -> None:
+    """单条消息不等待：``think_delay`` 已经替它等过了。
+
+    「单条消息零额外延迟」是这套设计能成立的前提，一旦破了，之前那次
+    时延优化等于白做。
+    """
+    sleeps: list[float] = []
+
+    async def record(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    source = FakeSource(rows=burst("只有一句", conversation_kind=ConversationKind.DIRECT))
+    config = replace(CONFIG, think_delay_seconds=(0.0, 0.0), merge_quiet_seconds=1.5)
+
+    auto = AutoReplyWorker(
+        source=source,
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, FakeProduce(result=silent())),
+        clock=FixedClock(),
+        config=config,
+        sleep=record,
+    )
+    await auto.run_once()
+
+    assert sleeps == []
+
+
+async def test_media_in_the_batch_flushes_without_waiting() -> None:
+    """批里有图片就立即处理，不让那张图陪着等静默窗。"""
+    sleeps: list[float] = []
+
+    async def record(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    rows = burst("看这个", conversation_kind=ConversationKind.DIRECT)
+    rows.append(
+        pending(
+            message_id="conv-1:3",
+            conversation_kind=ConversationKind.DIRECT,
+            channel_sequence=3,
+            content={"parts": [{"type": "image", "url": "x"}], "mentions": []},
+        )
+    )
+    config = replace(CONFIG, think_delay_seconds=(0.0, 0.0), merge_quiet_seconds=1.5)
+    auto = AutoReplyWorker(
+        source=FakeSource(rows=rows),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, FakeProduce(result=silent())),
+        clock=FixedClock(),
+        config=config,
+        sleep=record,
+    )
+
+    await auto.run_once()
+
+    assert sleeps == []
+    assert sleeps == [] or all(s <= 0 for s in sleeps)
+
+
+async def test_group_burst_labels_each_speaker() -> None:
+    """群里两个人接着说话，每条都要带自己的称呼，否则模型当成一个人。
+
+    编号必须与「最近对话」共用一份：历史里是成员2、这里变成成员1 比不标更糟。
+    """
+    rows = burst(
+        "你看下这个",
+        "我也想问",
+        conversation_kind=ConversationKind.GROUP,
+    )
+    rows[1] = pending(
+        message_id="conv-1:2",
+        channel_sequence=2,
+        sender_channel_user_id="u2",
+        content={
+            "parts": [{"type": "text", "text": "我也想问"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    rows[0] = pending(
+        message_id="conv-1:1",
+        channel_sequence=1,
+        sender_channel_user_id="u1",
+        content={
+            "parts": [{"type": "text", "text": "你看下这个"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    history = FakeHistory(
+        rows=[
+            HistoryMessage(
+                message_id="conv-1:0",
+                sender_channel_user_id="u1",
+                occurred_at=NOW,
+                content={"parts": [{"type": "text", "text": "开场"}], "mentions": []},
+            )
+        ]
+    )
+    produce = FakeProduce(result=silent())
+
+    await worker(FakeSource(rows=rows), produce, history=history).run_once()
+
+    command = produce.commands[0]
+    assert command.signal.text == "成员1: 你看下这个\n成员2: 我也想问"
+
+
+async def test_turn_scope_is_reported_on_the_tick() -> None:
+    """tick 要能说出"这一轮吃掉了哪几条"，否则另外两条像是凭空消失。"""
+    source = FakeSource(rows=burst("一", "二", conversation_kind=ConversationKind.DIRECT))
+
+    tick = await worker(source, FakeProduce(result=silent())).run_once()
+
+    assert tick.covered == ("conv-1:2", "conv-1:1"), "批尾在前"
+    assert tick.merged == 1
+
+
+async def test_history_cursor_is_the_batch_head_not_the_tail() -> None:
+    """「最近对话」的游标必须是批首，否则同批的消息会重复出现两遍。
+
+    真链路验证时抓到的：游标用批尾时，模型先在「最近对话」里读到
+    "我想问下服务器的事" / "就是那个磁盘"，又在「本轮要求」里再读一遍，
+    于是把它当成对方在重复强调。这种重复不会报错，只会让回答莫名其妙。
+    """
+    history = FakeHistory()
+    source = FakeSource(rows=burst("一", "二", "三", conversation_kind=ConversationKind.DIRECT))
+
+    await worker(source, FakeProduce(result=silent()), history=history).run_once()
+
+    assert history.calls[0]["cursor"].message_id == "conv-1:1", "上界是批首"

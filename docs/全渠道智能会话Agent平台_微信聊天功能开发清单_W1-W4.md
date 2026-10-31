@@ -443,7 +443,7 @@ PROACTIVE_SUPPRESSED = "proactive_suppressed"  # W2：主动被拦
 | `NEXUS_AUTO_REPLY_THINK_DELAY_MIN/MAX_SECONDS` | 2 / 8 | 时延调参 ✅（原 4 / 18） |
 | `NEXUS_CHANNEL_POLL_INTERVAL_SECONDS` | 1.0 | 时延调参 ✅（原 2.0） |
 | `NEXUS_CHANNEL_RHYTHM` | `natural` | 时延调参 ✅（原 `calm`） |
-| `NEXUS_SEND_MERGE_WINDOW_SECONDS` | 300 | W3（与分条一起做） |
+| `NEXUS_SEND_MERGE_WINDOW_SECONDS` | — | **已撤销**：见《W5 消息聚合》§3。原值 300 秒语义错误（等于"等 5 分钟没人说话才回"），且代码从未实现 |
 | `NEXUS_OFFLINE_WINDOW_HOURS` | `1-3` | W4 |
 | `NEXUS_GROUP_MEMBERS_TTL_SECONDS` | 86400 | W3 |
 | `NEXUS_REPLY_MAX_PARTS` | 3 | W3 |
@@ -494,10 +494,10 @@ PROACTIVE_SUPPRESSED = "proactive_suppressed"  # W2：主动被拦
 
 | 层 | 覆盖内容 | 放在哪 |
 |---|---|---|
-| 单元 | `SendQuotaPolicy` 边界、`InterestScorer` 短路、段数上限、熔断序列 | `tests/unit/`（零 IO） |
-| 集成 | 配额拦截、账本写入、分条多次发送、幂等键按段、迁移往返 | `tests/integration/` |
+| 单元 | `SendQuotaPolicy` 边界、`InterestScorer` 短路、段数上限、熔断序列、**`select_turn` 聚合边界（W5）** | `tests/unit/`（零 IO） |
+| 集成 | 配额拦截、账本写入、分条多次发送、幂等键按段、迁移往返、**合并后 `chat_actions` 行数与配额口径（W5）** | `tests/integration/` |
 | 真机 | `reason_code` 分布、实际发送时延与字数 | 手工，记录进进度文档 §9.2x |
-| 评估 | 漏回率 / 误回率 / 越界率 / 超长率 | `scripts/eval_reply.py`，不进 gate |
+| 评估 | 漏回率 / 误回率 / 越界率 / 超长率 / **连发覆盖率（W5）** | `scripts/eval_reply.py`，不进 gate |
 
 提醒：`tests/unit/` 与 `tests/integration/` **文件名不能重名**（mypy 会报 Duplicate module）。
 

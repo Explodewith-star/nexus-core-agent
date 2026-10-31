@@ -78,6 +78,7 @@ from nexus.modules.conversation.domain.send_quota import (
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.result import Err
+from nexus.shared.domain.errors import InvalidValueError
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -164,6 +165,30 @@ class AutoReplyConfig:
     只有一条"喜欢摄影"就决定要不要插话，等于用一个标签代表一个人。
     """
 
+    merge_quiet_seconds: float = 1.5
+    """静默窗（W5 消息聚合）：这个会话安静这么久才算"这一批说完了"。
+
+    取值必须 **不大于 ``think_delay_seconds`` 的下限**——那样单条消息的额外等待
+    恒为 0（静默窗被已有的拟人延迟吸收）。调大到超过 think_delay 下限，就等于
+    给每一条回复都加延迟。
+
+    ``0`` 关闭聚合（每条消息单独回），用于对照与测试。
+    """
+
+    merge_max_wait_seconds: float = 10.0
+    """硬上限：对方一直不停发，到这个时间也必须先回一次。
+
+    没有这个上限，一个连续刷屏的用户能让它永远不开口。语音 agent 的
+    endpointing 把它叫 ``max wait``，n8n 的 debounce 节点叫 ``Max Wait Time``。
+    """
+
+    merge_max_messages: int = 5
+    """单批最多合并几条。超了取**最后** N 条。
+
+    一个人刷 20 句时，人也只回最后几句的要点；更早的记 ``merged_overflow``，
+    不静默丢弃（那些行同时是"这条我想过没有"的标记）。
+    """
+
     def __post_init__(self) -> None:
         if not self.agent_channel_user_id:
             raise ValueError("agent_channel_user_id 不能为空：否则无法区分自己发的消息")
@@ -178,6 +203,12 @@ class AutoReplyConfig:
             raise ValueError("max_chars 必须为正")
         if self.group_max_chars <= 0:
             raise ValueError("group_max_chars 必须为正")
+        if self.merge_quiet_seconds < 0:
+            raise ValueError("merge_quiet_seconds 不能为负")
+        if self.merge_max_wait_seconds < 0:
+            raise ValueError("merge_max_wait_seconds 不能为负")
+        if self.merge_max_messages < 1:
+            raise ValueError("merge_max_messages 至少为 1（否则这一批里没有可回复的消息）")
 
     def rules_for(self, kind: ConversationKind) -> str:
         """按会话类型选人设。私聊与群聊的社交语境完全不同，不能共用一份。"""
@@ -250,6 +281,14 @@ class AutoReplyTick:
     replied: bool = False
     reason_code: str | None = None
     error: str | None = None
+    covered: tuple[str, ...] = ()
+    """这一轮决策覆盖了哪些消息（W5）。批尾在前，其余按时间顺序。
+
+    没有它就看不出"一次回复吃掉了 3 条消息"——排查"这句为什么没回"时，
+    只能看到批尾那条有回复，另外两条像是凭空消失。
+    """
+    merged: int = 0
+    """同批被合并进这一条回复的消息数（不含批尾本身）。"""
 
 
 # ---------------------------------------------------------------- 信号提取
@@ -367,9 +406,7 @@ def addressed_label(
     编号必须与 :func:`render_history` 用同一套规则、同一次遍历顺序，
     否则会出现"历史里是成员2、提问里是成员1"的错位——那比不标更糟。
     """
-    labels: dict[str, str] = {}
-    for item in messages:
-        _speaker_for(item.sender_channel_user_id, agent_id, labels, conjunction_members)
+    labels = speaker_labels(messages, agent_id=agent_id, conjunction_members=conjunction_members)
     return _speaker_for(sender_id, agent_id, labels, conjunction_members)
 
 
@@ -384,6 +421,176 @@ def _speaker_for(
     if not conjunction_members:
         return "对方"
     return labels.setdefault(sender_id, f"成员{len(labels) + 1}")
+
+
+def speaker_labels(
+    messages: Sequence[HistoryMessage],
+    *,
+    agent_id: str,
+    conjunction_members: bool,
+) -> dict[str, str]:
+    """按首次出现顺序给历史里的发言人编号。
+
+    单独暴露出来是为了让「最近对话」与「刚才这批消息」共用同一份编号：
+    两边各自编号会出现"历史里是成员2、提问里是成员1"的错位，比不标更糟。
+    """
+    labels: dict[str, str] = {}
+    for item in messages:
+        _speaker_for(item.sender_channel_user_id, agent_id, labels, conjunction_members)
+    return labels
+
+
+def speakers_label(
+    messages: Sequence[HistoryMessage],
+    *,
+    agent_id: str,
+    sender_ids: Sequence[str],
+    conjunction_members: bool,
+) -> str:
+    """一批消息涉及哪些发言人（``成员2`` 或 ``成员2、成员3``）。
+
+    与 :func:`addressed_label` 同一套规则，只是覆盖一批而不是一条。群聊里
+    两个人接着说话时，只说"成员2这条消息"会让模型以为后面的内容也是成员2 说的。
+    """
+    labels = speaker_labels(messages, agent_id=agent_id, conjunction_members=conjunction_members)
+    names: list[str] = []
+    for sender_id in sender_ids:
+        name = _speaker_for(sender_id, agent_id, labels, conjunction_members)
+        if name != "我" and name not in names:
+            names.append(name)
+    return "、".join(names)
+
+
+#: 聚合等待最多重查几轮。有界是硬要求：单测里的 FixedClock 不前进，
+#: 无界循环会直接挂死；生产环境上一个刷屏的会话也不能卡住整个 worker。
+_MERGE_MAX_ROUNDS = 3
+
+
+def _has_non_text(items: Sequence[PendingMessage]) -> bool:
+    """这批里有没有非文本消息（图片 / 语音 / 文件）。
+
+    有就立即 flush、不再等静默：发一张图通常意味着"我说完了，看这个"，
+    让这张图陪等 1.5 秒观感很差。OpenClaw 对所有渠道都是这么处理的。
+    """
+    return any(not _text_of(item.content) for item in items)
+
+
+def _covered(turn: PendingTurn) -> tuple[str, ...]:
+    """这一轮覆盖的消息，批尾在前——日志里先看到"回的哪条"。"""
+    return (turn.tail.message_id, *(item.message_id for item in turn.merged))
+
+
+@dataclass(frozen=True, kw_only=True)
+class PendingTurn:
+    """一批连发消息 = 一个「轮次」（W5 消息聚合）。
+
+    ``items`` 按 ``(occurred_at, channel_sequence, message_id)`` 升序。
+    ``tail`` 是真正被回复的那条——与 OpenClaw 一致：回复的线程 / 消息 ID 取
+    **最新**那条，否则通道侧会把回复挂到批内第一条上，看起来像答非所问。
+
+    ``dropped`` 是超出单批上限、这次没纳入的消息 ID。它们**仍然会被写进
+    ``chat_actions``**（``merged_overflow``），否则会立刻变成下一批重来一遍。
+    """
+
+    items: tuple[PendingMessage, ...]
+    dropped: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.items:
+            raise InvalidValueError("PendingTurn 至少要有 1 条消息")
+
+    @property
+    def head(self) -> PendingMessage:
+        return self.items[0]
+
+    @property
+    def tail(self) -> PendingMessage:
+        return self.items[-1]
+
+    @property
+    def merged(self) -> tuple[PendingMessage, ...]:
+        """同批中除尾条以外的消息。它们由尾条那次回复一并覆盖。"""
+        return self.items[:-1]
+
+    @property
+    def sender_ids(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for item in self.items:
+            if item.sender_channel_user_id not in seen:
+                seen.append(item.sender_channel_user_id)
+        return tuple(seen)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+
+def select_turn(
+    pending: Sequence[PendingMessage],
+    *,
+    head: PendingMessage,
+    agent_id: str,
+    max_messages: int,
+) -> PendingTurn:
+    """挑出与 ``head`` 同属一批的消息。**纯函数，不看时钟。**
+
+    "什么时候算这一批说完了"需要时钟，因此留在 worker 里；这里只回答
+    "如果就到此为止，这一批是哪几条"。
+
+    三条规则（逐条都有理由）：
+
+    * **只取同一会话**：跨会话合并会让 A 群的上下文被用来回答 B 群；
+    * **群里遇到第一条非 directed 就停**：``@`` 之后别人的闲聊不该被当成
+      要回答的内容，否则答非所问；
+    * **超上限取最后 N 条**：一个人刷 20 句时人也只回最后几句的要点，
+      更早的记 ``merged_overflow`` 而不是悄悄丢掉。
+    """
+    limit = max(1, max_messages)
+    same = [item for item in pending if item.conversation_id == head.conversation_id]
+    if not any(item.message_id == head.message_id for item in same):
+        # 正常不会发生（全局单飞保证 head 还没被决策），兜一层避免丢批
+        same.insert(0, head)
+
+    selected: list[PendingMessage] = []
+    for item in same:
+        if (
+            item.message_id != head.message_id
+            and item.conversation_kind is not ConversationKind.DIRECT
+            and not _is_directed(item, agent_id)
+        ):
+            break
+        selected.append(item)
+
+    dropped = tuple(item.message_id for item in selected[:-limit]) if len(selected) > limit else ()
+    kept = tuple(selected[-limit:])
+    return PendingTurn(items=kept, dropped=dropped)
+
+
+def render_turn(
+    turn: PendingTurn,
+    *,
+    labels: Mapping[str, str],
+    agent_id: str,
+    conjunction_members: bool,
+) -> str:
+    """把整批消息渲染成 Prompt 里的「对方刚才这几条」。
+
+    ``labels`` 必须来自 :func:`speaker_labels`（也就是「最近对话」用的那一份），
+    这样两处的 ``成员N`` 指针指同一个人。
+
+    非文本段用占位符而不是丢弃：模型看到 ``[图片]`` 才知道对方发了图，
+    丢掉会让它以为中间那句不存在。
+    """
+    lines: list[str] = []
+    for item in turn.items:
+        body = _render_parts(item.content)
+        if conjunction_members:
+            speaker = _speaker_for(
+                item.sender_channel_user_id, agent_id, dict(labels), conjunction_members
+            )
+            lines.append(f"{speaker}: {body}")
+        else:
+            lines.append(body)
+    return "\n".join(lines)
 
 
 def render_recalled(messages: Sequence[RecalledMessage], *, agent_id: str) -> str:
@@ -460,6 +667,9 @@ def to_produce_command(
     quota: SendQuotaDecision | None = None,
     addressed_to: str = "",
     interest_score: float = 0.0,
+    batch: Sequence[PendingMessage] = (),
+    batch_text: str = "",
+    overflow: Sequence[str] = (),
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -469,9 +679,19 @@ def to_produce_command(
 
     ``history`` 由 ``AutoReplyWorker`` 从 ``messages`` 表装配。为空时行为与
     以前一致（只有本条消息），因此这条改动是向后兼容的。
+
+    ``pending`` 是**批尾**（真正被回复的那条）。``batch`` 是同批更早的消息，
+    ``batch_text`` 是它们连同 ``pending`` 一起渲染好的整段正文（W5 消息聚合）。
+    为空时退化成"一条消息一次回复"，与聚合上线前完全一致。
     """
     agent_id = config.agent_channel_user_id
     is_direct = pending.conversation_kind is ConversationKind.DIRECT
+    items = (*batch, pending)
+    # 批内任何一条 @ 了 Agent / 引用了 Agent，整批都算「冲着它说的」：
+    # 只取批尾那一条会漏掉"@ 在前、追问在后"的常见顺序。
+    mentioned = any(_mentions(item.content, agent_id) for item in items)
+    replies_to_agent = any(_quotes_agent(item.content, agent_id) for item in items)
+    text = batch_text or _text_of(pending.content)
     return ProduceResponseCommand(
         tenant_id=pending.tenant_id,
         workspace_id=pending.workspace_id,
@@ -486,10 +706,10 @@ def to_produce_command(
         signal=ParticipationSignal(
             message_id=pending.message_id,
             occurred_at=pending.occurred_at,
-            text=_text_of(pending.content),
+            text=text,
             is_direct_message=is_direct,
-            mentioned=_mentions(pending.content, agent_id),
-            replies_to_agent=_quotes_agent(pending.content, agent_id),
+            mentioned=mentioned,
+            replies_to_agent=replies_to_agent,
             interest_score=interest_score,
         ),
         stable=StableBlocks(
@@ -503,6 +723,9 @@ def to_produce_command(
         max_chars=config.max_chars_for(pending.conversation_kind),
         quota=quota,
         addressed_to=addressed_to,
+        merged_message_ids=tuple(item.message_id for item in batch),
+        overflow_message_ids=tuple(overflow),
+        batch_size=len(items),
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
     )
@@ -570,42 +793,33 @@ class AutoReplyWorker:
         if not pending:
             return AutoReplyTick()
 
-        # 一次只处理最早的一条：并发决定会让多条回复同时涌向通道，
-        # 那正是风控最敏感的模式。
-        item = pending[0]
+        # 一次只处理最早的那个**轮次**：并发决定会让多条回复同时涌向通道，
+        # 那正是风控最敏感的模式。注意「一次」的单位是轮次不是消息（W5）：
+        # 同一个人连发的几条会合并成一次生成、一条回复。
+        head = pending[0]
 
         # 拟人延迟必须在**决定之前**：真人看到消息先读完再想，不是立刻回复。
         # 这条延迟比打字延迟更能消除机器指纹——因为它打散的是"回应时机"，
         # 而机器在这个维度上是稳定的 2~3 秒。
         await self._think_delay()
 
-        # 遗忘门在生成之前：它是系统动作，不该等模型决定要不要回，也不该
-        # 白花一次生成调用。命中的消息用确定性模板回复，跳过 LLM。
-        intercept = await self._intercept_forget(item)
+        # 遗忘门逐条判定，**绝不合并**：确认/取消的判据是"整句就是短词"，
+        # 和别的话拼在一起就永远命中不了（W5 边界规则 5）。
+        intercept = await self._intercept_forget(head)
         if intercept is not None:
-            forced = to_produce_command(item, config=self._config, forced_reply=intercept.reply)
-            forced_result = await self._produce.handle(forced)
-            if isinstance(forced_result, Err):
-                error = forced_result.error
-                if error.retryable:
-                    return AutoReplyTick(
-                        scanned=len(pending), message_id=item.message_id, error=error.code
-                    )
-                await self._produce.abandon(forced, reason_code=f"forget_failed:{error.code}")
-                return AutoReplyTick(
-                    scanned=len(pending),
-                    message_id=item.message_id,
-                    replied=False,
-                    reason_code=f"forget_failed:{error.code}",
-                )
-            return AutoReplyTick(
-                scanned=len(pending),
-                message_id=item.message_id,
-                replied=forced_result.value.sendable,
-                reason_code=intercept.action,
-            )
+            return await self._handle_forced(head, intercept, scanned=len(pending))
 
-        history, history_messages = await self._load_history(item)
+        turn = await self._resolve_turn(head)
+        if turn.tail.message_id != head.message_id:
+            tail_intercept = await self._intercept_forget(turn.tail)
+            if tail_intercept is not None:
+                # 批尾才是遗忘请求/确认：只处理它，前面几条留给下一轮。
+                # 宁可少合并一次，也不能把「确认」当成普通闲聊回掉。
+                return await self._handle_forced(turn.tail, tail_intercept, scanned=len(pending))
+
+        item = turn.tail
+        merged = turn.merged
+        history, history_messages = await self._load_history(item, cursor_message=turn.head)
         history_ids = tuple(message.message_id for message in history_messages)
         memory = await self._describe_memory(item)
         recalled, recalled_hits = await self._recall_messages(item, history_ids=history_ids)
@@ -616,12 +830,31 @@ class AutoReplyWorker:
         interest = await self._interest_decision(item)
         # 群聊才标「谁在问」：私聊只有两个人，标了反而啰嗦
         conjunction = item.conversation_kind is not ConversationKind.DIRECT
-        addressed = addressed_label(
-            history_messages,
-            agent_id=self._config.agent_channel_user_id,
-            sender_id=item.sender_channel_user_id,
-            conjunction_members=conjunction,
-        )
+        batch_text = ""
+        if len(turn) > 1:
+            addressed = speakers_label(
+                history_messages,
+                agent_id=self._config.agent_channel_user_id,
+                sender_ids=turn.sender_ids,
+                conjunction_members=conjunction,
+            )
+            batch_text = render_turn(
+                turn,
+                labels=speaker_labels(
+                    history_messages,
+                    agent_id=self._config.agent_channel_user_id,
+                    conjunction_members=conjunction,
+                ),
+                agent_id=self._config.agent_channel_user_id,
+                conjunction_members=conjunction,
+            )
+        else:
+            addressed = addressed_label(
+                history_messages,
+                agent_id=self._config.agent_channel_user_id,
+                sender_id=item.sender_channel_user_id,
+                conjunction_members=conjunction,
+            )
         command = to_produce_command(
             item,
             config=self._config,
@@ -632,6 +865,9 @@ class AutoReplyWorker:
             quota=quota,
             addressed_to="" if item.conversation_kind is ConversationKind.DIRECT else addressed,
             interest_score=interest,
+            batch=merged,
+            batch_text=batch_text,
+            overflow=turn.dropped,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -644,24 +880,134 @@ class AutoReplyWorker:
                     error=error.code,
                 )
             # 不可重试（如模型输出不合协议）：标记为已决策，切断重试风暴。
+            # 整批一起标记——否则同批的消息会各重试一次，风暴乘以批大小。
             await self._produce.abandon(command, reason_code=f"generation_failed:{error.code}")
             return AutoReplyTick(
                 scanned=len(pending),
                 message_id=item.message_id,
                 replied=False,
                 reason_code=f"generation_failed:{error.code}",
+                covered=_covered(turn),
+                merged=len(merged),
             )
 
         # 抽取与索引放在回复落库**之后**，且不改变本次返回结果：
         # 记忆是增强项，失败不该影响"这条消息已经处理过"这个事实。
-        await self._observe(item, history)
-        await self._index(item)
+        # 逐条做（不是只做批尾）：批内每句话都可能有可抽取的事实，
+        # 只处理批尾等于把同批其他消息的内容挡在记忆之外。
+        for member in turn.items:
+            await self._observe(member, history)
+            await self._index(member)
 
         return AutoReplyTick(
             scanned=len(pending),
             message_id=item.message_id,
             replied=result.value.sendable,
             reason_code=reason_code(result.value.outcome),
+            covered=_covered(turn),
+            merged=len(merged),
+        )
+
+    async def _handle_forced(
+        self, item: PendingMessage, intercept: Any, *, scanned: int
+    ) -> AutoReplyTick:
+        """系统模板回复（遗忘确认等）：不调模型，但仍要写审计与 outbox。
+
+        不写 ``chat_actions`` 就会让这条消息被反复重扫、反复问一遍——
+        「那张表兼作决策标记」是这个桥接的前提。
+        """
+        forced = to_produce_command(item, config=self._config, forced_reply=intercept.reply)
+        forced_result = await self._produce.handle(forced)
+        if isinstance(forced_result, Err):
+            error = forced_result.error
+            if error.retryable:
+                return AutoReplyTick(scanned=scanned, message_id=item.message_id, error=error.code)
+            await self._produce.abandon(forced, reason_code=f"forget_failed:{error.code}")
+            return AutoReplyTick(
+                scanned=scanned,
+                message_id=item.message_id,
+                replied=False,
+                reason_code=f"forget_failed:{error.code}",
+                covered=(item.message_id,),
+            )
+        return AutoReplyTick(
+            scanned=scanned,
+            message_id=item.message_id,
+            replied=forced_result.value.sendable,
+            reason_code=intercept.action,
+            covered=(item.message_id,),
+        )
+
+    async def _resolve_turn(self, head: PendingMessage) -> PendingTurn:
+        """等这个会话安静下来，再重查一次，把这一批收成一个轮次（W5）。
+
+        **为什么必须在等之后才取快照**：等待期间新消息还在进来。等之前取快照，
+        最后那几秒进的话会漏掉，而漏掉的那句下一轮会变成一条独立回复——
+        正是要消除的模式。
+
+        **只有真的看到第二句才等**：``think_delay`` 已经等了 2~8 秒，这段时间里
+        如果还有下一句，它早就进来了。单条消息不等待，才能保住
+        「单条消息零额外延迟」这个前提（见 W5 文档 §6）。
+
+        等待有界：最多重查 ``_MERGE_MAX_ROUNDS`` 轮，且总时长不超过
+        ``merge_max_wait_seconds``。无界循环会让一个刷屏的会话卡住整个 worker，
+        而且单测里的 FixedClock 不前进会直接挂死。
+        """
+        turn = self._select_turn(await self._pending_snapshot(), head)
+        quiet = self._config.merge_quiet_seconds
+        if quiet <= 0:
+            # 0 = 关闭聚合（总开关）。运维要"每条消息单独回"时只改这一个值，
+            # 不用同时去动 merge_max_messages。
+            return PendingTurn(items=(head,))
+        if len(turn) == 1:
+            # 只有一句：不等待。``think_delay`` 已经等了 2~8 秒，这段时间里如果
+            # 还有下一句，它早就进来了。再等就是纯粹的额外延迟——正好违背
+            # 「单条消息零额外延迟」这个前提。
+            #
+            # 唯一漏掉的情形：第一句处理完、第二句恰好在 think_delay 结束后才到。
+            # 那时第二句会走自己的轮次，行为与聚合上线前一致，不会更糟。
+            return turn
+
+        deadline = self._clock.now() + timedelta(seconds=self._config.merge_max_wait_seconds)
+        for _ in range(_MERGE_MAX_ROUNDS):
+            now = self._clock.now()
+            if _has_non_text(turn.items) or now >= deadline:
+                break
+            tail_age = (now - turn.tail.occurred_at).total_seconds()
+            if tail_age >= quiet:
+                break
+            wait = min(quiet - tail_age, (deadline - now).total_seconds())
+            if wait <= 0:
+                break
+            await self._sleep(wait)
+            turn = self._select_turn(await self._pending_snapshot(), head)
+        return turn
+
+    def _select_turn(self, pending: Sequence[PendingMessage], head: PendingMessage) -> PendingTurn:
+        return select_turn(
+            pending,
+            head=head,
+            agent_id=self._config.agent_channel_user_id,
+            max_messages=self._config.merge_max_messages,
+        )
+
+    async def _pending_snapshot(self) -> Sequence[PendingMessage]:
+        """重查待处理队列。
+
+        条数取 ``merge_max_messages * 2``（至少 ``batch_limit``）：
+        ``batch_limit`` 默认为 1（历史原因：一次只决定一条），只用它取不到第二句，
+        聚合会永远退化。
+
+        为什么要 **2 倍**：超出单批上限的消息也得"看得见"才写得进
+        ``merged_overflow``——看不见就只能等下轮把它们当新消息各回一条，
+        绕回"连着答采访"。一倍留给这一批，一倍留给被挤掉的。
+        """
+        now = self._clock.now()
+        limit = max(self._config.batch_limit, self._config.merge_max_messages * 2)
+        return await self._source.find_pending(
+            since=now - timedelta(seconds=self._config.lookback_seconds),
+            exclude_sender=self._config.agent_channel_user_id,
+            limit=limit,
         )
 
     async def _intercept_forget(self, item: PendingMessage):  # type: ignore[no-untyped-def]
@@ -702,7 +1048,9 @@ class AutoReplyWorker:
             senders.append(agent)
         return tuple(senders)
 
-    async def _load_history(self, item: PendingMessage) -> tuple[str, tuple[HistoryMessage, ...]]:
+    async def _load_history(
+        self, item: PendingMessage, *, cursor_message: PendingMessage | None = None
+    ) -> tuple[str, tuple[HistoryMessage, ...]]:
         """装配「最近对话」。失败只降级为空历史，不阻断回复。
 
         历史是增强项：查不到最多是"答得笨一点"，而抛异常会让这条消息
@@ -710,13 +1058,17 @@ class AutoReplyWorker:
 
         同时把消息对象带出去：证据池要用它们的内容，语义召回要排除它们的 id。
         再查一次既多一次往返，也会让两次快照可能不一致。
+
+        ``cursor_message`` 是「历史上界」。消息聚合时必须传**批首**：
+        传批尾的话，同批的其他几条会先作为历史出现一遍，又在「本轮要求」里
+        再出现一遍——模型看到同一句话说两次，会当成对方重复强调。
         """
         if self._config.history_limit <= 0:
             return "", ()
         try:
             messages = await self._history.recent_messages(
                 conversation_id=item.conversation_id,
-                cursor=HistoryCursor.of(item),
+                cursor=HistoryCursor.of(cursor_message or item),
                 limit=self._config.history_limit,
             )
         except Exception as exc:

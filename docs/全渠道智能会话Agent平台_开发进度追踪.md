@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**816 个测试全绿（主仓 572 unit+contract / 113 integration / 3 live / 通道包 128），9 条分层契约 KEPT**  
+> 当前基线：**827 个测试全绿（主仓 583 unit+contract / 113 integration / 3 live / 通道包 128），9 条分层契约 KEPT**  
 > `gate.py --full` 自动跑 679（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **行为基线**：`uv run python scripts/eval_reply.py`（100 条语料，约 $0.01/次），报告对比 `tests/eval/baseline.json`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
@@ -591,6 +591,8 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **给硅基流动 API Key 一个落地位置**：`Settings` 里原先只有 `deepseek_api_key`，P5-R2 因此卡住。按 DR-002「按能力分配供应商」新增 `NEXUS_SILICONFLOW_API_KEY` / `BASE_URL`（Embedding / Rerank / ASR / TTS 走这家，对话仍走 DeepSeek）。缺 Key 时整块降级不阻断启动 |
 | 2026-10-31 | **真机连测抓到"只回一次"的两个根因**（`d896ac7`）。① **全屏保护静默删回复**：`skipped → break → sent_parts==0 → ACK`，把一条已生成、已花过钱的回复确认掉，日志只有一行 INFO，与"模型没生成"无法区分。改为三档语义——已发送过/熔断中/速率超限才是**故意**丢弃，全屏跳过**不 ACK**、15s 起退避重试、最多 5 分钟，超时 WARNING；多段部分跳过时靠 `part_key` 幂等只补缺段。② **配额把私聊限成"一小时三句"**：`passive_hourly=3` 把 `SendKind`（谁发起）与新增的 `SendScope`（私聊/群聊）两个正交维度压成一条线。`decide()` 的 `scope` 强制无默认值，私聊放到 300 条/时、1000 条/天，群聊 10/时、30/天；通道 `rate_guard` 同步分档（`@chatroom` 后缀判定），两层不同口径等于没改 |
 | 2026-10-31 | **时延按七段时间账调参（用户明确同意）**：worker tick 3.0→0.5、通道轮询 2.0→1.0（纯工程延迟，共省约 1.8s）；`THINK_DELAY` 4~18→2~8、`rhythm` `calm`→`natural`（风控参数，省约 10s）。预期 31s→18~19s。`TYPING_SPEED_CPS` 与 `verify_target_chat` 未动。同时把「不要缩短 THINK_DELAY」这条旧规矩改写成「先算时延账 → 只动工程延迟 → 风控参数需明确同意并写回基线表」——旧写法与实际批准的基线互相矛盾 |
+| 2026-10-31 | **W5 消息聚合落地（读完整再回）**：worker 从"一次一条消息"改成"一次一个轮次"。`PendingTurn` + `select_turn()` 挑批（同会话、群内遇非 directed 即止、超上限取最后 N 条），`render_turn()` 渲染整批，`chat_actions` 批尾写 `reply`、其余写 `merged:merged_into:<批尾>`、超额写 `merged_overflow`。静默窗 1.5s **吸收进已有 `think_delay`**，单条消息零额外延迟；硬上限 10s 防话痨永不回复；媒体立即 flush；遗忘确认逐条判定不参与合并。真链路（真实 DB + DeepSeek）验证：连发 3 条 → 1 次调用、1 条回复、3 行审计、配额只算 1。实现中被真实链路纠正两处：快照条数必须是 `2×上限`（否则溢出消息看不见）、`HistoryCursor` 必须用**批首**（否则同批消息在 Prompt 里出现两遍）。测试 573→582 unit+contract、集成 +3 |
+| 2026-10-31 | **W5 调研成文**：对照 OpenClaw（debounce 2000ms / whatsapp 5000 / telegram 300ms、媒体立即 flush、控制指令绕过）、Chatwoot Captain（延迟 job + 执行时跳过过期任务）、n8n debounce 节点（Max Wait Time / Max Messages / Redis Lua 原子）、AstrBot combine-messages（指令不合并）、语音 agent endpointing（静默阈值 + max wait + 语义端点检测），提炼出六条被独立验证的规则，写成《微信聊天功能开发清单_W5》 |
 
 ---
 
