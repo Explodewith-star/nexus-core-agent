@@ -39,6 +39,13 @@ class Settings(BaseSettings):
         default="deepseek-flash", description="必须支持 Vision 时用 deepseek-flash"
     )
 
+    siliconflow_api_key: str = Field(
+        default="",
+        description="硅基流动 API Key。Embedding / Rerank / ASR / TTS 走这家（DR-002），"
+        "对话仍走 DeepSeek。留空时这些能力不可用，但对话与记忆抽取不受影响。",
+    )
+    siliconflow_base_url: str = Field(default="https://api.siliconflow.cn/v1")
+
     outbox_poll_interval_seconds: float = Field(default=1.0, gt=0)
     outbox_batch_size: int = Field(default=100, gt=0)
 
