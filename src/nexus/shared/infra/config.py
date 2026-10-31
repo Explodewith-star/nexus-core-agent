@@ -85,6 +85,29 @@ class Settings(BaseSettings):
         gt=0,
         description="群聊单条回复字数上限。必须比私聊短：群里的长段落在字数和打字时延上都露馅",
     )
+    quiet_hours_start: int = Field(
+        default=23, ge=0, le=23, description="静默时段起点（整点）。深夜不主动搭话"
+    )
+    quiet_hours_end: int = Field(
+        default=8,
+        ge=0,
+        le=23,
+        description="静默时段终点（整点，左闭右开）。跨零点用 start > end 表示",
+    )
+    send_quota_passive_hourly: int = Field(
+        default=3,
+        ge=0,
+        description="单会话每小时最多发几条（被动回复）。0 表示永不发送，不是不限",
+    )
+    send_quota_passive_daily: int = Field(
+        default=20, ge=0, description="单会话每 24 小时最多发几条（滚动窗口）"
+    )
+    send_quota_proactive_daily: int = Field(
+        default=1, ge=0, description="主动发言每天每群上限。比对被动回复严一个量级"
+    )
+    send_quota_proactive_gap_minutes: int = Field(
+        default=120, ge=0, description="两次主动发言之间的最小间隔（分钟）"
+    )
 
     memory_enabled: bool = Field(
         default=True,

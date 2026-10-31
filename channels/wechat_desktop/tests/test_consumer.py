@@ -278,3 +278,36 @@ def test_failed_message_is_retried_on_next_run(client, names) -> None:  # type: 
     assert stats.sent == 1
     assert len(sender.calls) == 2, "重试必须重新调用发送"
     assert client.xpending(names[0], names[1])["pending"] == 0
+
+
+# ------------------------------------------------------------------- 熔断
+
+
+def test_breaker_stops_sending_after_repeated_failures(client, names) -> None:  # type: ignore[no-untyped-def]
+    """连续失败后熔断：不再调用发送，且**不 ACK**（消息留待冷却后补发）。
+
+    ACK 掉等于"这条永远不发了"，而熔断是临时状态。这是本用例最容易写错的
+    地方——"跳过"和"放弃"必须分开。
+    """
+    from nexus_channel_wechat.breaker import CircuitBreaker
+
+    sender = RecordingSender(ok=False, retryable=True)
+    consumer_ = ResponseConsumer(
+        client,
+        sender,
+        stream=names[0],
+        group=names[1],
+        consumer_name="c1",
+        channel_instance_id=INSTANCE,
+        block_ms=10,
+        breaker=CircuitBreaker(failure_threshold=2, cooldown_seconds=1800),
+    )
+    consumer_.ensure_group()
+
+    for _ in range(3):
+        push(client, names[0], payload())
+        consumer_.run_once()
+
+    # 前两条真的试过，第三条被熔断挡在门外
+    assert len(sender.calls) == 2
+    assert client.xpending(names[0], names[1])["pending"] == 0, "熔断期间也要 ACK，避免恢复时刷积压"

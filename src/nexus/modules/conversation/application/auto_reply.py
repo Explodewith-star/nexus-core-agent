@@ -32,7 +32,7 @@ import asyncio
 import contextlib
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -49,6 +49,7 @@ from nexus.modules.conversation.application.ports import (
     PendingMessage,
     PendingMessageQuery,
     RecalledMessage,
+    SendLedgerQuery,
 )
 from nexus.modules.conversation.application.produce_response import (
     ProduceResponseCommand,
@@ -64,6 +65,12 @@ from nexus.modules.conversation.application.prompt import (
 from nexus.modules.conversation.domain.participation import (
     ParticipationSignal,
     is_low_information,
+)
+from nexus.modules.conversation.domain.send_quota import (
+    SendKind,
+    SendQuotaConfig,
+    SendQuotaDecision,
+    SendQuotaPolicy,
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.shared.application.clock import Clock
@@ -141,6 +148,12 @@ class AutoReplyConfig:
 
     random_seed: int | None = None
     """固定随机种子供测试断言；生产留 None。"""
+
+    quota: SendQuotaConfig = field(default_factory=SendQuotaConfig)
+    """发送配额（W2）。默认值见 ``SendQuotaConfig``。
+
+    配成 0 表示"永不发送"，不是"不限"——安全默认值必须是关。
+    """
 
     def __post_init__(self) -> None:
         if not self.agent_channel_user_id:
@@ -284,6 +297,20 @@ def _quotes_agent(content: Mapping[str, Any], agent_id: str) -> bool:
     )
 
 
+def _is_directed(item: PendingMessage, agent_id: str) -> bool:
+    """对方是不是在直接对 Agent 说话。
+
+    与 ``ParticipationSignal.is_directed`` 同一套判据，但这里要在**构造
+    signal 之前**就知道答案（配额要按被动/主动分账）。两个地方共用同一组
+    输入（私聊 / 被 @ / 引用），所以不会出现"决策认为是主动、配额认为是被动"。
+    """
+    return (
+        item.conversation_kind is ConversationKind.DIRECT
+        or _mentions(item.content, agent_id)
+        or _quotes_agent(item.content, agent_id)
+    )
+
+
 def render_history(
     messages: Sequence[HistoryMessage],
     *,
@@ -387,6 +414,7 @@ def to_produce_command(
     recalled: str = "",
     forced_reply: str = "",
     evidence: tuple[EvidenceItem, ...] = (),
+    quota: SendQuotaDecision | None = None,
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -427,6 +455,7 @@ def to_produce_command(
         forced_reply=forced_reply,
         evidence=evidence,
         max_chars=config.max_chars_for(pending.conversation_kind),
+        quota=quota,
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
     )
@@ -457,6 +486,7 @@ class AutoReplyWorker:
         recall: EpisodicRecall | None = None,
         forget_gate: MemoryForgetGate | None = None,
         budget: MonthlyBudgetExceeded | None = None,
+        send_ledger: SendLedgerQuery | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -468,6 +498,8 @@ class AutoReplyWorker:
         self._recall = recall
         self._forget_gate = forget_gate
         self._budget = budget
+        self._send_ledger = send_ledger
+        self._quota = SendQuotaPolicy(config.quota)
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
@@ -529,6 +561,7 @@ class AutoReplyWorker:
         evidence = await self._evidence_pool(
             item, history_messages=history_messages, recalled_hits=recalled_hits
         )
+        quota = await self._quota_decision(item, now)
         command = to_produce_command(
             item,
             config=self._config,
@@ -536,6 +569,7 @@ class AutoReplyWorker:
             memory=memory,
             recalled=recalled,
             evidence=evidence,
+            quota=quota,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -758,6 +792,34 @@ class AutoReplyWorker:
                 "auto_reply.memory_describe_failed", error=str(exc)
             )
             return ""
+
+    async def _quota_decision(
+        self, item: PendingMessage, now: datetime
+    ) -> SendQuotaDecision | None:
+        """查最近 24 小时的发送流水，判定现在还能不能再发。
+
+        ``send_ledger`` 未注入时返回 ``None``（不检查）——这条路径是给
+        既有单测和调试入口用的，它们构造 worker 时不会提供仓储。
+
+        查询失败也返回 ``None`` 而不是拦下：配额是"防止说太多"的护栏，
+        不是"防止漏回"的关卡。读不到流水就当成没配，让消息照常处理——
+        静默丢消息比多发一条更糟。
+        """
+        if self._send_ledger is None:
+            return None
+        try:
+            records = await self._send_ledger.recent_sends(
+                conversation_id=item.conversation_id, since=now - timedelta(hours=24)
+            )
+        except Exception as exc:  # pragma: no cover - 仓储异常兜底
+            structlog.get_logger(__name__).warning("auto_reply.send_ledger_failed", error=str(exc))
+            return None
+
+        # 主动/被动由"对方有没有直接找我"决定，而不是由调用方猜：
+        # 私聊与 @ 都是对方挑起的，其余都是 Agent 自己想插话。
+        directed = _is_directed(item, self._config.agent_channel_user_id)
+        kind = SendKind.PASSIVE if directed else SendKind.PROACTIVE
+        return self._quota.decide(records, kind=kind, now=now)
 
     async def _observe(self, item: PendingMessage, history: str) -> None:
         """抽取本条消息里的事实。

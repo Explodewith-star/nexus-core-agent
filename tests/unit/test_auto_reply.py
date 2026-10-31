@@ -40,6 +40,11 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
     ParticipationReason,
 )
+from nexus.modules.conversation.domain.send_quota import (
+    QuotaReason,
+    SendKind,
+    SendRecord,
+)
 from nexus.modules.conversation.domain.value_objects import ConversationKind
 from nexus.shared.application.result import Err, Ok
 from nexus.shared.domain.errors import InvalidValueError, LlmUnavailableError
@@ -204,6 +209,132 @@ def worker_with_sleep(
         config=config,
         sleep=_fake_sleep,
     )
+
+
+# ------------------------------------------------------------ 发送配额（W2）
+
+
+@dataclass
+class FakeSendLedger:
+    records: list[Any] = field(default_factory=list)
+
+    async def recent_sends(self, *, conversation_id: str, since: datetime) -> Sequence[Any]:
+        return [r for r in self.records if r.sent_at >= since]
+
+
+def sent_record(minutes_ago: int, kind: SendKind = SendKind.PASSIVE) -> SendRecord:
+    return SendRecord(
+        conversation_id="conv-1", sent_at=NOW - timedelta(minutes=minutes_ago), kind=kind
+    )
+
+
+async def test_quota_is_computed_and_attached_to_command() -> None:
+    """配额结论要随命令进管道——它决定这次会不会被拦。"""
+    ledger = FakeSendLedger()
+    worker_with_ledger = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, FakeProduce(result=silent())),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=ledger,
+    )
+
+    await worker_with_ledger.run_once()
+
+    command = worker_with_ledger._produce.commands[0]  # type: ignore[attr-defined]
+    assert command.quota is not None
+    assert command.quota.allowed is True
+
+
+async def test_quota_blocks_after_hourly_limit_is_reached() -> None:
+    """连发三条之后，第四条在决策层就被拦，不进模型。
+
+    这是 W2 的核心承诺：配额在平台侧拦，``reason_code`` 可查，
+    而不是靠通道发不出去。
+
+    用"被 @ 的消息"来测，因为它走 passive 账本——群里的闲聊走 proactive，
+    一天只允许一条，测不出"一小时三条"这条线。
+    """
+    ledger = FakeSendLedger(records=[sent_record(50), sent_record(30), sent_record(10)])
+    producer = FakeProduce(result=silent())
+    worker_with_quota = AutoReplyWorker(
+        source=FakeSource(
+            rows=[
+                pending(
+                    content={
+                        "parts": [{"type": "text", "text": "你看下这个"}],
+                        "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                    }
+                )
+            ]
+        ),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=ledger,
+    )
+
+    await worker_with_quota.run_once()
+
+    command = producer.commands[0]
+    assert command.quota is not None
+    assert command.quota.allowed is False
+    assert command.quota.reason is QuotaReason.HOURLY_LIMIT
+
+
+async def test_ledger_failure_falls_open_not_closed() -> None:
+    """读不到流水就当成没配配额。
+
+    配额是"防止说太多"的护栏，不是"防止漏回"的关卡。读失败就拦下
+    等于把一次数据库抖动变成"它不回我"。
+    """
+
+    class BrokenLedger:
+        async def recent_sends(self, *, conversation_id: str, since: datetime) -> Sequence[Any]:
+            raise RuntimeError("db down")
+
+    producer = FakeProduce(result=silent())
+    worker_with_broken = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=BrokenLedger(),
+    )
+
+    await worker_with_broken.run_once()
+
+    assert producer.commands[0].quota is None
+
+
+async def test_directed_message_is_billed_as_passive() -> None:
+    """被 @ 的额度是 passive，不该消耗"今天主动说过一次"的那份额度。"""
+    ledger = FakeSendLedger(records=[sent_record(10, kind=SendKind.PROACTIVE)])
+    producer = FakeProduce(result=silent())
+    worker_with_quota = AutoReplyWorker(
+        source=FakeSource(
+            rows=[
+                pending(
+                    content={
+                        "parts": [{"type": "text", "text": "你看下"}],
+                        "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                    }
+                )
+            ]
+        ),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=ledger,
+    )
+
+    await worker_with_quota.run_once()
+
+    assert producer.commands[0].quota.allowed is True
 
 
 # -------------------------------------------------------------- 信号提取

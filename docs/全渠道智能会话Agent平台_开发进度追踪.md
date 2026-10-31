@@ -3,8 +3,8 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**738 个测试全绿（主仓 520 unit+contract / 105 integration / 3 live / 通道包 110），9 条分层契约 KEPT**  
-> `gate.py --full` 自动跑 625（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
+> 当前基线：**782 个测试全绿（主仓 544 unit+contract / 113 integration / 3 live / 通道包 122），9 条分层契约 KEPT**  
+> `gate.py --full` 自动跑 657（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **行为基线**：`uv run python scripts/eval_reply.py`（100 条语料，约 $0.01/次），报告对比 `tests/eval/baseline.json`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
@@ -924,6 +924,36 @@ dry 打印出来的两条真实回复：
 "这条我这边没有内容"，而 7 个指标全部通过。所以新增了 `degenerate_rate`
 盯这个指纹，并确立一条纪律——**指标过了也要点开几条文本看**。
 
+### 9.2j W2 发送护栏（2026-11-01，零风险：无一条真发）
+
+先说结论：**没有建 `send_ledger` 表**。`chat_actions` 里 `kind='reply'` 的行
+本来就已经是"我们决定要发"的事实，再造一张账本会让"这个会话发过几条"有
+两个来源，迟早漂移——而配额算错的后果是两个方向都不能接受。顺带省掉一次迁移。
+
+| 组件 | 位置 | 验证 |
+|---|---|---|
+| 配额策略（纯函数） | `domain/send_quota.py` | 17 条单测（边界：刚好第 3 条、滚动窗口、主动不挤占被动） |
+| 流水查询 | `SendLedgerQuery` Port + `SqlSendLedgerQuery` | 5 条集成测试（真库 → 真查询 → 真策略） |
+| 接进决策 | `ParticipationPolicy.decide(..., quota=)` 排在所有规则最前 | 3 条 participation 单测 + 4 条 worker 单测 |
+| 作息 | `ParticipationConfig.quiet_hours` 接进容器（23:00–08:00） | `/health` 暴露 |
+| 熔断 | `channels/.../breaker.py` | 11 条单测 + 1 条消费端集成测试 |
+
+**新增审计码**：`quota_exceeded`（被动撞配额）、`proactive_suppressed`（主动被拦）。
+分开的理由是调参时要知道"对方找它但发太多"还是"它想插嘴被拦了"。
+
+**三个刻意的方向性选择**（写反了都会出事）：
+
+1. **读不到流水就放行**，不是拦下。配额是"防止说太多"的护栏，不是"防止漏回"
+   的关卡；一次数据库抖动不该变成"它不回我"。
+2. **熔断期间丢弃而不是攒着补发**。留着更像"负责"，实际是给恢复瞬间埋雷：
+   冷却结束时积压一次性刷出去，而"冷却后突然连发"正是最典型的风控特征。
+3. **"跳过"不算失败**。全屏保护返回 `skipped=True` 是我方护栏生效，
+   算成失败会让"看了一次视频"就触发熔断。
+
+**语义边界**：静默时段只拦主动发言，不拦被 @ 与私聊——被叫了不回才是 bug。
+
+评估集回归：`missed 1.4% / false_reply 0% / hard_cut 1.4%`，与 W1 基线一致。
+
 ### 9.3 未解决问题（按优先级）
 | 优先级 | 编号 | 问题 | 为什么重要 |
 |---|---|---|---|
@@ -977,9 +1007,9 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 15. ✅ 群聊跨人修复（召回按发言人收窄 + 历史按成员编号）
 16. ✅ 群消息发送者前缀 + @ 按昵称识别
 17. ✅ 真机群聊灰度：dry（只看不回）→ uia（只 @ 才回）
-18. ▶ **W1 评估集**（[微信聊天功能开发清单 §4](全渠道智能会话Agent平台_微信聊天功能开发清单_W1-W4.md)）—— 改任何 Prompt 之前先有尺子
-19. ▶ **W2 发送护栏**（配额 / 作息 / 熔断 / 合并）—— 必须先于 W3，否则分条发送等于连发
-20. ▶ **W3 对谁说 + 分条**
+18. ✅ **W1 评估集**（[微信聊天功能开发清单 §4](全渠道智能会话Agent平台_微信聊天功能开发清单_W1-W4.md)）—— 改任何 Prompt 之前先有尺子
+19. ✅ **W2 发送护栏**（配额 / 作息 / 熔断）—— 复用 `chat_actions`，未建新表
+20. ▶ **W3 对谁说 + 分条**（当前批次）
 21. ▶ **W4 主动接话**（`interest_score` 真实来源，前置是画像非空）
 22. ⏸ 社交观察表 / 知识摄取 —— 本期不做，见 W 文档 §9
 23. P6-R1 / P6-R2 Tracer 接进容器 + OTLP 验证

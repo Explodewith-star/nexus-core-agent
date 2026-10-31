@@ -60,6 +60,7 @@ from nexus.modules.conversation.domain.output_policy import (
     DisclosureScope,
 )
 from nexus.modules.conversation.domain.participation import ParticipationSignal
+from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import (
     AgentActed,
@@ -115,6 +116,11 @@ class ProduceResponseCommand:
     """本轮真的喂给过模型的材料（最近对话 / 召回片段 / 画像事实）。
 
     陈述核验的证据池只从这里取：模型引用了池外的 id 就说明它在编。
+    """
+    quota: SendQuotaDecision | None = None
+    """发送配额结论。``None`` 表示这一轮没配配额（不检查）。
+
+    由调用方从发送流水算好传入，因为算它要查库；参与策略本身是纯函数。
     """
     budget_rules: AutonomyRules | None = None
     max_chars: int = 200
@@ -178,6 +184,7 @@ class ProduceResponseHandler:
                         forced_reply=command.forced_reply,
                         claims=verified.claims,
                         max_chars=command.max_chars,
+                        quota=command.quota,
                     )
                 )
                 if not isinstance(outcome, Ok):

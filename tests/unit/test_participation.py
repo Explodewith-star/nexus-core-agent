@@ -19,6 +19,7 @@ from nexus.modules.conversation.domain.participation import (
     is_low_information,
 )
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
+from nexus.modules.conversation.domain.send_quota import QuotaReason, SendQuotaDecision
 from nexus.modules.conversation.domain.world_state import (
     AgentAction,
     ConversationState,
@@ -220,3 +221,45 @@ def test_is_directed_only_for_reasons_aimed_at_the_agent(
     reason: ParticipationReason, expected: bool
 ) -> None:
     assert reason.is_directed is expected
+
+
+# ------------------------------------------------------------------ 发送配额
+def deny_quota() -> SendQuotaDecision:
+    return SendQuotaDecision(
+        allowed=False, reason=QuotaReason.HOURLY_LIMIT, used_hourly=3, used_daily=3, limit=3
+    )
+
+
+def test_quota_blocks_even_a_direct_mention() -> None:
+    """配额是硬上限：被 @ 也要拦。
+
+    回复风暴（模型抽风、重试循环）不分"对方有没有 @ 我"。
+    """
+    sig = signal(mentioned=True)
+
+    decision = ParticipationPolicy().decide(sig, EMPTY, RICH, T0, quota=deny_quota())
+
+    assert decision.should_reply is False
+    assert decision.reason is ParticipationReason.QUOTA_EXCEEDED
+
+
+def test_quota_on_ambient_message_is_audited_differently() -> None:
+    """主动被拦记 proactive_suppressed，与被动分开——调参要知道是哪一种。"""
+    sig = signal(text="这个周末去爬山吧")
+
+    decision = ParticipationPolicy().decide(sig, EMPTY, RICH, T0, quota=deny_quota())
+
+    assert decision.should_reply is False
+    assert decision.reason is ParticipationReason.PROACTIVE_SUPPRESSED
+
+
+def test_allowed_quota_does_not_change_behaviour() -> None:
+    allowed = SendQuotaDecision(
+        allowed=True, reason=QuotaReason.OK, used_hourly=1, used_daily=1, limit=3
+    )
+    sig = signal(mentioned=True)
+
+    decision = ParticipationPolicy().decide(sig, EMPTY, RICH, T0, quota=allowed)
+
+    assert decision.should_reply is True
+    assert decision.reason is ParticipationReason.DIRECT_MENTION

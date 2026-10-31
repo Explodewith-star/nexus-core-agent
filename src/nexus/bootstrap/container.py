@@ -33,11 +33,14 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationConfig,
     ParticipationPolicy,
 )
+from nexus.modules.conversation.domain.quiet_hours import QuietHours
+from nexus.modules.conversation.domain.send_quota import SendQuotaConfig
 from nexus.modules.conversation.infrastructure.models import ConversationRow
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.conversation.infrastructure.repositories import (
     SqlConversationHistoryQuery,
     SqlPendingMessageQuery,
+    SqlSendLedgerQuery,
 )
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
 from nexus.modules.conversation.interface.http import EnsureConversation
@@ -186,7 +189,14 @@ def build_container(
     )
 
     pipeline = ReplyPipeline(
-        participation=ParticipationPolicy(ParticipationConfig()),
+        participation=ParticipationPolicy(
+            ParticipationConfig(
+                quiet_hours=QuietHours(
+                    start_hour=settings.quiet_hours_start,
+                    end_hour=settings.quiet_hours_end,
+                )
+            )
+        ),
         generator=ReplyGenerator(
             resolved_llm, resolved_clock, ReplyGenerationConfig(model=settings.llm_model)
         ),
@@ -297,6 +307,7 @@ def build_container(
             recall=episodic_recall,
             forget_gate=forget_gate,
             budget=budget,
+            send_ledger=SqlSendLedgerQuery(session_factory),
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 lookback_seconds=settings.auto_reply_lookback_seconds,
@@ -304,6 +315,12 @@ def build_container(
                 recall_limit=settings.recall_limit,
                 max_chars=settings.auto_reply_max_chars,
                 group_max_chars=settings.auto_reply_group_max_chars,
+                quota=SendQuotaConfig(
+                    passive_hourly=settings.send_quota_passive_hourly,
+                    passive_daily=settings.send_quota_passive_daily,
+                    proactive_daily=settings.send_quota_proactive_daily,
+                    proactive_min_gap_minutes=settings.send_quota_proactive_gap_minutes,
+                ),
                 think_delay_seconds=(
                     settings.auto_reply_think_delay_min_seconds,
                     settings.auto_reply_think_delay_max_seconds,

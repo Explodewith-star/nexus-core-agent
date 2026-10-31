@@ -21,7 +21,7 @@
 | 批次 | 名称 | 目的 | 依赖 | 预估 |
 |---|---|---|---|---|
 | ~~**W1**~~ | ~~评估集~~ | ✅ **已完成**（基线见 §4.1） | — | 2 天 |
-| **W2** | 发送护栏 | 配额 / 作息 / 熔断 / 合并 | W1 | 3 天 |
+| ~~**W2**~~ | ~~发送护栏~~ | ✅ **已完成**（见 §5） | W1 | 3 天 |
 | **W3** | 对谁说 + 分条 | 让每条回复都更像人（被动路径） | W1, W2 | 3 天 |
 | **W4** | 主动接话 | `interest_score` 有真实来源 | W1, W2（W3 可选） | 4 天 |
 
@@ -146,43 +146,77 @@ W1 ──┬──> W2 ──┬──> W3
 
 ---
 
-## 5. W2 发送护栏（先把嘴管住）
+## 5. W2 发送护栏（先把嘴管住）✅ 已完成
 
 **目标**：把"一天像不像人"约束住。现有护栏只管单次，不管累积。
+
+### 5.0 两个偏离原计划的决定（都有理由）
+
+1. **不建 `send_ledger` 表，直接查 `chat_actions`。**
+   那张审计流里 `kind='reply'` 的行本来就是"我们决定要发"的事实，再造一张
+   账本会让"这个会话发过几条"有两个来源，迟早漂移——而配额算错的后果是
+   "该说的不说"或"说太多被封"，两个方向都不能接受。主动/被动由
+   `reason_code`（`interest_match` = 主动）区分。**顺带省掉一次迁移。**
+2. **W2-6 随机会话离线窗口挪到 W4。** 它只对主动发言有意义，而现在
+   `interest_score` 恒 0、主动路径根本不会触发。先建没有消费者的行为是死代码。
 
 ### 5.1 发送配额（平台侧）
 
 | # | 任务 | 改动点 | 验收 | 预估 |
 |---|---|---|---|---|
-| W2-1 | 领域策略 | 新增 `SendQuotaPolicy.decide(ledger_entries, kind, now)`，**纯函数**：不读时钟、不查库 | 单测覆盖边界（刚好第 3 条、跨小时重置） | 1d |
-| W2-2 | 账本表 | 新表 `send_ledger(id, conversation_id, tenant_id, kind, sent_at, chars)` + 迁移（含 downgrade） | `alembic downgrade -1` → `upgrade head` 往返通过 | 0.5d |
-| W2-3 | 写账本 | 发送成功（`outbox` 被标记 published 后）写一行；通道回执失败则不写 | 集成测试：发 3 条后第 4 条被拦 | 1d |
-| W2-4 | 接进决策 | `ParticipationPolicy` 之前加配额检查，新增 `ParticipationReason.QUOTA_EXCEEDED` | `chat_actions.reason_code = quota_exceeded` 可 `GROUP BY` | 0.5d |
+| ~~W2-1~~ | 领域策略 | `domain/send_quota.py`：`SendQuotaPolicy.decide(records, kind, now)` **纯函数** | ✅ 17 条单测，含"刚好第 3 条"与滚动窗口边界 | 1d |
+| ~~W2-2~~ | 流水查询 | `SendLedgerQuery` Port + `SqlSendLedgerQuery`（查 `chat_actions`） | ✅ 5 条集成测试（真库） | 0.5d |
+| ~~W2-3~~ | 写流水 | **无需新增**：`chat_actions` 已有 `kind='reply'` 行 | ✅ 集成测试证明 `no_reply` 不计入 | 0d |
+| ~~W2-4~~ | 接进决策 | `ParticipationPolicy.decide(..., quota=)` 排在所有规则最前；新增 `QUOTA_EXCEEDED` / `PROACTIVE_SUPPRESSED` | ✅ `chat_actions.reason_code` 可 `GROUP BY` | 0.5d |
 
 **配额数值（第一版，可配）**：
 
 | 场景 | 上限 | 依据 |
 |---|---|---|
-| 私聊 / 群内被动回复 | 3 条 / 小时 / 会话，20 条 / 天 / 会话 | 真人不会对一个人一小时回 5 次以上 |
-| 群内主动发言 | **1 条 / 天 / 群**，且与上次主动间隔 ≥ 2 小时 | 主动发言是最危险的动作，比被动高一个量级 |
-| 同会话合并窗口 | 5 分钟内的多条待发**合并成一条** | 同时省配额和减指纹 |
+| 私聊 / 群内被动回复 | 3 条 / 小时 / 会话，20 条 / 24 小时 / 会话 | 真人不会对一个人一小时回 5 次以上 |
+| 群内主动发言 | **1 条 / 24 小时 / 群**，且与上次间隔 ≥ 2 小时 | 主动发言最危险，比对被动高一个量级 |
+| 窗口口径 | 滚动 60 分钟 / 24 小时，**不用自然日** | "凌晨 0 点重置"对风控毫无意义，对方看到的是一条时间轴 |
+
+**读不到流水时放行而不是拦下**：配额是"防止说太多"的护栏，不是"防止漏回"的
+关卡。一次数据库抖动不该变成"它不回我"。
 
 ### 5.2 作息（平台侧）
 
 | # | 任务 | 改动点 | 验收 | 预估 |
 |---|---|---|---|---|
-| W2-5 | 接入已有 `QuietHours` | 把 `ParticipationConfig.quiet_hours` 接上配置（默认 23:00–08:00） | 单测：23:30 的消息判 `quiet_hours` | 0.5d |
-| W2-6 | 随机会话离线窗口 | 每天随机一段 1~3 小时不发（按租户 + 日期确定性生成，便于复现） | 同一天重放得到同一窗口 | 0.5d |
+| ~~W2-5~~ | 接入已有 `QuietHours` | `ParticipationConfig.quiet_hours` 接进配置（默认 23:00–08:00） | ✅ 容器装配 + `/health` 暴露 | 0.5d |
+| W2-6 | 随机会话离线窗口 | —— | **挪到 W4**（无消费者） | — |
+
+**语义边界**：静默时段**只拦主动发言**，不拦被 @ 与私聊。被叫了不回是 bug，
+"半夜主动冒出来说话"才是风险。
 
 ### 5.3 熔断（通道侧）
 
 | # | 任务 | 改动点 | 验收 | 预估 |
 |---|---|---|---|---|
-| W2-7 | 熔断器 | `channels/.../sender.py` 外层包 `CircuitBreaker`：连续 3 次失败 → 冷却 30 分钟；近 20 次成功率 < 80% → 冷却 60 分钟 | 单测注入失败序列 | 1d |
-| W2-8 | 可观测 | `/health` 暴露 `breaker_state` / `sent` / `failed` / `skipped`；熔断发生写 `audit_log` | curl `/health` 能看到 | 0.5d |
+| ~~W2-7~~ | 熔断器 | `channels/.../breaker.py`：连续 3 次失败 → 冷却 30 分钟；近 20 次成功率 < 80% → 同样打开 | ✅ 11 条单测 + 1 条消费端集成测试 | 1d |
+| ~~W2-8~~ | 可观测 | 状态变化打 ERROR 日志（含连续失败次数与冷却时长）；平台 `/health` 暴露配额与静默时段 | ✅ | 0.5d |
 
-**取舍记录**：熔断状态**只存在内存**，进程重启即清零。理由：重启是人工动作，清零反而合理（人是看到异常才重启的）。若将来需要跨进程共享，再挪到 Redis。
+**熔断期间丢弃而不是攒着补发**（这条最容易写反）：留着看起来更"负责"，
+实际是给恢复瞬间埋雷——冷却结束时积压一次性刷出去，而"冷却后突然连发"
+正是最典型的风控特征；何况一条 30 分钟后才到的聊天回复本身已经没意义。
+代价是丢一条已生成的回复，比触发风控便宜。
 
+**"跳过"不算失败**：全屏保护返回 `skipped=True`，那是我方护栏生效，不是通道坏了。
+算成失败会让"看了一次视频"就触发熔断。
+
+**状态只存内存**：进程重启即清零。重启是人工动作，人是在看到异常之后才重启的。
+
+### 5.4 完成情况（2026-11-01）
+
+```
+send_quota 领域        17 条单测
+配额接线               4 条 worker 单测 + 3 条 participation 单测
+流水查询               5 条集成测试（真库 → 真查询 → 真策略）
+熔断                  11 条单测 + 1 条消费端集成测试
+gate.py --full         8 步全绿
+评估集回归             missed 1.4% / false_reply 0% / hard_cut 1.4%，无回归
+```
 ---
 
 ## 6. W3 对谁说 + 分条（被动路径更像人）
@@ -265,15 +299,18 @@ W1 ──┬──> W2 ──┬──> W3
 
 | 表 | 批次 | 用途 | 关键约束 |
 |---|---|---|---|
-| `send_ledger` | W2 | 按会话统计发送量，支撑配额 | 索引 `(conversation_id, sent_at)` |
+| ~~`send_ledger`~~ | W2 | **不建**。复用 `chat_actions` 的 `kind='reply'` 行，避免"发过几条"有两个事实来源 | 已有 `ix_chat_actions_conversation_time` |
 | `group_members` | W3 | 群成员显示名，支撑"对谁说" | 主键 `(conversation_id, channel_user_id)` |
 
 ### 新增枚举成员（自动成为 `reason_code`）
 
 ```text
-QUOTA_EXCEEDED = "quota_exceeded"     # W2
-CIRCUIT_OPEN   = "circuit_open"       # W2（通道侧上报时使用）
+QUOTA_EXCEEDED      = "quota_exceeded"      # W2：被动撞配额
+PROACTIVE_SUPPRESSED = "proactive_suppressed"  # W2：主动被拦
 ```
+
+熔断发生在通道侧，通道不写库，所以**没有** `circuit_open` 这个码——
+它只体现为 ERROR 日志（通道进程没有 HTTP 面，`/health` 看不到它）。
 
 `QUIET_HOURS` 已存在，只需接配置。
 
@@ -281,14 +318,15 @@ CIRCUIT_OPEN   = "circuit_open"       # W2（通道侧上报时使用）
 
 | 配置 | 默认 | 批次 |
 |---|---|---|
-| `NEXUS_SEND_QUOTA_PASSIVE_HOURLY` | 3 | W2 |
-| `NEXUS_SEND_QUOTA_PASSIVE_DAILY` | 20 | W2 |
-| `NEXUS_SEND_QUOTA_PROACTIVE_DAILY_PER_GROUP` | 1 | W2 |
-| `NEXUS_SEND_MERGE_WINDOW_SECONDS` | 300 | W2 |
-| `NEXUS_QUIET_HOURS` | `23:00-08:00` | W2 |
-| `NEXUS_OFFLINE_WINDOW_HOURS` | `1-3` | W2 |
-| `NEXUS_BREAKER_FAILURES` | 3 | W2 |
-| `NEXUS_BREAKER_COOLDOWN_SECONDS` | 1800 | W2 |
+| `NEXUS_SEND_QUOTA_PASSIVE_HOURLY` | 3 | W2 ✅ |
+| `NEXUS_SEND_QUOTA_PASSIVE_DAILY` | 20 | W2 ✅ |
+| `NEXUS_SEND_QUOTA_PROACTIVE_DAILY` | 1 | W2 ✅ |
+| `NEXUS_SEND_QUOTA_PROACTIVE_GAP_MINUTES` | 120 | W2 ✅ |
+| `NEXUS_QUIET_HOURS_START` / `_END` | `23` / `8` | W2 ✅ |
+| `NEXUS_CHANNEL_BREAKER_FAILURES` | 3 | W2 ✅ |
+| `NEXUS_CHANNEL_BREAKER_COOLDOWN_SECONDS` | 1800 | W2 ✅ |
+| `NEXUS_SEND_MERGE_WINDOW_SECONDS` | 300 | W3（与分条一起做） |
+| `NEXUS_OFFLINE_WINDOW_HOURS` | `1-3` | W4 |
 | `NEXUS_GROUP_MEMBERS_TTL_SECONDS` | 86400 | W3 |
 | `NEXUS_REPLY_MAX_PARTS` | 3 | W3 |
 | `NEXUS_INTEREST_THRESHOLD` | 校准后定 | W4 |
@@ -314,8 +352,8 @@ CIRCUIT_OPEN   = "circuit_open"       # W2（通道侧上报时使用）
 ```text
 ❌ 不许调快 TYPING_SPEED_CPS / THINK_DELAY / rhythm
 ❌ 不许关掉 verify_target_chat（它就是防"发错人"的那道闸）
-❌ 不许在睡眠时段发送
-❌ 不许同一会话一分钟内发超过 2 条
+❌ 不许在睡眠时段**主动**发言（被动回复不受限：被 @ 不回才是 bug）
+❌ 不许同一会话一分钟内发超过 2 条（配额与熔断是这道红线的实现）
 ❌ 不许对未加入白名单的会话发送（含所有真实群）
 ❌ 不许重试"结果不确定"的发送（已操作但未确认 = 宁可不发）
 ❌ 不许为了测试去遍历大量会话或批量读取历史
@@ -353,9 +391,10 @@ CIRCUIT_OPEN   = "circuit_open"       # W2（通道侧上报时使用）
 ## 15. 下一步（本批次立刻要做的三件事）
 
 ```text
-1. ✅ W1-1 ~ W1-4 评估集建成，基线 10175 微美元 / 100 条
-2. ▶ W2-2 建 send_ledger 表 + 迁移，为配额做准备
-3. ▶ W2-1 写 SendQuotaPolicy（纯函数），单测覆盖"刚好第 3 条"与跨小时重置
+1. ✅ W1 评估集（100 条，约 $0.01/次）
+2. ✅ W2 发送护栏（配额 / 作息 / 熔断，无新增表）
+3. ▶ W3-1 群成员持久化（24h 节流，不许每条消息都拉）
+4. ▶ W3-2 历史里把「成员k」换成真实显示名
 ```
 
 W1 已经证明它有用：第一版跑出来就抓到 3 个真问题（token 预算算太紧导致

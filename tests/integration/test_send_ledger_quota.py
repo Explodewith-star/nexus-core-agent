@@ -1,0 +1,146 @@
+"""W2 集成验收：发送配额的数据源真的能算对。
+
+单测证明了策略是纯函数，这里证明**它拿到的流水是对的**——``chat_actions``
+里 ``kind='reply'`` 的行才是"说过话"，``no_reply`` 不算；``interest_match``
+才是主动。这些判断错一个，配额就会拦错方向。
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from nexus.modules.conversation.domain.send_quota import SendKind, SendQuotaPolicy
+from nexus.modules.conversation.infrastructure.repositories import SqlSendLedgerQuery
+from nexus.shared.infra.config import get_settings
+from nexus.shared.infra.db import create_engine, create_session_factory
+
+pytestmark = pytest.mark.integration
+
+NOW = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+CONVERSATION = "conv-quota-1"
+
+
+@pytest.fixture
+async def session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    engine = create_engine(get_settings().database_url)
+    factory = create_session_factory(engine)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+async def clean(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[None]:
+    async def wipe() -> None:
+        async with session_factory() as s:
+            await s.execute(text("TRUNCATE chat_actions"))
+            await s.commit()
+
+    await wipe()
+    yield
+    await wipe()
+
+
+async def add_action(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    occurred_at: datetime,
+    kind: str = "reply",
+    reason_code: str = "direct_mention",
+    conversation_id: str = CONVERSATION,
+) -> None:
+    async with session_factory() as s:
+        await s.execute(
+            text(
+                "INSERT INTO chat_actions "
+                "(tenant_id, conversation_id, kind, reason_code, occurred_at) "
+                "VALUES ('t1', :cid, :kind, :rc, :at)"
+            ),
+            {"cid": conversation_id, "kind": kind, "rc": reason_code, "at": occurred_at},
+        )
+        await s.commit()
+
+
+async def test_reply_rows_are_read_and_no_reply_is_ignored(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    await add_action(session_factory, occurred_at=NOW - timedelta(minutes=10))
+    await add_action(session_factory, occurred_at=NOW - timedelta(minutes=5), kind="no_reply")
+
+    records = await SqlSendLedgerQuery(session_factory).recent_sends(
+        conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
+    )
+
+    assert len(records) == 1, "no_reply 不是说话，不能算进配额"
+
+
+async def test_interest_match_is_billed_as_proactive(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    await add_action(session_factory, occurred_at=NOW - timedelta(minutes=10))
+    await add_action(
+        session_factory,
+        occurred_at=NOW - timedelta(minutes=5),
+        reason_code="interest_match",
+    )
+
+    records = await SqlSendLedgerQuery(session_factory).recent_sends(
+        conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
+    )
+
+    kinds = sorted(r.kind.value for r in records)
+    assert kinds == [SendKind.PASSIVE.value, SendKind.PROACTIVE.value]
+
+
+async def test_rows_outside_the_window_are_excluded(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    await add_action(session_factory, occurred_at=NOW - timedelta(hours=30))
+    await add_action(session_factory, occurred_at=NOW - timedelta(hours=1))
+
+    records = await SqlSendLedgerQuery(session_factory).recent_sends(
+        conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
+    )
+
+    assert len(records) == 1
+
+
+async def test_other_conversations_never_leak_in(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    """配额是"单会话"的：别的群聊说再多也不该消耗这里的额度。"""
+    await add_action(session_factory, occurred_at=NOW - timedelta(minutes=5))
+    await add_action(
+        session_factory,
+        occurred_at=NOW - timedelta(minutes=4),
+        conversation_id="conv-other",
+    )
+
+    records = await SqlSendLedgerQuery(session_factory).recent_sends(
+        conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
+    )
+
+    assert len(records) == 1
+
+
+async def test_three_sends_trip_the_hourly_cap(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    """真库 → 真查询 → 真策略，走一遍完整链路。"""
+    for minutes in (50, 30, 10):
+        await add_action(session_factory, occurred_at=NOW - timedelta(minutes=minutes))
+
+    records = await SqlSendLedgerQuery(session_factory).recent_sends(
+        conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
+    )
+    decision = SendQuotaPolicy().decide(records, kind=SendKind.PASSIVE, now=NOW)
+
+    assert decision.allowed is False

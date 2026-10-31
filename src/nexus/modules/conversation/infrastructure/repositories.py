@@ -23,6 +23,7 @@ from nexus.modules.conversation.application.ports import (
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
+from nexus.modules.conversation.domain.send_quota import SendKind, SendRecord
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
@@ -410,6 +411,45 @@ class SqlChatActionRepository:
                 occurred_at=occurred_at,
             )
         )
+
+
+class SqlSendLedgerQuery:
+    """从 ``chat_actions`` 里读"这个会话最近说过几条"（W2 配额）。
+
+    只取 ``kind='reply'``：那是"决定要发并且已经进 outbox"的审计行，
+    ``no_reply`` 不算说话。用 ``occurred_at`` 而不是 ``created_at``——
+    配额是照着"对话时间轴"限流，不是照着入库时间。
+    """
+
+    #: 主动发言的唯一理由码。``ParticipationReason.INTEREST_MATCH`` 的取值。
+    _PROACTIVE_REASON = "interest_match"
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def recent_sends(self, *, conversation_id: str, since: datetime) -> Sequence[SendRecord]:
+        stmt = (
+            select(ChatActionRow.occurred_at, ChatActionRow.reason_code)
+            .where(ChatActionRow.conversation_id == conversation_id)
+            .where(ChatActionRow.kind == "reply")
+            .where(ChatActionRow.occurred_at >= since)
+            .order_by(ChatActionRow.occurred_at)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        return [
+            SendRecord(
+                conversation_id=conversation_id,
+                sent_at=row.occurred_at,
+                kind=(
+                    SendKind.PROACTIVE
+                    if row.reason_code == self._PROACTIVE_REASON
+                    else SendKind.PASSIVE
+                ),
+            )
+            for row in rows
+        ]
 
 
 class SqlEvidenceRepository:

@@ -5,6 +5,7 @@
 
 规则按优先级顺序执行：
 
+0. **发送配额**（这个会话一小时/一天说得太多了）——硬上限，不分被动主动；
 1. **直接指向**（私聊 / @我 / 引用我 / 有问题待答）——只受预算限制，
    即使处于静默时段或冷却期也应回应；
 2. 冷却中（刚说完，别马上又接）；
@@ -13,7 +14,7 @@
 5. 群聊兴趣达标；
 6. 其余沉默。
 
-所有输入显式传入（含 ``now``），因此决策是纯函数，可回放、可比较。
+所有输入显式传入（含 ``now`` 与 ``quota``），因此决策是纯函数，可回放、可比较。
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from enum import StrEnum
 
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
+from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.domain.base import ValueObject
 from nexus.shared.domain.errors import InvalidValueError
@@ -81,6 +83,12 @@ class ParticipationReason(StrEnum):
     QUIET_HOURS = "quiet_hours"
     BUDGET_EXHAUSTED = "budget_exhausted"
     NO_SIGNAL = "no_signal"
+    #: 被动回复撞上发送配额（一小时/一天发太多了）。与 ``BUDGET_EXHAUSTED``
+    #: 是两件事：那个是"这个月花了太多钱"，这个是"这个会话说了太多话"。
+    QUOTA_EXCEEDED = "quota_exceeded"
+    #: 主动发言被配额或最小间隔拦住。与 ``QUOTA_EXCEEDED`` 分开，因为
+    #: 调参时要知道"是它想插嘴但被拦了"还是"对方找它但发太多"。
+    PROACTIVE_SUPPRESSED = "proactive_suppressed"
 
     @property
     def is_directed(self) -> bool:
@@ -177,9 +185,25 @@ class ParticipationPolicy:
         state: ConversationState,
         budget: AutonomyBudget,
         now: datetime,
+        quota: SendQuotaDecision | None = None,
     ) -> ParticipationDecision:
+        """``quota`` 由调用方从发送流水算好再传进来。
+
+        为什么不算在这里：算配额要查库，而本类是纯函数——它一旦读 IO，
+        "同一输入同一输出"就不成立了，灰度对比和故障回放都会失效。
+        """
         config = self._config
         cost = self.estimate_cost(signal.text)
+
+        # 配额是硬上限，排在最前：回复风暴（模型抽风、重试循环）不分
+        # "对方有没有 @ 我"，一律拦。
+        if quota is not None and not quota.allowed:
+            reason = (
+                ParticipationReason.QUOTA_EXCEEDED
+                if signal.is_directed
+                else ParticipationReason.PROACTIVE_SUPPRESSED
+            )
+            return self._deny(signal, reason, cost)
 
         if signal.is_directed:
             if not budget.can_afford(cost):

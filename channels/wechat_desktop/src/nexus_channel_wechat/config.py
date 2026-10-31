@@ -52,6 +52,10 @@ class ChannelConfig:
     typing_speed_cps: float = 4.0
     #: 单条消息的模拟打字等待上限（秒），防止超长文本等到天荒地老。
     typing_max_seconds: float = 90.0
+    #: ????????????W2-7??
+    breaker_failures: int = 3
+    #: ??????????
+    breaker_cooldown_seconds: float = 1800.0
 
     def __post_init__(self) -> None:
         if self.send_backend not in {"dry", "uia"}:
@@ -108,4 +112,6 @@ class ChannelConfig:
             wechatauto_path=get("WECHATAUTO_PATH"),
             typing_speed_cps=float(get_or("TYPING_SPEED_CPS", "4.0")),
             typing_max_seconds=float(get_or("TYPING_MAX_SECONDS", "90")),
+            breaker_failures=int(get_or("BREAKER_FAILURES", "3")),
+            breaker_cooldown_seconds=float(get_or("BREAKER_COOLDOWN_SECONDS", "1800")),
         )

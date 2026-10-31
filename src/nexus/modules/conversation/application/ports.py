@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceRef
+from nexus.modules.conversation.domain.send_quota import SendRecord
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.uow import UnitOfWork
@@ -218,6 +219,22 @@ class ChatActionRepository(Protocol):
         model_reason: str | None = None,
         cost_micro_usd: int = 0,
     ) -> None: ...
+
+
+class SendLedgerQuery(Protocol):
+    """最近发送流水的只读查询（W2 配额用）。
+
+    **数据源就是 ``chat_actions`` 里 ``kind='reply'`` 的行**，不另建
+    ``send_ledger`` 表。那张审计流本来就是"我们决定要发"的事实，再造一张
+    独立的账本会让"这个会话发过几条"有两个来源，迟早漂移——而配额算错的
+    后果是"该说的不说"或"说太多被封"，两个方向都不能接受。
+
+    它自己管理 session 生命周期：被后台 worker 调用，不参与任何写事务。
+    """
+
+    async def recent_sends(
+        self, *, conversation_id: str, since: datetime
+    ) -> Sequence[SendRecord]: ...
 
 
 class EvidenceRepository(Protocol):

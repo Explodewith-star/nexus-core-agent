@@ -29,6 +29,7 @@ from typing import Any, cast
 import redis
 from redis import Redis
 
+from nexus_channel_wechat.breaker import CircuitBreaker
 from nexus_channel_wechat.sender import OutboundSender
 
 LOGGER = logging.getLogger("nexus.channel.wechat.consumer")
@@ -68,6 +69,7 @@ class ResponseConsumer:
         batch: int = 10,
         block_ms: int = 1000,
         sent_ttl_seconds: int = DEFAULT_SENT_TTL_SECONDS,
+        breaker: CircuitBreaker | None = None,
     ) -> None:
         self._redis = redis_client
         self._sender = sender
@@ -78,6 +80,7 @@ class ResponseConsumer:
         self._batch = batch
         self._block_ms = block_ms
         self._sent_ttl = sent_ttl_seconds
+        self._breaker = breaker or CircuitBreaker()
         self.consumed = ConsumeStats()
 
     # ------------------------------------------------------------------ 组管理
@@ -194,7 +197,39 @@ class ResponseConsumer:
             self._ack(entry_id)
             return ConsumeStats(read=1, skipped=1)
 
+        if not self._breaker.allow():
+            # ????**ACK ????**?????"???????"?
+            #
+            # ??????"??"???????????????????
+            # ???????????"??????????"??????
+            # ????????? 30 ???????????????????
+            # ??????????????????????????
+            LOGGER.error(
+                "???????????????conversation=%s entry=%s",
+                conversation_id,
+                entry_id,
+            )
+            self._ack(entry_id)
+            return ConsumeStats(read=1, skipped=1)
+
+        previous = self._breaker.state
         result = self._sender.send_text(str(conversation_id), text)
+        if result.skipped:
+            # "????"????????????????????
+            # ???????????????????
+            pass
+        elif result.ok:
+            self._breaker.record_success()
+        else:
+            self._breaker.record_failure()
+        if self._breaker.state is not previous:
+            LOGGER.error(
+                "????? %s -> %s????? %d ???? %ss?",
+                previous,
+                self._breaker.state,
+                self._breaker.consecutive_failures,
+                self._breaker.cooldown_seconds,
+            )
 
         if not result.ok and not result.retryable:
             # 已操作发送但结果不明：ACK 掉，宁可少发一次也不发两遍。

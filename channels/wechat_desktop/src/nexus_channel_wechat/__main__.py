@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 from redis import Redis
 
 from nexus_channel_wechat.agent import ChannelAgent
+from nexus_channel_wechat.breaker import CircuitBreaker
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.consumer import ResponseConsumer
 from nexus_channel_wechat.mapper import to_canonical_event
@@ -104,6 +105,10 @@ def _build_consumer(config: ChannelConfig, sender: OutboundSender) -> ResponseCo
         group=config.consumer_group,
         consumer_name=f"{config.channel_instance_id}-{os.getpid()}",
         channel_instance_id=config.channel_instance_id,
+        breaker=CircuitBreaker(
+            failure_threshold=config.breaker_failures,
+            cooldown_seconds=config.breaker_cooldown_seconds,
+        ),
     )
 
 

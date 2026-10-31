@@ -38,6 +38,7 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationReason,
     ParticipationSignal,
 )
+from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.llm import LlmUsage
@@ -66,6 +67,8 @@ class ReplyPipelineCommand:
     「`chat_actions` 兼作决策标记」是自动回复桥接的前提。
     """
     claims: tuple[Claim, ...] = ()
+    quota: SendQuotaDecision | None = None
+    """发送配额结论。``None`` 表示不检查（调试入口与既有测试的默认路径）。"""
     max_chars: int | None = None
     """本条消息的字数上限，透传给生成器。``None`` 用生成器默认值。
 
@@ -129,7 +132,7 @@ class ReplyPipeline:
             return Ok(_forced_outcome(command))
 
         decision = self._participation.decide(
-            command.signal, command.state, command.budget, command.now
+            command.signal, command.state, command.budget, command.now, quota=command.quota
         )
         if not decision.should_reply:
             return Ok(ReplyOutcome(decision=decision))

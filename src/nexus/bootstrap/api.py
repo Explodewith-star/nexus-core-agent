@@ -132,6 +132,17 @@ def create_app(
             "recall_ready": app_container.episodic_recall.enabled,
             "forget_gate_ready": app_container.forget_gate is not None,
             "monthly_budget_micro_usd": app_container.settings.monthly_budget_micro_usd,
+            # W2 发送护栏：能一眼看出"它现在被限额还是被作息拦着"
+            "send_quota": {
+                "passive_hourly": app_container.settings.send_quota_passive_hourly,
+                "passive_daily": app_container.settings.send_quota_passive_daily,
+                "proactive_daily": app_container.settings.send_quota_proactive_daily,
+                "proactive_gap_minutes": app_container.settings.send_quota_proactive_gap_minutes,
+            },
+            "quiet_hours": [
+                app_container.settings.quiet_hours_start,
+                app_container.settings.quiet_hours_end,
+            ],
         }
 
     return app
