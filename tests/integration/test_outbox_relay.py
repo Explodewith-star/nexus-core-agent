@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -94,6 +95,34 @@ async def stream_entries(redis: Redis) -> list[tuple[str, dict[str, str]]]:
     for entry_id, fields in raw or []:
         entries.append((str(entry_id), {str(k): str(v) for k, v in (fields or {}).items()}))
     return entries
+
+
+# ---------------------------------------------------- 多实例并发（TD-7）
+
+
+async def test_concurrent_relays_do_not_double_publish(
+    clean: None, session_factory: async_sessionmaker[AsyncSession], redis_client: Redis
+) -> None:
+    """两个 relay 同时跑，同一条事件只能被投递一次。
+
+    此前 ``_claim_batch`` 是裸 ``SELECT``（无 ``FOR UPDATE SKIP LOCKED``），
+    两个进程会读到同一批未投递行，于是同一条事件进 stream 两次——
+    消费端幂等能挡住重复副作用，但链路上会看到重复投递。
+    """
+    for _ in range(10):
+        await add_outbox(session_factory)
+
+    a = relay_for(session_factory, redis_client)
+    b = relay_for(session_factory, redis_client)
+    results = await asyncio.gather(a.run_once(), b.run_once())
+
+    assert sum(results) == 10, f"两个 relay 合计只能投递 10 条，实际 {results}"
+    entries = await stream_entries(redis_client)
+    assert len(entries) == 10
+
+    async with session_factory() as s:
+        unpublished = await s.scalar(text("SELECT count(*) FROM outbox WHERE published_at IS NULL"))
+    assert unpublished == 0
 
 
 # ------------------------------------------------------------------ 正向路径

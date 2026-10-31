@@ -92,26 +92,20 @@ class OutboxRelay:
         log.info("outbox.relay.stopped")
 
     async def run_once(self) -> int:
-        """投递一批，返回成功条数。单个事件失败不中断整批。"""
-        published = 0
-        for row_id, event_type, payload in await self._claim_batch():
-            try:
-                await self._redis.xadd(
-                    self._stream,
-                    {"type": event_type, "payload": encode_payload(payload)},
-                    maxlen=100_000,
-                    approximate=True,
-                )
-            except Exception:
-                await self._mark_failed(row_id)
-                continue
-            await self._mark_published(row_id)
-            published += 1
-        return published
+        """投递一批，返回成功条数。单个事件失败不中断整批。
 
-    async def _claim_batch(self) -> list[tuple[int, str, dict[str, Any]]]:
-        now = datetime.now(UTC)
+        **整批在一个事务里完成"加锁领取 → 投递 → 标记"**。此前是三步各开一个
+        session：两个实例会读到同一批未投递行，于是同一条事件被投递两次
+        （TD-7）。``FOR UPDATE SKIP LOCKED`` 让并发实例各拿各的行而不是排队，
+        锁一直持有到 commit，所以不会有人捡到别人正在发的行。
+
+        代价：Redis 慢时行锁会持有更久。这里只锁 ``outbox`` 的已有行，
+        业务侧插入新行不受影响；且 ``SKIP LOCKED`` 保证其他实例直接跳过
+        被锁的行去取后面的，不会被卡住。
+        """
+        published = 0
         async with self._session_factory() as session:
+            now = datetime.now(UTC)
             rows = (
                 await session.execute(
                     select(OutboxRow.id, OutboxRow.event_type, OutboxRow.payload)
@@ -121,28 +115,43 @@ class OutboxRelay:
                     )
                     .order_by(OutboxRow.id)
                     .limit(self._batch_size)
+                    .with_for_update(skip_locked=True)
                 )
             ).all()
-        return [(row.id, row.event_type, row.payload) for row in rows]
 
-    async def _mark_published(self, row_id: int) -> None:
-        async with self._session_factory() as session:
-            await session.execute(
-                update(OutboxRow)
-                .where(OutboxRow.id == row_id)
-                .values(published_at=datetime.now(UTC))
-            )
-            await session.commit()
+            for row in rows:
+                try:
+                    await self._redis.xadd(
+                        self._stream,
+                        {"type": row.event_type, "payload": encode_payload(row.payload)},
+                        maxlen=100_000,
+                        approximate=True,
+                    )
+                except Exception:
+                    await self._backoff(session, row.id)
+                    continue
+                await session.execute(
+                    update(OutboxRow)
+                    .where(OutboxRow.id == row.id)
+                    .values(published_at=datetime.now(UTC))
+                )
+                published += 1
 
-    async def _mark_failed(self, row_id: int) -> None:
-        async with self._session_factory() as session:
-            row = await session.get(OutboxRow, row_id)
-            if row is None:
-                return
-            backoff = min(self._max_backoff, 2 ** min(row.attempts, 6))
-            row.attempts = row.attempts + 1
-            row.next_attempt_at = datetime.now(UTC) + timedelta(seconds=backoff)
             await session.commit()
+        return published
+
+    async def _backoff(self, session: AsyncSession, row_id: int) -> None:
+        """投递失败：递增次数并按指数退避推迟下次尝试。
+
+        在**调用方的事务**里执行：失败的行本来就已经被本事务锁住，
+        另开 session 会撞上自己持有的行锁。
+        """
+        row = await session.get(OutboxRow, row_id)
+        if row is None:
+            return
+        backoff = min(self._max_backoff, 2 ** min(row.attempts, 6))
+        row.attempts = row.attempts + 1
+        row.next_attempt_at = datetime.now(UTC) + timedelta(seconds=backoff)
 
 
 def encode_payload(payload: dict[str, Any]) -> str:
