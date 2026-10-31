@@ -109,14 +109,59 @@ class ForgotFacts:
         return len(self.fact_ids)
 
 
-class ForgetRequestLog(Protocol):
-    """``forget_requests`` 表。**永不删除**——它是"我们确实执行了"的唯一凭证。
+@dataclass(frozen=True, kw_only=True)
+class PendingForget:
+    """一条等待用户确认的遗忘请求。
 
-    分三步写而不是一次性写完成态：多存储系统之间没有分布式事务，
-    崩溃时留在 ``pending`` 才是诚实的信号。删除操作是幂等的，重跑安全。
+    ``requested_at`` 必须带出来：确认要有有效期，否则"三天后随口一句确认"
+    就会把数据删掉。
     """
 
-    async def open(self, *, tenant_id: str, request: ForgetRequest, requested_by: str) -> int: ...
+    request_id: int
+    requested_at: datetime
+    request: ForgetRequest
+
+
+class ForgetRequestLog(Protocol):
+    """``forget_requests`` 表。**永不删除**——它是"我们确实执行了"的唯一凭证。
+    分三步写而不是一次性写完成态：多存储系统之间没有分布式事务，
+    崩溃时留在 ``pending`` 才是诚实的信号。删除操作是幂等的，重跑安全。
+
+    状态机::
+
+        awaiting_confirmation → （用户确认）→ pending → completed / partial
+                              → （取消或超时）→ cancelled
+
+    确认态必须落库而不是放进程内存：进程重启后用户回"确认"仍然要能执行，
+    否则会出现"它问我要不要删，我确认了，它装傻"。
+    """
+
+    async def open(
+        self,
+        *,
+        tenant_id: str,
+        request: ForgetRequest,
+        requested_by: str,
+        status: str = "pending",
+        requested_at: datetime | None = None,
+    ) -> int:
+        """登记一条请求，返回 ``request_id``。
+
+        ``requested_at`` 必须由调用方用**与后续判定同一个时钟**传入。默认用
+        数据库 ``now()`` 会在"消息时间来自渠道、确认时间也来自渠道"时错位——
+        实测就是这条把"确认"永远判成过期。
+        """
+        ...
+
+    async def load(self, *, request_id: int) -> ForgetRequest | None:
+        """读回请求。确认后执行时用**同一行**，不另起一条。"""
+        ...
+
+    async def find_pending(
+        self, *, tenant_id: str, subject_identity_id: str
+    ) -> PendingForget | None:
+        """最近一条等待确认的请求（含 ``requested_at``，用于判断是否过期）。"""
+        ...
 
     async def mark_targets(self, *, request_id: int, completed: Sequence[str]) -> None: ...
 

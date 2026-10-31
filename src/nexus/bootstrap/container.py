@@ -40,8 +40,10 @@ from nexus.modules.identity.api import build_resolve_identity
 from nexus.modules.knowledge.api import (
     ConversationMemory,
     ForgetExecutor,
+    ForgetIntentGate,
     build_conversation_memory,
     build_forget_executor,
+    build_forget_gate,
 )
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.embedding_cache import CachingEmbeddingProvider
@@ -88,6 +90,8 @@ class Container:
     conversation_memory: ConversationMemory
     episodic_recall: SqlEpisodicRecall
     forget_executor: ForgetExecutor
+    forget_gate: ForgetIntentGate | None
+    """``None`` 表示未配置模型或显式关闭；此时只能走 ``POST /internal/forget``。"""
 
     async def aclose(self) -> None:
         """释放连接。重复调用安全。"""
@@ -224,6 +228,21 @@ def build_container(
         clock=resolved_clock,
     )
 
+    # 会话内遗忘门：先问、后删。模型误判一次就永久丢数据，所以不自动执行。
+    # 只有"配置了模型"时才建——意图识别要一次调用，没有模型就识别不了。
+    forget_gate = (
+        build_forget_gate(
+            session_factory,
+            llm=resolved_llm,
+            identity=build_resolve_identity(session_factory),
+            executor=forget_executor,
+            model=settings.llm_model,
+            confirmation_ttl_seconds=settings.forget_confirmation_ttl_seconds,
+        )
+        if (bool(configured) or llm is not None) and settings.forget_gate_enabled
+        else None
+    )
+
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
     # 发出去的消息当新入站消息再回一遍。这里不抛错——本地只做接入调试时
     # 关掉自动回复是合理用法——但会在 /health 里显式暴露未就绪。
@@ -236,6 +255,7 @@ def build_container(
             clock=resolved_clock,
             memory=conversation_memory,
             recall=episodic_recall,
+            forget_gate=forget_gate,
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 lookback_seconds=settings.auto_reply_lookback_seconds,
@@ -269,4 +289,5 @@ def build_container(
         conversation_memory=conversation_memory,
         episodic_recall=episodic_recall,
         forget_executor=forget_executor,
+        forget_gate=forget_gate,
     )

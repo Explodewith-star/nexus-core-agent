@@ -315,6 +315,42 @@ class RecalledMessage:
     score: float = 0.0
 
 
+class ForgetIntercept(Protocol):
+    """遗忘门对一条消息的处理结果。
+
+    只需要两个字段：回什么、属于哪一类（用于审计码）。刻意不让会话模块
+    认识知识的 ``ForgetOutcome`` 等内部类型。
+    """
+
+    @property
+    def reply(self) -> str: ...
+
+    @property
+    def action(self) -> str: ...
+
+
+class MemoryForgetGate(Protocol):
+    """识别并处理「用户要求忘掉某些记忆」。
+
+    做成"门"而不是"让模型自己决定要不要删"：删除不可逆，模型误判一次
+    就永久丢数据。门只做两件事——识别意图后**先问**，用户明确确认后才执行。
+
+    返回 ``None`` 表示这条消息与遗忘无关，走正常回复。
+    **不得抛异常**：门坏了最多是"这句话没被当成遗忘请求"。
+    """
+
+    async def intercept(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        text: str,
+        at: datetime,
+    ) -> ForgetIntercept | None: ...
+
+
 class EpisodicRecall(Protocol):
     """对「更早说过的话」做语义召回。
 

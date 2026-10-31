@@ -171,6 +171,7 @@ def worker(
     config: AutoReplyConfig = CONFIG,
     history: FakeHistory | None = None,
     recall: Any = None,
+    forget_gate: Any = None,
 ) -> AutoReplyWorker:
     return AutoReplyWorker(
         source=source,
@@ -179,6 +180,7 @@ def worker(
         clock=FixedClock(),
         config=config,
         recall=recall,
+        forget_gate=forget_gate,
     )
 
 
@@ -610,6 +612,70 @@ async def test_recall_disabled_when_limit_is_zero() -> None:
 
     assert recall.recall_calls == []
     assert produce.commands[0].recalled_messages == ""
+
+
+# ------------------------------------------------------------ 遗忘门
+
+
+@dataclass
+class FakeForgetGate:
+    """``MemoryForgetGate`` 的替身。"""
+
+    result: Any = None
+    error: Exception | None = None
+    calls: list[str] = field(default_factory=list)
+
+    async def intercept(self, **kwargs: Any) -> Any:
+        self.calls.append(str(kwargs["text"]))
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+@dataclass
+class FakeIntercept:
+    reply: str
+    action: str
+
+
+async def test_forget_gate_reply_skips_the_llm_but_still_marks_decided() -> None:
+    """遗忘确认必须回、且不经模型；但 chat_actions 仍要写。
+
+    不写 chat_actions 这条消息就会被反复重扫、反复问一遍。
+    """
+    gate = FakeForgetGate(result=FakeIntercept(reply="要删掉「所在城市」吗？", action="asked"))
+    produce = FakeProduce(result=silent())
+
+    tick = await worker(FakeSource(rows=[pending()]), produce, forget_gate=gate).run_once()
+
+    assert gate.calls == ["磁盘满了怎么处理"]
+    assert produce.commands[0].forced_reply == "要删掉「所在城市」吗？"
+    assert produce.commands[0].recent_messages == "", "系统回复不需要历史"
+    assert produce.commands[0].memory == ""
+    assert tick.reason_code == "asked"
+
+
+async def test_forget_gate_miss_falls_through_to_normal_reply() -> None:
+    gate = FakeForgetGate(result=None)
+    produce = FakeProduce(result=sendable())
+
+    tick = await worker(FakeSource(rows=[pending()]), produce, forget_gate=gate).run_once()
+
+    assert gate.calls, "门仍要过一遍"
+    assert produce.commands[0].forced_reply == ""
+    assert tick.replied is True
+
+
+async def test_forget_gate_failure_does_not_block_reply() -> None:
+    """门坏了最多是"这句话没被当成遗忘请求"，不该让消息卡在 pending。"""
+    gate = FakeForgetGate(error=RuntimeError("boom"))
+    produce = FakeProduce(result=sendable())
+
+    tick = await worker(FakeSource(rows=[pending()]), produce, forget_gate=gate).run_once()
+
+    assert tick.error is None
+    assert tick.replied is True
+    assert produce.commands[0].forced_reply == ""
 
 
 # ------------------------------------------------------------------ worker

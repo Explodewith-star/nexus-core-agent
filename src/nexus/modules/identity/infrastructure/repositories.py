@@ -31,8 +31,14 @@ class SqlChannelIdentityRepository:
         channel_user_id: str,
         display_name: str | None,
         seen_at: datetime,
-    ) -> None:
-        """UPSERT。冲突时只刷新「最后活跃」与显示名。
+    ) -> str:
+        """UPSERT，返回**库里实际存在的那个** identity_id。
+
+        为什么返回而不是直接忽略：``(tenant, instance, channel_user)`` 上有唯一
+        约束，冲突时 ``DO UPDATE`` 不会改写主键。若这次派生出的 ID 与既有行不同
+        （命名空间常量变过、或该坐标由别的路径登记过），返回值必须是既有行的 ID——
+        否则调用方拿着一个"库里不存在"的 ID 去写 ``fact_records``，直接外键失败。
+        宁可让老行赢，也不要分叉出第二个身份。
 
         **不覆盖 first_seen_at**：那是身份第一次出现的证据，重新登记时改写
         等于抹掉历史。显示名只在有新值时才更新——事件里没带显示名时不该把
@@ -59,10 +65,12 @@ class SqlChannelIdentityRepository:
                 constraint="uq_channel_identities_external",
                 set_=update_set,
             )
+            .returning(ChannelIdentityRow.identity_id)
         )
         async with self._session_factory() as session:
-            await session.execute(stmt)
+            stored = (await session.execute(stmt)).scalar_one()
             await session.commit()
+        return str(stored)
 
     async def get(self, identity_id: str) -> ChannelIdentity | None:
         stmt = select(

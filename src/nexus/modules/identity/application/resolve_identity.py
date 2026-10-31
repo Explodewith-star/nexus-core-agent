@@ -50,7 +50,9 @@ class ResolveIdentity:
             channel_instance_id=channel_instance_id,
             channel_user_id=channel_user_id,
         )
-        await self._repository.ensure(
+        # 以库里实际存在的 ID 为准：冲突时派生值可能和既有行不同，
+        # 拿派生值返回会让下游外键指向不存在的行。
+        return await self._repository.ensure(
             identity_id=identity_id,
             tenant_id=tenant_id,
             channel_type=channel_type,
@@ -59,7 +61,6 @@ class ResolveIdentity:
             display_name=display_name,
             seen_at=seen_at,
         )
-        return identity_id
 
     async def handle(self, command: ResolveIdentityCommand) -> str:
         return await self.resolve(

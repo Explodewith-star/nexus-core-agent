@@ -111,6 +111,18 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **`embeddings` 缓存键必须含模型身份**。换模型后同一段文本的向量完全不同，
   混用会让相似度彻底失去意义；部分命中时结果还要回到原位置（顺序错位的症状
   只是"检索不太准"，最难查）。
+- **会话内遗忘必须是「先问后删」，且确认语不经模型**。删除不可逆、意图识别有
+  误判空间（「我忘了成都的地址」不是遗忘请求）。让模型生成"要删吗"的问句，它可能
+  在问句里自行判断删哪些、甚至在没人确认时就说"已经删好了"。
+- **确认判定的时间必须与登记时同源**。`forget_requests.requested_at` 若用数据库
+  `now()`、而 TTL 拿消息的 `occurred_at` 去减，两个时钟不同源会把「确认」永远判成
+  过期（实测踩到）。登记时显式传消息时钟。
+- **`ChannelIdentityRepository.ensure` 必须返回库里那行的 ID**，不能返回本次派生值。
+  唯一约束冲突时 `DO UPDATE` 不改主键，返回派生值会让调用方拿着"库里不存在"的 ID
+  去写 `fact_records`，直接外键失败；分叉之后同一个人还会有两份画像。
+- **系统模板回复（遗忘确认这类）也要写 `chat_actions`**。它走 pipeline 的
+  `forced_reply` 分支，仍然过 `ProduceResponseHandler`——绕过它就会让这条消息被
+  反复重扫、反复问一遍。
 - **测试文件名不能跨目录重名**。`tests/unit/x.py` 与 `tests/integration/x.py` 同时存在会让
   mypy 报 "Duplicate module"，且 `pytest` 收集行为不确定。
 - **跑集成测试前必须停掉本地平台服务**。服务的 outbox relay 每秒扫 `outbox` 表，与测试的

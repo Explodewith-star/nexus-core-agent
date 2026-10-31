@@ -11,9 +11,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from nexus.modules.knowledge.application.ports import ForgotFacts
+from nexus.modules.knowledge.application.ports import ForgotFacts, PendingForget
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord, FactStatus
-from nexus.modules.knowledge.domain.forget import ForgetRequest
+from nexus.modules.knowledge.domain.forget import DEFAULT_TARGETS, ForgetRequest, ForgetTarget
 from nexus.modules.knowledge.domain.memory import MemoryCandidate
 from nexus.modules.knowledge.domain.validation import ValidationResult
 from nexus.modules.knowledge.infrastructure.models import (
@@ -198,25 +198,82 @@ class SqlForgetRequestLog:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
-    async def open(self, *, tenant_id: str, request: ForgetRequest, requested_by: str) -> int:
+    async def open(
+        self,
+        *,
+        tenant_id: str,
+        request: ForgetRequest,
+        requested_by: str,
+        status: str = "pending",
+        requested_at: datetime | None = None,
+    ) -> int:
+        values: dict[str, object] = {
+            "tenant_id": tenant_id,
+            "subject_identity_id": request.subject_identity_id,
+            "predicates": list(request.predicates),
+            "targets": sorted(item.value for item in request.targets),
+            "reason": request.reason,
+            "requested_by": requested_by,
+            "status": status,
+        }
+        # 只在明确传入时才覆盖 server_default：调用方（会话内遗忘门）用的是
+        # 消息时钟，必须与后续 TTL 判定同源，否则"确认"会被永远判成过期。
+        if requested_at is not None:
+            values["requested_at"] = requested_at
         async with self._session_factory() as session:
             request_id = (
                 await session.execute(
-                    insert(ForgetRequestRow)
-                    .values(
-                        tenant_id=tenant_id,
-                        subject_identity_id=request.subject_identity_id,
-                        predicates=list(request.predicates),
-                        targets=sorted(item.value for item in request.targets),
-                        reason=request.reason,
-                        requested_by=requested_by,
-                        status="pending",
-                    )
-                    .returning(ForgetRequestRow.request_id)
+                    insert(ForgetRequestRow).values(**values).returning(ForgetRequestRow.request_id)
                 )
             ).scalar_one()
             await session.commit()
         return int(request_id)
+
+    async def load(self, *, request_id: int) -> ForgetRequest | None:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(ForgetRequestRow).where(ForgetRequestRow.request_id == request_id)
+                )
+            ).scalar_one_or_none()
+        if row is None:
+            return None
+        return ForgetRequest(
+            subject_identity_id=row.subject_identity_id,
+            reason=row.reason,
+            predicates=tuple(row.predicates or ()),
+            targets=_targets_from(row.targets or ()),
+            requested_by=row.requested_by,
+        )
+
+    async def find_pending(
+        self, *, tenant_id: str, subject_identity_id: str
+    ) -> PendingForget | None:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(ForgetRequestRow)
+                    .where(
+                        ForgetRequestRow.tenant_id == tenant_id,
+                        ForgetRequestRow.subject_identity_id == subject_identity_id,
+                        ForgetRequestRow.status == "awaiting_confirmation",
+                    )
+                    .order_by(ForgetRequestRow.request_id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if row is None:
+            return None
+        request = ForgetRequest(
+            subject_identity_id=row.subject_identity_id,
+            reason=row.reason,
+            predicates=tuple(row.predicates or ()),
+            targets=_targets_from(row.targets or ()),
+            requested_by=row.requested_by,
+        )
+        return PendingForget(
+            request_id=int(row.request_id), requested_at=row.requested_at, request=request
+        )
 
     async def mark_targets(self, *, request_id: int, completed: Sequence[str]) -> None:
         async with self._session_factory() as session:
@@ -235,6 +292,17 @@ class SqlForgetRequestLog:
                 .values(status=status, completed_at=at)
             )
             await session.commit()
+
+
+def _targets_from(values: Sequence[str]) -> frozenset[ForgetTarget]:
+    """库里存的是字符串数组；认不出的值直接忽略（老数据或未来新增项）。"""
+    known: set[ForgetTarget] = set()
+    for value in values:
+        try:
+            known.add(ForgetTarget(value))
+        except ValueError:
+            continue
+    return frozenset(known) or DEFAULT_TARGETS
 
 
 def _to_domain(row: FactRecordRow) -> FactRecord:

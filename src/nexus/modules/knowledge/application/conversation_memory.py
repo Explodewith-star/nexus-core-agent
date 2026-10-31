@@ -66,6 +66,18 @@ _LABELS: dict[Predicate, str] = {
 _ORDER_INDEX: Mapping[str, int] = {p.value: i for i, p in enumerate(_RENDER_ORDER)}
 
 
+def label_of(predicate: str) -> str:
+    """谓词的中文标签。用于画像渲染和遗忘确认语。
+
+    确认语必须说人话："要忘掉『所在城市』吗" 比 "要忘掉 city 吗" 强得多——
+    用户看不懂后者，也就无法判断自己确认的是什么。
+    """
+    try:
+        return _LABELS[Predicate(predicate)]
+    except ValueError:
+        return predicate
+
+
 def render_facts(facts: tuple[FactRecord, ...]) -> str:
     """把当前有效事实渲染成一段文本。没有事实时返回空串。
 
@@ -77,11 +89,7 @@ def render_facts(facts: tuple[FactRecord, ...]) -> str:
     ordered = sorted(active, key=lambda f: _ORDER_INDEX.get(f.predicate, len(_ORDER_INDEX)))
     lines = ["已知的关于对方的信息（来自他本人以前说过的话）："]
     for fact in ordered:
-        try:
-            label = _LABELS[Predicate(fact.predicate)]
-        except ValueError:
-            label = fact.predicate
-        lines.append(f"- {label}：{fact.value}")
+        lines.append(f"- {label_of(fact.predicate)}：{fact.value}")
     return "\n".join(lines)
 
 

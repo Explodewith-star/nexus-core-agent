@@ -113,6 +113,15 @@ class Settings(BaseSettings):
         description="进程内 embedding 缓存条数上限。一条消息会被嵌两次（查询 + 索引），"
         "缓存让第二次不花钱。无界缓存就是内存泄漏，所以必须有上限。",
     )
+    forget_gate_enabled: bool = Field(
+        default=True,
+        description="识别会话里的「忘掉我的某某」并先问确认。关闭后只能走 POST /internal/forget。",
+    )
+    forget_confirmation_ttl_seconds: int = Field(
+        default=900,
+        gt=0,
+        description="确认有效期。过期后回「确认」不会执行——避免三天后随口一句确认就把数据删掉。",
+    )
     rerank_enabled: bool = Field(
         default=True,
         description="用 reranker 重排召回候选。关闭则直接按向量距离排序，少一次调用、少一点延迟。",

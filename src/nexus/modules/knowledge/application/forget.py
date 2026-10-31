@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol, runtime_checkable
 
 import structlog
@@ -135,10 +135,34 @@ class ForgetExecutor:
         *,
         tenant_id: str,
         requested_by: str = "",
+        status: str = "pending",
     ) -> ForgetOutcome:
+        # 请求人写进领域对象：审计要用它区分"用户要求"和"系统触发"。
+        if requested_by and not request.requested_by:
+            request = replace(request, requested_by=requested_by)
         request_id = await self._requests.open(
-            tenant_id=tenant_id, request=request, requested_by=requested_by
+            tenant_id=tenant_id,
+            request=request,
+            requested_by=request.requested_by,
+            status=status,
         )
+        return await self._run(request_id=request_id, request=request, tenant_id=tenant_id)
+
+    async def resume(self, *, request_id: int, tenant_id: str) -> ForgetOutcome | None:
+        """执行一条**已登记**的请求（用户确认后走这里）。
+
+        用同一行而不是另起一条：一次遗忘只该有一条记录，否则审计里会出现
+        "请求 A 等确认""请求 B 执行完毕"两条，看不出它们是一件事。
+        读不到行时返回 ``None``。
+        """
+        request = await self._requests.load(request_id=request_id)
+        if request is None:
+            return None
+        return await self._run(request_id=request_id, request=request, tenant_id=tenant_id)
+
+    async def _run(
+        self, *, request_id: int, request: ForgetRequest, tenant_id: str
+    ) -> ForgetOutcome:
         progress = _Progress()
         targets = sorted(request.targets, key=lambda item: item.value)
 
@@ -177,8 +201,8 @@ class ForgetExecutor:
                 tenant_id=tenant_id,
                 action="memory_forgotten",
                 outcome=status,
-                actor_type="user" if requested_by else "system",
-                actor_id=requested_by or None,
+                actor_type="user" if request.requested_by else "system",
+                actor_id=request.requested_by or None,
                 target_type="channel_identity",
                 target_id=request.subject_identity_id,
                 reason_code=None,

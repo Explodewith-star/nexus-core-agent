@@ -35,10 +35,12 @@ from nexus.modules.conversation.domain.output_policy import (
 from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
     ParticipationPolicy,
+    ParticipationReason,
     ParticipationSignal,
 )
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
+from nexus.shared.application.llm import LlmUsage
 from nexus.shared.application.result import Ok, Result
 from nexus.shared.domain.errors import DomainError
 from nexus.shared.domain.sensitivity import Sensitivity
@@ -58,6 +60,11 @@ class ReplyPipelineCommand:
     memory: str = ""
     recent_messages: str = ""
     recalled_messages: str = ""
+    forced_reply: str = ""
+    """系统模板回复。非空时跳过参与决策与模型生成，但**仍写 chat_actions 与
+    outbox**——否则这条消息会被当成"没处理过"反复重扫，而
+    「`chat_actions` 兼作决策标记」是自动回复桥接的前提。
+    """
     claims: tuple[Claim, ...] = ()
     max_chars: int | None = None
     """本条消息的字数上限，透传给生成器。``None`` 用生成器默认值。
@@ -73,6 +80,12 @@ class ReplyOutcome:
     draft: ReplyDraft | None = None
     policy: OutputPolicyDecision | None = None
     claims: tuple[Claim, ...] = ()
+    system_action: bool = False
+    """本条回复是**系统动作**（遗忘确认、执行结果），不是模型判断。
+
+    审计码要能区分这两类：``system_action`` 说明"这句话是我们主动说的"，
+    否则事后看到 ``direct_message`` 会以为是模型决定要回。
+    """
 
     @property
     def sendable(self) -> bool:
@@ -97,6 +110,9 @@ class ReplyPipeline:
         self._output_policy = output_policy
 
     async def run(self, command: ReplyPipelineCommand) -> Result[ReplyOutcome, DomainError]:
+        if command.forced_reply:
+            return Ok(_forced_outcome(command))
+
         decision = self._participation.decide(
             command.signal, command.state, command.budget, command.now
         )
@@ -136,3 +152,28 @@ class ReplyPipeline:
                 claims=command.claims,
             )
         )
+
+
+def _forced_outcome(command: ReplyPipelineCommand) -> ReplyOutcome:
+    """系统模板回复：跳过参与决策、跳过模型、跳过门禁。
+
+    为什么连门禁也跳过：门禁校验的是"模型有没有编造事实"，而这段文案是
+    我们自己写的固定文本，不含任何事实陈述。走一遍只会因为
+    ``claims`` 为空而被误拦。
+
+    但 ``chat_actions`` 与 outbox 仍会照常写——见 ``ProduceResponseHandler``。
+    """
+    decision = ParticipationDecision(
+        should_reply=True,
+        reason=ParticipationReason.DIRECT_MESSAGE,
+        message_id=command.message.message_id,
+        estimated_cost=0,
+        confidence=1.0,
+    )
+    draft = ReplyDraft(
+        text=command.forced_reply,
+        model="system",
+        usage=LlmUsage(),
+        latency_ms=0,
+    )
+    return ReplyOutcome(decision=decision, draft=draft, system_action=True)

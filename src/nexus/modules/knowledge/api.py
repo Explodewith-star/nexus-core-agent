@@ -19,6 +19,7 @@ from nexus.modules.knowledge.application.forget import (
     ForgetOutcome,
     VectorPurger,
 )
+from nexus.modules.knowledge.application.forget_intent import ForgetIntentGate
 from nexus.modules.knowledge.application.ports import (
     FactRepository,
     ForgetRequestLog,
@@ -39,10 +40,39 @@ __all__ = [
     "ConversationMemory",
     "ExtractionOutcome",
     "ForgetExecutor",
+    "ForgetIntentGate",
     "ForgetOutcome",
     "build_conversation_memory",
     "build_forget_executor",
+    "build_forget_gate",
 ]
+
+
+def build_forget_gate(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    llm: LlmProvider,
+    identity: IdentityResolver,
+    executor: ForgetExecutor,
+    model: str,
+    confirmation_ttl_seconds: int = 900,
+    enabled: bool = True,
+) -> ForgetIntentGate:
+    """装配会话内遗忘门。
+
+    只经 ``session_factory`` 拿请求日志：确认态必须落库而不是放进程内存，
+    否则进程重启后用户回"确认"会被当成普通消息。
+    """
+    requests: ForgetRequestLog = SqlForgetRequestLog(session_factory)
+    return ForgetIntentGate(
+        llm=llm,
+        identity=identity,
+        requests=requests,
+        executor=executor,
+        model=model,
+        confirmation_ttl_seconds=confirmation_ttl_seconds,
+        enabled=enabled,
+    )
 
 
 def build_forget_executor(

@@ -44,6 +44,7 @@ from nexus.modules.conversation.application.ports import (
     EpisodicRecall,
     HistoryCursor,
     HistoryMessage,
+    MemoryForgetGate,
     PendingMessage,
     PendingMessageQuery,
     RecalledMessage,
@@ -294,6 +295,7 @@ def to_produce_command(
     history: str = "",
     memory: str = "",
     recalled: str = "",
+    forced_reply: str = "",
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -331,6 +333,7 @@ def to_produce_command(
         ),
         recent_messages=history,
         recalled_messages=recalled,
+        forced_reply=forced_reply,
         max_chars=config.max_chars,
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
@@ -360,6 +363,7 @@ class AutoReplyWorker:
         sleep: Callable[[float], Awaitable[None]] | None = None,
         memory: ConversationMemory | None = None,
         recall: EpisodicRecall | None = None,
+        forget_gate: MemoryForgetGate | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -369,6 +373,7 @@ class AutoReplyWorker:
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
         self._memory = memory
         self._recall = recall
+        self._forget_gate = forget_gate
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
@@ -391,6 +396,32 @@ class AutoReplyWorker:
         # 这条延迟比打字延迟更能消除机器指纹——因为它打散的是"回应时机"，
         # 而机器在这个维度上是稳定的 2~3 秒。
         await self._think_delay()
+
+        # 遗忘门在生成之前：它是系统动作，不该等模型决定要不要回，也不该
+        # 白花一次生成调用。命中的消息用确定性模板回复，跳过 LLM。
+        intercept = await self._intercept_forget(item)
+        if intercept is not None:
+            forced = to_produce_command(item, config=self._config, forced_reply=intercept.reply)
+            forced_result = await self._produce.handle(forced)
+            if isinstance(forced_result, Err):
+                error = forced_result.error
+                if error.retryable:
+                    return AutoReplyTick(
+                        scanned=len(pending), message_id=item.message_id, error=error.code
+                    )
+                await self._produce.abandon(forced, reason_code=f"forget_failed:{error.code}")
+                return AutoReplyTick(
+                    scanned=len(pending),
+                    message_id=item.message_id,
+                    replied=False,
+                    reason_code=f"forget_failed:{error.code}",
+                )
+            return AutoReplyTick(
+                scanned=len(pending),
+                message_id=item.message_id,
+                replied=forced_result.value.sendable,
+                reason_code=intercept.action,
+            )
 
         history, history_ids = await self._load_history(item)
         memory = await self._describe_memory(item)
@@ -428,6 +459,30 @@ class AutoReplyWorker:
             replied=result.value.sendable,
             reason_code=reason_code(result.value.outcome),
         )
+
+    async def _intercept_forget(self, item: PendingMessage):  # type: ignore[no-untyped-def]
+        """问遗忘门这条消息是不是「忘掉我的某某」。
+
+        返回 ``None`` 表示与遗忘无关。门**约定不抛异常**，这里仍兜一层：
+        门坏了最多是"这句话没被当成遗忘请求"，不该让消息卡在 pending。
+        """
+        if self._forget_gate is None:
+            return None
+        text = _text_of(item.content)
+        if not text:
+            return None
+        try:
+            return await self._forget_gate.intercept(
+                tenant_id=item.tenant_id,
+                channel_type=item.channel_type,
+                channel_instance_id=item.channel_instance_id,
+                channel_user_id=item.sender_channel_user_id,
+                text=text,
+                at=item.occurred_at,
+            )
+        except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            structlog.get_logger(__name__).warning("auto_reply.forget_gate_failed", error=str(exc))
+            return None
 
     async def _load_history(self, item: PendingMessage) -> tuple[str, tuple[str, ...]]:
         """装配「最近对话」。失败只降级为空历史，不阻断回复。

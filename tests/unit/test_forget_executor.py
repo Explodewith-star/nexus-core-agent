@@ -20,7 +20,7 @@ from nexus.modules.knowledge.application.forget import (
     VectorPurger,
     _fragments_of,
 )
-from nexus.modules.knowledge.application.ports import ForgotFacts
+from nexus.modules.knowledge.application.ports import ForgotFacts, PendingForget
 from nexus.modules.knowledge.domain.forget import DEFAULT_TARGETS, ForgetRequest, ForgetTarget
 from nexus.shared.application.audit import AuditEntry
 
@@ -89,15 +89,35 @@ class FakeRequestLog:
     opened: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = field(default_factory=list)
     marks: list[tuple[str, ...]] = field(default_factory=list)
     closed: list[tuple[str, datetime]] = field(default_factory=list)
+    stored: dict[int, ForgetRequest] = field(default_factory=dict)
+    statuses: list[str] = field(default_factory=list)
     _next_id: int = 1
 
-    async def open(self, *, tenant_id: str, request: ForgetRequest, requested_by: str) -> int:
+    async def open(
+        self,
+        *,
+        tenant_id: str,
+        request: ForgetRequest,
+        requested_by: str,
+        status: str = "pending",
+        requested_at: datetime | None = None,
+    ) -> int:
         self.opened.append(
             (tenant_id, tuple(request.predicates), tuple(sorted(i.value for i in request.targets)))
         )
         request_id = self._next_id
         self._next_id += 1
+        self.statuses.append(status)
+        self.stored[request_id] = request
         return request_id
+
+    async def load(self, *, request_id: int) -> ForgetRequest | None:
+        return self.stored.get(request_id)
+
+    async def find_pending(
+        self, *, tenant_id: str, subject_identity_id: str
+    ) -> PendingForget | None:
+        return None
 
     async def mark_targets(self, *, request_id: int, completed: Sequence[str]) -> None:
         self.marks.append(tuple(sorted(completed)))

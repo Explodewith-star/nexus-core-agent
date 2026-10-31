@@ -85,6 +85,12 @@ class ProduceResponseCommand:
     memory: str = ""
     recent_messages: str = ""
     recalled_messages: str = ""
+    forced_reply: str = ""
+    """由系统模板产生的回复，设置后**不再调用模型**。
+
+    用途是遗忘确认这类"必须是确定性文案"的回复：让模型生成"要删吗"的问句，
+    它可能在问句里自行判断该删哪些、甚至在没人确认时就说"已经删好了"。
+    """
     budget_rules: AutonomyRules | None = None
     max_chars: int = 200
 
@@ -141,6 +147,7 @@ class ProduceResponseHandler:
                         memory=command.memory,
                         recent_messages=command.recent_messages,
                         recalled_messages=command.recalled_messages,
+                        forced_reply=command.forced_reply,
                         claims=verified.claims,
                         max_chars=command.max_chars,
                     )
