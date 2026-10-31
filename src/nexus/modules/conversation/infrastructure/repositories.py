@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select, tuple_, update
+from sqlalchemy import func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -17,13 +17,21 @@ from nexus.modules.conversation.application.ports import (
     HistoryCursor,
     HistoryMessage,
     InboundEventRecord,
+    MoodState,
     OutboxMessage,
     PendingMessage,
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
-from nexus.modules.conversation.domain.mind import Mood, Reflection, ReflectionScope, Relationship
+from nexus.modules.conversation.domain.mind import (
+    Appraisal,
+    Habituation,
+    Mood,
+    Reflection,
+    ReflectionScope,
+    Relationship,
+)
 from nexus.modules.conversation.domain.send_quota import SendKind, SendRecord
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
@@ -40,6 +48,7 @@ from nexus.modules.conversation.infrastructure.models import (
     ConversationRow,
     InboundEventRow,
     MessageRow,
+    NudgeLogRow,
     RelationshipStateRow,
 )
 from nexus.shared.domain.errors import ConcurrencyConflictError, NotFoundError
@@ -508,22 +517,35 @@ class SqlAgentMindRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def load_mood(self, agent_id: str) -> tuple[Mood, datetime] | None:
+    async def load_mood(self, agent_id: str) -> MoodState | None:
         row = await self._session.get(AgentMoodRow, agent_id)
         if row is None:
             return None
-        return (
-            Mood(valence=row.valence, arousal=row.arousal, patience=row.patience),
-            row.updated_at,
+        habituation = Habituation(
+            appraisal=(
+                None if row.last_appraisal is None else _appraisal_or_none(row.last_appraisal)
+            ),
+            streak=row.appraisal_streak,
+            at=row.appraisal_at,
+        )
+        return MoodState(
+            mood=Mood(valence=row.valence, arousal=row.arousal, patience=row.patience),
+            evolved_at=row.updated_at,
+            habituation=habituation,
         )
 
-    async def save_mood(self, agent_id: str, mood: Mood, *, now: datetime) -> None:
+    async def save_mood(self, agent_id: str, state: MoodState, *, now: datetime) -> None:
         statement = pg_insert(AgentMoodRow).values(
             agent_id=agent_id,
-            valence=mood.valence,
-            arousal=mood.arousal,
-            patience=mood.patience,
+            valence=state.mood.valence,
+            arousal=state.mood.arousal,
+            patience=state.mood.patience,
             updated_at=now,
+            last_appraisal=(
+                None if state.habituation.appraisal is None else state.habituation.appraisal.value
+            ),
+            appraisal_streak=state.habituation.streak,
+            appraisal_at=state.habituation.at,
         )
         await self._session.execute(
             statement.on_conflict_do_update(
@@ -533,6 +555,9 @@ class SqlAgentMindRepository:
                     "arousal": statement.excluded.arousal,
                     "patience": statement.excluded.patience,
                     "updated_at": statement.excluded.updated_at,
+                    "last_appraisal": statement.excluded.last_appraisal,
+                    "appraisal_streak": statement.excluded.appraisal_streak,
+                    "appraisal_at": statement.excluded.appraisal_at,
                 },
             )
         )
@@ -546,8 +571,10 @@ class SqlAgentMindRepository:
         return Relationship(
             familiarity=row.familiarity,
             warmth=row.warmth,
+            attitude=row.attitude,
             interaction_count=row.interaction_count,
             last_interaction_at=row.last_interaction_at,
+            stonewalled_until=row.stonewalled_until,
         )
 
     async def save_relationship(
@@ -563,8 +590,10 @@ class SqlAgentMindRepository:
             channel_user_id=channel_user_id,
             familiarity=relationship.familiarity,
             warmth=relationship.warmth,
+            attitude=relationship.attitude,
             interaction_count=relationship.interaction_count,
             last_interaction_at=relationship.last_interaction_at,
+            stonewalled_until=relationship.stonewalled_until,
             updated_at=now,
         )
         await self._session.execute(
@@ -576,8 +605,10 @@ class SqlAgentMindRepository:
                 set_={
                     "familiarity": statement.excluded.familiarity,
                     "warmth": statement.excluded.warmth,
+                    "attitude": statement.excluded.attitude,
                     "interaction_count": statement.excluded.interaction_count,
                     "last_interaction_at": statement.excluded.last_interaction_at,
+                    "stonewalled_until": statement.excluded.stonewalled_until,
                     "updated_at": statement.excluded.updated_at,
                 },
             )
@@ -679,3 +710,120 @@ class SqlAgentReflectionRepository:
             .limit(1)
         )
         return (await self._session.execute(statement)).scalar_one_or_none()
+
+
+class SqlNudgeLedger:
+    """拍一拍额度流水。见 ``NudgeLedger`` 端口说明。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def recent_user_nudges(
+        self, *, agent_id: str, channel_user_id: str, since: datetime
+    ) -> Sequence[tuple[datetime, bool]]:
+        statement = (
+            select(NudgeLogRow.occurred_at, NudgeLogRow.responded)
+            .where(
+                NudgeLogRow.agent_id == agent_id,
+                NudgeLogRow.channel_user_id == channel_user_id,
+                NudgeLogRow.occurred_at >= since,
+            )
+            .order_by(NudgeLogRow.occurred_at.desc())
+        )
+        rows = (await self._session.execute(statement)).all()
+        return [(row[0], bool(row[1])) for row in rows]
+
+    async def count_unit(self, *, agent_id: str, since: datetime) -> int:
+        statement = (
+            select(func.count())
+            .select_from(NudgeLogRow)
+            .where(
+                NudgeLogRow.agent_id == agent_id,
+                NudgeLogRow.occurred_at >= since,
+                NudgeLogRow.responded.is_(True),
+            )
+        )
+        return int((await self._session.execute(statement)).scalar_one())
+
+    async def record(
+        self,
+        *,
+        agent_id: str,
+        channel_user_id: str,
+        conversation_id: str,
+        responded: bool,
+        declined: bool,
+        occurred_at: datetime,
+    ) -> None:
+        self._session.add(
+            NudgeLogRow(
+                agent_id=agent_id,
+                channel_user_id=channel_user_id,
+                conversation_id=conversation_id,
+                responded=responded,
+                declined=declined,
+                occurred_at=occurred_at,
+            )
+        )
+        await self._session.flush()
+
+
+def _appraisal_or_none(raw: str) -> Appraisal | None:
+    try:
+        return Appraisal(raw)
+    except ValueError:
+        return None
+
+
+class SqlPersonMessageQuery:
+    """某人跨所有会话的近期发言。见 ``PersonMessageQuery`` 端口说明。
+
+    过滤条件里带 ``channel_type`` / ``channel_instance_id``：
+    **同一个人在不同渠道实例下不是同一个人**（一个微信号 vs 一个企微账号）。
+    少了这两个条件，跨渠道实例的消息会混进同一次反思。
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def recent_by_person(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        exclude_sender: str,
+        limit: int,
+    ) -> Sequence[HistoryMessage]:
+        statement = (
+            select(
+                MessageRow.message_id,
+                MessageRow.sender_channel_user_id,
+                MessageRow.occurred_at,
+                MessageRow.content,
+            )
+            .join(ConversationRow, ConversationRow.conversation_id == MessageRow.conversation_id)
+            .where(
+                ConversationRow.tenant_id == tenant_id,
+                ConversationRow.channel_type == channel_type,
+                ConversationRow.channel_instance_id == channel_instance_id,
+                or_(
+                    MessageRow.sender_channel_user_id == channel_user_id,
+                    MessageRow.sender_channel_user_id == exclude_sender,
+                ),
+            )
+            .order_by(MessageRow.occurred_at.desc())
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(statement)).all()
+        return [
+            HistoryMessage(
+                message_id=row[0],
+                sender_channel_user_id=row[1],
+                occurred_at=row[2],
+                content=row[3],
+            )
+            for row in reversed(rows)
+        ]

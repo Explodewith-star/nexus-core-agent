@@ -55,16 +55,23 @@ def to_canonical_event(raw: RawMessage, *, config: ChannelConfig) -> dict[str, A
     if config.workspace_id:
         scope["workspace_id"] = config.workspace_id
 
-    sender: dict[str, Any] = {"channel_user_id": raw.sender_id or "unknown"}
+    sender_id = raw.sender_id or (appmsg.pat.from_channel_user_id if appmsg and appmsg.pat else "")
+    sender: dict[str, Any] = {"channel_user_id": sender_id or "unknown"}
     if raw.sender_name:
         sender["display_name"] = raw.sender_name
-    if config.self_wxid and raw.sender_id == config.self_wxid:
+    if config.self_wxid and sender_id == config.self_wxid:
         # 契约字段，此前一直没填。平台侧的自动回复桥接需要靠它（或等价的
         # 自身身份配置）排除"Agent 自己刚说出去的话"，否则会自问自答。
         sender["is_self"] = True
 
     mentions: list[dict[str, Any]] = []
     if raw.mentions_me and config.self_wxid:
+        mentions.append({"kind": "user", "channel_user_id": config.self_wxid})
+    if _patted_me(appmsg, config) and config.self_wxid:
+        # 拍一拍也要表达"指向她"。**不能往 ``system`` 段里加字段**：契约对
+        # SystemPart 是 additionalProperties=false，加字段会让事件校验直接失败
+        # （实测就这么炸过一次）。而 `mentions` 本来就是"这条消息指谁"的位置，
+        # 语义正好，也不用改跨语言契约。
         mentions.append({"kind": "user", "channel_user_id": config.self_wxid})
 
     quotes_agent = raw.quotes_me or _is_quote_of_agent(appmsg, config)
@@ -158,10 +165,17 @@ def _quote_parts(appmsg: ParsedAppMsg) -> list[dict[str, Any]]:
 
 
 def _pat_parts(appmsg: ParsedAppMsg, config: ChannelConfig) -> list[dict[str, Any]]:
+    """拍一拍。
+
+    **``system`` 段只放契约允许的字段**（type / event / text）：SystemPart 是
+    additionalProperties=false，往里塞标记会让事件校验直接失败。
+    "拍的是她"这件事通过顶层的 ``mentions`` 表达（见 ``to_canonical_event``），
+    平台侧判断"这是不是拍一拍"则只看 ``event == "message.patted"``。
+    """
     pat = appmsg.pat
     if pat is None:
         return [{"type": "text", "text": appmsg.title or "[拍一拍]"}]
-    patted_me = bool(config.self_wxid) and pat.patted_channel_user_id == config.self_wxid
+    patted_me = _patted_me(appmsg, config)
     return [
         {
             "type": "system",
@@ -173,6 +187,13 @@ def _pat_parts(appmsg: ParsedAppMsg, config: ChannelConfig) -> list[dict[str, An
             "text": "有人拍了拍你" if patted_me else (appmsg.title or "[拍一拍]"),
         },
     ]
+
+
+def _patted_me(appmsg: ParsedAppMsg | None, config: ChannelConfig) -> bool:
+    """这次拍一拍的目标是不是 Agent 自己。"""
+    if appmsg is None or appmsg.pat is None or not config.self_wxid:
+        return False
+    return appmsg.pat.patted_channel_user_id == config.self_wxid
 
 
 def _iso(epoch_seconds: int, tz_name: str) -> str:

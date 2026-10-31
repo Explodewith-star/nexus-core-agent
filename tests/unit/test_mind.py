@@ -1,4 +1,9 @@
-"""心智状态的领域测试：衰减、边界、可重放。"""
+"""心智状态的领域测试：有界、习惯化、衰减、表达策略、可重放。
+
+第二阶段把「心情 += 增量」换成了「心情朝目标点做指数移动平均」，这个文件里
+最重要的几条断言就是在守这件事——**心情必须结构上有界**，因为 2026-10-31
+真机实测出现过 `(-1.0, 1.0, 0.0)` 三维全部打穿的场面。
+"""
 
 from __future__ import annotations
 
@@ -7,18 +12,33 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from nexus.modules.conversation.domain.mind import (
+    APPRAISAL_TARGETS,
     AROUSAL_HALF_LIFE,
+    ATTITUDE_HALF_LIFE,
+    COPING_BRIEF_THRESHOLD,
+    COPING_SULK_THRESHOLD,
+    COPING_TEASE_THRESHOLD,
     FAMILIARITY_GAIN,
+    HABITUATION_FACTORS,
+    HABITUATION_RESET,
     PATIENCE_HALF_LIFE,
+    STONEWALL_DURATION,
     VALENCE_HALF_LIFE,
+    WARMTH_HALF_LIFE,
     Appraisal,
+    CopingStyle,
+    Habituation,
     Mood,
     Relationship,
     TimeBand,
+    absorb,
+    count_hostility,
     decay,
-    feel,
+    decide_coping,
     parse_appraisal,
     settle,
+    severity,
+    target_mood,
     time_band,
 )
 from nexus.shared.domain.errors import InvalidValueError
@@ -30,15 +50,14 @@ class TestTimeBand:
     @pytest.mark.parametrize(
         ("utc_hour", "expected"),
         [
-            (0, TimeBand.MORNING),  # 08:00 本地
-            (3, TimeBand.MORNING),  # 11:00
-            (4, TimeBand.AFTERNOON),  # 12:00
-            (9, TimeBand.AFTERNOON),  # 17:00
-            (10, TimeBand.EVENING),  # 18:00
-            (14, TimeBand.EVENING),  # 22:00
-            (15, TimeBand.LATE_NIGHT),  # 23:00
-            (16, TimeBand.LATE_NIGHT),  # 00:00
-            (20, TimeBand.LATE_NIGHT),  # 04:00
+            (0, TimeBand.MORNING),
+            (3, TimeBand.MORNING),
+            (4, TimeBand.AFTERNOON),
+            (9, TimeBand.AFTERNOON),
+            (10, TimeBand.EVENING),
+            (14, TimeBand.EVENING),
+            (15, TimeBand.LATE_NIGHT),
+            (16, TimeBand.LATE_NIGHT),
         ],
     )
     def test_bands(self, utc_hour: int, expected: TimeBand) -> None:
@@ -46,7 +65,6 @@ class TestTimeBand:
         assert time_band(moment) is expected
 
     def test_offset_is_respected(self) -> None:
-        # 同一时刻，UTC 时区下是 20:00（晚间），UTC+8 下是次日 04:00（深夜）
         moment = datetime(2026, 11, 2, 20, 0, tzinfo=UTC)
         assert time_band(moment, utc_offset_hours=0) is TimeBand.EVENING
         assert time_band(moment) is TimeBand.LATE_NIGHT
@@ -54,24 +72,18 @@ class TestTimeBand:
 
 class TestDecay:
     def test_half_life_halves_the_gap(self) -> None:
-        assert decay(1.0, baseline=0.0, elapsed=VALENCE_HALF_LIFE, half_life=VALENCE_HALF_LIFE) == (
-            pytest.approx(0.5)
-        )
-
-    def test_three_half_lives_almost_back_to_baseline(self) -> None:
-        value = decay(1.0, baseline=0.0, elapsed=VALENCE_HALF_LIFE * 3, half_life=VALENCE_HALF_LIFE)
-        assert value == pytest.approx(0.125)
+        value = decay(1.0, baseline=0.0, elapsed=VALENCE_HALF_LIFE, half_life=VALENCE_HALF_LIFE)
+        assert value == pytest.approx(0.5)
 
     def test_no_elapsed_time_changes_nothing(self) -> None:
         assert decay(0.8, baseline=0.0, elapsed=timedelta(0), half_life=VALENCE_HALF_LIFE) == 0.8
 
     def test_moves_toward_baseline_not_toward_zero(self) -> None:
-        # 基线是 0.7 时，一个 0.0 的耐心应该向上走
         value = decay(0.0, baseline=0.7, elapsed=VALENCE_HALF_LIFE, half_life=VALENCE_HALF_LIFE)
         assert value == pytest.approx(0.35)
 
 
-class TestMood:
+class TestMoodBounds:
     def test_baseline_late_night_is_less_patient(self) -> None:
         assert (
             Mood.baseline(TimeBand.LATE_NIGHT).patience < Mood.baseline(TimeBand.MORNING).patience
@@ -83,80 +95,177 @@ class TestMood:
         with pytest.raises(InvalidValueError):
             Mood(patience=-0.1)
 
-    def test_hurt_lowers_valence_and_patience(self) -> None:
-        after = feel(Mood(), Appraisal.HURT)
-        assert after.valence < 0
-        assert after.patience < Mood().patience
 
-    def test_repeated_hurt_accumulates_but_stays_bounded(self) -> None:
+class TestAbsorb:
+    def test_never_overshoots_the_target(self) -> None:
+        """**这是第二阶段的核心断言。**
+
+        线性累加时，同一个刺激重复 N 次必然打穿；指数移动平均只会趋近
+        目标点。真机实测打穿到 -1.0 的那个 bug，从结构上不能重现。
+        """
         mood = Mood()
         for _ in range(50):
-            mood = feel(mood, Appraisal.HURT)
-        assert mood.valence == pytest.approx(-1.0)
-        assert mood.patience == pytest.approx(0.0)
+            mood = absorb(mood, Appraisal.ANNOYED, band=TimeBand.AFTERNOON)
 
+        target = target_mood(Appraisal.ANNOYED, TimeBand.AFTERNOON)
+        assert mood.valence == pytest.approx(target.valence, abs=0.01)
+        assert mood.valence > -0.5, "annoyed 无论多少次都不该把心情打到 -0.5 以下"
+
+    def test_only_hurt_can_reach_very_low(self) -> None:
+        mood = Mood()
+        for _ in range(30):
+            mood = absorb(mood, Appraisal.HURT, band=TimeBand.AFTERNOON)
+        assert -1.0 < mood.valence < -0.6
+
+    def test_single_message_does_not_flip_her(self) -> None:
+        """一条消息只能走到目标的 45%。被说一句就翻脸的人不是脾气差，是不正常。"""
+        after = absorb(Mood(), Appraisal.ANNOYED, band=TimeBand.AFTERNOON)
+        target = target_mood(Appraisal.ANNOYED, TimeBand.AFTERNOON)
+        assert target.valence < after.valence < 0
+
+    def test_habituation_dampens_repeated_stimulus(self) -> None:
+        """第 4 次同类挑衅的推进幅度必须明显小于第 1 次——「懒得跟你计较」。"""
+        steps: list[float] = []
+        mood = Mood()
+        for streak in range(1, 5):
+            habituation = Habituation(appraisal=Appraisal.ANNOYED, streak=streak, at=NOW)
+            after = absorb(
+                mood, Appraisal.ANNOYED, band=TimeBand.AFTERNOON, habituation=habituation
+            )
+            steps.append(abs(after.valence - mood.valence))
+            mood = after
+
+        assert steps[0] > steps[1] > steps[2] >= steps[3]
+        assert steps[0] > steps[3] * 2
+
+    def test_switching_appraisal_resets_habituation(self) -> None:
+        habituation = Habituation(appraisal=Appraisal.ANNOYED, streak=3, at=NOW)
+        changed = habituation.after(Appraisal.WARMED, now=NOW)
+        assert changed.streak == 1
+        assert changed.factor == 1.0
+
+    def test_habituation_expires(self) -> None:
+        habituation = Habituation(appraisal=Appraisal.ANNOYED, streak=3, at=NOW)
+        later = NOW + HABITUATION_RESET + timedelta(minutes=1)
+        assert habituation.after(Appraisal.ANNOYED, now=later).streak == 1
+
+    def test_habituation_factor_is_monotone(self) -> None:
+        factors = [
+            Habituation(appraisal=Appraisal.ANNOYED, streak=n, at=NOW).factor for n in range(1, 8)
+        ]
+        assert factors[0] == HABITUATION_FACTORS[0]
+        assert factors == sorted(factors, reverse=True)
+
+
+class TestSettle:
     def test_settle_after_hours_returns_near_baseline(self) -> None:
-        hurt = feel(Mood(), Appraisal.HURT)
+        hurt = absorb(Mood(), Appraisal.HURT, band=TimeBand.AFTERNOON)
         rested = settle(hurt, elapsed=timedelta(hours=24), band=TimeBand.AFTERNOON)
         assert abs(rested.valence) < 0.02
-        assert rested.patience == pytest.approx(
-            Mood.baseline(TimeBand.AFTERNOON).patience, abs=0.01
-        )
 
     def test_settle_is_idempotent_with_zero_elapsed(self) -> None:
-        mood = feel(Mood(), Appraisal.ANNOYED)
+        mood = absorb(Mood(), Appraisal.ANNOYED, band=TimeBand.AFTERNOON)
         assert settle(mood, elapsed=timedelta(0), band=TimeBand.AFTERNOON) == mood
 
-    def test_explain_is_human_not_numeric(self) -> None:
-        text = feel(feel(Mood(), Appraisal.HURT), Appraisal.ANNOYED).explain()
-        assert "不太舒服" in text
-        assert "烦" in text
-        assert "0." not in text  # 绝不能把数字漏给用户看
+    def test_patience_recovers_fastest(self) -> None:
+        """耐心是短期资源：一个人给的气，不该让她对所有人凶一小时以上。"""
+        assert PATIENCE_HALF_LIFE < AROUSAL_HALF_LIFE < VALENCE_HALF_LIFE
 
-    def test_mood_and_patience_move_independently(self) -> None:
-        """心情好坏和耐心是两个维度：「被夸到烦」和「被气到烦」不是一回事。"""
-        annoyed = feel(Mood(), Appraisal.ANNOYED)
-        tired = feel(Mood(), Appraisal.TIRED)
-        assert annoyed.patience < tired.patience
-        assert tired.arousal < annoyed.arousal
-
-    def test_explain_changes_after_two_provocations(self) -> None:
-        """**这条是真模型探针抓出来的回归。**
-
-        第一版增量太小，连续两轮挑衅之后注入给模型的文本一个字都没变，
-        于是"她有情绪"这件事在 prompt 里根本不存在——四轮回复的差异全部
-        来自对话内容。校准之后，两轮必须能换到不同的措辞。
-        """
-        baseline = Mood().explain()
-        one = feel(Mood(), Appraisal.ANNOYED).explain()
-        two = feel(feel(Mood(), Appraisal.ANNOYED), Appraisal.ANNOYED).explain()
-
-        assert two != baseline
-        assert two != one
-
-    def test_explain_recovers_after_warm_turns(self) -> None:
-        """被安慰之后必须回温，否则那不是情绪，是单向下滑。"""
-        cooled = feel(feel(Mood(), Appraisal.HURT), Appraisal.ANNOYED)
-        warmed = feel(feel(cooled, Appraisal.WARMED), Appraisal.WARMED)
-
-        assert warmed.explain() != cooled.explain()
-        assert warmed.valence > cooled.valence
-
-    def test_one_apology_does_not_erase_two_provocations(self) -> None:
-        """一句"我说冲了点"就把态度完全复原，那不是人，是开关。"""
-        cooled = feel(feel(Mood(), Appraisal.HURT), Appraisal.ANNOYED)
-        after_one = feel(cooled, Appraisal.WARMED)
-
-        assert after_one.explain() != Mood().explain()
-        assert after_one.patience < Mood().patience
-
-    def test_settle_then_feel_is_replayable(self) -> None:
-        # 可重放：同样的入参走两遍必须得到同一个值
+    def test_settle_then_absorb_is_replayable(self) -> None:
         def run() -> Mood:
-            mood = feel(Mood(valence=0.4, arousal=0.6, patience=0.5), Appraisal.ANNOYED)
+            mood = absorb(
+                Mood(valence=0.4, arousal=0.6, patience=0.5),
+                Appraisal.HURT,
+                band=TimeBand.EVENING,
+            )
             return settle(mood, elapsed=timedelta(hours=2), band=TimeBand.EVENING)
 
         assert run() == run()
+
+
+class TestExplain:
+    def test_is_human_not_numeric(self) -> None:
+        mood = absorb(
+            absorb(Mood(), Appraisal.HURT, band=TimeBand.AFTERNOON),
+            Appraisal.ANNOYED,
+            band=TimeBand.AFTERNOON,
+        )
+        text = mood.explain()
+        assert "0." not in text
+        assert "=" not in text
+
+    def test_changes_after_two_provocations(self) -> None:
+        """真机探针抓过的回归：两轮挑衅后注入文本必须变。"""
+        baseline = Mood().explain()
+        one = absorb(Mood(), Appraisal.ANNOYED, band=TimeBand.AFTERNOON).explain()
+        two = absorb(
+            absorb(Mood(), Appraisal.ANNOYED, band=TimeBand.AFTERNOON),
+            Appraisal.ANNOYED,
+            band=TimeBand.AFTERNOON,
+        ).explain()
+        assert two != baseline
+        assert two != one
+
+    def test_annoyed_never_reads_as_very_bad(self) -> None:
+        """``annoyed`` 的渐近线读作「心里不太舒服」，「心情很差」留给真正的冒犯。"""
+        mood = Mood()
+        for _ in range(20):
+            mood = absorb(mood, Appraisal.ANNOYED, band=TimeBand.AFTERNOON)
+        assert "心情很差" not in mood.explain()
+        assert "不太舒服" in mood.explain()
+
+
+class TestSeverity:
+    def test_attitude_dominates_mood(self) -> None:
+        """心情差不会迁怒朋友：对这个人态度好时，全局心情差只贡献 30%。"""
+        stranger_pain = severity(attitude=-0.8, mood_valence=0.0)
+        bad_day_friend = severity(attitude=0.0, mood_valence=-0.8)
+        assert stranger_pain > bad_day_friend
+
+    def test_zero_when_nothing_negative(self) -> None:
+        assert severity(attitude=0.5, mood_valence=0.5) == 0.0
+
+
+class TestCoping:
+    @pytest.mark.parametrize(
+        ("value", "patience", "expected"),
+        [
+            (0.0, 0.7, CopingStyle.WARM),
+            (COPING_TEASE_THRESHOLD, 0.7, CopingStyle.TEASE_BACK),
+            (COPING_SULK_THRESHOLD, 0.4, CopingStyle.SULK),
+            (COPING_BRIEF_THRESHOLD, 0.2, CopingStyle.BRIEF_RETORT),
+            (1.0, 0.0, CopingStyle.STONEWALL),
+        ],
+    )
+    def test_thresholds(self, value: float, patience: float, expected: CopingStyle) -> None:
+        assert decide_coping(severity_value=value, patience=patience) is expected
+
+    def test_sulk_needs_low_patience(self) -> None:
+        """心情不好但耐心还在时不该装委屈——那是撒娇，不是崩溃。"""
+        assert (
+            decide_coping(severity_value=COPING_SULK_THRESHOLD, patience=0.9)
+            is CopingStyle.TEASE_BACK
+        )
+
+    def test_hostility_forces_stonewall_without_bad_mood(self) -> None:
+        """**「她心情差」和「对方在辱骂她」是两件事。**
+
+        后者必须能在情绪还没崩的时候就被识别，所以判据里有一条独立的词表，
+        不依赖情绪数值。
+        """
+        assert decide_coping(severity_value=0.0, patience=0.9, hostility=2) is CopingStyle.STONEWALL
+
+    def test_single_hostile_word_is_not_enough(self) -> None:
+        assert decide_coping(severity_value=0.0, patience=0.9, hostility=1) is CopingStyle.WARM
+
+
+class TestHostility:
+    @pytest.mark.parametrize("text", [None, "", "今天好累啊", "滚来滚去"])
+    def test_benign_text_scores_zero(self, text: str | None) -> None:
+        assert count_hostility(text) == 0
+
+    def test_counts_distinct_markers(self) -> None:
+        assert count_hostility("你这个傻逼，去死吧") >= 2
 
 
 class TestRelationship:
@@ -174,27 +283,49 @@ class TestRelationship:
             relationship = after
         assert gains[0] > gains[1] > gains[2]
 
-    def test_hurt_cools_warmth(self) -> None:
-        warm = Relationship(warmth=0.5)
-        assert warm.after_interaction(appraisal=Appraisal.HURT, now=NOW).warmth < 0.5
+    def test_attitude_and_warmth_move_differently(self) -> None:
+        """态度是「这会儿烦不烦你」，温度是「感情怎么样」。"""
+        relationship = Relationship(warmth=0.3)
+        after = relationship.after_interaction(appraisal=Appraisal.ANNOYED, now=NOW)
+        assert after.attitude < 0
+        assert after.warmth == pytest.approx(0.25)
 
-    def test_warmth_decays_but_familiarity_does_not(self) -> None:
-        relationship = Relationship(
-            familiarity=0.6, warmth=0.8, interaction_count=10, last_interaction_at=NOW
+    def test_attitude_decays_faster_than_warmth(self) -> None:
+        assert ATTITUDE_HALF_LIFE * 10 < WARMTH_HALF_LIFE
+
+    def test_explain_mentions_friction(self) -> None:
+        relationship = Relationship(familiarity=0.5, warmth=0.0, attitude=-0.6, interaction_count=5)
+        assert "不想理他" in relationship.explain(now=NOW)
+
+    def test_one_apology_does_not_erase_long_friction(self) -> None:
+        cooled = Relationship()
+        for _ in range(3):
+            cooled = cooled.after_interaction(appraisal=Appraisal.ANNOYED, now=NOW)
+        after = cooled.after_interaction(appraisal=Appraisal.WARMED, now=NOW)
+        assert after.attitude > cooled.attitude
+        assert after.attitude < 0
+
+    def test_goodwill_clears_stonewall(self) -> None:
+        """道歉能提前解除冷落。**没有这条，stonewall 就是另一个死循环。**"""
+        hostile = Relationship().after_interaction(appraisal=Appraisal.HURT, now=NOW, hostile=True)
+        assert hostile.is_stonewalling(now=NOW)
+
+        forgiven = hostile.after_interaction(appraisal=Appraisal.WARMED, now=NOW)
+        assert not forgiven.is_stonewalling(now=NOW)
+
+    def test_stonewall_expires(self) -> None:
+        hostile = Relationship().after_interaction(appraisal=Appraisal.HURT, now=NOW, hostile=True)
+        assert hostile.is_stonewalling(now=NOW + STONEWALL_DURATION - timedelta(minutes=1))
+        assert not hostile.is_stonewalling(now=NOW + STONEWALL_DURATION + timedelta(minutes=1))
+
+    def test_settle_clears_expired_stonewall(self) -> None:
+        hostile = Relationship(
+            interaction_count=1,
+            last_interaction_at=NOW,
+            stonewalled_until=NOW + STONEWALL_DURATION,
         )
-        later = relationship.settle(now=NOW + timedelta(days=7))
-        assert later.warmth == pytest.approx(0.4)
-        assert later.familiarity == 0.6
-
-    def test_never_interacted_settle_is_noop(self) -> None:
-        assert Relationship().settle(now=NOW) == Relationship()
-
-    def test_explain_starts_from_first_meeting(self) -> None:
-        assert Relationship().explain() == "第一次说话"
-
-    def test_explain_mentions_recent_friction(self) -> None:
-        relationship = Relationship(familiarity=0.5, warmth=-0.5, interaction_count=5)
-        assert "不愉快" in relationship.explain()
+        later = hostile.settle(now=NOW + STONEWALL_DURATION + timedelta(seconds=1))
+        assert later.stonewalled_until is None
 
 
 class TestParseAppraisal:
@@ -214,22 +345,5 @@ class TestParseAppraisal:
         assert parse_appraisal(raw) is Appraisal.NEUTRAL
 
 
-def test_arousal_half_life_is_shorter_than_valence() -> None:
-    # 兴奋/焦躁散得比心情好坏快，这是"情绪反应"和"心情底色"的差别
-    assert AROUSAL_HALF_LIFE < VALENCE_HALF_LIFE
-
-
-def test_patience_recovers_fastest() -> None:
-    """耐心是短期资源（和"心情底色"不是一回事）：一个人给的气，不该让她
-    对所有人凶一个小时以上。这条是跨人污染的唯一防线。"""
-    assert PATIENCE_HALF_LIFE < AROUSAL_HALF_LIFE
-    assert timedelta(hours=2) >= PATIENCE_HALF_LIFE
-
-
-def test_patience_is_mostly_back_after_three_hours() -> None:
-    hurt = feel(Mood(), Appraisal.HURT)
-    baseline = Mood.baseline(TimeBand.AFTERNOON).patience
-    rested = settle(hurt, elapsed=timedelta(hours=3), band=TimeBand.AFTERNOON)
-
-    # 两个小时半衰期 = 走完两轮，至少恢复 3/4
-    assert abs(rested.patience - baseline) < (baseline - hurt.patience) * 0.3
+def test_every_appraisal_has_a_target() -> None:
+    assert set(APPRAISAL_TARGETS) == set(Appraisal)

@@ -50,6 +50,7 @@ _TABLES = (
     "relationship_states",
     "agent_thoughts",
     "agent_reflections",
+    "nudge_log",
 )
 
 

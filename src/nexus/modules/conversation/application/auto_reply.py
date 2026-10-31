@@ -39,6 +39,7 @@ from typing import Any
 import structlog
 
 from nexus.modules.conversation.application.mind import ReflectionRunner
+from nexus.modules.conversation.application.nudge import NudgeResponder
 from nexus.modules.conversation.application.ports import (
     ConversationHistoryQuery,
     ConversationMemory,
@@ -67,6 +68,7 @@ from nexus.modules.conversation.application.prompt import (
 )
 from nexus.modules.conversation.domain.participation import (
     ParticipationSignal,
+    TurnContext,
     is_low_information,
 )
 from nexus.modules.conversation.domain.send_quota import (
@@ -363,6 +365,27 @@ def _is_directed(item: PendingMessage, agent_id: str) -> bool:
         item.conversation_kind is ConversationKind.DIRECT
         or _mentions(item.content, agent_id)
         or _quotes_agent(item.content, agent_id)
+    )
+
+
+def _is_nudge(item: PendingMessage) -> bool:
+    """这条消息是不是"拍一拍"。
+
+    判据是 ``system`` 段的 ``event``，**不看文本**：「有人拍了拍你」这种措辞
+    会随版本变，事件码是契约的一部分。至于"拍的是不是她"，由 ``mentions``
+    表达——所以调用方要同时看 ``_is_nudge`` 与发送者。
+
+    第一版拍一拍完全装死：文本是「有人拍了拍你」，被当成低信息量系统消息整条
+    丢掉，而这一行连 sender 都是 ``unknown``。
+    """
+    parts = item.content.get("parts")
+    if not isinstance(parts, list):
+        return False
+    return any(
+        isinstance(part, dict)
+        and part.get("type") == "system"
+        and part.get("event") == "message.patted"
+        for part in parts
     )
 
 
@@ -663,6 +686,36 @@ def _render_parts(content: Mapping[str, Any]) -> str:
     return " ".join(rendered) or "[无内容]"
 
 
+def derive_turn_context(history: Sequence[HistoryMessage], *, agent_id: str) -> TurnContext:
+    """从已装配好的历史里读出"上一轮是谁在跟她说"。
+
+    **不额外查库**：worker 本来就要读这份历史（要拼 prompt），再查一次是纯浪费，
+    而且两次读之间可能插进新消息，导致 prompt 里的历史和判定用的历史不一致。
+
+    判定用的是**她最后一段连续发言**：那一段之前的那条消息的发送者，
+    就是"她上一轮在跟谁说话"。
+    """
+    last_index = None
+    for index in range(len(history) - 1, -1, -1):
+        if history[index].sender_channel_user_id == agent_id:
+            last_index = index
+            break
+    if last_index is None:
+        return TurnContext()
+
+    consecutive = 0
+    cursor = last_index
+    while cursor >= 0 and history[cursor].sender_channel_user_id == agent_id:
+        consecutive += 1
+        cursor -= 1
+    partner = history[cursor].sender_channel_user_id if cursor >= 0 else None
+    return TurnContext(
+        last_agent_reply_at=history[last_index].occurred_at,
+        partner_id=partner,
+        consecutive_agent_replies=consecutive,
+    )
+
+
 def to_produce_command(
     pending: PendingMessage,
     *,
@@ -679,6 +732,8 @@ def to_produce_command(
     batch_text: str = "",
     overflow: Sequence[str] = (),
     channel_user_id: str | None = None,
+    turn: TurnContext | None = None,
+    nudged: bool = False,
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -716,10 +771,12 @@ def to_produce_command(
             message_id=pending.message_id,
             occurred_at=pending.occurred_at,
             text=text,
+            sender_id=pending.sender_channel_user_id,
             is_direct_message=is_direct,
             mentioned=mentioned,
             replies_to_agent=replies_to_agent,
             interest_score=interest_score,
+            nudged=nudged,
         ),
         stable=StableBlocks(
             rules=config.rules_for(pending.conversation_kind),
@@ -738,6 +795,7 @@ def to_produce_command(
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
         channel_user_id=channel_user_id,
+        turn=turn,
     )
 
 
@@ -770,6 +828,7 @@ class AutoReplyWorker:
         interest_profile: InterestProfile | None = None,
         interest_scorer: InterestScorer | None = None,
         reflection: ReflectionRunner | None = None,
+        nudge: NudgeResponder | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -787,6 +846,8 @@ class AutoReplyWorker:
         self._interest_scorer = interest_scorer
         #: ``None`` = 不做反思。反思是**后台增强**，没有它回复照样工作。
         self._reflection = reflection
+        #: ``None`` = 拍一拍走普通决策（不特殊处理）。
+        self._nudge = nudge
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
@@ -810,6 +871,16 @@ class AutoReplyWorker:
         # 那正是风控最敏感的模式。注意「一次」的单位是轮次不是消息（W5）：
         # 同一个人连发的几条会合并成一次生成、一条回复。
         head = pending[0]
+
+        # 拍一拍走独立分支：**不烧模型、不参与聚合**（它不是一句话）。
+        # 必须在 think_delay 之前——轻互动不该背着"读消息再想"的延迟。
+        # 只处理"拍的是她"的那些：别人互相拍跟这段对话无关（靠 mentions 判定）。
+        if (
+            self._nudge is not None
+            and _is_nudge(head)
+            and _mentions(head.content, self._config.agent_channel_user_id)
+        ):
+            return await self._handle_nudge(head, scanned=len(pending))
 
         # 拟人延迟必须在**决定之前**：真人看到消息先读完再想，不是立刻回复。
         # 这条延迟比打字延迟更能消除机器指纹——因为它打散的是"回应时机"，
@@ -882,6 +953,10 @@ class AutoReplyWorker:
             batch_text=batch_text,
             overflow=turn.dropped,
             channel_user_id=item.sender_channel_user_id,
+            # 对话延续（第二阶段）：她刚回过这个人，他接着说 → 该她。
+            # 从**已经装配好**的历史里算，不额外查库。
+            turn=derive_turn_context(history_messages, agent_id=self._config.agent_channel_user_id),
+            nudged=_is_nudge(item),
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -956,19 +1031,80 @@ class AutoReplyWorker:
             covered=(item.message_id,),
         )
 
+    async def _handle_nudge(self, item: PendingMessage, *, scanned: int) -> AutoReplyTick:
+        """拍一拍：模板短回应 / 玩笑拒收 / 静默忽略，**全程不调模型**。
+
+        ``THROTTLED`` 与 ``DAILY_CAP`` 是真沉默，但仍然要写 ``chat_actions``
+        ——那张表兼作"这条消息决策过没有"的标记，漏写会让同一拍被反复处理
+        并反复记账（额度会被自己吃光）。
+        """
+        nudge = self._nudge
+        if nudge is None:  # pragma: no cover - 调用方已判空
+            return AutoReplyTick(scanned=scanned, message_id=item.message_id)
+        decision = await nudge.decide(
+            agent_id=self._config.agent_channel_user_id,
+            channel_user_id=item.sender_channel_user_id,
+            conversation_id=item.conversation_id,
+        )
+        command = to_produce_command(
+            item,
+            config=self._config,
+            forced_reply=decision.text,
+            channel_user_id=item.sender_channel_user_id,
+            nudged=True,
+        )
+        if not decision.text:
+            await self._produce.abandon(command, reason_code=f"nudge_{decision.verdict.value}")
+            return AutoReplyTick(
+                scanned=scanned,
+                message_id=item.message_id,
+                replied=False,
+                reason_code=f"nudge_{decision.verdict.value}",
+                covered=(item.message_id,),
+            )
+        result = await self._produce.handle(command)
+        if isinstance(result, Err):
+            await self._produce.abandon(command, reason_code=f"nudge_failed:{result.error.code}")
+            return AutoReplyTick(
+                scanned=scanned,
+                message_id=item.message_id,
+                replied=False,
+                reason_code=f"nudge_failed:{result.error.code}",
+                covered=(item.message_id,),
+            )
+        return AutoReplyTick(
+            scanned=scanned,
+            message_id=item.message_id,
+            replied=result.value.sendable,
+            reason_code=f"nudge_{decision.verdict.value}",
+            covered=(item.message_id,),
+        )
+
     async def _reflect(
         self,
         item: PendingMessage,
         history_messages: Sequence[HistoryMessage],
         history: str,
     ) -> None:
-        """私聊才反思。群聊里一段记录有七八个人，从混在一起的文本里总结
-        "这个人"必然张冠李戴，而错的关系判断会进 prompt 影响**所有**回复。"""
-        if self._reflection is None or item.conversation_kind is not ConversationKind.DIRECT:
+        """反思**按人跨会话**累积（第二阶段）。
+
+        以前只在私聊跑，理由是"群聊里一段记录有七八个人，从混在一起的文本里
+        总结'这个人'必然张冠李戴"。现在输入改成"这个人跨所有会话的发言"
+        （``ReflectionRunner`` 里的 ``PersonMessageQuery``），噪音问题自然消失，
+        而且满足"在 A 群认识的人，B 群和私聊都该记得"。
+
+        **注入仍然只在私聊**（见 ``MindService.load(include_reflections=...)``）：
+        反思是对一个人的私密判断，在群里说出来就是泄露。
+        """
+        if self._reflection is None:
             return
         await self._reflection.run(
+            tenant_id=item.tenant_id,
             conversation_id=item.conversation_id,
+            channel_type=item.channel_type,
+            channel_instance_id=item.channel_instance_id,
             channel_user_id=item.sender_channel_user_id,
+            agent_id=self._config.agent_channel_user_id,
             recent=history_messages,
             transcript=history,
         )

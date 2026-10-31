@@ -6,14 +6,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceRef
-from nexus.modules.conversation.domain.mind import Mood, Reflection, Relationship
+from nexus.modules.conversation.domain.mind import (
+    Habituation,
+    Mood,
+    Reflection,
+    Relationship,
+)
 from nexus.modules.conversation.domain.send_quota import SendRecord
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
@@ -291,6 +296,15 @@ class OutboxRepository(Protocol):
     async def add(self, message: OutboxMessage) -> None: ...
 
 
+@dataclass(frozen=True, kw_only=True)
+class MoodState:
+    """心情快照 + 演化时间 + 习惯化进度。三者必须一起读，否则算出来的衰减是错的。"""
+
+    mood: Mood
+    evolved_at: datetime
+    habituation: Habituation = field(default_factory=Habituation)
+
+
 class AgentMindRepository(Protocol):
     """心情与关系的读写。
 
@@ -299,11 +313,11 @@ class AgentMindRepository(Protocol):
     塞进会话状态会让"在群里心情好、私聊心情差"这种事凭空出现。
     """
 
-    async def load_mood(self, agent_id: str) -> tuple[Mood, datetime] | None:
-        """返回 ``(心情, 演化到哪一刻)``。没有记录返回 None，由调用方取基线。"""
+    async def load_mood(self, agent_id: str) -> MoodState | None:
+        """返回心情 + 演化到哪一刻 + 习惯化进度。没有记录返回 None。"""
         ...
 
-    async def save_mood(self, agent_id: str, mood: Mood, *, now: datetime) -> None: ...
+    async def save_mood(self, agent_id: str, state: MoodState, *, now: datetime) -> None: ...
 
     async def load_relationship(
         self, *, agent_id: str, channel_user_id: str
@@ -312,6 +326,61 @@ class AgentMindRepository(Protocol):
     async def save_relationship(
         self, *, agent_id: str, channel_user_id: str, relationship: Relationship, now: datetime
     ) -> None: ...
+
+
+class NudgeLedger(Protocol):
+    """拍一拍的额度流水（第二阶段）。
+
+    **必须落库**：需求是"同一人 5 分钟只回一次 / 每天最多 30 次"，
+    计数放内存里通道一重启就归零，同一个人能在重连后无限拍。
+    额度还要**跨会话共享**——在 A 群拍和在 B 群拍算同一个人。
+    """
+
+    async def recent_user_nudges(
+        self, *, agent_id: str, channel_user_id: str, since: datetime
+    ) -> Sequence[tuple[datetime, bool]]:
+        """某人自 ``since`` 起的拍一拍记录 ``(occurred_at, responded)``。"""
+        ...
+
+    async def count_unit(self, *, agent_id: str, since: datetime) -> int:
+        """全局窗口内的**已回应**次数（日额度用）。"""
+        ...
+
+    async def record(
+        self,
+        *,
+        agent_id: str,
+        channel_user_id: str,
+        conversation_id: str,
+        responded: bool,
+        declined: bool,
+        occurred_at: datetime,
+    ) -> None: ...
+
+
+class PersonMessageQuery(Protocol):
+    """某人**跨所有会话**的近期发言（第二阶段）。
+
+    用户的要求是"在 A 群认识的人，B 群和私聊都该记得"。关于这个人的
+    **事实**早就按人存了（``ConversationMemory.describe`` 走 identity），
+    真正缺的是反思的输入：它以前只看当前会话，于是群里认识的人永远没有
+    "她对他的判断"。
+
+    **只读用途、只喂反思**：绝不用于往 prompt 里塞对话原文。
+    跨会话复述原话会把私聊内容泄露给群里第三方——那是硬约束（见
+    ``EvidenceRepository.find_existing`` 的会话归属说明）。
+    """
+
+    async def recent_by_person(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        exclude_sender: str,
+        limit: int,
+    ) -> Sequence[HistoryMessage]: ...
 
 
 class AgentThoughtRepository(Protocol):
@@ -381,6 +450,7 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     mind: AgentMindRepository
     thoughts: AgentThoughtRepository
     reflections: AgentReflectionRepository
+    nudges: NudgeLedger
 
 
 @dataclass(frozen=True, kw_only=True)

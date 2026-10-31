@@ -18,7 +18,7 @@ from nexus.modules.conversation.application.mind import (
     MindService,
     ReflectionWriter,
 )
-from nexus.modules.conversation.application.ports import HistoryMessage
+from nexus.modules.conversation.application.ports import HistoryMessage, MoodState
 from nexus.modules.conversation.domain.mind import (
     Appraisal,
     Mood,
@@ -44,17 +44,17 @@ def message(index: int, text: str = "好累啊") -> HistoryMessage:
 
 @dataclass
 class FakeMindRepo:
-    mood: tuple[Mood, datetime] | None = None
+    mood: MoodState | None = None
     relationship: Relationship | None = None
     saved_moods: list[Mood] = field(default_factory=list)
     saved_relationships: list[Relationship] = field(default_factory=list)
 
-    async def load_mood(self, agent_id: str) -> tuple[Mood, datetime] | None:
+    async def load_mood(self, agent_id: str) -> MoodState | None:
         return self.mood
 
-    async def save_mood(self, agent_id: str, mood: Mood, *, now: datetime) -> None:
-        self.saved_moods.append(mood)
-        self.mood = (mood, now)
+    async def save_mood(self, agent_id: str, state: MoodState, *, now: datetime) -> None:
+        self.saved_moods.append(state.mood)
+        self.mood = state
 
     async def load_relationship(self, *, agent_id: str, channel_user_id: str) -> Any:
         return self.relationship
@@ -134,14 +134,17 @@ async def test_load_without_state_returns_baseline() -> None:
 
 
 async def test_load_settles_mood_toward_baseline() -> None:
-    # 12 小时 = valence 半衰期（6h）的两倍，-0.8 应回落到 -0.2 附近
+    # valence 半衰期 2 小时：过 2 小时正好回到一半
     repo = FakeMindRepo(
-        mood=(Mood(valence=-0.8, arousal=0.6, patience=0.2), NOW - timedelta(hours=12))
+        mood=MoodState(
+            mood=Mood(valence=-0.8, arousal=0.6, patience=0.2),
+            evolved_at=NOW - timedelta(hours=2),
+        )
     )
     service = MindService(MindConfig(agent_id="whale"))
     snapshot = await service.load(FakeUow(mind=repo), channel_user_id="u1", now=NOW)
 
-    assert snapshot.mood.valence == pytest.approx(-0.2, abs=0.01)
+    assert snapshot.mood.valence == pytest.approx(-0.4, abs=0.02)
     assert snapshot.mood.patience > 0.2
 
 
@@ -169,7 +172,7 @@ async def test_load_reports_silence_from_last_interaction() -> None:
 
 
 async def test_disabled_service_injects_nothing() -> None:
-    repo = FakeMindRepo(mood=(Mood(valence=0.9), NOW))
+    repo = FakeMindRepo(mood=MoodState(mood=Mood(valence=0.9), evolved_at=NOW))
     service = MindService(MindConfig(enabled=False))
 
     snapshot = await service.load(FakeUow(mind=repo), channel_user_id="u1", now=NOW)
@@ -264,9 +267,10 @@ async def test_observe_uses_snapshot_mood_not_baseline() -> None:
     )
 
     saved = repo.saved_moods[0]
-    assert saved.valence == pytest.approx(-0.30, abs=0.001)
-    assert saved.arousal == pytest.approx(0.47, abs=0.001)
-    assert saved.patience == pytest.approx(0.40, abs=0.001)
+    # hurt 的目标点是 (-0.70, 0.60, 基线-0.55)，alpha 0.45 → 走 45%
+    assert saved.valence == pytest.approx(-0.315, abs=0.001)
+    assert saved.arousal == pytest.approx(0.4625, abs=0.001)
+    assert saved.patience == pytest.approx(0.4525, abs=0.001)
 
 
 # --------------------------------------------------------------------- 反思
@@ -380,7 +384,9 @@ async def test_reflection_survives_garbage_output() -> None:
 
 @pytest.mark.parametrize("appraisal", list(Appraisal))
 async def test_every_appraisal_keeps_state_in_range(appraisal: Appraisal) -> None:
-    repo = FakeMindRepo(mood=(Mood(valence=1.0, arousal=1.0, patience=0.0), NOW))
+    repo = FakeMindRepo(
+        mood=MoodState(mood=Mood(valence=1.0, arousal=1.0, patience=0.0), evolved_at=NOW)
+    )
     service = MindService()
     fake = FakeUow(mind=repo)
 

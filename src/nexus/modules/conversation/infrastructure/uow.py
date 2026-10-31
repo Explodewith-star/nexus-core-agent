@@ -22,6 +22,7 @@ from nexus.modules.conversation.application.ports import (
     EvidenceRepository,
     InboundEventRepository,
     MessageRepository,
+    NudgeLedger,
     OutboxRepository,
 )
 from nexus.modules.conversation.infrastructure.repositories import (
@@ -35,6 +36,7 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlEvidenceRepository,
     SqlInboundEventRepository,
     SqlMessageRepository,
+    SqlNudgeLedger,
     SqlOutboxRepository,
 )
 
@@ -53,6 +55,7 @@ class SqlAlchemyUnitOfWork:
     mind: AgentMindRepository
     thoughts: AgentThoughtRepository
     reflections: AgentReflectionRepository
+    nudges: NudgeLedger
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
@@ -74,6 +77,7 @@ class SqlAlchemyUnitOfWork:
         self.mind = SqlAgentMindRepository(session)
         self.thoughts = SqlAgentThoughtRepository(session)
         self.reflections = SqlAgentReflectionRepository(session)
+        self.nudges = SqlNudgeLedger(session)
         return self
 
     async def __aexit__(

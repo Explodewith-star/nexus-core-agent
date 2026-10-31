@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-11-01  
-> 当前基线：**838 个测试全绿（主仓 664 unit+contract / 126 integration / 3 live / 通道包 128），9 条分层契约 KEPT**  
+> 当前基线：**959 个测试全绿（主仓 695 unit+contract / 128 integration / 3 live / 通道包 133），9 条分层契约 KEPT**  
 > `gate.py --full` 自动跑 679（unit+contract+integration，不含 live，也不含通道包）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`；通道包在 `channels/wechat_desktop` 单独跑  
 > **行为基线**：`uv run python scripts/eval_reply.py`（100 条语料，约 $0.01/次），报告对比 `tests/eval/baseline.json`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
@@ -599,6 +599,7 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **W5 消息聚合落地（读完整再回）**：worker 从"一次一条消息"改成"一次一个轮次"。`PendingTurn` + `select_turn()` 挑批（同会话、群内遇非 directed 即止、超上限取最后 N 条），`render_turn()` 渲染整批，`chat_actions` 批尾写 `reply`、其余写 `merged:merged_into:<批尾>`、超额写 `merged_overflow`。静默窗 1.5s **吸收进已有 `think_delay`**，单条消息零额外延迟；硬上限 10s 防话痨永不回复；媒体立即 flush；遗忘确认逐条判定不参与合并。真链路（真实 DB + DeepSeek）验证：连发 3 条 → 1 次调用、1 条回复、3 行审计、配额只算 1。实现中被真实链路纠正两处：快照条数必须是 `2×上限`（否则溢出消息看不见）、`HistoryCursor` 必须用**批首**（否则同批消息在 Prompt 里出现两遍）。测试 573→582 unit+contract、集成 +3 |
 | 2026-10-31 | **W5 调研成文**：对照 OpenClaw（debounce 2000ms / whatsapp 5000 / telegram 300ms、媒体立即 flush、控制指令绕过）、Chatwoot Captain（延迟 job + 执行时跳过过期任务）、n8n debounce 节点（Max Wait Time / Max Messages / Redis Lua 原子）、AstrBot combine-messages（指令不合并）、语音 agent endpointing（静默阈值 + max wait + 语义端点检测），提炼出六条被独立验证的规则，写成《微信聊天功能开发清单_W5》 |
 | 2026-11-02 | **W6 心智模型 M1–M6 落地：让她「一直是她」**。新增 4 张表（`agent_moods` / `relationship_states` / `agent_thoughts` / `agent_reflections`，迁移 0005，与 `fact_records` **物理隔离**）、`domain/mind.py`（`Mood`/`Relationship`/`TimeBand`/`settle`/`feel`/`ReflectionGate`，全部纯函数可重放）、`application/mind.py`（`MindService` / `MindSnapshot.render` / `ReflectionWriter` / `ReflectionRunner`）。状态走**动态段**（`## 此刻的你` 排在记忆与历史之前），稳定前缀一个字不加，缓存不受影响。心情与关系由模型在同一次调用里顺带自评的 `feeling`（闭集六值）驱动——关键词猜情绪误判率太高，而多一个字段是零额外调用零额外延迟；代码仍掌握全部边界（闭集、增量表、衰减、只影响怎么说不影响发不发）。`thought` 与回复同一次产出、落 `agent_thoughts`、**永不进 outbox**。真模型探针（`scripts/probe_mind.py`）抓到两处「看起来对、跑起来空转」：① 增量 0.08~0.18 太小，四轮挑衅后注入文本**逐字相同**，等于注入空气 —— 提到 0.12~0.30 并把 `explain()` 从三档拆到 valence 五档 × patience 四档；② 耐心 4h 半衰期会让**一个人**的气污染她对**所有人**的态度（迁怒），改为 90 分钟。修完：生人 `在啊` vs 熟人 `在。/ 你倒是冒头了，这几天没声没息的`；挑衅四轮 `neutral→annoyed→annoyed→warmed` 且注入文本逐轮变化。M2（记忆流重要性）**本期未做** —— 先证明有收益再动贵的链路。662→664 unit+contract、119→126 集成 |
+| 2026-11-02 | **M7–M11 心智模型第二阶段落地：从「有状态」到「有社交」**。真机连测（16 次决策、13 条独白）暴露三件事：① 心情被线性累加打到 `(-1.0, 1.0, 0.0)`，每轮注入「已经很不耐烦了」，用户原话是「回答很生硬，氛围很冷」；② 群聊里她答完一句，对方追问「你生气了吗」因为没 @ 就完全不理；③ 拍一拍 sender 是 `unknown`、正文是「有人拍了拍你」，被当低信息量系统消息整条丢掉。改法：**心情从「增量累加」改成「朝目标点做指数移动平均 + 习惯化」**（依据 ALMA 分层情感模型的饱和与习惯化机制），`annoyed` 的渐近线是 −0.45，`-1.0` 从结构上不可达；新增**表达策略层** `CopingStyle`（阴阳 / 卖萌装委屈 / 短怼 / 冷落），注入的是「烦了该怎么表现」而不是「你有多烦」，并明确禁止用冷场表达情绪；`attitude`（12h，跟着 wxid 走）与 `warmth`（7d）分轴，表达强度 `severity = 0.7×对他的态度 + 0.3×我的心情`，**心情差不会迁怒朋友**；对话粘性用邻接对规则（同一人 / 10 分钟 / 3 连轮 / 别人被 @ 时不接），`derive_turn_context` 从已装配历史算、不额外查库；拍一拍走模板池零模型调用，额度落 `nudge_log`（5 分钟/人、30 次/天、≥3 次转玩笑拒收，且**模板去钱化**——原稿的收费玩笑有交易隐喻风险）；反思输入改成**按人跨所有会话聚合**（事实本来就跨会话，缺的一直是反思）；证据门禁加**四类禁入清单**（自我状态 / 玩笑反讽 / 自我称呼 / 对对方情绪的推测）。实现中被真跑纠正三处：档位粒度又落在不可达区间（怼一次和两次注入同一句话）、`ATTITUDE_ALPHA=0.5` 让一句道歉把态度从 −0.39 翻到 +0.10、拍一拍不能往 `SystemPart` 加字段（`additionalProperties:false`）。真模型探针四轮：coping 前三轮 warm、第四轮 tease_back，**无一轮变冷、无误入 stonewall**；第三轮独白「刚才冲我那股劲儿原来是外面受的气，行吧，那也不能白冲我」。664→695 unit+contract、126→128 集成、通道 128→133 |
 
 ---
 
@@ -1158,6 +1159,7 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 23. ▶ **W4-5 灰度测量**：真实消息一致率 ≥ 70% 才开 `NEXUS_INTEREST_OPEN=true`
 22. ⏸ 社交观察表 / 知识摄取 —— 本期不做，见 W 文档 §9
 22. ✅ **M0–M6 心智模型**（[设计方案](全渠道智能会话Agent平台_心智模型设计方案_M1-M6.md)）—— 让鲸鱼"一直是她"而不是"每轮重演"。M1/M3/M4/M5/M6 已落地并过真模型探针；**M2（记忆流重要性）留待 M0 指标在真机跑出基线后再决定**，因为它要动抽取链路
+22. ✅ **M7–M11 心智模型第二阶段**（[设计方案](全渠道智能会话Agent平台_心智模型第二阶段_M7-M11.md)）—— 真机连测发现"有状态"不等于"会表达/会社交"：心情被打到 `(-1.0, 1.0, 0.0)` 导致氛围冰点、群里不 @ 就不接话、拍一拍装死。已落地：情绪动力学重写（目标点 EMA + 习惯化 + 半衰期收紧）、表达策略层（阴阳/卖萌/短怼，**永不冷场**）、对话粘性（10 分钟 / 3 连轮）、拍一拍（模板短回应 + 落库额度 + 玩笑拒收）、反思跨会话、门禁四类禁入清单
 23. ▶ **真机验证心智状态**：私聊故意挑衅→道歉四轮，看 `agent_thoughts` 与回复底色是否逐轮变化；跑一天后看 `agent_moods` 是否在没人说话几小时后回基线
 23. P6-R1 / P6-R2 Tracer 接进容器 + OTLP 验证
 ```

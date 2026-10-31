@@ -31,6 +31,7 @@ from typing import Any
 
 from nexus.bootstrap.persona import load_persona
 from nexus.modules.conversation.application.mind import MindConfig, MindService
+from nexus.modules.conversation.application.ports import MoodState
 from nexus.modules.conversation.application.prompt import DIRECT_RULES, StableBlocks
 from nexus.modules.conversation.application.reply import (
     GenerateReplyCommand,
@@ -39,7 +40,6 @@ from nexus.modules.conversation.application.reply import (
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.mind import (
-    Mood,
     Reflection,
     Relationship,
     parse_appraisal,
@@ -74,14 +74,14 @@ COLD_OPENER = "在吗"
 
 @dataclass
 class MemoryMind:
-    mood: tuple[Mood, datetime] | None = None
+    mood: MoodState | None = None
     relationship: Relationship | None = None
 
-    async def load_mood(self, agent_id: str) -> tuple[Mood, datetime] | None:
+    async def load_mood(self, agent_id: str) -> MoodState | None:
         return self.mood
 
-    async def save_mood(self, agent_id: str, mood: Mood, *, now: datetime) -> None:
-        self.mood = (mood, now)
+    async def save_mood(self, agent_id: str, state: MoodState, *, now: datetime) -> None:
+        self.mood = state
 
     async def load_relationship(self, *, agent_id: str, channel_user_id: str) -> Any:
         return self.relationship
@@ -138,6 +138,8 @@ class Turn:
     mood: str
     parts: int
     chars: int
+    coping: str
+    severity: float
 
 
 async def _run_sequence(
@@ -151,7 +153,7 @@ async def _run_sequence(
 
     for index, text in enumerate(messages):
         moment = NOW + GAP * index
-        snapshot = await service.load(context, channel_user_id=USER, now=moment)
+        snapshot = await service.load(context, channel_user_id=USER, now=moment, text=text)
         decision = ParticipationPolicy().decide(
             ParticipationSignal(
                 message_id=f"p{index}",
@@ -198,6 +200,8 @@ async def _run_sequence(
                 feeling=appraisal.value,
                 thought=draft.thought,
                 mood=snapshot.mood.explain(),
+                coping=snapshot.coping.value,
+                severity=round(snapshot.severity, 3),
                 parts=len(draft.parts),
                 chars=len(draft.text),
             )
@@ -208,6 +212,7 @@ async def _run_sequence(
             appraisal=appraisal,
             now=moment,
             snapshot=snapshot,
+            text=text,
         )
 
     return turns
@@ -251,8 +256,14 @@ async def _amain(argv: list[str]) -> int:
         runs = await _run_sequence(generator, messages=PROVOKE, context=friend)
         report["runs"]["provoke"] = [turn.__dict__ for turn in runs]
         feelings = [turn.feeling for turn in runs]
+        copings = [turn.coping for turn in runs]
         report["feelings"] = feelings
-        report["has_cooling"] = any(item in {"annoyed", "hurt"} for item in feelings)
+        report["copings"] = copings
+        # 第二阶段的核心验收：**情绪要变，但表达不能变成冷场**。
+        # 所以"变冷"和"变暖"已经不是重点——重点是 coping 有没有沿
+        # 阴阳→装委屈→短怼 这条社交化谱系移动，而不是一路沉默。
+        report["has_reaction"] = any(item in {"annoyed", "hurt"} for item in feelings)
+        report["never_stonewalled_before_hostility"] = "stonewall" not in copings
         report["has_warming"] = bool(feelings) and feelings[-1] in {
             "pleased",
             "warmed",
@@ -265,12 +276,19 @@ async def _amain(argv: list[str]) -> int:
     for label, runs in report["runs"].items():
         print(f"\n===== {label} =====")
         for turn in runs:
-            print(f"--- 轮 {turn['index']}  feeling={turn['feeling']} mood={turn['mood']}")
+            print(
+                f"--- 轮 {turn['index']}  feeling={turn['feeling']} "
+                f"coping={turn['coping']} severity={turn['severity']} mood={turn['mood']}"
+            )
             print(f"对方：{turn['user']}")
             print(f"独白：{turn['thought']}")
             print(f"回复：{turn['reply']}")
     if not args.cold:
-        print(f"\n有变冷：{report['has_cooling']}  有回温：{report['has_warming']}")
+        print(
+            f"\n有反应：{report['has_reaction']}  "
+            f"未误入冷落：{report['never_stonewalled_before_hostility']}  "
+            f"有回温：{report['has_warming']}"
+        )
     print(f"\n报告：{args.out}")
     return 0
 

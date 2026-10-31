@@ -55,6 +55,58 @@ MIN_CLAIM_CHARS = 4
 #: 返回时必须由代码忽略这类陈述——见 ``ClaimExtractor.extract`` 里的说明。
 SELF_SUBJECT = "self"
 
+#: **四类永远不送进核验器的内容**（M11）。
+#:
+#: 这是第四次踩同一个坑了：`:303 你是不是又变胖了` 生成的回复被判
+#: `unsupported_claims` 整条丢掉，用户随后发的「？怎么不回话」就是它的下游。
+#: 每次都靠在提示词里补一句排除，而小模型会抽风式误判——所以这一次
+#: **在提交给核验器之前就用规则挡掉**，并且每一类都配一条单测守着。
+#:
+#: 判据是"这句话是不是关于用户的事实断言"。不是的一律放行：
+#: 放过一句关于她自己的傻话，代价远小于把一条正常回复删光。
+_EXEMPT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # 1. 她自己的状态 / 感受 / 偏好。门禁保护的是**用户**的事实，不是她的心情。
+    #
+    # 用"^我 + 少量填充词 + 状态词"而不是逐个枚举"我也/我现在/我今天"：
+    # 中文副词组合是开放的（我也真的有点累），枚举必然漏。
+    (
+        "self_state",
+        re.compile(
+            r"^我.{0,6}?(?:累|困|饿|烦|开心|难过|生气|不高兴|喜欢|不喜欢|觉得|疼|冷|热|"
+            r"忙|不想|懒得|还没|在忙|还好)"
+        ),
+    ),
+    # 2. 玩笑、反讽、夸张。"你才胖""我要哭了""逗你的"从来不是事实断言。
+    (
+        "joking",
+        re.compile(r"你才|才不是|开个玩笑|逗你|开玩笑|（并没有）|\(并没有\)|哈哈"),
+    ),
+    # 3. 自我称呼与身份声明。这是人设的核心互动，本来就没有证据可查。
+    (
+        "self_identity",
+        re.compile(r"^(?:是|叫我|我叫|喊我)|鲸鱼宝宝|是鲸鱼"),
+    ),
+    # 4. 对对方情绪 / 意图的**推测**。推测不是断言，要求它拿证据等于禁止共情。
+    (
+        "inference",
+        re.compile(r"你是不是|看来你|感觉你|听起来你|你该不会|是不是有点"),
+    ),
+)
+
+
+def exemption_reason(text: object) -> str | None:
+    """命中返回机器码（可 `GROUP BY` 统计），未命中返回 ``None``。"""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    for reason, pattern in _EXEMPT_RULES:
+        if pattern.search(stripped):
+            return reason
+    return None
+
+
 #: 句末标点。既用来切句，也用来判断"这一行是不是本身就是一段"。
 _SENTENCE_END = re.compile(r"(?<=[。！？!?])")
 _HAS_SENTENCE_END = re.compile(r"[。！？!?]")
@@ -185,6 +237,12 @@ class ClaimExtractor:
                 # 门禁的职责是保护**用户**的事实不被编造；助手怎么称呼自己
                 # 不属于这个范畴，误放行的代价只是它说了句关于自己的傻话。
                 LOGGER.debug("claims.self_subject_ignored", text=text)
+                continue
+
+            # 四类禁入清单（M11）：不靠模型判断，直接放行。
+            exempt = exemption_reason(text)
+            if exempt is not None:
+                LOGGER.debug("claims.exempt", reason=exempt, text=text)
                 continue
 
             refs = _refs_of(raw.get("refs"))
@@ -324,4 +382,5 @@ __all__ = [
     "ClaimExtractor",
     "ExtractionOutcome",
     "drop_claims",
+    "exemption_reason",
 ]

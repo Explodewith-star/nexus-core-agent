@@ -29,6 +29,7 @@ from nexus.modules.conversation.application.mind import (
     ReflectionRunner,
     ReflectionWriter,
 )
+from nexus.modules.conversation.application.nudge import NudgeConfig, NudgeResponder
 from nexus.modules.conversation.application.produce_response import ProduceResponseHandler
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
 from nexus.modules.conversation.application.reply import (
@@ -49,6 +50,7 @@ from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.conversation.infrastructure.repositories import (
     SqlConversationHistoryQuery,
     SqlPendingMessageQuery,
+    SqlPersonMessageQuery,
     SqlSendLedgerQuery,
 )
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
@@ -335,6 +337,9 @@ def build_container(
                 config=ReflectionConfig(model=settings.llm_model),
             ),
             resolved_clock,
+            # 反思输入按人跨会话聚合：用户要求"在 A 群认识的人，B 群和私聊
+            # 都该记得"。少了这个参数就只能看当前会话，记忆共享只做了一半。
+            person_messages=SqlPersonMessageQuery(session_factory),
         )
     if settings.auto_reply_enabled and settings.agent_channel_user_id:
         auto_reply_worker = AutoReplyWorker(
@@ -357,6 +362,16 @@ def build_container(
                 else None
             ),
             reflection=reflection_runner,
+            # 拍一拍：独立分支，模板短回应，不调模型。见 application/nudge.py。
+            nudge=(
+                NudgeResponder(
+                    uow_factory,
+                    resolved_clock,
+                    NudgeConfig(utc_offset_hours=settings.mind_utc_offset_hours),
+                )
+                if settings.mind_enabled
+                else None
+            ),
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 persona=load_persona(settings.agent_persona_file),

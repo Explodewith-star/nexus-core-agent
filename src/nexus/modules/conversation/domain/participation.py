@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
@@ -83,6 +83,22 @@ class ParticipationReason(StrEnum):
     QUIET_HOURS = "quiet_hours"
     BUDGET_EXHAUSTED = "budget_exhausted"
     NO_SIGNAL = "no_signal"
+    #: **对话延续**（第二阶段新增）：她刚回过这个人，他接着说 → 该她。
+    #:
+    #: 真机实测的痛点：群里她答完一句，对方继续追问「你生气了吗」，她因为
+    #: 没有 @ 就完全不理——用户看到的是"聊着聊着它突然不说话了"。
+    #: 邻接对（adjacency pair）上，她刚回答过的人就是相关的下一说话人。
+    #:
+    #: **归入 directed**：如果只当弱信号交给模型判断"要不要插话"，
+    #: 它会在该接的时候判 `should_send=false`（W3 踩过的老坑）。
+    #: 风控由配额、连轮上限（3）与通道 rhythm 三层负责，不靠模型自觉。
+    CONTINUATION = "continuation"
+    #: 被拍一拍（``message.patted`` 且目标是她）。**不生成内容，走模板短回应**：
+    #: 拍一拍是高频轻动作，为它每次调一次模型不值得，也不像人。
+    NUDGE_TO_AGENT = "nudge_to_agent"
+    #: 极端言行（辱骂/威胁）触发的暂时冷落。**只抑制非硬指向的消息**——
+    #: @ 她、引用她、私聊仍然要回，否则就是"装死"，比不理更让人火。
+    STONEWALLED = "stonewalled"
     #: 被动回复撞上发送配额（一小时/一天发太多了）。与 ``BUDGET_EXHAUSTED``
     #: 是两件事：那个是"这个月花了太多钱"，这个是"这个会话说了太多话"。
     QUOTA_EXCEEDED = "quota_exceeded"
@@ -107,8 +123,52 @@ _DIRECTED_REASONS = frozenset(
         ParticipationReason.DIRECT_MENTION,
         ParticipationReason.REPLY_TO_AGENT,
         ParticipationReason.DIRECT_QUESTION,
+        ParticipationReason.CONTINUATION,
     }
 )
+
+
+#: 对话延续的时间窗：她刚回过这个人，多久之内继续说还算"在跟她聊"。
+#:
+#: 10 分钟来自实测的群聊节奏（对方追问间隔通常在 1~3 分钟）。太短接不上，
+#: 太长会在别人已经换了话题之后突然插一句。
+CONTINUATION_WINDOW = timedelta(minutes=10)
+#: 她最多连续说几轮。**防刷屏的硬上限**，也是防"她把这当成私聊"。
+CONTINUATION_MAX_TURNS = 3
+
+
+@dataclass(frozen=True, kw_only=True)
+class TurnContext(ValueObject):
+    """这个会话里"上一轮是谁在跟她说"。由调用方查库算好传进来。
+
+    **不放进 ``ParticipationSignal``**：信号是"这一条消息"的属性，
+    而这是"这段对话的历史"，两者的生命周期不同。
+    """
+
+    last_agent_reply_at: datetime | None = None
+    partner_id: str | None = None
+    consecutive_agent_replies: int = 0
+
+
+def is_continuation(
+    *,
+    speaker_id: str,
+    now: datetime,
+    context: TurnContext,
+    window: timedelta = CONTINUATION_WINDOW,
+    max_turns: int = CONTINUATION_MAX_TURNS,
+) -> bool:
+    """纯函数：这条消息算不算"她该接着聊"。
+
+    三个条件全部满足才算：同一个说话人、在时间窗内、她还没连说太多轮。
+    """
+    if context.partner_id is None or context.last_agent_reply_at is None:
+        return False
+    if speaker_id != context.partner_id:
+        return False
+    if context.consecutive_agent_replies >= max_turns:
+        return False
+    return now - context.last_agent_reply_at <= window
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -118,14 +178,36 @@ class ParticipationSignal(ValueObject):
     message_id: str
     occurred_at: datetime
     text: str | None = None
+    sender_id: str | None = None
+    """这条消息的发送者。对话延续要拿它和"上一轮的对话对象"比对。
+
+    ``None`` 表示调用方没提供——此时延续判定直接不成立（宁可少接一句，
+    也不要在身份不明的情况下把别人的话当接话）。
+    """
     is_direct_message: bool = False
     mentioned: bool = False
     replies_to_agent: bool = False
     addressed_to_agent: bool = False
     interest_score: float = 0.0
+    nudged: bool = False
+    """这条消息是"拍一拍"，且目标是她。"""
 
     @property
     def is_directed(self) -> bool:
+        return (
+            self.is_direct_message
+            or self.mentioned
+            or self.replies_to_agent
+            or self.addressed_to_agent
+            or self.nudged
+        )
+
+    @property
+    def is_hard_directed(self) -> bool:
+        """真正的"在叫她"——**不包含拍一拍**。
+
+        区分它是因为 ``stonewalled`` 期间要放行"她必须回"的那几种，
+        但拍一拍不属于必须回（那正是她冷落他时应该忽略的）。"""
         return (
             self.is_direct_message
             or self.mentioned
@@ -155,6 +237,10 @@ class ParticipationConfig(ValueObject):
     cost_per_100_chars: int = 2
     max_cost: int = 30
     quiet_hours: QuietHours | None = None
+    #: 对话延续的时间窗与连轮上限（第二阶段）。见 ``is_continuation``。
+    #: 放进 config 是为了能一键关掉（窗口设 0 即完全退回"只答 @ 她的"）。
+    continuation_window: timedelta = CONTINUATION_WINDOW
+    continuation_max_turns: int = CONTINUATION_MAX_TURNS
 
     def __post_init__(self) -> None:
         for name in ("cooldown_seconds", "base_cost", "cost_per_100_chars", "max_cost"):
@@ -167,6 +253,10 @@ class ParticipationConfig(ValueObject):
                 "group_interest_threshold 必须在 [0, 1]",
                 value=self.group_interest_threshold,
             )
+        if self.continuation_window < timedelta(0):
+            raise InvalidValueError("continuation_window 不能为负")
+        if self.continuation_max_turns < 0:
+            raise InvalidValueError("continuation_max_turns 不能为负")
 
 
 class ParticipationPolicy:
@@ -186,11 +276,17 @@ class ParticipationPolicy:
         budget: AutonomyBudget,
         now: datetime,
         quota: SendQuotaDecision | None = None,
+        *,
+        turn: TurnContext | None = None,
+        stonewalled: bool = False,
+        hostility: int = 0,
     ) -> ParticipationDecision:
         """``quota`` 由调用方从发送流水算好再传进来。
 
         为什么不算在这里：算配额要查库，而本类是纯函数——它一旦读 IO，
         "同一输入同一输出"就不成立了，灰度对比和故障回放都会失效。
+
+        同理 ``turn`` / ``stonewalled`` / ``hostility`` 都由调用方查好传入。
         """
         config = self._config
         cost = self.estimate_cost(signal.text)
@@ -205,15 +301,38 @@ class ParticipationPolicy:
             )
             return self._deny(signal, reason, cost)
 
-        if signal.is_directed:
+        # 极端言行触发的暂时冷落。**只拦非硬指向的消息**：
+        # @ 她、引用她、私聊仍然要回——冷落不等于装死。
+        if (stonewalled or hostility >= 2) and not signal.is_hard_directed:
+            return self._deny(signal, ParticipationReason.STONEWALLED, cost)
+
+        # 对话延续：她刚回过这个人，他接着说。**归入 directed**，
+        # 理由见 ``ParticipationReason.CONTINUATION`` 的说明。
+        continuation = (
+            turn is not None
+            and not signal.is_directed
+            and is_continuation(
+                speaker_id=signal.sender_id or "",
+                now=now,
+                context=turn,
+                window=config.continuation_window,
+                max_turns=config.continuation_max_turns,
+            )
+        )
+
+        if signal.is_directed or continuation:
             if not budget.can_afford(cost):
                 return self._deny(signal, ParticipationReason.BUDGET_EXHAUSTED, cost)
             return ParticipationDecision(
                 should_reply=True,
-                reason=self._direct_reason(signal),
+                reason=(
+                    ParticipationReason.CONTINUATION
+                    if continuation
+                    else self._direct_reason(signal)
+                ),
                 message_id=signal.message_id,
                 estimated_cost=cost,
-                confidence=1.0,
+                confidence=1.0 if not continuation else 0.8,
             )
 
         if self._in_cooldown(state, now):
@@ -254,6 +373,8 @@ class ParticipationPolicy:
             return ParticipationReason.DIRECT_MENTION
         if signal.replies_to_agent:
             return ParticipationReason.REPLY_TO_AGENT
+        if signal.nudged:
+            return ParticipationReason.NUDGE_TO_AGENT
         return ParticipationReason.DIRECT_QUESTION
 
     def _in_cooldown(self, state: ConversationState, now: datetime) -> bool:

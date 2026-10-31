@@ -37,6 +37,7 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationPolicy,
     ParticipationReason,
     ParticipationSignal,
+    TurnContext,
 )
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
@@ -80,12 +81,18 @@ class ReplyPipelineCommand:
     batch_size: int = 1
     """这批一共几条消息（W5 消息聚合）。>1 时 Prompt 要求"一起回一条，别逐条回"。"""
     mind: str = ""
-    """此刻的状态文本（时段 / 心情 / 熟络 / 反思）。空串表示不注入。"""
+    """此刻的状态文本（时段 / 心情 / 熟络 / 反思 / 表达策略）。空串表示不注入。"""
     collect_thought: bool = False
     """是否要求模型产出 ``thought`` / ``feeling``。由组合根按 ``mind_enabled`` 决定。
 
     默认 ``False``：HTTP 调试入口这类不经心智模型的调用方保持原来的输出契约。
     """
+    turn: TurnContext | None = None
+    """这个会话里"上一轮是谁在跟她说"。对话延续判定要它（第二阶段）。"""
+    stonewalled: bool = False
+    """对这个人是否处于"暂时不理"窗口。**只拦非硬指向的消息**。"""
+    hostility: int = 0
+    """极端言行命中条数。≥2 直接进入冷落，不依赖情绪数值。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -143,7 +150,14 @@ class ReplyPipeline:
             return Ok(_forced_outcome(command))
 
         decision = self._participation.decide(
-            command.signal, command.state, command.budget, command.now, quota=command.quota
+            command.signal,
+            command.state,
+            command.budget,
+            command.now,
+            quota=command.quota,
+            turn=command.turn,
+            stonewalled=command.stonewalled,
+            hostility=command.hostility,
         )
         if not decision.should_reply:
             return Ok(ReplyOutcome(decision=decision))

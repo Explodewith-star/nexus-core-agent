@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from nexus.modules.conversation.application.ports import MoodState
 from nexus.modules.conversation.domain.mind import (
     Mood,
     Reflection,
@@ -54,7 +55,10 @@ async def clean(
     async def wipe() -> None:
         async with session_factory() as s:
             await s.execute(
-                text("TRUNCATE agent_moods, relationship_states, agent_thoughts, agent_reflections")
+                text(
+                    "TRUNCATE agent_moods, relationship_states, agent_thoughts, "
+                    "agent_reflections, nudge_log"
+                )
             )
             await s.commit()
 
@@ -68,17 +72,20 @@ async def test_mood_roundtrip(
 ) -> None:
     async with session_factory() as s:
         repo = SqlAgentMindRepository(s)
-        await repo.save_mood(AGENT, Mood(valence=-0.4, arousal=0.6, patience=0.3), now=NOW)
+        await repo.save_mood(
+            AGENT,
+            MoodState(mood=Mood(valence=-0.4, arousal=0.6, patience=0.3), evolved_at=NOW),
+            now=NOW,
+        )
         await s.commit()
 
     async with session_factory() as s:
         loaded = await SqlAgentMindRepository(s).load_mood(AGENT)
 
     assert loaded is not None
-    mood, evolved_at = loaded
-    assert mood.valence == pytest.approx(-0.4)
-    assert mood.patience == pytest.approx(0.3)
-    assert evolved_at == NOW
+    assert loaded.mood.valence == pytest.approx(-0.4)
+    assert loaded.mood.patience == pytest.approx(0.3)
+    assert loaded.evolved_at == NOW
 
 
 async def test_mood_is_upserted_not_duplicated(
@@ -88,8 +95,8 @@ async def test_mood_is_upserted_not_duplicated(
     later = NOW + timedelta(hours=1)
     async with session_factory() as s:
         repo = SqlAgentMindRepository(s)
-        await repo.save_mood(AGENT, Mood(valence=0.5), now=NOW)
-        await repo.save_mood(AGENT, Mood(valence=-0.5), now=later)
+        await repo.save_mood(AGENT, MoodState(mood=Mood(valence=0.5), evolved_at=NOW), now=NOW)
+        await repo.save_mood(AGENT, MoodState(mood=Mood(valence=-0.5), evolved_at=later), now=later)
         await s.commit()
 
     async with session_factory() as s:
@@ -98,8 +105,8 @@ async def test_mood_is_upserted_not_duplicated(
 
     assert count == 1
     assert loaded is not None
-    assert loaded[0].valence == pytest.approx(-0.5)
-    assert loaded[1] == later
+    assert loaded.mood.valence == pytest.approx(-0.5)
+    assert loaded.evolved_at == later
 
 
 async def test_mood_missing_returns_none(
@@ -267,3 +274,90 @@ async def test_reflection_is_scoped_per_person(
         other = await repo.recent(agent_id=AGENT, subject_id="u2", limit=5)
 
     assert other == []
+
+
+async def test_attitude_and_stonewall_roundtrip(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    """态度与冷落截止时间必须真的落得下去、读得回来。
+
+    这两列是第二阶段新增的：``attitude`` 决定"这一轮该多冷"，
+    ``stonewalled_until`` 决定"要不要暂时不理他"。写丢了任何一个，
+    表现都是"她对被冒犯毫无反应"或"她被冒犯一次就永远不理人"。
+    """
+    from datetime import timedelta as _td
+
+    until = NOW + _td(minutes=30)
+    relationship = Relationship(
+        familiarity=0.4,
+        warmth=0.2,
+        attitude=-0.62,
+        interaction_count=7,
+        last_interaction_at=NOW,
+        stonewalled_until=until,
+    )
+    async with session_factory() as s:
+        await SqlAgentMindRepository(s).save_relationship(
+            agent_id=AGENT, channel_user_id=USER, relationship=relationship, now=NOW
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        loaded = await SqlAgentMindRepository(s).load_relationship(
+            agent_id=AGENT, channel_user_id=USER
+        )
+
+    assert loaded is not None
+    assert loaded.attitude == pytest.approx(-0.62)
+    assert loaded.stonewalled_until == until
+
+
+async def test_hardboiled_nudge_ledger_window_and_cap(
+    session_factory: async_sessionmaker[AsyncSession], clean: None
+) -> None:
+    """拍一拍额度：窗口内按人查、日额度按全体已回应计数。
+
+    额度放内存里通道一重启就归零，同一个人能在重连后无限拍——所以这一条
+    必须是真库测试，不能只靠内存替身。
+    """
+    from nexus.modules.conversation.infrastructure.repositories import SqlNudgeLedger
+
+    async with session_factory() as s:
+        repo = SqlNudgeLedger(s)
+        await repo.record(
+            agent_id=AGENT,
+            channel_user_id=USER,
+            conversation_id="c1",
+            responded=True,
+            declined=False,
+            occurred_at=NOW - timedelta(minutes=1),
+        )
+        await repo.record(
+            agent_id=AGENT,
+            channel_user_id=USER,
+            conversation_id="c2",
+            responded=False,
+            declined=False,
+            occurred_at=NOW,
+        )
+        await repo.record(
+            agent_id=AGENT,
+            channel_user_id="other",
+            conversation_id="c1",
+            responded=True,
+            declined=False,
+            occurred_at=NOW,
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        repo = SqlNudgeLedger(s)
+        mine = await repo.recent_user_nudges(
+            agent_id=AGENT, channel_user_id=USER, since=NOW - timedelta(minutes=5)
+        )
+        total = await repo.count_unit(agent_id=AGENT, since=NOW - timedelta(minutes=5))
+
+    # 跨会话共享：c1 与 c2 的拍都算同一个人的
+    assert len(mine) == 2
+    # 日额度只数"真的回应过"的
+    assert total == 2

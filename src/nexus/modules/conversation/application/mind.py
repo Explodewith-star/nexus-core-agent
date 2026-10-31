@@ -1,11 +1,15 @@
-"""心智状态的应用层：加载、渲染、演化、反思。
+"""心智状态的应用层：加载、渲染、演化、反思（M1–M11）。
 
 领域层（``domain/mind.py``）只负责"状态怎么变"；这里负责"状态从哪来、变成
 什么字、什么时候存"。**IO 全在这一层**，所以领域层可以拿去重放。
 
-有一个贯穿全文件的约束：**注入给模型的永远是描述，不是数字**。
-"valence=0.25" 模型没有体感，"心情不错"它有。同时数字会让模型有机会
-把它复述出来——"我的耐心值现在是 0.3" 这种话一出现，拟人化就全没了。
+有两条贯穿全文件的约束：
+
+1. **注入给模型的永远是描述，不是数字。** "valence=0.25" 模型没有体感，
+   "心情不错"它有；而且数字会让模型有机会复述出来——"我的耐心值现在是 0.3"
+   这种话一出现，拟人化就全没了。
+2. **负面情绪必须翻译成社交动作，不能翻译成冷场。** 第二阶段的核心改动：
+   注入的不再只是"你很不耐烦"，而是"你很不耐烦，**所以你会阴阳一句过去**"。
 """
 
 from __future__ import annotations
@@ -21,19 +25,27 @@ from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
     HistoryMessage,
     MindContext,
+    MoodState,
+    PersonMessageQuery,
 )
 from nexus.modules.conversation.domain.mind import (
+    COPING_GUIDANCE,
     REFLECTION_MAX_PER_ROUND,
     Appraisal,
+    CopingStyle,
+    Habituation,
     Mood,
     Reflection,
     ReflectionGate,
     ReflectionScope,
     Relationship,
     TimeBand,
+    absorb,
     clean_insights,
-    feel,
+    count_hostility,
+    decide_coping,
     settle,
+    severity,
     time_band,
 )
 from nexus.shared.application.clock import Clock
@@ -106,12 +118,17 @@ class MindSnapshot(ValueObject):
     relationship: Relationship | None = None
     reflections: tuple[Reflection, ...] = ()
     silence: timedelta | None = None
+    coping: CopingStyle = CopingStyle.WARM
+    severity: float = 0.0
+    stonewalled: bool = False
+    #: 关系那句人话在 ``load`` 里算好（``explain`` 需要 ``now``）。
+    relationship_note: str = ""
 
     def render(self) -> str:
         """渲染成给模型看的一段话。空串表示"没什么好说的"，调用方据此省略整段。"""
         lines = [f"{_BAND_PHRASES[self.band]}，你{self.mood.explain()}。"]
-        if self.relationship is not None:
-            lines.append(f"对你正在说话的人：{self.relationship.explain()}。")
+        if self.relationship_note:
+            lines.append(f"对你正在说话的人：{self.relationship_note}。")
         hint = _silence_hint(self.silence)
         if hint:
             lines.append(hint)
@@ -122,7 +139,25 @@ class MindSnapshot(ValueObject):
                 "下面这些是你自己私下琢磨出来的（**你的猜测，不是他告诉你的**，别当成事实引用）："
             )
             lines.extend(f"- {item.insight}" for item in self.reflections)
+        guidance = _coping_guidance(self.coping, self.stonewalled)
+        if guidance:
+            lines.append(guidance)
         return "\n".join(lines)
+
+
+def _coping_guidance(style: CopingStyle, stonewalled: bool) -> str:
+    """把表达策略翻成给模型的明确指令。
+
+    **这一段是第二阶段最重要的产物。** 第一阶段只注入状态（"很不耐烦"），
+    模型拿到之后的默认动作是"变短变硬"，于是用户看到的是氛围冰点。
+    这里把"烦了该怎么表现"直接写出来，并且**明确禁止用冷场表达情绪**。
+    """
+    if stonewalled:
+        return COPING_GUIDANCE[CopingStyle.STONEWALL]
+    base = COPING_GUIDANCE.get(style, "")
+    if not base:
+        return ""
+    return f"你现在的表达方式：{base}"
 
 
 def _silence_hint(silence: timedelta | None) -> str:
@@ -155,7 +190,13 @@ class MindService:
         return self._config
 
     async def load(
-        self, uow: MindContext, *, channel_user_id: str | None, now: datetime
+        self,
+        uow: MindContext,
+        *,
+        channel_user_id: str | None,
+        now: datetime,
+        text: str | None = None,
+        include_reflections: bool = True,
     ) -> MindSnapshot:
         band = time_band(now, utc_offset_hours=self._config.utc_offset_hours)
         if not self._config.enabled:
@@ -165,12 +206,12 @@ class MindService:
         if stored is None:
             mood = Mood.baseline(band)
         else:
-            previous, evolved_at = stored
             # 先让它朝基线走，再看这一轮发生了什么。**顺序不能反**：
             # 反过来会把三小时前那次不愉快也按"刚刚"算进去。
-            mood = settle(previous, elapsed=now - evolved_at, band=band)
+            mood = settle(stored.mood, elapsed=now - stored.evolved_at, band=band)
 
         relationship: Relationship | None = None
+        relationship_note = ""
         reflections: tuple[Reflection, ...] = ()
         silence: timedelta | None = None
         if channel_user_id:
@@ -184,19 +225,37 @@ class MindService:
                     else None
                 )
                 relationship = relationship.settle(now=now)
-            found = await uow.reflections.recent(
-                agent_id=self._config.agent_id,
-                subject_id=channel_user_id,
-                limit=REFLECTION_INJECT_LIMIT,
-            )
-            reflections = tuple(found)
+                relationship_note = relationship.explain(now=now)
+            if include_reflections:
+                # **群里不注入反思**：反思是对一个人的私密判断，在群里说出来
+                # 就是把私聊内容泄露给第三方。知识体现在私聊；群里靠关系状态
+                # （熟悉度、态度）体现——那是不会被念出来的东西。
+                found = await uow.reflections.recent(
+                    agent_id=self._config.agent_id,
+                    subject_id=channel_user_id,
+                    limit=REFLECTION_INJECT_LIMIT,
+                )
+                reflections = tuple(found)
 
+        attitude = relationship.attitude if relationship is not None else 0.0
+        severity_value = severity(attitude=attitude, mood_valence=mood.valence)
+        coping = decide_coping(
+            severity_value=severity_value,
+            patience=mood.patience,
+            hostility=count_hostility(text),
+        )
         return MindSnapshot(
             band=band,
             mood=mood,
             relationship=relationship,
             reflections=reflections,
             silence=silence,
+            coping=coping,
+            severity=severity_value,
+            stonewalled=(
+                relationship.is_stonewalling(now=now) if relationship is not None else False
+            ),
+            relationship_note=relationship_note,
         )
 
     async def observe(
@@ -208,6 +267,7 @@ class MindService:
         now: datetime,
         snapshot: MindSnapshot | None = None,
         spoke: bool = True,
+        text: str | None = None,
     ) -> None:
         """把这一轮的评价落到状态上。**必须在回复已经入 outbox 之后调用**。
 
@@ -221,17 +281,30 @@ class MindService:
         if not self._config.enabled:
             return
         band = time_band(now, utc_offset_hours=self._config.utc_offset_hours)
-        current = snapshot.mood if snapshot is not None else Mood.baseline(band)
-        await uow.mind.save_mood(self._config.agent_id, feel(current, appraisal), now=now)
+        base_mood = snapshot.mood if snapshot is not None else Mood.baseline(band)
+        prior = await uow.mind.load_mood(self._config.agent_id)
+        habituation = (prior.habituation if prior is not None else Habituation()).after(
+            appraisal, now=now
+        )
+        await uow.mind.save_mood(
+            self._config.agent_id,
+            MoodState(
+                mood=absorb(base_mood, appraisal, band=band, habituation=habituation),
+                evolved_at=now,
+                habituation=habituation,
+            ),
+            now=now,
+        )
 
         if not channel_user_id or not spoke:
             return
+        hostile = count_hostility(text) >= 2
         stored = snapshot.relationship if snapshot is not None else None
         base = stored if stored is not None else Relationship()
         await uow.mind.save_relationship(
             agent_id=self._config.agent_id,
             channel_user_id=channel_user_id,
-            relationship=base.after_interaction(appraisal=appraisal, now=now),
+            relationship=base.after_interaction(appraisal=appraisal, now=now, hostile=hostile),
             now=now,
         )
 
@@ -246,9 +319,14 @@ class ReflectionConfig(ValueObject):
 class ReflectionWriter:
     """定时反思：让她自己琢磨对方是个什么人。
 
-    **只在私聊里跑**。群聊里一段对话有七八个人，从混在一起的记录里
-    总结"这个人"必然张冠李戴，而错的关系判断会直接进 prompt 影响所有回复。
-    宁可只在信息干净的地方做，也不要在脏数据上做全套。
+    **第二阶段的重要改动：反思的输入是"这个人跨所有会话的发言"。**
+    用户明确要求"在 A 群认识的人，B 群和私聊都该记得"。
+    ``relationship_states`` 本来就按人存，但反思以前只在私聊生成，
+    于是群里认识的人永远没有"她对他的判断"——记忆共享这件事只做了一半。
+
+    **但注入仍然只在私聊**：反思是对一个人的私密判断，在群里说出来
+    就是把私聊内容泄露给第三方。知识体现在私聊；群里则通过关系状态
+    （熟悉度、态度）体现——那是不会被念出来的东西。
     """
 
     def __init__(
@@ -360,6 +438,10 @@ class ReflectionRunner:
     而反思是一次额外的模型调用（几秒）。放进同一个事务会把这个会话的
     写锁一直占着，下一轮 worker 直接堵在这上面。反思自己开自己的事务，
     失败就是失败，跟已经发出去的回复毫无关系。
+
+    **跨会话**：注入了 ``person_messages`` 就优先用"这个人跨所有会话的发言"
+    作为反思输入——用户明确要求"在 A 群认识的人，B 群和私聊都该记得"。
+    没注入时退回用当前会话的历史（单测与降级路径）。
     """
 
     def __init__(
@@ -367,22 +449,41 @@ class ReflectionRunner:
         uow_factory: Callable[[], ConversationUnitOfWork],
         writer: ReflectionWriter,
         clock: Clock,
+        *,
+        person_messages: PersonMessageQuery | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._writer = writer
         self._clock = clock
+        self._person_messages = person_messages
 
     async def run(
         self,
         *,
+        tenant_id: str,
         conversation_id: str,
+        channel_type: str,
+        channel_instance_id: str,
         channel_user_id: str | None,
+        agent_id: str,
         recent: Sequence[HistoryMessage],
         transcript: str,
     ) -> int:
         """返回新增的反思条数。**任何异常都吞掉**——它是后台动作。"""
         now = self._clock.now()
         try:
+            if self._person_messages is not None and channel_user_id:
+                collected = await self._person_messages.recent_by_person(
+                    tenant_id=tenant_id,
+                    channel_type=channel_type,
+                    channel_instance_id=channel_instance_id,
+                    channel_user_id=channel_user_id,
+                    exclude_sender=agent_id,
+                    limit=REFLECTION_INPUT_LIMIT,
+                )
+                if collected:
+                    recent = collected
+                    transcript = render_person_transcript(collected, agent_id=agent_id)
             async with self._uow_factory() as uow:
                 result = await self._writer.maybe_reflect(
                     uow,
@@ -399,3 +500,31 @@ class ReflectionRunner:
         except Exception:
             logger.warning("reflection_failed", conversation_id=conversation_id, exc_info=True)
             return 0
+
+
+def render_person_transcript(messages: Sequence[HistoryMessage], *, agent_id: str) -> str:
+    """把跨会话的发言拼成反思输入。
+
+    **不标会话**：标了（"在群 A 说…"）会诱导模型总结出"他在不同群里表现不同"
+    这类它没有能力判断的结论；只按时间排，让它读成一整段连续的相处。
+    """
+    lines: list[str] = []
+    for item in sorted(messages, key=lambda m: m.occurred_at):
+        text = _message_text(item)
+        if not text:
+            continue
+        who = "我" if item.sender_channel_user_id == agent_id else "他"
+        lines.append(f"{who}: {text}")
+    return "\n".join(lines)
+
+
+def _message_text(item: HistoryMessage) -> str:
+    parts = item.content.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    collected = [
+        str(part.get("text") or "").strip()
+        for part in parts
+        if isinstance(part, dict) and part.get("type") == "text"
+    ]
+    return " ".join(piece for piece in collected if piece)

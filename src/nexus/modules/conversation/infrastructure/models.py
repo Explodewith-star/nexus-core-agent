@@ -12,6 +12,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Float,
@@ -201,6 +202,14 @@ class AgentMoodRow(Base):
     patience: Mapped[float] = mapped_column(Float, nullable=False)
     #: 状态已经演化到哪一刻。下次加载时用它算衰减，**不用 created_at**。
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    #: 习惯化（habituation）：上一个评价是什么、连续出现了几次、什么时候。
+    #:
+    #: **必须持久化**：不存的话每次从 0 开始，"第 4 次起反应明显变淡"
+    #: 这件事永远不会发生，她就会一直以同等强度被同一件事激怒——这正是
+    #: 第一阶段心情被打穿到 -1.0 的机制之一。
+    last_appraisal: Mapped[str | None] = mapped_column(Text)
+    appraisal_streak: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    appraisal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         CheckConstraint("valence >= -1 AND valence <= 1", name="ck_agent_moods_valence"),
@@ -222,10 +231,16 @@ class RelationshipStateRow(Base):
     channel_user_id: Mapped[str] = mapped_column(Text, primary_key=True)
     familiarity: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
     warmth: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    #: "这会儿对他什么态度"。与 ``warmth``（长期感情）分开：
+    #: 熟人被连怼两轮，感情几乎不动，但态度明显下行——这才是熟人之间的样子。
+    attitude: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
     interaction_count: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
     )
     last_interaction_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: 极端言行触发的"一段时间不理他"截止时间。
+    #: **必须有到期**：第一阶段踩过的坑就是状态没有出路（心情打到地板再也回不来）。
+    stonewalled_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (
@@ -233,6 +248,7 @@ class RelationshipStateRow(Base):
             "familiarity >= 0 AND familiarity <= 1", name="ck_relationship_familiarity"
         ),
         CheckConstraint("warmth >= -1 AND warmth <= 1", name="ck_relationship_warmth"),
+        CheckConstraint("attitude >= -1 AND attitude <= 1", name="ck_relationship_attitude"),
         CheckConstraint("interaction_count >= 0", name="ck_relationship_count_nonneg"),
     )
 
@@ -287,4 +303,31 @@ class AgentReflectionRow(Base):
         CheckConstraint(
             "confidence >= 0 AND confidence <= 1", name="ck_agent_reflections_confidence"
         ),
+    )
+
+
+class NudgeLogRow(Base):
+    """拍一拍的流水。**必须落库，不能放内存。**
+
+    需求是"同一人 5 分钟只回一次 / 每天最多 30 次"，如果计数放在进程内存里，
+    通道一重启就归零——同一个人能在重连后无限拍。而且额度要**跨会话共享**
+    （在 A 群拍和在 B 群拍算同一个人），所以落在带 ``channel_user_id`` 的表上。
+    """
+
+    __tablename__ = "nudge_log"
+
+    nudge_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    agent_id: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    #: 这一次是**回**了（模板短回应）还是**忽略**了。忽略也要留痕：
+    #: 否则"她为什么没反应"永远查不出来。
+    responded: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    declined: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    """超过阈值后转为"玩笑式拒收"——那也是一条发出的消息，但不是回应拍一拍。"""
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_nudge_log_user_time", "agent_id", "channel_user_id", "occurred_at"),
+        Index("ix_nudge_log_time", "agent_id", "occurred_at"),
     )

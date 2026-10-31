@@ -56,12 +56,12 @@ from nexus.modules.conversation.application.response import (
     total_cost_micro_usd,
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
-from nexus.modules.conversation.domain.mind import parse_appraisal
+from nexus.modules.conversation.domain.mind import count_hostility, parse_appraisal
 from nexus.modules.conversation.domain.output_policy import (
     Claim,
     DisclosureScope,
 )
-from nexus.modules.conversation.domain.participation import ParticipationSignal
+from nexus.modules.conversation.domain.participation import ParticipationSignal, TurnContext
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import (
@@ -158,6 +158,13 @@ class ProduceResponseCommand:
     该被记住的人"，由调用方明确指定比隐式推导可靠。
     """
 
+    turn: TurnContext | None = None
+    """这个会话里"上一轮是谁在跟她说"。对话延续判定要它（第二阶段）。
+
+    由 ``AutoReplyWorker`` 从已装配好的历史里算出来传入——它本来就要读那份历史，
+    再查一次库是纯浪费。
+    """
+
 
 @dataclass(frozen=True, kw_only=True)
 class ProduceResponseResult:
@@ -197,7 +204,14 @@ class ProduceResponseHandler:
                 state, budget_created, budget = await _load_state_and_budget(uow, command, now)
 
                 snapshot = (
-                    await self._mind.load(uow, channel_user_id=command.channel_user_id, now=now)
+                    await self._mind.load(
+                        uow,
+                        channel_user_id=command.channel_user_id,
+                        now=now,
+                        text=command.signal.text,
+                        # 私聊才注入反思：见 ``MindService.load`` 的说明。
+                        include_reflections=command.signal.is_direct_message,
+                    )
                     if self._mind is not None
                     else None
                 )
@@ -233,6 +247,9 @@ class ProduceResponseHandler:
                         # 总开关同时决定"要不要产出独白"：关掉时提示词逐字回到
                         # 引入之前，这样它才真的能用来隔离问题。
                         collect_thought=snapshot is not None,
+                        turn=command.turn,
+                        stonewalled=snapshot.stonewalled if snapshot is not None else False,
+                        hostility=count_hostility(command.signal.text),
                     )
                 )
                 if not isinstance(outcome, Ok):
@@ -285,6 +302,7 @@ class ProduceResponseHandler:
                         # 只有真的说了话才算一次互动。沉默时心情照样变，
                         # 但关系不前进——见 ``MindService.observe``。
                         spoke=sendable,
+                        text=command.signal.text,
                     )
 
                 await uow.commit()
