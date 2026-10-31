@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-31  
-> 当前基线：**628 个测试全绿（主仓 433 unit+contract / 87 integration / 3 live / 通道包 98），9 条分层契约 KEPT**  
+> 当前基线：**648 个测试全绿（主仓 455 unit+contract / 92 integration / 3 live / 通道包 98），9 条分层契约 KEPT**  
 > `gate.py --full` 自动跑 450（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
@@ -18,7 +18,7 @@
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
 | **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/决策/生成/真实发送/还原窗口全链路打通 | 100% |
 | **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5（依赖 P5） | 99% |
-| **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 抽取/落库/画像/语义召回已通，缺遗忘与 Claim | 75% |
+| **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟢 只剩 Claim 抽取 | 90% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
 
@@ -113,7 +113,20 @@
 ✅ Embedding + pgvector 检索（`IEmbeddingProvider` 适配硅基流动 bge-m3）（P5-R2）
 ✅ Rerank 重排（`IRerankerProvider` 适配 bge-reranker-v2-m3）（P5-R3）
 ✅ 情节记忆：「更早的相关对话」注入 Prompt，补上滑出最近窗口的缺口（P5-R2/R3）
+✅ 遗忘执行器（`POST /internal/forget`；事实/候选/向量三处物理删除 + 请求与审计留痕）（P5-R5）
 ```
+
+**P5-R5 的三条硬规则（改这块之前先看）**
+
+1. **物理删除，不是标记**。标 RETRACTED 的行仍可被检索到，等于没删。
+   `forget_requests` 与 `audit_log` 是唯一保留的东西——它们证明"确实执行了"。
+2. **向量索引必须按"被遗忘的值"一起清**。这是最容易漏、也最容易"以为做了"的一步：
+   事实删了，但当初那句话的向量还在，语义召回照样把它捞回来。实测（9.2d）：
+   遗忘前能召回「我上个月搬到成都了」，遗忘后只剩无关的那条。方向刻意选
+   "宁可多删"——残留的代价远大于多删一句闲聊。
+3. **未实现的子系统报 `not_applicable`，不能算成功**。`graph_projection` /
+   `summary` / `cache` 目前不存在。算成成功会让审计说谎，将来真接入图谱投影时
+   会以为历史请求已经清过了。同理，`completed_targets` 只记真正做完的。
 
 **实现要点（改这块之前先看）**
 
@@ -137,8 +150,8 @@
 
 | 编号 | 欠账 | 阻塞原因 |
 |---|---|---|
-| **P5-R5** | 遗忘执行器（清理向量、图谱投影、摘要、缓存） | 无外部阻塞，可直接做 |
-| **P5-R6** | `Claim` 抽取与证据绑定（衔接 P4-R3） | 需 P5-R3 ✅ 已就绪，可开始 |
+| **P5-R6** | `Claim` 抽取与证据绑定（衔接 P4-R3） | 无外部阻塞，可开始 |
+| — | 会话内触发遗忘（"忘掉我的城市"这类自然语言请求） | 需要意图识别 + 二次确认；当前只有显式接口 |
 
 ### P6 可观测（追踪层已完成）
 
@@ -518,6 +531,9 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **记忆落库踩到两个只有真实数据库才暴露的坑**（内存替身测试全绿、真库一跑就炸）：① **候选行先于事实行写库** → `memory_candidates.resulting_fact_id` 外键指向还不存在的 `fact_records` 行，直接 `ForeignKeyViolation`。改成先收集候选、写完成事实、再写候选。与「新会话先 `save()` conversation 再 `add()` message」同源。② **同秒改口**：微信 `create_time` 只到秒，旧事实与本次观察的 `valid_from` 可能完全相同，而领域层要求有效期非零长（`valid_to > valid_from`），supersede 直接抛错、更新丢失。改成把生效时间推到旧事实 +1 秒（已在源数据噪声底噪之上）。另外发现**同一消息里两条集合候选会产出「被取代的旧并集 + 新并集」两行**，改为先按谓词收敛：标量取置信度最高的一条，集合先并成一条。三项都补了集成测试（`test_memory_persistence.py`，6 条，含"故意违反部分唯一索引"的约束测试） |
 | 2026-10-31 | **闭合 P5-R2 / P5-R3：更早说过的话能召回来了**。① **补齐两个 Port**：`IEmbeddingProvider`（`shared/application/embedding.py`）与 `IRerankerProvider`（`rerank.py`），适配器在 `shared/infra/embedding_siliconflow.py`，只依赖 httpx。`model_id` + `model_revision` 挂在 provider 上而不是让调用方从配置另取一份——那两份可以悄悄不一致，而这种不一致只在"检索结果莫名变差"时才被发现。② **检索管线固定三步且顺序不可换**：硬过滤（租户/会话/模型版本）→ 向量近邻 → rerank 重排。reranker 只改善排序、不做过滤，这是选型文档 §12 划的边界。③ **索引写在会话模块而不是 knowledge**：`embeddings.object_type` 显式列了 `message`，"谁拥有对象谁写它的向量"，去 knowledge 里读 `messages` 表会变成跨模块数据耦合。④ **成本控制**：`index()` 先查已存在再决定嵌入哪些，同一条消息被通道重投时不再付费。⑤ **失败方向**：嵌入/rerank 挂了都返回空，和记忆一样是增强项——它坏了最多答得笨，不该让消息卡在 pending 反复重试。⑥ **402 额度不足判为不可重试**，并把"Key 有效、需充值"写进错误信息（原始报错 `Sorry, your account balance is insufficient` 会让人以为 Key 配错了）。实测：6 条历史消息、3 个语义查询 Top-1 全对、重复索引返回 0、端到端回复里出现了只可能来自召回第 2 条的内容 |
 | 2026-10-31 | **召回渲染的排序错误（实测抓到）**：`render_recalled` 最初按 `occurred_at` 升序，等于把 reranker 的第一名排到最后，检索做的功全扔。问"你家宠物最近还闹腾吗"时，最相关的"我家猫又把花盆打翻了"被排到第二位。改成「**相关性降序 + 每行带时间戳**」：时间靠时间戳传达，不靠行的先后——只给相关性不给时间会让模型把一周前的状态当成现在的，两个信息都得有 |
+| 2026-10-31 | **闭合 P5-R5：遗忘真的能删干净了**。新增 `ForgetExecutor` + `POST /internal/forget`。① **三处物理删除**：`fact_records`（含 SUPERSEDED 历史，按主体+谓词不按状态筛）、`memory_candidates`、`embeddings`。② **向量按「被遗忘的值」再清一遍**——这是最容易漏的一步：事实删了但当初那句话的向量还在，语义召回照样把它捞回来。方向刻意选"宁可多删"。③ **未实现的子系统报 `not_applicable` 而不是成功**（`graph_projection`/`summary`/`cache` 目前不存在）：算成成功会让审计说谎，将来真接入时会以为历史请求已清过。同理 `completed_targets` 只记真正做完的。④ **先登记 pending、逐目标落进度、最后关单**：多存储之间没有分布式事务，崩溃时留在 pending 才是诚实信号；删除幂等，重跑安全。⑤ **审计留痕但不留内容**：`detail` 只放计数与目标名，放内容等于没删 |
+| 2026-10-31 | **遗忘实测抓到两个只有真库能暴露的 bug**：① **目标按名字排序执行，`fact_history` 排在 `structured_fact` 前**——原先靠"`facts.count == 0` 就再删一次"判断是否已删过，导致第二次 DELETE 返回 0 条并覆盖第一次的结果，向量按值清理静默丢掉。改用显式 `facts_done` 标志。② **`messages` 表没有 `tenant_id` 列**（租户在 `conversations` 上），清理消息向量的 SQL 直接用 `m.tenant_id` 真库直接报错；必须 join 会话表收窄，少了这步甚至是跨租户删除 |
+| 2026-10-31 | **顺手做掉 embedding 双算**：一条新消息会被嵌两次（一次当召回查询、一次当待索引内容），同一个 `(模型, 文本)` 的向量是确定性的。新增 `CachingEmbeddingProvider`（固定容量 LRU，默认 512 条 ≈ 4MB），实测 `hits=1`。两个细节：缓存键必须含模型身份（换模型后向量完全不同，混用会让相似度失去意义）；部分命中时结果要回到原位置（顺序错位的症状只是"检索不太准"，最难查） |
 | 2026-10-31 | **给硅基流动 API Key 一个落地位置**：`Settings` 里原先只有 `deepseek_api_key`，P5-R2 因此卡住。按 DR-002「按能力分配供应商」新增 `NEXUS_SILICONFLOW_API_KEY` / `BASE_URL`（Embedding / Rerank / ASR / TTS 走这家，对话仍走 DeepSeek）。缺 Key 时整块降级不阻断启动 |
 
 ---
@@ -642,6 +658,32 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 reranker 的第一名被排到最后（问"你家宠物"时最相关的"猫打翻花盆"排第二）。
 改成「相关性降序 + 每行带时间戳」——时间信息靠时间戳传达，不靠行的先后。
 
+### 9.2d 遗忘实测（2026-10-31，零风险：真实 DB + 真实硅基流动，不碰微信）
+
+三条消息入库（两条提到「成都」、一条无关），事实里有一条 `city=成都`：
+
+| 步骤 | 结果 |
+|---|---|
+| 遗忘前召回「我现在住在哪个城市」 | Top-1 = 我上个月搬到成都了（score 0.4033） |
+| `POST /internal/forget`（predicates=["city"]） | `status=completed`，facts=1，vectors=**2** |
+| 遗忘后同一查询 | 只剩「最近在琢磨换工作」，含『成都』的 **0 条** |
+| `fact_records` | 空 |
+| `forget_requests` | `completed`，`completed_targets` 只含真正做完的四个 |
+| `audit_log` | `memory_forgotten / completed`，detail 里**不含**「成都」 |
+| 重跑同一请求 | facts=0，`completed`（幂等） |
+
+`vectors=2` 是关键数字：一条是事实本身的向量，另一条是**包含「成都」的消息向量**。
+只删前者等于"用户说忘掉，语义检索还能召回"。
+
+**这次实测抓到的两个真 bug**：
+
+1. **目标按字母序执行，`fact_history` 排在 `structured_fact` 前面**。原先用
+   "`facts.count == 0` 就再删一次"判断是否已删过，于是第二次 DELETE 返回 0 条并
+   **覆盖**掉第一次的结果——向量按值清理静默丢掉了。改用显式的 `facts_done` 标志。
+2. **`messages` 表没有 `tenant_id` 列**（租户在 `conversations` 上）。清理消息向量
+   的 SQL 直接用 `m.tenant_id`，真库直接报 `column does not exist`。必须经会话表收窄
+   ——少了这一步甚至会是跨租户删除。
+
 ### 9.3 未解决问题（按优先级）
 
 | 优先级 | 编号 | 问题 | 为什么重要 |
@@ -655,8 +697,9 @@ reranker 的第一名被排到最后（问"你家宠物"时最相关的"猫打�
 | ~~P2~~ | ~~P4-R8~~ | ~~成本恒为 `null`~~ | ✅ 已闭合（`ModelPricing` 计算，可 SQL 求和） |
 | ~~P3~~ | ~~P5-R1 / P5-R4~~ | ~~记忆抽取与落库未做~~ | ✅ 已闭合（受控谓词 + 身份解析 + 抽取 + 画像注入） |
 | ~~P3~~ | ~~P5-R2 / P5-R3~~ | ~~向量检索与 rerank 未做~~ | ✅ 已闭合（bge-m3 + bge-reranker-v2-m3，情节记忆进 Prompt） |
-| P3 | **P5-R5** | 遗忘执行器未做 | 用户说"忘掉这个"目前只能人工改库。**无外部阻塞** |
+| ~~P3~~ | ~~P5-R5~~ | ~~遗忘执行器未做~~ | ✅ 已闭合（`POST /internal/forget`，事实/候选/向量三处物理删除） |
 | P4 | **P5-R6 / P4-R3 / P4-R5** | `Claim` 抽取与证据绑定 | 依赖已就绪（P5-R3 完成），可开始 |
+| P4 | — | 会话内触发遗忘 | 现在只有显式接口，用户说"忘掉我的城市"不会生效 |
 
 ### 9.4 三个不要再踩的坑
 
@@ -684,8 +727,9 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 8. ✅ P5-R0/R1/R4 记忆治理（受控谓词 + 身份解析 + 抽取 + 画像注入）
 9. ✅ TD-7 `OutboxRelay` 加 `SKIP LOCKED`
 10. ✅ P5-R2/R3 向量检索 + rerank（情节记忆进 Prompt）
-11. P5-R5 遗忘执行器          —— 让"忘掉这个"能真的被用户触发，无外部阻塞
+11. ✅ P5-R5 遗忘执行器（`POST /internal/forget`）
 12. P5-R6 / P4-R3 / P4-R5     —— Claim 抽取与证据绑定
+13. 会话内触发遗忘            —— 让用户用一句话就能触发，需意图识别 + 二次确认
 ```
 
 **P3-R2（媒体下载）与 P7（官方通道）不建议现在做。** 桌面微信通道的天花板是封号而不是功能，在它上面做深度优化收益会随账号风险一起蒸发；P7 需要企业认证，没有认证动不了。

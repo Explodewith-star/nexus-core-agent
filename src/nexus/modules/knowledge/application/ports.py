@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord
+from nexus.modules.knowledge.domain.forget import ForgetRequest
 from nexus.modules.knowledge.domain.memory import MemoryCandidate
 from nexus.modules.knowledge.domain.validation import ValidationResult
 
@@ -72,3 +74,50 @@ class MemoryCandidateRepository(Protocol):
         validated_at: datetime,
         resulting_fact_id: str | None,
     ) -> None: ...
+
+
+class ForgetStore(Protocol):
+    """遗忘要删掉的用户数据。**物理删除**，不是标记。
+
+    为什么必须物理删：《数据库设计 v1》§9 写明"残留即可被检索到，等于没删"。
+    标记成 RETRACTED 只是领域层的中间态（便于审计说清撤了哪些），
+    真正落地时这些行必须消失。
+    """
+
+    async def delete_facts(
+        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+    ) -> ForgotFacts:
+        """删除该主体的事实（含历史版本）。``predicates`` 为空表示全部。"""
+        ...
+
+    async def delete_candidates(
+        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+    ) -> int:
+        """删除该主体的候选，返回行数。``predicates`` 为空表示全部。"""
+        ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class ForgotFacts:
+    """已删事实的坐标。删完之后仍需用它去清向量索引。"""
+
+    fact_ids: tuple[str, ...] = ()
+    values: tuple[str, ...] = ()
+
+    @property
+    def count(self) -> int:
+        return len(self.fact_ids)
+
+
+class ForgetRequestLog(Protocol):
+    """``forget_requests`` 表。**永不删除**——它是"我们确实执行了"的唯一凭证。
+
+    分三步写而不是一次性写完成态：多存储系统之间没有分布式事务，
+    崩溃时留在 ``pending`` 才是诚实的信号。删除操作是幂等的，重跑安全。
+    """
+
+    async def open(self, *, tenant_id: str, request: ForgetRequest, requested_by: str) -> int: ...
+
+    async def mark_targets(self, *, request_id: int, completed: Sequence[str]) -> None: ...
+
+    async def close(self, *, request_id: int, status: str, at: datetime) -> None: ...

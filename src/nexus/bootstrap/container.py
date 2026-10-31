@@ -37,9 +37,16 @@ from nexus.modules.conversation.infrastructure.repositories import (
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
 from nexus.modules.conversation.interface.http import EnsureConversation
 from nexus.modules.identity.api import build_resolve_identity
-from nexus.modules.knowledge.api import ConversationMemory, build_conversation_memory
+from nexus.modules.knowledge.api import (
+    ConversationMemory,
+    ForgetExecutor,
+    build_conversation_memory,
+    build_forget_executor,
+)
 from nexus.shared.application.clock import Clock
+from nexus.shared.application.embedding_cache import CachingEmbeddingProvider
 from nexus.shared.application.llm import LlmCallError, LlmProvider, LlmRequest, LlmResponse
+from nexus.shared.infra.audit import SqlAuditTrail
 from nexus.shared.infra.clock import SystemClock
 from nexus.shared.infra.config import Settings, get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
@@ -80,6 +87,7 @@ class Container:
     """``None`` 表示自动回复未启用（缺 ``agent_channel_user_id`` 或显式关闭）。"""
     conversation_memory: ConversationMemory
     episodic_recall: SqlEpisodicRecall
+    forget_executor: ForgetExecutor
 
     async def aclose(self) -> None:
         """释放连接。重复调用安全。"""
@@ -177,12 +185,18 @@ def build_container(
     # 向量能力：Embedding 与 Rerank 走硅基流动（DR-002）。缺 Key 时整块降级为
     # 空实现——召回返回空、索引不写入，对话与记忆抽取照常。不能因为"没有向量
     # Key"就让服务起不来：这两件事的可用性必须解耦。
+    #
+    # 外面再套一层有界缓存：同一条新消息会被嵌两次（一次当召回查询、一次当待
+    # 索引内容），同一个 (模型, 文本) 的向量是确定性的，不该付两次钱。
     embedding_provider = (
-        SiliconFlowEmbeddingProvider(
-            settings.siliconflow_api_key,
-            model=settings.embedding_model,
-            base_url=settings.siliconflow_base_url,
-            dimension=settings.embedding_dimension,
+        CachingEmbeddingProvider(
+            SiliconFlowEmbeddingProvider(
+                settings.siliconflow_api_key,
+                model=settings.embedding_model,
+                base_url=settings.siliconflow_base_url,
+                dimension=settings.embedding_dimension,
+            ),
+            max_entries=settings.embedding_cache_entries,
         )
         if settings.recall_enabled and settings.siliconflow_api_key
         else None
@@ -198,6 +212,16 @@ def build_container(
     )
     episodic_recall = SqlEpisodicRecall(
         session_factory, embedding=embedding_provider, reranker=reranker_provider
+    )
+
+    # 遗忘执行器：向量清理复用情节召回仓储（它拥有 embeddings 的写路径）。
+    # 知识模块只按结构调用，不 import 会话模块——
+    # 所以这里能注入，而它俩互不相识。
+    forget_executor = build_forget_executor(
+        session_factory,
+        vectors=episodic_recall,
+        audit=SqlAuditTrail(session_factory),
+        clock=resolved_clock,
     )
 
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
@@ -244,4 +268,5 @@ def build_container(
         auto_reply_worker=auto_reply_worker,
         conversation_memory=conversation_memory,
         episodic_recall=episodic_recall,
+        forget_executor=forget_executor,
     )

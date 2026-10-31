@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.application.ports import (
@@ -306,6 +307,73 @@ class SqlEpisodicRecall:
             )
         # reranker 只返回它认为相关的若干条；截到 limit 即可。
         return ordered[:limit] or hits[:limit]
+
+    # ------------------------------------------------------------ 遗忘清理
+    async def purge_objects(
+        self, *, tenant_id: str, object_type: str, object_ids: Sequence[str]
+    ) -> int:
+        """按对象坐标删向量。幂等——重复调用删 0 行。"""
+        if not object_ids:
+            return 0
+        try:
+            async with self._session_factory() as session:
+                result = cast(
+                    CursorResult[Any],
+                    await session.execute(
+                        text(
+                            "DELETE FROM embeddings WHERE tenant_id = :t AND object_type = :o "
+                            "AND object_id = ANY(CAST(:ids AS text[]))"
+                        ),
+                        {"t": tenant_id, "o": object_type, "ids": list(object_ids)},
+                    ),
+                )
+                await session.commit()
+        except Exception as exc:  # 遗忘流程里失败必须冒泡，见下
+            LOGGER.warning("recall.purge_objects_failed", error=str(exc))
+            raise
+        return int(result.rowcount or 0)
+
+    async def purge_containing_text(self, *, tenant_id: str, fragments: Sequence[str]) -> int:
+        """删掉消息正文包含任一 ``fragments`` 的消息向量。
+
+        这是遗忘里最容易漏的一步：事实删了，但当初那句话的向量还在，
+        语义召回照样能把它捞回来——"以为删了其实没删"。所以这里连
+        ``messages`` 表一起查（消息属于本模块，不算跨模块读取）。
+
+        方向刻意选"宁可多删"：一句闲聊里顺带提到的内容被一起清掉，
+        代价远小于隐私残留。
+
+        **失败必须冒泡**（与召回路径相反）：召回失败只影响这一次的答案质量，
+        清理失败会让"已遗忘"变成谎言。
+        """
+        cleaned = [item.strip() for item in fragments if item.strip()]
+        if not cleaned:
+            return 0
+        try:
+            async with self._session_factory() as session:
+                result = cast(
+                    CursorResult[Any],
+                    await session.execute(
+                        text(
+                            # ``messages`` 没有 tenant_id 列——租户在 conversations 上，
+                            # 所以必须经会话表收窄。少了这一步就是跨租户删除。
+                            "DELETE FROM embeddings e USING messages m, conversations c "
+                            "WHERE e.object_type = :o AND e.object_id = m.message_id "
+                            "AND m.conversation_id = c.conversation_id "
+                            "AND e.tenant_id = :t AND c.tenant_id = :t "
+                            "AND EXISTS ("
+                            "  SELECT 1 FROM unnest(CAST(:fragments AS text[])) AS f "
+                            "  WHERE m.content::text LIKE '%' || f || '%'"
+                            ")"
+                        ),
+                        {"t": tenant_id, "o": OBJECT_TYPE, "fragments": cleaned},
+                    ),
+                )
+                await session.commit()
+        except Exception as exc:
+            LOGGER.warning("recall.purge_containing_failed", error=str(exc))
+            raise
+        return int(result.rowcount or 0)
 
 
 __all__ = ["MIN_INDEX_CHARS", "OBJECT_TYPE", "SqlEpisodicRecall"]

@@ -107,6 +107,12 @@ class Settings(BaseSettings):
         gt=0,
         description="向量维度，必须与 embeddings 表的固定列宽一致（1024）。",
     )
+    embedding_cache_entries: int = Field(
+        default=512,
+        gt=0,
+        description="进程内 embedding 缓存条数上限。一条消息会被嵌两次（查询 + 索引），"
+        "缓存让第二次不花钱。无界缓存就是内存泄漏，所以必须有上限。",
+    )
     rerank_enabled: bool = Field(
         default=True,
         description="用 reranker 重排召回候选。关闭则直接按向量距离排序，少一次调用、少一点延迟。",

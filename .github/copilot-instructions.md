@@ -99,6 +99,18 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   归到可重试会让日志刷满、链路变慢，还掩盖真正原因。`_describe_failure` 会把
   "Key 有效、需充值"这句话直接写进错误信息——原始报错是
   `Sorry, your account balance is insufficient`，看到它的人第一反应是"Key 配错了"。
+- **遗忘必须按「被遗忘的值」清消息向量**。只删 `fact_records` 等于"用户说忘掉、
+  语义检索还能召回"。`purge_containing_text` 会去查 `messages`——注意**它没有
+  `tenant_id` 列**，租户在 `conversations` 上，必须 join 收窄，否则是跨租户删除。
+- **遗忘里未实现的子系统报 `not_applicable`，不能算成功**。`graph_projection` /
+  `summary` / `cache` 目前不存在；算成成功会让审计说谎，将来真接入时以为历史请求
+  已清过。同理 `completed_targets` 只记真正做完的目标。
+- **遗忘里事实只删一次，不要用"删到 0 条就说明删过了"来判断**。目标按名字排序执行，
+  `fact_history` 排在 `structured_fact` 前，第二次 DELETE 返回 0 条并会**覆盖**第一次
+  的结果（`ForgotFacts.values`），按值清理向量就静默丢了。用显式标志。
+- **`embeddings` 缓存键必须含模型身份**。换模型后同一段文本的向量完全不同，
+  混用会让相似度彻底失去意义；部分命中时结果还要回到原位置（顺序错位的症状
+  只是"检索不太准"，最难查）。
 - **测试文件名不能跨目录重名**。`tests/unit/x.py` 与 `tests/integration/x.py` 同时存在会让
   mypy 报 "Duplicate module"，且 `pytest` 收集行为不确定。
 - **跑集成测试前必须停掉本地平台服务**。服务的 outbox relay 每秒扫 `outbox` 表，与测试的
