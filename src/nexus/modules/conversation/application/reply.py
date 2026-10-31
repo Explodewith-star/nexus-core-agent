@@ -98,6 +98,7 @@ class GenerateReplyCommand:
     """
     memory: str = ""
     recent_messages: str = ""
+    recalled_messages: str = ""
     extra_instruction: str = ""
     max_chars: int | None = None
     """本条消息的字数上限。``None`` 表示用 ``ReplyGenerationConfig`` 的默认值。
@@ -128,6 +129,7 @@ class ReplyGenerator:
             DynamicBlocks(
                 memory=command.memory,
                 recent_messages=command.recent_messages,
+                recalled_messages=command.recalled_messages,
                 instruction=self._instruction(command, max_chars=max_chars),
             ),
         )

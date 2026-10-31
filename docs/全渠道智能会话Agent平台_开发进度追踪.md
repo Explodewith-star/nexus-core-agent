@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-31  
-> 当前基线：**592 个测试全绿（主仓 415 unit+contract / 76 integration / 3 live / 通道包 98），9 条分层契约 KEPT**  
+> 当前基线：**628 个测试全绿（主仓 433 unit+contract / 87 integration / 3 live / 通道包 98），9 条分层契约 KEPT**  
 > `gate.py --full` 自动跑 450（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
@@ -18,7 +18,7 @@
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
 | **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/决策/生成/真实发送/还原窗口全链路打通 | 100% |
 | **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5（依赖 P5） | 99% |
-| **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 抽取/落库/画像注入已通，缺检索与遗忘 | 60% |
+| **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 抽取/落库/画像/语义召回已通，缺遗忘与 Claim | 75% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
 
@@ -97,7 +97,7 @@
 ✅ 自动回复桥接（`AutoReplyWorker`：扫 `messages` 找未决策消息，逐条走完整链路）
 ```
 
-### P5 记忆治理（领域层 + 抽取/落库/画像注入已通）
+### P5 记忆治理（领域层 + 抽取/落库/画像注入 + 语义召回已通）
 
 ```text
 ✅ TrustLevel L0-L5（can_assert_fact / requires_review / never_fact 语义属性）
@@ -110,6 +110,9 @@
 ✅ MemoryCandidate 抽取用例（LLM → 解析 → 隐私过滤 → 验证 → 落库）（P5-R1）
 ✅ 事实落库与查询（fact_records 仓储，改口走 supersede，集合走并集）（P5-R4）
 ✅ 画像注入（describe 渲染成"称呼/城市/爱好…"拼进回复 Prompt）+ 回复落库后抽取（P5-R4）
+✅ Embedding + pgvector 检索（`IEmbeddingProvider` 适配硅基流动 bge-m3）（P5-R2）
+✅ Rerank 重排（`IRerankerProvider` 适配 bge-reranker-v2-m3）（P5-R3）
+✅ 情节记忆：「更早的相关对话」注入 Prompt，补上滑出最近窗口的缺口（P5-R2/R3）
 ```
 
 **实现要点（改这块之前先看）**
@@ -134,10 +137,8 @@
 
 | 编号 | 欠账 | 阻塞原因 |
 |---|---|---|
-| **P5-R2** | Embedding + pgvector 检索（`IEmbeddingProvider` 适配硅基流动） | 需 API Key |
-| **P5-R3** | Rerank 与证据组装（`IRerankerProvider`） | 需 P5-R2 |
-| **P5-R5** | 遗忘执行器（清理向量、图谱投影、摘要、缓存） | 需 P5-R2（事实侧可先做） |
-| **P5-R6** | `Claim` 抽取与证据绑定（衔接 P4-R3） | 需 P5-R3 |
+| **P5-R5** | 遗忘执行器（清理向量、图谱投影、摘要、缓存） | 无外部阻塞，可直接做 |
+| **P5-R6** | `Claim` 抽取与证据绑定（衔接 P4-R3） | 需 P5-R3 ✅ 已就绪，可开始 |
 
 ### P6 可观测（追踪层已完成）
 
@@ -515,6 +516,9 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **闭合 TD-7**：`OutboxRelay` 之前是「先用一个 session 裸 `SELECT` 领一批 → 关掉 → 逐条投递 → 每条再开 session 标记」，三步之间没有任何锁。两个实例同时跑就会读到同一批未投递行，同一条事件进 stream 两次。现在整批在**一个事务**里完成「`SELECT ... FOR UPDATE SKIP LOCKED` 领取 → 投递 → 标记」，锁持有到 commit，别人捡不到正在发的行；`SKIP LOCKED` 让并发实例直接跳过被锁的行去取后面的，不排队。`_mark_failed` 改为在调用方事务内退避（原先另开 session 会撞上自己持有的行锁，直接死锁）。新增并发测试：10 条事件、两个 relay 同时 `run_once`，断言合计恰好投递 10 条且无重复。代价是 Redis 慢时行锁持有更久，但只锁 `outbox` 已有行，业务侧插入不受影响 |
 | 2026-10-31 | **闭合 P5-R0 / P5-R1 / P5-R4：记忆治理能用了**。① **谓词受控**（14 个，标量 8 / 集合 6）：自由扩展会让一年后出现几万个拼写不同的 predicate，检索与聚合全废；词表刻意偏离「职场档案」，面向水群场景（`interest` / `fandom` / `favorite_food` / `pet` / `personality_tag` / `mbti` / `zodiac` / `plan` / `dislike` / `city` / `hometown` / `nickname` / `occupation` / `age_group`）。② **集合谓词只能更新成并集**：`uq_fact_records_active` 规定同一 `(subject, predicate)` 至多一条 ACTIVE，"他又多了一个爱好"插第二行会被数据库拒绝。③ **身份用 uuid5 从 `(tenant, instance, channel_user)` 确定性派生**，并发下同一条消息被多个 worker 看到也只产生一个身份，不需要"先查再插"。④ **抽取在回复落库后同步执行**，用 `is_low_information` 预筛闲聊（实测闲聊 0 次模型调用）。⑤ **画像注入回复 Prompt**：`describe` 渲染成「称呼/城市/爱好…」，回复里真的能答出对方名字。⑥ **隐私：值敏感才拒绝整条，原文只打码**——一句话里顺带提了手机号不该连带丢掉"我喜欢摄影"，但手机号绝不能进 `text_snippet` |
 | 2026-10-31 | **记忆落库踩到两个只有真实数据库才暴露的坑**（内存替身测试全绿、真库一跑就炸）：① **候选行先于事实行写库** → `memory_candidates.resulting_fact_id` 外键指向还不存在的 `fact_records` 行，直接 `ForeignKeyViolation`。改成先收集候选、写完成事实、再写候选。与「新会话先 `save()` conversation 再 `add()` message」同源。② **同秒改口**：微信 `create_time` 只到秒，旧事实与本次观察的 `valid_from` 可能完全相同，而领域层要求有效期非零长（`valid_to > valid_from`），supersede 直接抛错、更新丢失。改成把生效时间推到旧事实 +1 秒（已在源数据噪声底噪之上）。另外发现**同一消息里两条集合候选会产出「被取代的旧并集 + 新并集」两行**，改为先按谓词收敛：标量取置信度最高的一条，集合先并成一条。三项都补了集成测试（`test_memory_persistence.py`，6 条，含"故意违反部分唯一索引"的约束测试） |
+| 2026-10-31 | **闭合 P5-R2 / P5-R3：更早说过的话能召回来了**。① **补齐两个 Port**：`IEmbeddingProvider`（`shared/application/embedding.py`）与 `IRerankerProvider`（`rerank.py`），适配器在 `shared/infra/embedding_siliconflow.py`，只依赖 httpx。`model_id` + `model_revision` 挂在 provider 上而不是让调用方从配置另取一份——那两份可以悄悄不一致，而这种不一致只在"检索结果莫名变差"时才被发现。② **检索管线固定三步且顺序不可换**：硬过滤（租户/会话/模型版本）→ 向量近邻 → rerank 重排。reranker 只改善排序、不做过滤，这是选型文档 §12 划的边界。③ **索引写在会话模块而不是 knowledge**：`embeddings.object_type` 显式列了 `message`，"谁拥有对象谁写它的向量"，去 knowledge 里读 `messages` 表会变成跨模块数据耦合。④ **成本控制**：`index()` 先查已存在再决定嵌入哪些，同一条消息被通道重投时不再付费。⑤ **失败方向**：嵌入/rerank 挂了都返回空，和记忆一样是增强项——它坏了最多答得笨，不该让消息卡在 pending 反复重试。⑥ **402 额度不足判为不可重试**，并把"Key 有效、需充值"写进错误信息（原始报错 `Sorry, your account balance is insufficient` 会让人以为 Key 配错了）。实测：6 条历史消息、3 个语义查询 Top-1 全对、重复索引返回 0、端到端回复里出现了只可能来自召回第 2 条的内容 |
+| 2026-10-31 | **召回渲染的排序错误（实测抓到）**：`render_recalled` 最初按 `occurred_at` 升序，等于把 reranker 的第一名排到最后，检索做的功全扔。问"你家宠物最近还闹腾吗"时，最相关的"我家猫又把花盆打翻了"被排到第二位。改成「**相关性降序 + 每行带时间戳**」：时间靠时间戳传达，不靠行的先后——只给相关性不给时间会让模型把一周前的状态当成现在的，两个信息都得有 |
+| 2026-10-31 | **给硅基流动 API Key 一个落地位置**：`Settings` 里原先只有 `deepseek_api_key`，P5-R2 因此卡住。按 DR-002「按能力分配供应商」新增 `NEXUS_SILICONFLOW_API_KEY` / `BASE_URL`（Embedding / Rerank / ASR / TTS 走这家，对话仍走 DeepSeek）。缺 Key 时整块降级不阻断启动 |
 
 ---
 
@@ -618,6 +622,26 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 这次实测抓出两个只有真实数据库才暴露的问题：**候选行先于事实行写库导致外键失败**、
 **同秒改口会让 `valid_to == valid_from` 被领域层拒绝**。两者都补了集成测试。
 
+### 9.2c 语义召回实测（2026-10-31，零风险：真实 DB + 真实硅基流动 + 真实 LLM，不碰微信）
+
+六条历史消息入库（摄影 / 镜头 / 爬山 / 猫 / 加班 / 天气），全部索引后：
+
+| 查询 | Top-1 召回 | 是否命对 |
+|---|---|---|
+| 你那个相机用得怎么样了 | 我最近在学摄影，买了个二手微单 | ✅ |
+| 你家宠物最近还闹腾吗 | 我家猫又把花盆打翻了 | ✅ |
+| 你们公司消息队列换成什么了 | 公司那套 Kafka 终于换成 Redis Stream 了 | ✅ |
+
+- **重复索引返回 0**：`index()` 先查已存在，不为同一条消息再花一次嵌入调用。
+- **排除生效**：排除 Kafka 那条后，Top-3 里它不再出现。
+- **端到端**：把那 3 条召回塞进真实 Prompt 生成回复，回答里出现了
+  「爬山的话16-35那类超广角」——「爬山」只来自召回的**第 2 条**，
+  证明模型确实读到了召回段，而不是复述最近两轮。
+
+**这次实测抓到的一个设计错误**：`render_recalled` 最初按时间排序，结果
+reranker 的第一名被排到最后（问"你家宠物"时最相关的"猫打翻花盆"排第二）。
+改成「相关性降序 + 每行带时间戳」——时间信息靠时间戳传达，不靠行的先后。
+
 ### 9.3 未解决问题（按优先级）
 
 | 优先级 | 编号 | 问题 | 为什么重要 |
@@ -630,9 +654,9 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | ~~P2~~ | ~~P4-R13~~ | ~~`reason_code` 塞模型自由文本~~ | ✅ 已闭合（机器码 + `model_reason` 分列） |
 | ~~P2~~ | ~~P4-R8~~ | ~~成本恒为 `null`~~ | ✅ 已闭合（`ModelPricing` 计算，可 SQL 求和） |
 | ~~P3~~ | ~~P5-R1 / P5-R4~~ | ~~记忆抽取与落库未做~~ | ✅ 已闭合（受控谓词 + 身份解析 + 抽取 + 画像注入） |
-| P3 | **P5-R2 / P5-R3** | 向量检索与 rerank 未做 | 长对话里只能靠固定画像，历史细节召不回来。**卡在硅基流动 API Key** |
-| P3 | **P5-R5** | 遗忘执行器未做 | 用户说"忘掉这个"目前只能人工改库；事实侧可先做，向量侧随 R2 |
-| P4 | **P5-R6 / P4-R3 / P4-R5** | `Claim` 抽取与证据绑定 | 依赖 P5-R3 的检索结果 |
+| ~~P3~~ | ~~P5-R2 / P5-R3~~ | ~~向量检索与 rerank 未做~~ | ✅ 已闭合（bge-m3 + bge-reranker-v2-m3，情节记忆进 Prompt） |
+| P3 | **P5-R5** | 遗忘执行器未做 | 用户说"忘掉这个"目前只能人工改库。**无外部阻塞** |
+| P4 | **P5-R6 / P4-R3 / P4-R5** | `Claim` 抽取与证据绑定 | 依赖已就绪（P5-R3 完成），可开始 |
 
 ### 9.4 三个不要再踩的坑
 
@@ -659,9 +683,9 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 7. ✅ P4-R8  成本聚合
 8. ✅ P5-R0/R1/R4 记忆治理（受控谓词 + 身份解析 + 抽取 + 画像注入）
 9. ✅ TD-7 `OutboxRelay` 加 `SKIP LOCKED`
-10. P5-R5 遗忘执行器（事实侧，不依赖向量）  —— 让"忘掉这个"能真的被用户触发
-11. P5-R2/R3 向量 + rerank               —— 卡硅基流动 API Key
-12. P5-R6 / P4-R3 / P4-R5                —— 依赖 R3
+10. ✅ P5-R2/R3 向量检索 + rerank（情节记忆进 Prompt）
+11. P5-R5 遗忘执行器          —— 让"忘掉这个"能真的被用户触发，无外部阻塞
+12. P5-R6 / P4-R3 / P4-R5     —— Claim 抽取与证据绑定
 ```
 
 **P3-R2（媒体下载）与 P7（官方通道）不建议现在做。** 桌面微信通道的天花板是封号而不是功能，在它上面做深度优化收益会随账号风险一起蒸发；P7 需要企业认证，没有认证动不了。

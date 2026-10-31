@@ -41,10 +41,12 @@ import structlog
 from nexus.modules.conversation.application.ports import (
     ConversationHistoryQuery,
     ConversationMemory,
+    EpisodicRecall,
     HistoryCursor,
     HistoryMessage,
     PendingMessage,
     PendingMessageQuery,
+    RecalledMessage,
 )
 from nexus.modules.conversation.application.produce_response import (
     ProduceResponseCommand,
@@ -100,6 +102,13 @@ class AutoReplyConfig:
     没有历史时，带指代的问题（"那要是清完还满呢"）模型只能靠猜。
     """
 
+    recall_limit: int = 5
+    """额外召回多少条「更早的相关对话」。0 关闭。
+
+    与 ``history_limit`` 是两件事：那个是最近窗口，这个是语义近邻，
+    用来捞三天前说过、已经滑出窗口的内容。
+    """
+
     max_chars: int = 400
     """单条回复字数上限。默认 400 而不是 200：实测技术类回答经常撞 200
     上限被截断，200 更适合闲聊而不是答疑。"""
@@ -125,6 +134,8 @@ class AutoReplyConfig:
             raise ValueError("think_delay_seconds 必须是 (low, high) 且 0 <= low <= high")
         if self.history_limit < 0:
             raise ValueError("history_limit 不能为负")
+        if self.recall_limit < 0:
+            raise ValueError("recall_limit 不能为负")
         if self.max_chars <= 0:
             raise ValueError("max_chars 必须为正")
 
@@ -214,6 +225,31 @@ def render_history(messages: Sequence[HistoryMessage], *, agent_id: str) -> str:
     return "\n".join(lines)
 
 
+def render_recalled(messages: Sequence[RecalledMessage], *, agent_id: str) -> str:
+    """把召回结果渲染成 Prompt 的一段。
+
+    **按相关性降序，同时逐条标出时间。** 这两件事必须同时做：
+
+    * 只按时间排会把 rerank 的第一名排到最后，等于把检索做的功扔掉；
+    * 只给相关性不给时间，模型分不清"三天前"和"三分钟前"，会把旧状态
+      当成现在的（实测：它会把一周前的城市当成现居地）。
+
+    不带消息 id——它对模型没用，只会诱导模型把 id 写进回复。
+
+    放在 application 而不是 infrastructure：这是纯渲染，与 pgvector 无关；
+    放反了会让应用层依赖基础设施。
+    """
+    if not messages:
+        return ""
+    ordered = sorted(messages, key=lambda item: item.score, reverse=True)
+    lines = ["（以下是更早的对话里与这次相关的内容，供参考，不要照搬原话）"]
+    for item in ordered:
+        speaker = "我" if item.sender_channel_user_id == agent_id else "对方"
+        stamp = item.occurred_at.strftime("%m-%d %H:%M")
+        lines.append(f"{stamp} {speaker}: {item.text}")
+    return "\n".join(lines)
+
+
 #: 非文本段的占位。与通道侧的 `_PLACEHOLDERS` 保持一致的语义，但不共用常量——
 #: 平台不认识具体渠道，这里只是"没有文字内容"的中性表达。
 _PART_PLACEHOLDERS: dict[str, str] = {
@@ -257,6 +293,7 @@ def to_produce_command(
     config: AutoReplyConfig,
     history: str = "",
     memory: str = "",
+    recalled: str = "",
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -293,6 +330,7 @@ def to_produce_command(
             persona=config.persona,
         ),
         recent_messages=history,
+        recalled_messages=recalled,
         max_chars=config.max_chars,
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
@@ -321,6 +359,7 @@ class AutoReplyWorker:
         config: AutoReplyConfig,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         memory: ConversationMemory | None = None,
+        recall: EpisodicRecall | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -329,6 +368,7 @@ class AutoReplyWorker:
         self._config = config
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
         self._memory = memory
+        self._recall = recall
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
@@ -352,9 +392,12 @@ class AutoReplyWorker:
         # 而机器在这个维度上是稳定的 2~3 秒。
         await self._think_delay()
 
-        history = await self._load_history(item)
+        history, history_ids = await self._load_history(item)
         memory = await self._describe_memory(item)
-        command = to_produce_command(item, config=self._config, history=history, memory=memory)
+        recalled = await self._recall_messages(item, history_ids=history_ids)
+        command = to_produce_command(
+            item, config=self._config, history=history, memory=memory, recalled=recalled
+        )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
             error = result.error
@@ -374,9 +417,10 @@ class AutoReplyWorker:
                 reason_code=f"generation_failed:{error.code}",
             )
 
-        # 抽取放在回复落库**之后**，且不改变本次返回结果：
+        # 抽取与索引放在回复落库**之后**，且不改变本次返回结果：
         # 记忆是增强项，失败不该影响"这条消息已经处理过"这个事实。
         await self._observe(item, history)
+        await self._index(item)
 
         return AutoReplyTick(
             scanned=len(pending),
@@ -385,14 +429,17 @@ class AutoReplyWorker:
             reason_code=reason_code(result.value.outcome),
         )
 
-    async def _load_history(self, item: PendingMessage) -> str:
+    async def _load_history(self, item: PendingMessage) -> tuple[str, tuple[str, ...]]:
         """装配「最近对话」。失败只降级为空历史，不阻断回复。
 
         历史是增强项：查不到最多是"答得笨一点"，而抛异常会让这条消息
         一直停在 pending 反复重试，比答得笨糟得多。
+
+        同时返回消息 id：语义召回要把最近窗口里已经出现过的内容排除掉，
+        否则同一句话会在两段里各出现一次，模型容易当成"他说了两遍"。
         """
         if self._config.history_limit <= 0:
-            return ""
+            return "", ()
         try:
             messages = await self._history.recent_messages(
                 conversation_id=item.conversation_id,
@@ -403,8 +450,58 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning(
                 "auto_reply.history_failed", conversation_id=item.conversation_id, error=str(exc)
             )
+            return "", ()
+        return (
+            render_history(messages, agent_id=self._config.agent_channel_user_id),
+            tuple(message.message_id for message in messages),
+        )
+
+    async def _recall_messages(self, item: PendingMessage, *, history_ids: tuple[str, ...]) -> str:
+        """语义召回「更早的相关对话」。失败降级为空串。
+
+        查询用当前这条消息的正文。没有正文（图片/语音）时不召回：拿
+        "[图片]"去算相似度只会捞回一堆无关内容。
+        """
+        if self._recall is None or self._config.recall_limit <= 0:
             return ""
-        return render_history(messages, agent_id=self._config.agent_channel_user_id)
+        query = _text_of(item.content)
+        if not query or is_low_information(query):
+            return ""
+        try:
+            found = await self._recall.recall(
+                tenant_id=item.tenant_id,
+                conversation_id=item.conversation_id,
+                query=query,
+                exclude_message_ids=(*history_ids, item.message_id),
+                limit=self._config.recall_limit,
+            )
+        except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            structlog.get_logger(__name__).warning("auto_reply.recall_failed", error=str(exc))
+            return ""
+        return render_recalled(found, agent_id=self._config.agent_channel_user_id)
+
+    async def _index(self, item: PendingMessage) -> None:
+        """把这条消息写进向量索引，供以后召回。
+
+        放在决策之后：索引是"为了将来"，不该拖慢或阻断这一次回复。
+        """
+        if self._recall is None:
+            return
+        try:
+            await self._recall.index(
+                tenant_id=item.tenant_id,
+                conversation_id=item.conversation_id,
+                messages=(
+                    HistoryMessage(
+                        message_id=item.message_id,
+                        sender_channel_user_id=item.sender_channel_user_id,
+                        occurred_at=item.occurred_at,
+                        content=item.content,
+                    ),
+                ),
+            )
+        except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            structlog.get_logger(__name__).warning("auto_reply.index_failed", error=str(exc))
 
     async def _describe_memory(self, item: PendingMessage) -> str:
         """取「关于这个人的已知信息」。失败降级为空串。"""

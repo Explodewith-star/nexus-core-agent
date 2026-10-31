@@ -298,3 +298,56 @@ class ConversationMemory(Protocol):
         同样不得抛异常。
         """
         ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class RecalledMessage:
+    """语义检索命中的一条更早的对话。
+
+    与 ``HistoryMessage`` 的区别：那个是"最近 N 条"，这个是"和这句最相关的
+    另外几条"，可能来自很久以前，也可能与最近窗口重叠（重叠由调用方去重）。
+    """
+
+    message_id: str
+    sender_channel_user_id: str
+    occurred_at: datetime
+    text: str
+    score: float = 0.0
+
+
+class EpisodicRecall(Protocol):
+    """对「更早说过的话」做语义召回。
+
+    为什么需要它：``recent_messages`` 只覆盖最近十几条。私聊里三天前提过的
+    一件事，一旦滑出窗口就永远召不回来——模型只能要么装傻、要么编。
+    画像（``ConversationMemory``）补不了这个缺口：画像存的是稳定属性，
+    不是对话情节。
+
+    两个方法都**不得抛异常**：召回是增强项，坏了最多答得笨一点。
+    """
+
+    async def index(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        messages: Sequence[HistoryMessage],
+    ) -> int:
+        """把消息写入向量索引，返回新写入条数。
+
+        已索引过的（同一模型同一版本）不能重复写入——``embeddings`` 的唯一
+        约束会挡，但调用方也应在同一条消息可能被多次看到时保持幂等。
+        """
+        ...
+
+    async def recall(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        query: str,
+        exclude_message_ids: Sequence[str] = (),
+        limit: int = 5,
+    ) -> Sequence[RecalledMessage]:
+        """按与 ``query`` 的语义相似度找更早的相关消息，按相关性降序。"""
+        ...

@@ -29,6 +29,7 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationPolicy,
 )
 from nexus.modules.conversation.infrastructure.models import ConversationRow
+from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.conversation.infrastructure.repositories import (
     SqlConversationHistoryQuery,
     SqlPendingMessageQuery,
@@ -42,6 +43,10 @@ from nexus.shared.application.llm import LlmCallError, LlmProvider, LlmRequest, 
 from nexus.shared.infra.clock import SystemClock
 from nexus.shared.infra.config import Settings, get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
+from nexus.shared.infra.embedding_siliconflow import (
+    SiliconFlowEmbeddingProvider,
+    SiliconFlowRerankerProvider,
+)
 from nexus.shared.infra.llm_deepseek import DeepSeekProvider
 from nexus.shared.infra.outbox import OutboxRelay
 
@@ -74,6 +79,7 @@ class Container:
     auto_reply_worker: AutoReplyWorker | None
     """``None`` 表示自动回复未启用（缺 ``agent_channel_user_id`` 或显式关闭）。"""
     conversation_memory: ConversationMemory
+    episodic_recall: SqlEpisodicRecall
 
     async def aclose(self) -> None:
         """释放连接。重复调用安全。"""
@@ -168,6 +174,32 @@ def build_container(
         extractor_enabled=settings.memory_enabled,
     )
 
+    # 向量能力：Embedding 与 Rerank 走硅基流动（DR-002）。缺 Key 时整块降级为
+    # 空实现——召回返回空、索引不写入，对话与记忆抽取照常。不能因为"没有向量
+    # Key"就让服务起不来：这两件事的可用性必须解耦。
+    embedding_provider = (
+        SiliconFlowEmbeddingProvider(
+            settings.siliconflow_api_key,
+            model=settings.embedding_model,
+            base_url=settings.siliconflow_base_url,
+            dimension=settings.embedding_dimension,
+        )
+        if settings.recall_enabled and settings.siliconflow_api_key
+        else None
+    )
+    reranker_provider = (
+        SiliconFlowRerankerProvider(
+            settings.siliconflow_api_key,
+            model=settings.rerank_model,
+            base_url=settings.siliconflow_base_url,
+        )
+        if embedding_provider is not None and settings.rerank_enabled
+        else None
+    )
+    episodic_recall = SqlEpisodicRecall(
+        session_factory, embedding=embedding_provider, reranker=reranker_provider
+    )
+
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
     # 发出去的消息当新入站消息再回一遍。这里不抛错——本地只做接入调试时
     # 关掉自动回复是合理用法——但会在 /health 里显式暴露未就绪。
@@ -179,10 +211,12 @@ def build_container(
             produce=produce_handler,
             clock=resolved_clock,
             memory=conversation_memory,
+            recall=episodic_recall,
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 lookback_seconds=settings.auto_reply_lookback_seconds,
                 history_limit=settings.auto_reply_history_limit,
+                recall_limit=settings.recall_limit,
                 max_chars=settings.auto_reply_max_chars,
                 think_delay_seconds=(
                     settings.auto_reply_think_delay_min_seconds,
@@ -209,4 +243,5 @@ def build_container(
         ),
         auto_reply_worker=auto_reply_worker,
         conversation_memory=conversation_memory,
+        episodic_recall=episodic_recall,
     )

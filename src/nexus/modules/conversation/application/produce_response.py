@@ -84,6 +84,7 @@ class ProduceResponseCommand:
     claims: tuple[Claim, ...] = ()
     memory: str = ""
     recent_messages: str = ""
+    recalled_messages: str = ""
     budget_rules: AutonomyRules | None = None
     max_chars: int = 200
 
@@ -139,6 +140,7 @@ class ProduceResponseHandler:
                         now=now,
                         memory=command.memory,
                         recent_messages=command.recent_messages,
+                        recalled_messages=command.recalled_messages,
                         claims=verified.claims,
                         max_chars=command.max_chars,
                     )

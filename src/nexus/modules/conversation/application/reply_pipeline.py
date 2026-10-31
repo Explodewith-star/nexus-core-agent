@@ -57,6 +57,7 @@ class ReplyPipelineCommand:
     now: datetime
     memory: str = ""
     recent_messages: str = ""
+    recalled_messages: str = ""
     claims: tuple[Claim, ...] = ()
     max_chars: int | None = None
     """本条消息的字数上限，透传给生成器。``None`` 用生成器默认值。
@@ -111,6 +112,7 @@ class ReplyPipeline:
                 message_text=command.signal.text,
                 memory=command.memory,
                 recent_messages=command.recent_messages,
+                recalled_messages=command.recalled_messages,
                 max_chars=command.max_chars,
             )
         )

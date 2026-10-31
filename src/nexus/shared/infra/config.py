@@ -91,6 +91,30 @@ class Settings(BaseSettings):
         description="抽取时附带的最近对话条数。太多会稀释提示词，太少看不出上下文。",
     )
 
+    recall_enabled: bool = Field(
+        default=True,
+        description="语义召回「更早的相关对话」。关闭时向量索引与检索都不工作，"
+        "对话与记忆抽取不受影响。",
+    )
+    recall_limit: int = Field(
+        default=5,
+        ge=0,
+        description="每次召回多少条更早的消息。0 关闭。",
+    )
+    embedding_model: str = Field(default="BAAI/bge-m3", description="硅基流动上的 embedding 模型")
+    embedding_dimension: int = Field(
+        default=1024,
+        gt=0,
+        description="向量维度，必须与 embeddings 表的固定列宽一致（1024）。",
+    )
+    rerank_enabled: bool = Field(
+        default=True,
+        description="用 reranker 重排召回候选。关闭则直接按向量距离排序，少一次调用、少一点延迟。",
+    )
+    rerank_model: str = Field(
+        default="BAAI/bge-reranker-v2-m3", description="硅基流动上的 rerank 模型"
+    )
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

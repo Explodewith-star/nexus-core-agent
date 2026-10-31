@@ -86,6 +86,19 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **隐私只打码原文、不进事实值**。`contains_forbidden(value)` 命中才拒绝整条候选；
   消息原文命中时只 `redact()` 掉敏感片段，因为 `text_snippet` 要落库、同时又是"事实来源"
   的唯一线索。整条丢弃会让"一句话里顺带提了手机号"连带丢掉这句话里所有正常信息。
+- **召回段按相关性排序，不按时间排序**。`render_recalled` 里这两件事必须同时成立：
+  只按时间排会把 reranker 的第一名排到最后（检索做的功全扔），只给相关性不给时间
+  会让模型把一周前的状态当成现在的。所以是"**相关性降序 + 每行带时间戳**"。
+  实测踩过：改成时间排序后，问"你家宠物"时最相关的"猫打翻花盆"被排到了最后。
+- **`embeddings` 是共享向量索引，谁拥有对象谁写它的向量**（`object_type` 显式列了
+  `message`）。消息属于会话模块，所以索引与召回都在 `conversation/infrastructure/recall.py`；
+  不要去 knowledge 里读 `messages` 表，那是跨模块数据耦合。
+- **已索引过的消息不能再花钱嵌入一次**。`uq_embeddings_object` 能兜住重复行、兜不住成本，
+  所以 `index()` 先查已存在再决定嵌入哪些。
+- **硅基流动 402（额度不足）必须判为不可重试**。它属于"重试一万次也不会变好"那一类，
+  归到可重试会让日志刷满、链路变慢，还掩盖真正原因。`_describe_failure` 会把
+  "Key 有效、需充值"这句话直接写进错误信息——原始报错是
+  `Sorry, your account balance is insufficient`，看到它的人第一反应是"Key 配错了"。
 - **测试文件名不能跨目录重名**。`tests/unit/x.py` 与 `tests/integration/x.py` 同时存在会让
   mypy 报 "Duplicate module"，且 `pytest` 收集行为不确定。
 - **跑集成测试前必须停掉本地平台服务**。服务的 outbox relay 每秒扫 `outbox` 表，与测试的

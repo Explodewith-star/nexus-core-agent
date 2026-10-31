@@ -42,6 +42,35 @@ def test_dynamic_content_goes_to_user_message() -> None:
     assert "小明：在吗" in user.content
 
 
+def test_recalled_block_sits_between_recent_and_instruction() -> None:
+    """「更早的相关对话」必须排在「最近对话」之前、「本轮要求」之后。
+
+    顺序错了的后果不是报错，是模型把三天前的事当成刚发生的——它只会
+    照着 Prompt 的顺序理解时间。
+    """
+    prompt = assemble_prompt(
+        STABLE,
+        DynamicBlocks(
+            recent_messages="对方: 那要是清完还满呢",
+            recalled_messages="10-28 20:00 对方: 我上周在学摄影",
+            instruction="回一句",
+        ),
+    )
+
+    content = prompt.messages[1].content
+    assert content.index("更早的相关对话") < content.index("最近对话")
+    assert content.index("最近对话") < content.index("本轮要求")
+
+
+def test_recalled_block_is_absent_when_empty() -> None:
+    """没有召回结果时不能留下空标题——那会让模型以为"有内容但它看不到"。"""
+    prompt = assemble_prompt(
+        STABLE, DynamicBlocks(recent_messages="对方: 在吗", instruction="回一句")
+    )
+
+    assert "更早的相关对话" not in prompt.messages[1].content
+
+
 def test_fingerprint_is_stable_across_dynamic_changes() -> None:
     first = assemble_prompt(STABLE, DynamicBlocks(memory="A"))
     second = assemble_prompt(STABLE, DynamicBlocks(memory="B", recent_messages="C"))

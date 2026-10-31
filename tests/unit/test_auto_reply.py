@@ -28,6 +28,7 @@ from nexus.modules.conversation.application.ports import (
     HistoryCursor,
     HistoryMessage,
     PendingMessage,
+    RecalledMessage,
 )
 from nexus.modules.conversation.application.produce_response import (
     ProduceResponseHandler,
@@ -169,6 +170,7 @@ def worker(
     produce: FakeProduce,
     config: AutoReplyConfig = CONFIG,
     history: FakeHistory | None = None,
+    recall: Any = None,
 ) -> AutoReplyWorker:
     return AutoReplyWorker(
         source=source,
@@ -176,6 +178,7 @@ def worker(
         produce=cast(ProduceResponseHandler, produce),
         clock=FixedClock(),
         config=config,
+        recall=recall,
     )
 
 
@@ -475,6 +478,138 @@ async def test_history_failure_does_not_block_reply() -> None:
     assert tick.error is None
     assert tick.replied is True
     assert produce.commands[0].recent_messages == ""
+
+
+# ------------------------------------------------------------------ 召回
+
+
+@dataclass
+class FakeRecall:
+    """``EpisodicRecall`` 的替身，记录调用参数并回放预置结果。"""
+
+    hits: list[RecalledMessage] = field(default_factory=list)
+    recall_calls: list[dict[str, Any]] = field(default_factory=list)
+    indexed: list[tuple[str, ...]] = field(default_factory=list)
+    error: Exception | None = None
+
+    async def index(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        messages: Sequence[HistoryMessage],
+    ) -> int:
+        self.indexed.append(tuple(item.message_id for item in messages))
+        return len(messages)
+
+    async def recall(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        query: str,
+        exclude_message_ids: Sequence[str] = (),
+        limit: int = 5,
+    ) -> Sequence[RecalledMessage]:
+        self.recall_calls.append(
+            {
+                "conversation_id": conversation_id,
+                "query": query,
+                "exclude": tuple(exclude_message_ids),
+                "limit": limit,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        return self.hits
+
+
+def recalled(text: str, *, sender: str = "wxid_friend") -> RecalledMessage:
+    return RecalledMessage(
+        message_id=f"m-{text}",
+        sender_channel_user_id=sender,
+        occurred_at=NOW - timedelta(days=3),
+        text=text,
+    )
+
+
+async def test_recall_reaches_the_prompt_and_excludes_recent_window() -> None:
+    """召回结果必须真的进 Prompt，且要把最近窗口的消息排除掉。
+
+    不排除的话同一句话会在「更早的相关对话」和「最近对话」里各出现一次，
+    模型容易理解成"他说了两遍"。
+    """
+    history = FakeHistory(rows=[history_message("上一句", sender="wxid_friend")])
+    recall = FakeRecall(hits=[recalled("我三天前说过在学摄影")])
+    produce = FakeProduce(result=sendable())
+
+    await worker(FakeSource(rows=[pending()]), produce, history=history, recall=recall).run_once()
+
+    assert recall.recall_calls[0]["query"] == "磁盘满了怎么处理"
+    assert set(recall.recall_calls[0]["exclude"]) == {"m-上一句", "conv-1:1"}
+    assert "我三天前说过在学摄影" in produce.commands[0].recalled_messages
+
+
+async def test_current_message_is_indexed_after_deciding() -> None:
+    recall = FakeRecall()
+    produce = FakeProduce(result=sendable())
+
+    await worker(FakeSource(rows=[pending()]), produce, recall=recall).run_once()
+
+    assert recall.indexed == [("conv-1:1",)]
+
+
+async def test_index_failure_does_not_block_reply() -> None:
+    """索引是为了将来，它失败不该让这条消息被当成处理失败而重试。"""
+
+    class BrokenIndex(FakeRecall):
+        async def index(self, **kwargs: Any) -> int:
+            raise RuntimeError("pgvector down")
+
+    produce = FakeProduce(result=sendable())
+
+    tick = await worker(FakeSource(rows=[pending()]), produce, recall=BrokenIndex()).run_once()
+
+    assert tick.error is None
+    assert tick.replied is True
+
+
+async def test_recall_failure_does_not_block_reply() -> None:
+    recall = FakeRecall(error=RuntimeError("embedding down"))
+    produce = FakeProduce(result=sendable())
+
+    tick = await worker(FakeSource(rows=[pending()]), produce, recall=recall).run_once()
+
+    assert tick.error is None
+    assert produce.commands[0].recalled_messages == ""
+
+
+async def test_recall_skipped_for_low_information_message() -> None:
+    """拿「嗯」去算相似度只会捞回一堆无关内容，不如不召。"""
+    recall = FakeRecall(hits=[recalled("很久以前的一句话")])
+    produce = FakeProduce(result=sendable())
+
+    await worker(
+        FakeSource(rows=[pending(content={"parts": [{"type": "text", "text": "嗯"}]})]),
+        produce,
+        recall=recall,
+    ).run_once()
+
+    assert recall.recall_calls == []
+    assert produce.commands[0].recalled_messages == ""
+
+
+async def test_recall_disabled_when_limit_is_zero() -> None:
+    recall = FakeRecall(hits=[recalled("很久以前的一句话")])
+    produce = FakeProduce(result=sendable())
+    config = AutoReplyConfig(
+        agent_channel_user_id=AGENT, recall_limit=0, think_delay_seconds=(0.0, 0.0)
+    )
+
+    await worker(FakeSource(rows=[pending()]), produce, config=config, recall=recall).run_once()
+
+    assert recall.recall_calls == []
+    assert produce.commands[0].recalled_messages == ""
 
 
 # ------------------------------------------------------------------ worker

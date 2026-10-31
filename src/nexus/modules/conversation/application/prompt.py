@@ -72,6 +72,7 @@ class DynamicBlocks:
 
     memory: str = ""
     recent_messages: str = ""
+    recalled_messages: str = ""
     instruction: str = ""
 
 
@@ -100,6 +101,9 @@ def assemble_prompt(stable: StableBlocks, dynamic: DynamicBlocks) -> AssembledPr
 
     sections = [
         (f"## 相关记忆\n{dynamic.memory}", dynamic.memory),
+        # 按时间顺序排：更早的召回内容在「最近对话」之前，且都与「本轮要求」隔开，
+        # 否则模型会把很久以前的事当成刚发生的。
+        (f"## 更早的相关对话\n{dynamic.recalled_messages}", dynamic.recalled_messages),
         (f"## 最近对话\n{dynamic.recent_messages}", dynamic.recent_messages),
         (f"## 本轮要求\n{dynamic.instruction}", dynamic.instruction),
     ]
