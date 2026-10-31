@@ -79,6 +79,8 @@ class ReplyPipelineCommand:
     """当前发言人在历史里的称呼（``成员2`` / ``对方``）。空串表示不标。"""
     batch_size: int = 1
     """这批一共几条消息（W5 消息聚合）。>1 时 Prompt 要求"一起回一条，别逐条回"。"""
+    mind: str = ""
+    """此刻的状态文本（时段 / 心情 / 熟络 / 反思）。空串表示不注入。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -154,6 +156,7 @@ class ReplyPipeline:
                 max_chars=command.max_chars,
                 addressed_to=command.addressed_to,
                 batch_size=command.batch_size,
+                mind=command.mind,
             )
         )
         if not isinstance(generated, Ok):

@@ -23,6 +23,7 @@ from nexus.modules.conversation.application.ports import (
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
+from nexus.modules.conversation.domain.mind import Mood, Reflection, ReflectionScope, Relationship
 from nexus.modules.conversation.domain.send_quota import SendKind, SendRecord
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
@@ -31,11 +32,15 @@ from nexus.modules.conversation.domain.value_objects import (
 )
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.modules.conversation.infrastructure.models import (
+    AgentMoodRow,
+    AgentReflectionRow,
+    AgentThoughtRow,
     AutonomyBudgetRow,
     ChatActionRow,
     ConversationRow,
     InboundEventRow,
     MessageRow,
+    RelationshipStateRow,
 )
 from nexus.shared.domain.errors import ConcurrencyConflictError, NotFoundError
 from nexus.shared.infra.outbox import OutboxRow
@@ -489,3 +494,188 @@ class SqlOutboxRepository:
                 payload=dict(message.payload),
             )
         )
+
+
+class SqlAgentMindRepository:
+    """心情（单行）与关系（每人一行）的 upsert。
+
+    用 ``pg_insert(...).on_conflict_do_update`` 而不是"先查再写"：两个 worker
+    和调试请求可能同时演化同一份状态，先查再写会互相覆盖。ON CONFLICT
+    是单语句原子操作，最后写入者胜——这里可以接受，因为状态本身是
+    单调演化的（衰减 + 有限增量），丢一次并发更新最多晚一轮才生效。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def load_mood(self, agent_id: str) -> tuple[Mood, datetime] | None:
+        row = await self._session.get(AgentMoodRow, agent_id)
+        if row is None:
+            return None
+        return (
+            Mood(valence=row.valence, arousal=row.arousal, patience=row.patience),
+            row.updated_at,
+        )
+
+    async def save_mood(self, agent_id: str, mood: Mood, *, now: datetime) -> None:
+        statement = pg_insert(AgentMoodRow).values(
+            agent_id=agent_id,
+            valence=mood.valence,
+            arousal=mood.arousal,
+            patience=mood.patience,
+            updated_at=now,
+        )
+        await self._session.execute(
+            statement.on_conflict_do_update(
+                index_elements=[AgentMoodRow.agent_id],
+                set_={
+                    "valence": statement.excluded.valence,
+                    "arousal": statement.excluded.arousal,
+                    "patience": statement.excluded.patience,
+                    "updated_at": statement.excluded.updated_at,
+                },
+            )
+        )
+
+    async def load_relationship(
+        self, *, agent_id: str, channel_user_id: str
+    ) -> Relationship | None:
+        row = await self._session.get(RelationshipStateRow, (agent_id, channel_user_id))
+        if row is None:
+            return None
+        return Relationship(
+            familiarity=row.familiarity,
+            warmth=row.warmth,
+            interaction_count=row.interaction_count,
+            last_interaction_at=row.last_interaction_at,
+        )
+
+    async def save_relationship(
+        self,
+        *,
+        agent_id: str,
+        channel_user_id: str,
+        relationship: Relationship,
+        now: datetime,
+    ) -> None:
+        statement = pg_insert(RelationshipStateRow).values(
+            agent_id=agent_id,
+            channel_user_id=channel_user_id,
+            familiarity=relationship.familiarity,
+            warmth=relationship.warmth,
+            interaction_count=relationship.interaction_count,
+            last_interaction_at=relationship.last_interaction_at,
+            updated_at=now,
+        )
+        await self._session.execute(
+            statement.on_conflict_do_update(
+                index_elements=[
+                    RelationshipStateRow.agent_id,
+                    RelationshipStateRow.channel_user_id,
+                ],
+                set_={
+                    "familiarity": statement.excluded.familiarity,
+                    "warmth": statement.excluded.warmth,
+                    "interaction_count": statement.excluded.interaction_count,
+                    "last_interaction_at": statement.excluded.last_interaction_at,
+                    "updated_at": statement.excluded.updated_at,
+                },
+            )
+        )
+
+
+class SqlAgentThoughtRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def record(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        message_id: str | None,
+        thought: str,
+        appraisal: str,
+        occurred_at: datetime,
+    ) -> None:
+        self._session.add(
+            AgentThoughtRow(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                thought=thought,
+                appraisal=appraisal,
+                occurred_at=occurred_at,
+            )
+        )
+        await self._session.flush()
+
+
+class SqlAgentReflectionRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def recent(self, *, agent_id: str, subject_id: str, limit: int) -> Sequence[Reflection]:
+        statement = (
+            select(AgentReflectionRow)
+            .where(
+                AgentReflectionRow.agent_id == agent_id,
+                AgentReflectionRow.subject_id == subject_id,
+            )
+            .order_by(AgentReflectionRow.created_at.desc())
+            .limit(limit)
+        )
+        rows = (await self._session.execute(statement)).scalars().all()
+        return [
+            Reflection(
+                insight=row.insight,
+                confidence=row.confidence,
+                created_at=row.created_at,
+                scope=ReflectionScope(row.scope),
+            )
+            for row in rows
+        ]
+
+    async def add(
+        self,
+        reflection: Reflection,
+        *,
+        agent_id: str,
+        subject_id: str,
+        conversation_id: str | None,
+    ) -> None:
+        self._session.add(
+            AgentReflectionRow(
+                agent_id=agent_id,
+                scope=reflection.scope.value,
+                subject_id=subject_id,
+                conversation_id=conversation_id,
+                insight=reflection.insight,
+                confidence=reflection.confidence,
+                created_at=reflection.created_at,
+            )
+        )
+        await self._session.flush()
+
+    async def count_since(self, *, agent_id: str, since: datetime) -> int:
+        statement = (
+            select(func.count())
+            .select_from(AgentReflectionRow)
+            .where(
+                AgentReflectionRow.agent_id == agent_id,
+                AgentReflectionRow.created_at >= since,
+            )
+        )
+        return int((await self._session.execute(statement)).scalar_one())
+
+    async def last_created_at(self, *, agent_id: str, subject_id: str) -> datetime | None:
+        statement = (
+            select(AgentReflectionRow.created_at)
+            .where(
+                AgentReflectionRow.agent_id == agent_id,
+                AgentReflectionRow.subject_id == subject_id,
+            )
+            .order_by(AgentReflectionRow.created_at.desc())
+            .limit(1)
+        )
+        return (await self._session.execute(statement)).scalar_one_or_none()

@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceRef
+from nexus.modules.conversation.domain.mind import Mood, Reflection, Relationship
 from nexus.modules.conversation.domain.send_quota import SendRecord
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
@@ -290,6 +291,82 @@ class OutboxRepository(Protocol):
     async def add(self, message: OutboxMessage) -> None: ...
 
 
+class AgentMindRepository(Protocol):
+    """心情与关系的读写。
+
+    **为什么不塞进 ``ConversationState``**：那是"这段对话现在到哪了"
+    （未回答的问题、话题），是每段会话一份；而心情是全局的、关系是每人一份。
+    塞进会话状态会让"在群里心情好、私聊心情差"这种事凭空出现。
+    """
+
+    async def load_mood(self, agent_id: str) -> tuple[Mood, datetime] | None:
+        """返回 ``(心情, 演化到哪一刻)``。没有记录返回 None，由调用方取基线。"""
+        ...
+
+    async def save_mood(self, agent_id: str, mood: Mood, *, now: datetime) -> None: ...
+
+    async def load_relationship(
+        self, *, agent_id: str, channel_user_id: str
+    ) -> Relationship | None: ...
+
+    async def save_relationship(
+        self, *, agent_id: str, channel_user_id: str, relationship: Relationship, now: datetime
+    ) -> None: ...
+
+
+class AgentThoughtRepository(Protocol):
+    """内心独白。只写不读——它不参与任何生成决策，纯粹是可回放的证据。
+
+    现在没人读它是正常的：它存在的意义是"事后能回答她当时在想什么"，
+    以及将来给反思层当输入。
+    """
+
+    async def record(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        message_id: str | None,
+        thought: str,
+        appraisal: str,
+        occurred_at: datetime,
+    ) -> None: ...
+
+
+class AgentReflectionRepository(Protocol):
+    """反思的读写与限流统计。"""
+
+    async def recent(
+        self, *, agent_id: str, subject_id: str, limit: int
+    ) -> Sequence[Reflection]: ...
+
+    async def add(
+        self, reflection: Reflection, *, agent_id: str, subject_id: str, conversation_id: str | None
+    ) -> None: ...
+
+    async def count_since(self, *, agent_id: str, since: datetime) -> int: ...
+
+    async def last_created_at(self, *, agent_id: str, subject_id: str) -> datetime | None: ...
+
+
+class MindContext(Protocol):
+    """心智状态需要的**最小**上下文：心情/关系仓储 + 反思仓储。
+
+    刻意不收整个 ``ConversationUnitOfWork``：``MindService`` 只用这两块，
+    把参数收窄之后单元测试可以用轻量替身，而不必伪造一个完整事务上下文
+    ——``cast`` 出来的假 UoW 在 mypy 下永远"对"，只有运行时才 ``AttributeError``。
+
+    用只读属性而不是可变属性声明：可变属性要求替身的类型与协议**完全相同**
+    （不变型），而替身总会多带几个记录用的字段，于是一个字都不兼容。
+    """
+
+    @property
+    def mind(self) -> AgentMindRepository: ...
+
+    @property
+    def reflections(self) -> AgentReflectionRepository: ...
+
+
 class ConversationUnitOfWork(UnitOfWork, Protocol):
     """conversation 模块的事务上下文，向用例暴露共享同一会话的仓储。"""
 
@@ -301,6 +378,9 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     actions: ChatActionRepository
     evidence: EvidenceRepository
     outbox: OutboxRepository
+    mind: AgentMindRepository
+    thoughts: AgentThoughtRepository
+    reflections: AgentReflectionRepository
 
 
 @dataclass(frozen=True, kw_only=True)

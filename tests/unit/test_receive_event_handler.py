@@ -30,6 +30,7 @@ from nexus.modules.conversation.application.receive_event import (
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation, ReceiveOutcome
+from nexus.modules.conversation.domain.mind import Mood, Relationship
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
@@ -106,6 +107,65 @@ class FakeOutbox:
 
 
 @dataclass
+class FakeMind:
+    """本测试不校验心智状态语义，只需满足 Port。"""
+
+    mood: tuple[Mood, datetime] | None = None
+    relationship: Relationship | None = None
+
+    async def load_mood(self, agent_id: str) -> tuple[Mood, datetime] | None:
+        return self.mood
+
+    async def save_mood(self, agent_id: str, mood: Mood, *, now: datetime) -> None:
+        self.mood = (mood, now)
+
+    async def load_relationship(self, *, agent_id: str, channel_user_id: str) -> Any:
+        return self.relationship
+
+    async def save_relationship(
+        self,
+        *,
+        agent_id: str,
+        channel_user_id: str,
+        relationship: Relationship,
+        now: datetime,
+    ) -> None:
+        self.relationship = relationship
+
+
+@dataclass
+class FakeThoughts:
+    rows: list[dict[str, Any]] = field(default_factory=list)
+
+    async def record(self, **kwargs: Any) -> None:
+        self.rows.append(kwargs)
+
+
+@dataclass
+class FakeReflections:
+    rows: list[Any] = field(default_factory=list)
+
+    async def recent(self, *, agent_id: str, subject_id: str, limit: int) -> list[Any]:
+        return self.rows[:limit]
+
+    async def add(
+        self,
+        reflection: Any,
+        *,
+        agent_id: str,
+        subject_id: str,
+        conversation_id: str | None,
+    ) -> None:
+        self.rows.append(reflection)
+
+    async def count_since(self, *, agent_id: str, since: datetime) -> int:
+        return 0
+
+    async def last_created_at(self, *, agent_id: str, subject_id: str) -> datetime | None:
+        return None
+
+
+@dataclass
 class FakeStates:
     """本测试不校验 World State 语义，只需满足 Port。"""
 
@@ -168,6 +228,13 @@ class FakeUnitOfWork:
         self.budgets = FakeBudgets()
         self.actions = FakeActions()
         self.outbox = FakeOutbox()
+        # 心智状态三件套：这条链路（收事件）根本不用它们，但**必须存在**。
+        # 用 ``cast(ConversationUnitOfWork, fake)`` 绕过了类型检查，
+        # 将来任何一处顺手访问到都会在运行时 ``AttributeError``——
+        # 而那些访问往往在异常分支里，表现是"偶发 500"，极难复现。
+        self.mind = FakeMind()
+        self.thoughts = FakeThoughts()
+        self.reflections = FakeReflections()
         self.committed = False
         self.rolled_back = False
         self._snapshot: tuple[Any, ...] | None = None

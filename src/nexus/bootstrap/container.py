@@ -22,6 +22,13 @@ from nexus.modules.conversation.application.auto_reply import (
     MonthlyBudgetExceeded,
 )
 from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
+from nexus.modules.conversation.application.mind import (
+    MindConfig,
+    MindService,
+    ReflectionConfig,
+    ReflectionRunner,
+    ReflectionWriter,
+)
 from nexus.modules.conversation.application.produce_response import ProduceResponseHandler
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
 from nexus.modules.conversation.application.reply import (
@@ -220,6 +227,20 @@ def build_container(
             if settings.claim_check_enabled and (bool(configured) or llm is not None)
             else None
         ),
+        # 心智状态：心情随每轮演化、关系按人积累、独白落库。
+        # agent_id 用渠道身份（没有就用 "self"）：它只是心情行的主键，
+        # 不参与任何身份判定。
+        mind=(
+            MindService(
+                MindConfig(
+                    enabled=settings.mind_enabled,
+                    agent_id=settings.agent_channel_user_id or "self",
+                    utc_offset_hours=settings.mind_utc_offset_hours,
+                )
+            )
+            if settings.mind_enabled
+            else None
+        ),
     )
 
     # 记忆门面：身份解析来自 identity 模块（只经它的 api），事实存储在本模块。
@@ -302,6 +323,19 @@ def build_container(
     # 发出去的消息当新入站消息再回一遍。这里不抛错——本地只做接入调试时
     # 关掉自动回复是合理用法——但会在 /health 里显式暴露未就绪。
     auto_reply_worker: AutoReplyWorker | None = None
+    reflection_runner: ReflectionRunner | None = None
+    if settings.mind_enabled and (bool(configured) or llm is not None):
+        reflection_runner = ReflectionRunner(
+            uow_factory,
+            ReflectionWriter(
+                resolved_llm,
+                resolved_clock,
+                agent_id=settings.agent_channel_user_id or "self",
+                utc_offset_hours=settings.mind_utc_offset_hours,
+                config=ReflectionConfig(model=settings.llm_model),
+            ),
+            resolved_clock,
+        )
     if settings.auto_reply_enabled and settings.agent_channel_user_id:
         auto_reply_worker = AutoReplyWorker(
             source=SqlPendingMessageQuery(session_factory),
@@ -322,6 +356,7 @@ def build_container(
                 if settings.interest_open and embedding_provider is not None
                 else None
             ),
+            reflection=reflection_runner,
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
                 persona=load_persona(settings.agent_persona_file),

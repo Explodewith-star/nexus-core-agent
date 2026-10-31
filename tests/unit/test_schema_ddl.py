@@ -25,6 +25,11 @@ EXPECTED_TABLES = {
     "messages",
     "autonomy_budgets",
     "chat_actions",
+    # conversation · 心智状态（M1-M6）
+    "agent_moods",
+    "relationship_states",
+    "agent_thoughts",
+    "agent_reflections",
     # identity
     "persons",
     "channel_identities",

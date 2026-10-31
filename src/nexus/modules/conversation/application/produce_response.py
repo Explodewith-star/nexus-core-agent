@@ -36,6 +36,7 @@ from nexus.modules.conversation.application.claim_extraction import (
     drop_claims,
 )
 from nexus.modules.conversation.application.evidence import Downgrade, verify_claims
+from nexus.modules.conversation.application.mind import MindService
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
     EvidenceItem,
@@ -55,6 +56,7 @@ from nexus.modules.conversation.application.response import (
     total_cost_micro_usd,
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
+from nexus.modules.conversation.domain.mind import parse_appraisal
 from nexus.modules.conversation.domain.output_policy import (
     Claim,
     DisclosureScope,
@@ -148,6 +150,13 @@ class ProduceResponseCommand:
     """
     batch_size: int = 1
     """本批一共几条消息。>1 时 Prompt 会明确要求"一起回一条，别逐条回"。"""
+    channel_user_id: str | None = None
+    """这次说话的人在渠道侧的身份。用于查"她对这个人有多熟"。
+
+    ``None`` 表示不注入关系状态（心情仍然注入）。刻意不默认取
+    ``command.message.sender_channel_user_id``：聚合批次里批尾未必是"那个
+    该被记住的人"，由调用方明确指定比隐式推导可靠。
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -169,11 +178,14 @@ class ProduceResponseHandler:
         pipeline: ReplyPipeline,
         *,
         claim_extractor: ClaimExtractor | None = None,
+        mind: MindService | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._pipeline = pipeline
         self._claim_extractor = claim_extractor
+        #: ``None`` = 没接入心智状态，回复与引入之前逐字节一致。
+        self._mind = mind
 
     async def handle(
         self, command: ProduceResponseCommand
@@ -183,6 +195,12 @@ class ProduceResponseHandler:
         try:
             async with self._uow_factory() as uow:
                 state, budget_created, budget = await _load_state_and_budget(uow, command, now)
+
+                snapshot = (
+                    await self._mind.load(uow, channel_user_id=command.channel_user_id, now=now)
+                    if self._mind is not None
+                    else None
+                )
 
                 verified = await verify_claims(
                     command.claims,
@@ -211,6 +229,7 @@ class ProduceResponseHandler:
                         quota=command.quota,
                         addressed_to=command.addressed_to,
                         batch_size=command.batch_size,
+                        mind=snapshot.render() if snapshot is not None else "",
                     )
                 )
                 if not isinstance(outcome, Ok):
@@ -249,6 +268,20 @@ class ProduceResponseHandler:
                             event_type="response.ready",
                             payload=response.model_dump(mode="json"),
                         )
+                    )
+
+                # 独白与状态**在 outbox 之后**：它们再重要也不能让回复发不出去。
+                await _record_thought(uow, command, reply, now)
+                if self._mind is not None and reply.draft is not None:
+                    await self._mind.observe(
+                        uow,
+                        channel_user_id=command.channel_user_id,
+                        appraisal=parse_appraisal(reply.draft.feeling),
+                        now=now,
+                        snapshot=snapshot,
+                        # 只有真的说了话才算一次互动。沉默时心情照样变，
+                        # 但关系不前进——见 ``MindService.observe``。
+                        spoke=sendable,
                     )
 
                 await uow.commit()
@@ -406,6 +439,26 @@ class ProduceResponseHandler:
             # 连审计都写不进去只能交给上层日志，绝不能因此抛出去
             # ——否则调用方会以为"放弃"也失败了，可能触发另一轮重试。
             return
+
+
+async def _record_thought(
+    uow: ConversationUnitOfWork,
+    command: ProduceResponseCommand,
+    reply: ReplyOutcome,
+    now: datetime,
+) -> None:
+    """把内心独白落库。**空独白不落行**——占位空行只会让"她想过什么"变成噪音。"""
+    draft = reply.draft
+    if draft is None or not draft.thought.strip():
+        return
+    await uow.thoughts.record(
+        tenant_id=command.tenant_id,
+        conversation_id=command.conversation_id,
+        message_id=reply.decision.message_id,
+        thought=draft.thought.strip(),
+        appraisal=draft.feeling or "neutral",
+        occurred_at=now,
+    )
 
 
 async def _load_state_and_budget(

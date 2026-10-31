@@ -129,6 +129,12 @@ class StableBlocks:
 class DynamicBlocks:
     """变动后缀。每轮都可能不同。"""
 
+    mind: str = ""
+    """她此刻的状态：时段、心情、对这个人有多熟、（猜测性的）反思。
+
+    放在**最前面**：它是"现在"，而记忆和历史都是"之前"。实测过把状态
+    塞在末尾，模型读到它时回复的骨架已经定了，状态只剩装饰作用。
+    """
     memory: str = ""
     recent_messages: str = ""
     recalled_messages: str = ""
@@ -159,6 +165,7 @@ def assemble_prompt(stable: StableBlocks, dynamic: DynamicBlocks) -> AssembledPr
         )
 
     sections = [
+        (f"## 此刻的你\n{dynamic.mind}", dynamic.mind),
         (f"## 相关记忆\n{dynamic.memory}", dynamic.memory),
         # 按时间顺序排：更早的召回内容在「最近对话」之前，且都与「本轮要求」隔开，
         # 否则模型会把很久以前的事当成刚发生的。

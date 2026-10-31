@@ -185,6 +185,81 @@ class FakeOutbox:
         self.rows.append(message)
 
 
+@dataclass
+class FakeMind:
+    """心情 / 关系的替身。语义与 ``SqlAgentMindRepository`` 一致。"""
+
+    mood: tuple[Any, datetime] | None = None
+    relationship: Any = None
+    saved_moods: list[Any] = field(default_factory=list)
+    saved_relationships: list[Any] = field(default_factory=list)
+
+    async def load_mood(self, agent_id: str) -> tuple[Any, datetime] | None:
+        return self.mood
+
+    async def save_mood(self, agent_id: str, mood: Any, *, now: datetime) -> None:
+        self.saved_moods.append(mood)
+        self.mood = (mood, now)
+
+    async def load_relationship(self, *, agent_id: str, channel_user_id: str) -> Any:
+        return self.relationship
+
+    async def save_relationship(
+        self, *, agent_id: str, channel_user_id: str, relationship: Any, now: datetime
+    ) -> None:
+        self.saved_relationships.append(relationship)
+        self.relationship = relationship
+
+
+@dataclass
+class FakeThoughts:
+    rows: list[dict[str, Any]] = field(default_factory=list)
+
+    async def record(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        message_id: str | None,
+        thought: str,
+        appraisal: str,
+        occurred_at: datetime,
+    ) -> None:
+        self.rows.append(
+            {
+                "tenant_id": tenant_id,
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "thought": thought,
+                "appraisal": appraisal,
+            }
+        )
+
+
+@dataclass
+class FakeReflections:
+    rows: list[Any] = field(default_factory=list)
+
+    async def recent(self, *, agent_id: str, subject_id: str, limit: int) -> list[Any]:
+        return self.rows[:limit]
+
+    async def add(
+        self,
+        reflection: Any,
+        *,
+        agent_id: str,
+        subject_id: str,
+        conversation_id: str | None,
+    ) -> None:
+        self.rows.append(reflection)
+
+    async def count_since(self, *, agent_id: str, since: datetime) -> int:
+        return sum(1 for row in self.rows if row.created_at >= since)
+
+    async def last_created_at(self, *, agent_id: str, subject_id: str) -> datetime | None:
+        return self.rows[-1].created_at if self.rows else None
+
+
 class FakeUnitOfWork:
     """带快照回滚的事务替身，语义与真实 UoW 一致。"""
 
@@ -194,6 +269,9 @@ class FakeUnitOfWork:
         self.actions = FakeActions()
         self.evidence = FakeEvidence()
         self.outbox = FakeOutbox()
+        self.mind = FakeMind()
+        self.thoughts = FakeThoughts()
+        self.reflections = FakeReflections()
         self.committed = False
         self.rolled_back = False
         self._snapshot: tuple[Any, ...] | None = None
@@ -207,13 +285,27 @@ class FakeUnitOfWork:
             list(self.actions.rows),
             set(self.evidence.existing),
             list(self.outbox.rows),
+            list(self.mind.saved_moods),
+            list(self.mind.saved_relationships),
+            list(self.thoughts.rows),
+            list(self.reflections.rows),
         )
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         if self.committed:
             return
-        states, budgets, actions, evidence, outbox = self._snapshot or ({}, {}, [], set(), [])
+        (
+            states,
+            budgets,
+            actions,
+            evidence,
+            outbox,
+            saved_moods,
+            saved_relationships,
+            thoughts,
+            reflections,
+        ) = self._snapshot or ({}, {}, [], set(), [], [], [], [], [])
         self.states.rows.clear()
         self.states.rows.update(states)
         self.budgets.rows.clear()
@@ -221,6 +313,10 @@ class FakeUnitOfWork:
         self.actions.rows = list(actions)
         self.evidence.existing = set(evidence)
         self.outbox.rows = list(outbox)
+        self.mind.saved_moods = list(saved_moods)
+        self.mind.saved_relationships = list(saved_relationships)
+        self.thoughts.rows = list(thoughts)
+        self.reflections.rows = list(reflections)
         self.rolled_back = True
 
     async def commit(self) -> None:

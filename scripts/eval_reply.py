@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -70,7 +71,54 @@ THRESHOLDS: dict[str, float] = {
     "truncated_rate": 0.25,
     "hard_cut_rate": 0.05,
     "degenerate_rate": 0.02,
+    # M0：跨轮复读。门槛对应"二十条里最多四条在重复自己"——
+    # 真机实测出现过同一句「臭肥鱼」连回两条，那种程度一眼就能看出来。
+    "sentence_reuse_rate": 0.20,
 }
+
+
+#: 判定"两句话是同一句"时忽略的东西。标点和空白不计，
+#: 但**不忽略**语气词——「好呀」「好哦」应该算两句不同的话。
+_SENTENCE_SPLIT = re.compile(r"[。！？!?…\n]+")
+_PUNCT = re.compile(r"[\s，,。．.!！?？~～、；;：:\"'“”‘’（）()【】\[\]…—\-]+")
+
+
+def _sentences(text: str) -> list[str]:
+    return [item.strip() for item in _SENTENCE_SPLIT.split(text) if len(item.strip()) >= 3]
+
+
+def _normalize_for_repeat(text: str) -> str:
+    return _PUNCT.sub("", text)
+
+
+def _reuse_report(texts: list[str]) -> tuple[float, int, float]:
+    """跨轮复读的三个指标。
+
+    为什么必须单独立这一项：项目里所有其它指标都在衡量"这一条对不对"，
+    而"机械感"的来源恰恰是**跨多条看**才显现的——每一条单独看都没问题，
+    连着看才发现她一直在用同一个句式开场。这是 M0 里唯一能直接量化
+    "像不像人"的指标。
+
+    返回 ``(复用率, 最多重复次数, 平均句数)``。
+    """
+    sentences = [s for text in texts for s in _sentences(text)]
+    if not sentences:
+        return 0.0, 0, 0.0
+
+    normalized = [_normalize_for_repeat(sentence) for sentence in sentences]
+    counts: dict[str, int] = {}
+    for item in normalized:
+        if len(item) < 4:  # 太短的不算复读（"嗯""好的"本来就该重复）
+            continue
+        counts[item] = counts.get(item, 0) + 1
+
+    repeats = {key for key, count in counts.items() if count > 1}
+    reused = sum(1 for item in normalized if item in repeats)
+    return (
+        round(reused / len(normalized), 4),
+        max(counts.values(), default=0),
+        round(len(sentences) / max(len(texts), 1), 2),
+    )
 
 
 #: 「模型其实没看到内容」的指纹。用来抓 Prompt 装配断链——
@@ -285,6 +333,7 @@ def _summarize(results: list[CaseResult], cases: dict[str, dict[str, Any]]) -> d
         return round(count / total, 4) if total else 0.0
 
     spoke = [r for r in results if r.spoke]
+    reuse_rate, max_repeat, avg_sentences = _reuse_report([r.text for r in spoke])
     metrics = {
         "cases": len(results),
         "must_reply": len(must_reply),
@@ -298,6 +347,11 @@ def _summarize(results: list[CaseResult], cases: dict[str, dict[str, Any]]) -> d
         "truncated_rate": rate(len(truncated), len(spoke)),
         "hard_cut_rate": rate(len(hard_cut), len(spoke)),
         "degenerate_rate": rate(len(degenerate), len(spoke)),
+        # M0：机械感的唯一可量化代理。复用率是"多少句子在别处出现过"，
+        # 重复次数是"同一句最多重复了几遍"，平均句数是"一顿说几句"。
+        "sentence_reuse_rate": reuse_rate,
+        "max_sentence_repeat": max_repeat,
+        "avg_sentences_per_turn": avg_sentences,
         "error_count": len(errors),
         "cost_micro_usd": sum(r.cost_micro_usd for r in results),
     }
@@ -406,10 +460,13 @@ async def _amain(argv: list[str]) -> int:
         "truncated_rate",
         "hard_cut_rate",
         "degenerate_rate",
+        "sentence_reuse_rate",
     ):
         limit = THRESHOLDS[name]
         flag = "OK " if float(metrics[name]) <= limit else "FAIL"  # type: ignore[arg-type]
         print(f"{flag} {name:18} {metrics[name]:>8}  (门槛 <= {limit})")
+    print(f"     同一句最多重复   {metrics['max_sentence_repeat']}")
+    print(f"     每轮平均句数     {metrics['avg_sentences_per_turn']}")
     print(f"     成本             {metrics['cost_micro_usd']} 微美元")
     print(f"     错误             {metrics['error_count']}")
     print(f"\n报告：{args.out}")

@@ -38,6 +38,7 @@ from typing import Any
 
 import structlog
 
+from nexus.modules.conversation.application.mind import ReflectionRunner
 from nexus.modules.conversation.application.ports import (
     ConversationHistoryQuery,
     ConversationMemory,
@@ -677,6 +678,7 @@ def to_produce_command(
     batch: Sequence[PendingMessage] = (),
     batch_text: str = "",
     overflow: Sequence[str] = (),
+    channel_user_id: str | None = None,
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -735,6 +737,7 @@ def to_produce_command(
         batch_size=len(items),
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
+        channel_user_id=channel_user_id,
     )
 
 
@@ -766,6 +769,7 @@ class AutoReplyWorker:
         send_ledger: SendLedgerQuery | None = None,
         interest_profile: InterestProfile | None = None,
         interest_scorer: InterestScorer | None = None,
+        reflection: ReflectionRunner | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -781,6 +785,8 @@ class AutoReplyWorker:
         self._quota = SendQuotaPolicy(config.quota)
         self._interest_profile = interest_profile
         self._interest_scorer = interest_scorer
+        #: ``None`` = 不做反思。反思是**后台增强**，没有它回复照样工作。
+        self._reflection = reflection
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
@@ -875,6 +881,7 @@ class AutoReplyWorker:
             batch=merged,
             batch_text=batch_text,
             overflow=turn.dropped,
+            channel_user_id=item.sender_channel_user_id,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -905,6 +912,10 @@ class AutoReplyWorker:
         for member in turn.items:
             await self._observe(member, history)
             await self._index(member)
+
+        # 反思放在最后：回复已经在 outbox 里了，通道会自己取走。
+        # 多出来的这一次调用只延后**下一条**消息，且每天最多 3 次。
+        await self._reflect(item, history_messages, history)
 
         return AutoReplyTick(
             scanned=len(pending),
@@ -943,6 +954,23 @@ class AutoReplyWorker:
             replied=forced_result.value.sendable,
             reason_code=intercept.action,
             covered=(item.message_id,),
+        )
+
+    async def _reflect(
+        self,
+        item: PendingMessage,
+        history_messages: Sequence[HistoryMessage],
+        history: str,
+    ) -> None:
+        """私聊才反思。群聊里一段记录有七八个人，从混在一起的文本里总结
+        "这个人"必然张冠李戴，而错的关系判断会进 prompt 影响**所有**回复。"""
+        if self._reflection is None or item.conversation_kind is not ConversationKind.DIRECT:
+            return
+        await self._reflection.run(
+            conversation_id=item.conversation_id,
+            channel_user_id=item.sender_channel_user_id,
+            recent=history_messages,
+            transcript=history,
         )
 
     async def _resolve_turn(self, head: PendingMessage) -> PendingTurn:

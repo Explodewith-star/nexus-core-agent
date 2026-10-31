@@ -56,6 +56,8 @@ class ReplyGenerationConfig(ValueObject):
 _TOKENS_PER_CHAR = 1.6
 #: JSON 外壳 + reason 字段的余量。
 _JSON_OVERHEAD_TOKENS = 96
+#: 内心独白 + 自评的余量。thought 上限 80 字，1 汉字 ≈ 1.5 token。
+_THOUGHT_TOKENS = 160
 #: 模型超出字数上限的余量倍数。理由见 :func:`output_token_budget`。
 _OVERSHOOT_FACTOR = 2.0
 #: 一条回复最多拆成几条发。**硬上限**：分条是"同会话连发"，与封号风险
@@ -80,7 +82,11 @@ def output_token_budget(max_chars: int, configured: int) -> int:
     （按实际输出计费），换来的是 JSON 一定完整收尾；真正的裁字交给
     :func:`_truncate` 在句子边界做，那是"少说一句"，不是"什么都不说"。
     """
-    needed = int(max_chars * _TOKENS_PER_CHAR * _OVERSHOOT_FACTOR) + _JSON_OVERHEAD_TOKENS
+    needed = (
+        int(max_chars * _TOKENS_PER_CHAR * _OVERSHOOT_FACTOR)
+        + _JSON_OVERHEAD_TOKENS
+        + _THOUGHT_TOKENS
+    )
     return max(configured, needed)
 
 
@@ -101,6 +107,20 @@ class ReplyDraft:
     ``text`` 仍是全文（陈述核验、字数统计都基于它）；parts 只决定"怎么发"。
     任何改写正文的环节都必须把 parts 清空，否则会发出被改过的旧分段。
     """
+    thought: str = ""
+    """内心独白。**永远不发送**，只落 ``agent_thoughts``。
+
+    为什么和回复同一次调用产出：多一次调用就多一份延迟和成本，而
+    "边想边说"本来就该是同一件事。代价是独白只有一次机会，写不写得出
+    取决于模型——所以它是锦上添花，任何环节读不到它都必须能继续。
+    """
+    feeling: str = "neutral"
+    """这一轮让她什么感觉，取值见 ``domain.mind.Appraisal``。
+
+    由模型自评而不是由代码猜关键词："滚"出现在"滚动重启"里的误判，
+    比不做情绪判断更伤拟人感。代码只负责把它限制在闭集里、并且**只**用它
+    演化状态，不让它反过来决定发不发。
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -119,6 +139,8 @@ class GenerateReplyCommand:
     memory: str = ""
     recent_messages: str = ""
     recalled_messages: str = ""
+    mind: str = ""
+    """此刻的状态（时段 / 心情 / 熟络 / 反思）。空串表示不注入。"""
     addressed_to: str = ""
     """当前发言人在历史里的称呼（``成员2``）。空串表示不标。"""
     batch_size: int = 1
@@ -156,6 +178,7 @@ class ReplyGenerator:
         prompt = assemble_prompt(
             command.stable,
             DynamicBlocks(
+                mind=command.mind,
                 memory=command.memory,
                 recent_messages=command.recent_messages,
                 recalled_messages=command.recalled_messages,
@@ -207,6 +230,8 @@ class ReplyGenerator:
                 reason=parsed.reason,
                 truncated=parsed.truncated,
                 parts=parsed.parts,
+                thought=parsed.thought,
+                feeling=parsed.feeling,
             )
         )
 
@@ -247,9 +272,15 @@ class ReplyGenerator:
             f"回复理由：{command.decision.reason.value}",
             f"字数上限：{max_chars} 字。**必须真的控制在这个长度内**——写超的部分会被"
             "直接截掉，对方只会看到半句话。宁可少说一层意思，也不要写到一半被砍。",
-            '输出 JSON：{"should_send": true/false, "reply": "...", "reason": "..."}',
+            '输出 JSON：{"should_send": true/false, "thought": "...", "feeling": "...", '
+            '"reply": "...", "reason": "..."}',
+            "`thought`：你心里那一下的真实反应，一到两句口语，**不会发给任何人**，"
+            "所以不用客套、不用解释、可以刻薄。不要写「用户」「对话」「需要回复」这类词。",
+            "`feeling`：这一轮给你的感觉，只能从这几个里挑一个——"
+            "neutral / pleased / warmed / annoyed / hurt / tired。",
             "**超过两句话就必须分条**：改用 "
-            '{"should_send": true, "parts": ["第一段", "第二段"], "reason": "..."}，'
+            '{"should_send": true, "thought": "...", "feeling": "...", '
+            '"parts": ["第一段", "第二段"], "reason": "..."}，'
             f"每段一到两句、最多 {MAX_REPLY_PARTS} 段。"
             "真人在微信里不会把五六句话打成一大坨。只有一两句能说完的才用 reply。",
         ]
@@ -277,6 +308,8 @@ class _ParsedReply:
     reason: str
     truncated: bool
     parts: tuple[str, ...] = ()
+    thought: str = ""
+    feeling: str = "neutral"
 
 
 def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _ParsedReply | None:
@@ -306,15 +339,32 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
     reason = payload.get("reason", "")
     reason_text = reason.strip() if isinstance(reason, str) else ""
 
+    # 独白与自评都是"顺手给的"，缺了不算协议违规——为它们判失败会让
+    # 一次本可以正常发出的回复被丢弃，代价远高于少记一条独白。
+    raw_thought = payload.get("thought", "")
+    thought_text = " ".join(raw_thought.split())[:200] if isinstance(raw_thought, str) else ""
+    raw_feeling = payload.get("feeling", "neutral")
+    feeling_text = raw_feeling.strip().lower() if isinstance(raw_feeling, str) else "neutral"
+
     # 分条时以 parts 为准，reply 只是兜底；两者都不给就等于空回复。
     text = _normalize(reply or "\n".join(parts))
     if not should_send:
         return _ParsedReply(
-            text="", suppressed=True, reason=reason_text or "model_declined", truncated=False
+            text="",
+            suppressed=True,
+            reason=reason_text or "model_declined",
+            truncated=False,
+            thought=thought_text,
+            feeling=feeling_text,
         )
     if not text:
         return _ParsedReply(
-            text="", suppressed=True, reason=reason_text or "empty_reply", truncated=False
+            text="",
+            suppressed=True,
+            reason=reason_text or "empty_reply",
+            truncated=False,
+            thought=thought_text,
+            feeling=feeling_text,
         )
 
     # 模型被 token 上限截断时，最后一句往往是半截（实测出现过只剩一个 "5."）。
@@ -338,6 +388,8 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
         reason=reason_text,
         truncated=was_truncated,
         parts=parts,
+        thought=thought_text,
+        feeling=feeling_text,
     )
 
 

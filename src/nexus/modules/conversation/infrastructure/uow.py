@@ -12,6 +12,9 @@ from typing import Self
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.application.ports import (
+    AgentMindRepository,
+    AgentReflectionRepository,
+    AgentThoughtRepository,
     AutonomyBudgetRepository,
     ChatActionRepository,
     ConversationRepository,
@@ -22,6 +25,9 @@ from nexus.modules.conversation.application.ports import (
     OutboxRepository,
 )
 from nexus.modules.conversation.infrastructure.repositories import (
+    SqlAgentMindRepository,
+    SqlAgentReflectionRepository,
+    SqlAgentThoughtRepository,
     SqlAutonomyBudgetRepository,
     SqlChatActionRepository,
     SqlConversationRepository,
@@ -44,6 +50,9 @@ class SqlAlchemyUnitOfWork:
     actions: ChatActionRepository
     evidence: EvidenceRepository
     outbox: OutboxRepository
+    mind: AgentMindRepository
+    thoughts: AgentThoughtRepository
+    reflections: AgentReflectionRepository
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
@@ -62,6 +71,9 @@ class SqlAlchemyUnitOfWork:
         self.actions = SqlChatActionRepository(session)
         self.evidence = SqlEvidenceRepository(session)
         self.outbox = SqlOutboxRepository(session)
+        self.mind = SqlAgentMindRepository(session)
+        self.thoughts = SqlAgentThoughtRepository(session)
+        self.reflections = SqlAgentReflectionRepository(session)
         return self
 
     async def __aexit__(

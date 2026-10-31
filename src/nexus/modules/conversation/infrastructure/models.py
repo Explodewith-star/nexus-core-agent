@@ -14,6 +14,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -175,4 +176,115 @@ class ChatActionRow(Base):
             postgresql_where=text("target_message_id IS NOT NULL"),
         ),
         CheckConstraint("cost_micro_usd >= 0", name="ck_chat_actions_cost_nonneg"),
+    )
+
+
+# ------------------------------------------------------------------ 心智状态
+#
+# 这四张表与 ``fact_records`` **物理隔离**。理由不是洁癖：事实表里的一行是
+# "用户说过这件事"，要能拿去做证据核验；而心情、印象、猜测是**她的主观**，
+# 一旦混进同一个池子，模型就会开始把"我觉得他可能有点烦我"当成事实复述。
+
+
+class AgentMoodRow(Base):
+    """全局心情快照（单行）。``agent_id`` 用渠道身份，没人时用 ``self``。
+
+    必须持久化：内存里的心情一重启就归零，而"昨天被气到、今天还没缓过来"
+    正是让状态显得真实的那部分。
+    """
+
+    __tablename__ = "agent_moods"
+
+    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    valence: Mapped[float] = mapped_column(Float, nullable=False)
+    arousal: Mapped[float] = mapped_column(Float, nullable=False)
+    patience: Mapped[float] = mapped_column(Float, nullable=False)
+    #: 状态已经演化到哪一刻。下次加载时用它算衰减，**不用 created_at**。
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("valence >= -1 AND valence <= 1", name="ck_agent_moods_valence"),
+        CheckConstraint("arousal >= 0 AND arousal <= 1", name="ck_agent_moods_arousal"),
+        CheckConstraint("patience >= 0 AND patience <= 1", name="ck_agent_moods_patience"),
+    )
+
+
+class RelationshipStateRow(Base):
+    """她**对某个人的**印象。一人一行，跨会话共享。
+
+    按 ``channel_user_id`` 而不是按会话：同一个人在私聊和群里是同一个朋友，
+    分成两份会让"私聊很熟、群里陌生"。
+    """
+
+    __tablename__ = "relationship_states"
+
+    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    channel_user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    familiarity: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    warmth: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    interaction_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    last_interaction_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "familiarity >= 0 AND familiarity <= 1", name="ck_relationship_familiarity"
+        ),
+        CheckConstraint("warmth >= -1 AND warmth <= 1", name="ck_relationship_warmth"),
+        CheckConstraint("interaction_count >= 0", name="ck_relationship_count_nonneg"),
+    )
+
+
+class AgentThoughtRow(Base):
+    """内心独白。**永远不会被发出去**。
+
+    ``appraisal`` 同时是状态演化的输入：模型在这一次调用里既说了话，
+    也报了自己什么感觉。合并成一次调用是刻意的——多一次调用就多一份延迟，
+    而"边想边说"本来就该是同一件事的两个产物。
+    """
+
+    __tablename__ = "agent_thoughts"
+
+    thought_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    message_id: Mapped[str | None] = mapped_column(Text)
+    thought: Mapped[str] = mapped_column(Text, nullable=False)
+    appraisal: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_agent_thoughts_conversation_time", "conversation_id", "occurred_at"),
+    )
+
+
+class AgentReflectionRow(Base):
+    """反思：她自己琢磨出来的、关于某个人的判断。
+
+    ``scope`` / ``subject_id`` 一起决定"这条是琢磨谁的"。
+    本期只写 ``person``，``global`` 留给跨会话聚合。
+    """
+
+    __tablename__ = "agent_reflections"
+
+    reflection_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    agent_id: Mapped[str] = mapped_column(Text, nullable=False)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    subject_id: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_id: Mapped[str | None] = mapped_column(Text)
+    insight: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0.5"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        # 注入时要按"这个人 + 最近"取，缺了就是每轮全表扫。
+        Index("ix_agent_reflections_subject", "agent_id", "subject_id", "created_at"),
+        CheckConstraint(
+            "confidence >= 0 AND confidence <= 1", name="ck_agent_reflections_confidence"
+        ),
     )
