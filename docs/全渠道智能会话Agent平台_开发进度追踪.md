@@ -3,7 +3,7 @@
 > 文档性质：唯一进度事实来源（Single Source of Truth for progress）  
 > 更新规则：每完成一项或新增欠账，必须更新本文件；不依赖对话记忆追溯  
 > 最后更新：2026-10-31  
-> 当前基线：**552 个测试全绿（主仓 380 unit+contract / 70 integration / 3 live，通道包 98），9 条分层契约 KEPT**  
+> 当前基线：**592 个测试全绿（主仓 415 unit+contract / 76 integration / 3 live / 通道包 98），9 条分层契约 KEPT**  
 > `gate.py --full` 自动跑 450（不含 live）；live 需手工 `uv run pytest -m live tests/integration/test_live_llm.py`  
 > **下次继续请直接跳到 [§9 下次继续的入口](#9-下次继续的入口)**
 
@@ -18,7 +18,7 @@
 | **P2** 世界状态 + 决策 | reducer + 自治预算 + 参与决策 | ✅ 完成 | 100% |
 | **P3** 微信通道 | 只读 + dry 发送 | ✅ 采集/决策/生成/真实发送/还原窗口全链路打通 | 100% |
 | **P4** 生成 + 证据 + 披露 | 决策→生成→门禁→响应 | 🟢 仅剩 R3/R5（依赖 P5） | 99% |
-| **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 领域层完成 | 35% |
+| **P5** 记忆治理 + 检索 | 候选→验证→事实→遗忘 | 🟡 抽取/落库/画像注入已通，缺检索与遗忘 | 60% |
 | **P6** 可观测 | Trace、成本核算、评估、Console | 🟡 追踪层完成 | 30% |
 | **P7** 官方通道 | 企微 / 微信客服 | 🟡 能力协商已完成 | 20% |
 
@@ -97,7 +97,7 @@
 ✅ 自动回复桥接（`AutoReplyWorker`：扫 `messages` 找未决策消息，逐条走完整链路）
 ```
 
-### P5 记忆治理（领域层已完成的规则）
+### P5 记忆治理（领域层 + 抽取/落库/画像注入已通）
 
 ```text
 ✅ TrustLevel L0-L5（can_assert_fact / requires_review / never_fact 语义属性）
@@ -105,16 +105,38 @@
 ✅ MemoryValidator（6 条规则，源码与否定标记可配置）
 ✅ FactRecord / FactLedger（publish / supersede / retract，构造期校验唯一 ACTIVE）
 ✅ ForgetRequest + ForgetTarget（默认覆盖 7 处清理点，审计留痕不可删）
+✅ 受控谓词词表（14 个，标量/集合两套语义）+ 隐私黑名单 + 打码（P5-R0）
+✅ 身份解析（uuid5 确定性派生 channel_identities，不再有"先查再插"竞态）（P5-R1）
+✅ MemoryCandidate 抽取用例（LLM → 解析 → 隐私过滤 → 验证 → 落库）（P5-R1）
+✅ 事实落库与查询（fact_records 仓储，改口走 supersede，集合走并集）（P5-R4）
+✅ 画像注入（describe 渲染成"称呼/城市/爱好…"拼进回复 Prompt）+ 回复落库后抽取（P5-R4）
 ```
+
+**实现要点（改这块之前先看）**
+
+- **谓词封闭**：模型不许自由扩展 predicate。词表在 `knowledge/domain/taxonomy.py`，
+  自由扩展会让一年后出现几万个拼写不同的谓词，检索与聚合全废。
+- **集合谓词只能"更新成并集"**：`uq_fact_records_active` 这条部分唯一索引规定
+  「同一 (subject, predicate) 至多一条 ACTIVE」，所以"他又多了一个爱好"不能插第二行。
+- **一次观察内先按谓词收敛**：标量取置信度最高的一条（两条冲突值本身有歧义，
+  全留还会让第二次 supersede 撞上同一时间戳），集合先并成一条（否则同一条消息
+  产出"被取代的旧并集 + 新并集"两行）。
+- **落库顺序不能反**：`memory_candidates.resulting_fact_id` 是外键指向 `fact_records`，
+  必须先写事实再写候选，反过来直接 `ForeignKeyViolation`（与"新会话先 save
+  conversation 再 add message"同源，内存替身测试抓不到）。
+- **隐私：值敏感才拒绝整条，原文只打码**。一句话里顺带提了手机号不该连带丢掉
+  "我喜欢摄影"，但手机号绝不能写进 `text_snippet`。
+- **V1 只抽"说话人说自己"**：第三人称是 L4，需人工审核，抽取器把主语锁死成说话人。
+- **同秒改口**：微信 `create_time` 只到秒，新旧事实 `valid_from` 可能相同，
+  而领域层要求有效期非零长，所以 supersede 时把生效时间推到旧事实 +1 秒。
 
 ### P5 未完成项
 
 | 编号 | 欠账 | 阻塞原因 |
 |---|---|---|
-| **P5-R1** | `MemoryCandidate` 抽取用例（LLM 产出候选 → 验证 → 落库） | 需数据库 + P4-R1 || **P5-R2** | Embedding + pgvector 检索（`IEmbeddingProvider` 适配硅基流动） | 需数据库 |
+| **P5-R2** | Embedding + pgvector 检索（`IEmbeddingProvider` 适配硅基流动） | 需 API Key |
 | **P5-R3** | Rerank 与证据组装（`IRerankerProvider`） | 需 P5-R2 |
-| **P5-R4** | 事实落库与查询（`fact_records` 表 + 仓储） | 需数据库 |
-| **P5-R5** | 遗忘执行器（清理向量、图谱投影、摘要、缓存） | 需 P5-R2 |
+| **P5-R5** | 遗忘执行器（清理向量、图谱投影、摘要、缓存） | 需 P5-R2（事实侧可先做） |
 | **P5-R6** | `Claim` 抽取与证据绑定（衔接 P4-R3） | 需 P5-R3 |
 
 ### P6 可观测（追踪层已完成）
@@ -491,6 +513,8 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | 2026-10-31 | **真机复验 P4-R10/R11/R12 时抓到三个新 bug**（都是"代码看着对、跑起来不对"）：① **`max_chars` 是死参数**——它只进了响应里的 `render.max_chars`，生成器仍用自己 config 的 200 截断，于是出现"响应声明 400、正文被砍到 200"的自相矛盾；`ReplyPipelineCommand`/`GenerateReplyCommand` 都没有这个字段，一路断在中间。② **字数上限与 token 上限脱节**——放宽到 400 字但 `max_output_tokens` 仍是 400，模型写到一半被硬砍、JSON 半截、解析失败，同一条消息每秒重试一次连烧 4 次调用。新增 `output_token_budget()` 让两者联动（1 汉字 ≈ 1.6 token + 96 余量）。③ **不可重试的失败在无限重试**——`DomainError` 根本没有 `retryable` 属性（`LlmUnavailableError` 那个只是写进了 `context` 字典没人读）。把 `retryable` 提为一等属性（默认 False，透传 `LlmCallError.retryable`），worker 对不可重试的失败调新增的 `ProduceResponseHandler.abandon()` 写一条 `no_reply / generation_failed:<code>` 切断重试风暴；可重试的仍保持 pending。顺带处理 `finish_reason=length` 时的残句（实测真实回复以 `\n5.` 结尾，发出去就是"消息没写完"），只在被砍的情况下剪掉纯序号残行 |
 | 2026-10-31 | **闭合 P4-R8 + P4-R13**。① **成本从恒为 `null` 到可查询**：`audit.model_calls[].cost_micro_usd` 此前根本没有这个键，跑了十几次真实调用账面上是零。现在按 `ModelPricing`（微美元/百万 token，整数计算，高峰时段自动 ×2）算出来；`chat_actions.cost_micro_usd` 记一次决策的**汇总值**，可直接 `SELECT sum()`。顺手修掉一个系统性偏低：`sendable=False` 分支原先写死空 audit，于是"模型自己拒说"的决策在账面上是零成本，而那些调用都真的花了钱（实测修前 0、修后 53 微美元）。② **审计码结构化**：`reason_code` 曾写成 `model_suppressed:纯寒暄，无工作技术内容，不值得回复`——自由文本混进机器码，既不能 `GROUP BY` 也不能约束长度。现在审计码只留闭集机器码（`model_suppressed` / `output_policy_blocked:<闭集原因>`），模型原话进新列 `chat_actions.model_reason`。迁移 **0004** 顺带补了两个 2026-10-30 遗漏的索引（`ix_chat_actions_target` / `ix_messages_occurred_at` 当时只改了模型和运行中的库，新环境从迁移建库会缺），`downgrade`→`upgrade` 往返已验证。实测：4 次决策 / 3 次回复 / 合计 718 微美元（$0.000718），`GROUP BY reason_code` 正常。另把 `pricing.py` 从 `shared/infra` 移到 `shared/application`——它是纯计算 + 常量价目表，放在 infra 会迫使"用例层依赖 infra" |
 | 2026-10-31 | **闭合 TD-7**：`OutboxRelay` 之前是「先用一个 session 裸 `SELECT` 领一批 → 关掉 → 逐条投递 → 每条再开 session 标记」，三步之间没有任何锁。两个实例同时跑就会读到同一批未投递行，同一条事件进 stream 两次。现在整批在**一个事务**里完成「`SELECT ... FOR UPDATE SKIP LOCKED` 领取 → 投递 → 标记」，锁持有到 commit，别人捡不到正在发的行；`SKIP LOCKED` 让并发实例直接跳过被锁的行去取后面的，不排队。`_mark_failed` 改为在调用方事务内退避（原先另开 session 会撞上自己持有的行锁，直接死锁）。新增并发测试：10 条事件、两个 relay 同时 `run_once`，断言合计恰好投递 10 条且无重复。代价是 Redis 慢时行锁持有更久，但只锁 `outbox` 已有行，业务侧插入不受影响 |
+| 2026-10-31 | **闭合 P5-R0 / P5-R1 / P5-R4：记忆治理能用了**。① **谓词受控**（14 个，标量 8 / 集合 6）：自由扩展会让一年后出现几万个拼写不同的 predicate，检索与聚合全废；词表刻意偏离「职场档案」，面向水群场景（`interest` / `fandom` / `favorite_food` / `pet` / `personality_tag` / `mbti` / `zodiac` / `plan` / `dislike` / `city` / `hometown` / `nickname` / `occupation` / `age_group`）。② **集合谓词只能更新成并集**：`uq_fact_records_active` 规定同一 `(subject, predicate)` 至多一条 ACTIVE，"他又多了一个爱好"插第二行会被数据库拒绝。③ **身份用 uuid5 从 `(tenant, instance, channel_user)` 确定性派生**，并发下同一条消息被多个 worker 看到也只产生一个身份，不需要"先查再插"。④ **抽取在回复落库后同步执行**，用 `is_low_information` 预筛闲聊（实测闲聊 0 次模型调用）。⑤ **画像注入回复 Prompt**：`describe` 渲染成「称呼/城市/爱好…」，回复里真的能答出对方名字。⑥ **隐私：值敏感才拒绝整条，原文只打码**——一句话里顺带提了手机号不该连带丢掉"我喜欢摄影"，但手机号绝不能进 `text_snippet` |
+| 2026-10-31 | **记忆落库踩到两个只有真实数据库才暴露的坑**（内存替身测试全绿、真库一跑就炸）：① **候选行先于事实行写库** → `memory_candidates.resulting_fact_id` 外键指向还不存在的 `fact_records` 行，直接 `ForeignKeyViolation`。改成先收集候选、写完成事实、再写候选。与「新会话先 `save()` conversation 再 `add()` message」同源。② **同秒改口**：微信 `create_time` 只到秒，旧事实与本次观察的 `valid_from` 可能完全相同，而领域层要求有效期非零长（`valid_to > valid_from`），supersede 直接抛错、更新丢失。改成把生效时间推到旧事实 +1 秒（已在源数据噪声底噪之上）。另外发现**同一消息里两条集合候选会产出「被取代的旧并集 + 新并集」两行**，改为先按谓词收敛：标量取置信度最高的一条，集合先并成一条。三项都补了集成测试（`test_memory_persistence.py`，6 条，含"故意违反部分唯一索引"的约束测试） |
 
 ---
 
@@ -578,6 +602,22 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | `已操作发送但数据库未确认` | `retryable=False`，**不会重试** | 去微信里人工确认是否已发出 |
 | 完全没反应 | 消息被判 `no_reply` | 查 `chat_actions.reason_code` |
 
+### 9.2b 记忆治理实测（2026-10-31，零风险：真实 DB + 真实 LLM，不碰微信）
+
+用 `build_container()` 直接调 `ConversationMemory.observe/describe`，不经通道、不发消息：
+
+| 输入 | 结果 |
+|---|---|
+| 我叫阿澈，在成都做建筑设计，平时喜欢摄影和爬山 | 4 条 ACTIVE：`nickname=阿澈` / `city=成都` / `occupation=建筑设计` / `interest=摄影、爬山` |
+| （describe） | 「- 称呼：阿澈 / - 职业/身份：建筑设计 / - 所在城市：成都 / - 爱好：摄影、爬山」 |
+| 我上周搬到杭州了，以后叫我澈哥 | 旧的 `city`/`nickname` 变 `superseded` 并关闭有效期，新的两条 ACTIVE |
+| 对了我还喜欢骑行 | `interest` 版本链 = `摄影、爬山`(superseded) → `摄影、爬山、骑行`(active) |
+| 我电话 13800001111，最近开始学吉他，住…人民路 5 号 3 栋 | 只抽到 `interest`，且 `text_snippet` 里没有手机号与门牌 |
+| 今天天气不错啊 | 0 候选（闲聊不产生记忆） |
+
+这次实测抓出两个只有真实数据库才暴露的问题：**候选行先于事实行写库导致外键失败**、
+**同秒改口会让 `valid_to == valid_from` 被领域层拒绝**。两者都补了集成测试。
+
 ### 9.3 未解决问题（按优先级）
 
 | 优先级 | 编号 | 问题 | 为什么重要 |
@@ -589,7 +629,10 @@ docker exec nexus-postgres psql -U nexus -d nexus `
 | ~~P2~~ | ~~P4-R12~~ | ~~`max_chars` 硬编码 200~~ | ✅ 已闭合（默认 400，可配） |
 | ~~P2~~ | ~~P4-R13~~ | ~~`reason_code` 塞模型自由文本~~ | ✅ 已闭合（机器码 + `model_reason` 分列） |
 | ~~P2~~ | ~~P4-R8~~ | ~~成本恒为 `null`~~ | ✅ 已闭合（`ModelPricing` 计算，可 SQL 求和） |
-| P3 | **P5-R1~R6** | 记忆治理整体未做 | 「我是谁」这类问题永远答不了，而这正是产品卖点 |
+| ~~P3~~ | ~~P5-R1 / P5-R4~~ | ~~记忆抽取与落库未做~~ | ✅ 已闭合（受控谓词 + 身份解析 + 抽取 + 画像注入） |
+| P3 | **P5-R2 / P5-R3** | 向量检索与 rerank 未做 | 长对话里只能靠固定画像，历史细节召不回来。**卡在硅基流动 API Key** |
+| P3 | **P5-R5** | 遗忘执行器未做 | 用户说"忘掉这个"目前只能人工改库；事实侧可先做，向量侧随 R2 |
+| P4 | **P5-R6 / P4-R3 / P4-R5** | `Claim` 抽取与证据绑定 | 依赖 P5-R3 的检索结果 |
 
 ### 9.4 三个不要再踩的坑
 
@@ -614,8 +657,11 @@ docker exec nexus-redis redis-cli --scan --pattern "nexus:sent:*"
 5. ✅ P4-R12 max_chars 可配
 6. ✅ P4-R13 reason_code 结构化
 7. ✅ P4-R8  成本聚合
-8. P5-R1~R6 记忆治理        —— 需要单独一轮，是核心卖点
+8. ✅ P5-R0/R1/R4 记忆治理（受控谓词 + 身份解析 + 抽取 + 画像注入）
 9. ✅ TD-7 `OutboxRelay` 加 `SKIP LOCKED`
+10. P5-R5 遗忘执行器（事实侧，不依赖向量）  —— 让"忘掉这个"能真的被用户触发
+11. P5-R2/R3 向量 + rerank               —— 卡硅基流动 API Key
+12. P5-R6 / P4-R3 / P4-R5                —— 依赖 R3
 ```
 
 **P3-R2（媒体下载）与 P7（官方通道）不建议现在做。** 桌面微信通道的天花板是封号而不是功能，在它上面做深度优化收益会随账号风险一起蒸发；P7 需要企业认证，没有认证动不了。

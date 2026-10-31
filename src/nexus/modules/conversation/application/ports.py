@@ -253,3 +253,48 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     actions: ChatActionRepository
     evidence: EvidenceRepository
     outbox: OutboxRepository
+
+
+class ConversationMemory(Protocol):
+    """对某人已有印象的读写。由 knowledge 模块实现，组合根注入。
+
+    会话模块只声明它需要的两个方法，不 import 知识模块的任何内部类型——
+    模块间只经 ``modules.X.api`` 通信，而这是更松的耦合：连 api 都不依赖。
+    """
+
+    async def describe(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        display_name: str | None = None,
+    ) -> str:
+        """返回拼进 Prompt 的「已知信息」文本；没有任何记忆时返回空串。
+
+        **不得抛异常**：记忆是增强项，它坏了最多让回复变笨，
+        不该让整条链路失败。实现方必须自己吞掉异常。
+        """
+        ...
+
+    async def observe(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str,
+        text: str,
+        history: str,
+        occurred_at: datetime,
+        workspace_id: str | None = None,
+        display_name: str | None = None,
+    ) -> object:
+        """把这次对话里的事实记下来。返回实现自定义的结果对象（仅用于日志）。
+
+        同样不得抛异常。
+        """
+        ...

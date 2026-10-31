@@ -74,6 +74,16 @@ class Settings(BaseSettings):
     )
     auto_reply_max_chars: int = Field(default=400, gt=0, description="单条回复字数上限")
 
+    memory_enabled: bool = Field(
+        default=True,
+        description="是否从对话中抽取「关于对方的稳定事实」。关闭则只读已有画像不写。",
+    )
+    memory_history_limit: int = Field(
+        default=8,
+        ge=0,
+        description="抽取时附带的最近对话条数。太多会稀释提示词，太少看不出上下文。",
+    )
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

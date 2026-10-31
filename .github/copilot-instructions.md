@@ -73,6 +73,19 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   同一事务内完成（`fact_records.superseded_by` 就是因此改的）。
 - **新会话首次写消息：先 `conversations.save()` 再 `messages.add()`**。顺序反了直接
   `ForeignKeyViolation`（P1-R2 抓到过）。
+- **同源外键顺序坑：先写 `fact_records` 再写 `memory_candidates`**。候选表的
+  `resulting_fact_id` 外键指向事实表，反过来就是 `ForeignKeyViolation`（P5 抓到过）。
+  这两个坑内存替身测试都抓不到，只有真库会炸——**加落库逻辑必须配一条集成测试**。
+- **`fact_records` 同一 `(subject, predicate)` 至多一条 ACTIVE**（`uq_fact_records_active`
+  部分唯一索引）。所以集合型谓词（爱好这类）只能"更新成并集"再 supersede，不能插第二行；
+  一次观察里同一谓词的候选要先收敛（标量取置信度最高、集合先并集），否则同一条消息会产出
+  "被取代的旧值 + 新值"两行。
+- **supersede 的生效时间必须严格晚于旧事实的 `valid_from`**，否则 `valid_to <= valid_from`
+  被领域层拒绝、更新直接丢失。微信 `create_time` 只到秒，同秒改口很常见，所以抽取侧会把
+  生效时间推到旧事实 +1 秒。**不要删掉这个保护**。
+- **隐私只打码原文、不进事实值**。`contains_forbidden(value)` 命中才拒绝整条候选；
+  消息原文命中时只 `redact()` 掉敏感片段，因为 `text_snippet` 要落库、同时又是"事实来源"
+  的唯一线索。整条丢弃会让"一句话里顺带提了手机号"连带丢掉这句话里所有正常信息。
 - **测试文件名不能跨目录重名**。`tests/unit/x.py` 与 `tests/integration/x.py` 同时存在会让
   mypy 报 "Duplicate module"，且 `pytest` 收集行为不确定。
 - **跑集成测试前必须停掉本地平台服务**。服务的 outbox relay 每秒扫 `outbox` 表，与测试的

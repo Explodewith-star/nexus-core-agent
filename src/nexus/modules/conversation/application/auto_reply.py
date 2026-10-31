@@ -40,6 +40,7 @@ import structlog
 
 from nexus.modules.conversation.application.ports import (
     ConversationHistoryQuery,
+    ConversationMemory,
     HistoryCursor,
     HistoryMessage,
     PendingMessage,
@@ -56,7 +57,10 @@ from nexus.modules.conversation.application.prompt import (
     GROUP_RULES,
     StableBlocks,
 )
-from nexus.modules.conversation.domain.participation import ParticipationSignal
+from nexus.modules.conversation.domain.participation import (
+    ParticipationSignal,
+    is_low_information,
+)
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.result import Err
@@ -252,6 +256,7 @@ def to_produce_command(
     *,
     config: AutoReplyConfig,
     history: str = "",
+    memory: str = "",
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -289,6 +294,8 @@ def to_produce_command(
         ),
         recent_messages=history,
         max_chars=config.max_chars,
+        # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
+        memory=memory,
     )
 
 
@@ -313,6 +320,7 @@ class AutoReplyWorker:
         clock: Clock,
         config: AutoReplyConfig,
         sleep: Callable[[float], Awaitable[None]] | None = None,
+        memory: ConversationMemory | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -320,6 +328,7 @@ class AutoReplyWorker:
         self._clock = clock
         self._config = config
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
+        self._memory = memory
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像人。S311 在此不适用。
         self._random = random.Random(config.random_seed)  # noqa: S311
@@ -344,7 +353,8 @@ class AutoReplyWorker:
         await self._think_delay()
 
         history = await self._load_history(item)
-        command = to_produce_command(item, config=self._config, history=history)
+        memory = await self._describe_memory(item)
+        command = to_produce_command(item, config=self._config, history=history, memory=memory)
         result = await self._produce.handle(command)
         if isinstance(result, Err):
             error = result.error
@@ -363,6 +373,11 @@ class AutoReplyWorker:
                 replied=False,
                 reason_code=f"generation_failed:{error.code}",
             )
+
+        # 抽取放在回复落库**之后**，且不改变本次返回结果：
+        # 记忆是增强项，失败不该影响"这条消息已经处理过"这个事实。
+        await self._observe(item, history)
+
         return AutoReplyTick(
             scanned=len(pending),
             message_id=item.message_id,
@@ -390,6 +405,52 @@ class AutoReplyWorker:
             )
             return ""
         return render_history(messages, agent_id=self._config.agent_channel_user_id)
+
+    async def _describe_memory(self, item: PendingMessage) -> str:
+        """取「关于这个人的已知信息」。失败降级为空串。"""
+        if self._memory is None:
+            return ""
+        try:
+            return await self._memory.describe(
+                tenant_id=item.tenant_id,
+                channel_type=item.channel_type,
+                channel_instance_id=item.channel_instance_id,
+                channel_user_id=item.sender_channel_user_id,
+                seen_at=item.occurred_at,
+            )
+        except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            structlog.get_logger(__name__).warning(
+                "auto_reply.memory_describe_failed", error=str(exc)
+            )
+            return ""
+
+    async def _observe(self, item: PendingMessage, history: str) -> None:
+        """抽取本条消息里的事实。
+
+        低信息量的消息（"嗯""好的""哈哈"）不送抽取：既浪费一次模型调用，
+        也不可能含稳定事实。这个预筛是"每条都抽"与"贵到不敢抽"之间的折中。
+        """
+        if self._memory is None:
+            return
+        text = _text_of(item.content)
+        if not text or is_low_information(text):
+            return
+        try:
+            await self._memory.observe(
+                tenant_id=item.tenant_id,
+                workspace_id=item.workspace_id,
+                channel_type=item.channel_type,
+                channel_instance_id=item.channel_instance_id,
+                channel_user_id=item.sender_channel_user_id,
+                conversation_id=item.conversation_id,
+                text=text,
+                history=history,
+                occurred_at=item.occurred_at,
+            )
+        except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            structlog.get_logger(__name__).warning(
+                "auto_reply.memory_observe_failed", error=str(exc)
+            )
 
     async def _think_delay(self) -> None:
         low, high = self._config.think_delay_seconds
