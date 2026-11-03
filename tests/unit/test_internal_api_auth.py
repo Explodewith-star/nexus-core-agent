@@ -77,3 +77,24 @@ async def test_media_upload_requires_token_even_before_reading_binary() -> None:
         assert response.status_code == 401
     finally:
         await container.aclose()
+
+
+async def test_health_marks_vision_disabled_and_no_image_transfer() -> None:
+    container = build_container(Settings(_env_file=None, vision_enabled=False))
+    app = create_app(container, enable_relay=False, enable_auto_reply=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get("/health")
+        vision = response.json()["vision"]
+        assert vision == {
+            "enabled": False,
+            "ready": False,
+            "status": "disabled",
+            "image_transfer_to_model_enabled": False,
+            "image_store_ready": False,
+            "vision_model_compatible": True,
+        }
+    finally:
+        await container.aclose()

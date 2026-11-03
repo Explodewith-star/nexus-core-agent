@@ -153,17 +153,22 @@ class WechatDbSource:
         session_limit: int = 60,
         message_limit: int = 25,
         image_reader: Callable[[Any, RawMessage], bytes] | None = None,
+        test_chat_id: str = "",
     ) -> None:
         self._db = db
         self._self_wxid = self_wxid
         self._whitelist = whitelist
         self._policy_refresher = policy_refresher
-        self._backlog_seconds = startup_backlog_seconds
+        # WeChat create_time is second-precision; keep the cutoff in the same unit.
+        self._startup_cutoff = int(time.time()) - max(0, startup_backlog_seconds)
         self._session_limit = session_limit
         self._message_limit = message_limit
         self._cursors: dict[str, int] = {}
         self._self_names: tuple[str, ...] | None = None
         self._image_reader = image_reader
+        self._test_chat_id = test_chat_id
+        self._test_chat_session_found: bool | None = None
+        self._test_chat_poll_count = 0
 
     @classmethod
     def open(cls, vendor_path: str = "", **kwargs: Any) -> WechatDbSource:
@@ -189,7 +194,6 @@ class WechatDbSource:
 
     # ------------------------------------------------------------------ 轮询
     def poll(self) -> list[RawMessage]:
-        cutoff = time.time() - max(0, self._backlog_seconds)
         out: list[RawMessage] = []
         access_policy = (
             self._policy_refresher.current_policy() if self._policy_refresher is not None else None
@@ -198,12 +202,31 @@ class WechatDbSource:
         try:
             sessions = self._db.get_sessions(limit=self._session_limit)
         except Exception as exc:
-            LOGGER.warning("读取会话列表失败：%s", exc)
+            if self._test_chat_id:
+                LOGGER.error(
+                    "source.test_chat_sessions_failed error_type=%s",
+                    type(exc).__name__,
+                )
+            else:
+                LOGGER.warning("读取会话列表失败：%s", exc)
             return []
+
+        if self._test_chat_id:
+            found = any(
+                str(session.get("username") or "") == self._test_chat_id for session in sessions
+            )
+            if found != self._test_chat_session_found:
+                LOGGER.info(
+                    "source.test_chat_scope status=%s",
+                    "available" if found else "not_found",
+                )
+                self._test_chat_session_found = found
 
         for session in sessions:
             chat_id = str(session.get("username") or "")
             if not chat_id or chat_id.startswith(_IGNORED_PREFIXES):
+                continue
+            if self._test_chat_id and chat_id != self._test_chat_id:
                 continue
             if access_policy is not None and not access_policy.allows(chat_id):
                 continue
@@ -214,6 +237,7 @@ class WechatDbSource:
             rows = self._read_messages(chat_id)
             chat_name = str(session.get("nick_name") or session.get("remark") or chat_id)
             is_group = chat_id.endswith("@chatroom")
+            emitted_for_test_chat = 0
 
             newest = cursor or 0
             for row in rows:
@@ -227,7 +251,7 @@ class WechatDbSource:
                 # ``_primed`` 标志，只要第一轮 poll 读了会话却读不到消息（微信刚启动
                 # 时解库会失败一两轮），标志就已置位，第二轮会把每个会话最近 25 条
                 # 历史整段当成新消息报上去——实测 50 分钟前的消息全被重放。
-                if cursor is None and create_time and create_time < cutoff:
+                if cursor is None and create_time and create_time < self._startup_cutoff:
                     continue
                 if str(row.get("type") or "") in _SYSTEM_TYPES:
                     continue
@@ -235,9 +259,20 @@ class WechatDbSource:
                 out.append(
                     self._to_raw(row, chat_id=chat_id, chat_name=chat_name, is_group=is_group)
                 )
+                if chat_id == self._test_chat_id:
+                    emitted_for_test_chat += 1
 
             if newest:
                 self._cursors[chat_id] = newest
+            if chat_id == self._test_chat_id:
+                self._test_chat_poll_count += 1
+                if self._test_chat_poll_count == 1 or self._test_chat_poll_count % 15 == 0:
+                    LOGGER.info(
+                        "source.test_chat_poll polls=%d rows=%d emitted=%d",
+                        self._test_chat_poll_count,
+                        len(rows),
+                        emitted_for_test_chat,
+                    )
 
         return sorted(out, key=lambda message: (message.create_time, message.local_id))
 
@@ -250,7 +285,13 @@ class WechatDbSource:
         try:
             rows: Any = self._db.get_messages(chat_id, limit=self._message_limit)
         except Exception as exc:
-            LOGGER.debug("读取会话 %s 失败：%s", chat_id, exc)
+            if chat_id == self._test_chat_id:
+                LOGGER.error(
+                    "source.test_chat_read_failed error_type=%s",
+                    type(exc).__name__,
+                )
+            else:
+                LOGGER.debug("读取会话 %s 失败：%s", chat_id, exc)
             return []
         return [row for row in rows if isinstance(row, dict)]
 

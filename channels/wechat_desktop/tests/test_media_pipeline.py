@@ -367,6 +367,44 @@ def test_initializer_only_saves_after_sample_validation_and_handle_close(
         store.save.assert_not_called()
 
 
+def test_initializer_accepts_bounded_animated_sample_without_selecting_a_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nexus_channel_wechat.media_probe import MediaSeed
+
+    sample = tmp_path / "authorized-animation.dat"
+    sample.write_bytes(encrypted(png(frames=2)))
+    args = argparse.Namespace(
+        pid=123,
+        account=SCOPE.account,
+        instance=SCOPE.instance,
+        sample=[str(sample)],
+        output=str(tmp_path / "protected.bin"),
+    )
+    monkeypatch.setattr(media_setup, "client_version", lambda pid: SCOPE.version)
+    monkeypatch.setattr(media_setup, "client_session", lambda pid: SCOPE.session)
+    monkeypatch.setattr(
+        media_setup, "running_client_identity", lambda: (SCOPE.version, SCOPE.session)
+    )
+    reader = MagicMock()
+    reader.__enter__.return_value.weixin_module.return_value = (0x10000, 4096)
+    monkeypatch.setattr(media_setup, "Win32MemoryReader", lambda pid: reader)
+    monkeypatch.setattr(
+        media_setup, "probe_media_seed", lambda *args, **kwargs: MediaSeed(123456, 0)
+    )
+
+    def decode(data: bytes) -> bytes:
+        reader.__exit__.assert_called_once()
+        raise ImageDecodeError("image_animation_unsupported")
+
+    monkeypatch.setattr(media_setup, "decode_isolated", decode)
+    store = Mock()
+    monkeypatch.setattr(media_setup, "MediaKeyStore", lambda path: store)
+
+    assert media_setup.initialize(args) == 1
+    store.save.assert_called_once_with(SCOPE, KEYS)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_startup_media_failure_does_not_disable_text_or_probe_memory(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, enabled: bool

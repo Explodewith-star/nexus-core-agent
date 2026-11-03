@@ -44,6 +44,7 @@ class ChannelConfig:
     self_wxid: str = ""
     whitelist: tuple[str, ...] = field(default_factory=tuple)
     owner_channel_user_id: str = ""
+    test_chat_id: str = ""
     internal_api_token: str = ""
     access_policy_refresh_seconds: float = 30.0
     access_policy_max_stale_seconds: float = 300.0
@@ -128,6 +129,7 @@ class ChannelConfig:
             self_wxid=get("SELF_WXID"),
             whitelist=whitelist,
             owner_channel_user_id=source.get("NEXUS_OWNER_CHANNEL_USER_ID", "").strip(),
+            test_chat_id=get("TEST_CHAT_ID"),
             internal_api_token=source.get("NEXUS_INTERNAL_API_TOKEN", "").strip(),
             access_policy_refresh_seconds=float(get_or("ACCESS_POLICY_REFRESH_SECONDS", "30")),
             access_policy_max_stale_seconds=float(get_or("ACCESS_POLICY_MAX_STALE_SECONDS", "300")),

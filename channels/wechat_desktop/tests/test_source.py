@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import zstandard
 
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.mapper import to_canonical_event
+from nexus_channel_wechat.policy import ChatAccessPolicy
 from nexus_channel_wechat.source import WechatDbSource
 
 
@@ -23,11 +26,13 @@ class FakeDb:
         self._sessions = sessions
         self._messages = messages
         self._self_info = self_info or {}
+        self.message_queries: list[str] = []
 
     def get_sessions(self, limit: int = 60) -> list[dict[str, Any]]:
         return self._sessions[:limit]
 
     def get_messages(self, chat_id: str, limit: int = 25) -> list[dict[str, Any]]:
+        self.message_queries.append(chat_id)
         return self._messages.get(chat_id, [])[:limit]
 
     def get_self_info(self) -> dict[str, Any]:
@@ -72,6 +77,18 @@ def test_backlog_older_than_window_is_skipped() -> None:
     assert [message.local_id for message in messages] == [2]
 
 
+def test_zero_backlog_accepts_message_from_source_startup_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(time, "time", lambda: 100.9)
+    db = db_with([message_row(1, create_time=100)])
+    source = WechatDbSource(db, startup_backlog_seconds=0)
+
+    messages = source.poll()
+
+    assert [message.local_id for message in messages] == [1]
+
+
 def test_backlog_is_still_skipped_after_an_empty_first_round() -> None:
     """首轮读不到消息时，第二轮不能把历史当成新消息重放。"""
     now = int(time.time())
@@ -112,6 +129,55 @@ def test_whitelist_filters_other_chats() -> None:
     messages = source.poll()
 
     assert {message.chat_id for message in messages} == {"c-group-1"}
+
+
+def test_test_chat_filter_narrows_even_a_broader_access_policy(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="nexus.channel.wechat.source")
+    now = int(time.time())
+    db = FakeDb(
+        sessions=[
+            {"username": "creator-chat", "nick_name": "creator"},
+            {"username": "other-chat", "nick_name": "other"},
+        ],
+        messages={
+            "creator-chat": [message_row(1, create_time=now - 1)],
+            "other-chat": [message_row(1, create_time=now - 1)],
+        },
+    )
+    policy = Mock(
+        current_policy=Mock(
+            return_value=ChatAccessPolicy(
+                allow=frozenset(),
+                deny=frozenset(),
+                empty_means_all=True,
+            )
+        )
+    )
+    source = WechatDbSource(
+        db,
+        policy_refresher=policy,
+        test_chat_id="creator-chat",
+        startup_backlog_seconds=60,
+    )
+
+    messages = source.poll()
+
+    assert [message.chat_id for message in messages] == ["creator-chat"]
+    assert db.message_queries == ["creator-chat"]
+    assert "source.test_chat_scope status=available" in caplog.text
+    assert "source.test_chat_poll polls=1 rows=1 emitted=1" in caplog.text
+
+
+def test_test_chat_scope_logs_when_creator_session_is_not_found(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="nexus.channel.wechat.source")
+    source = WechatDbSource(db_with([]), test_chat_id="missing-chat")
+
+    assert source.poll() == []
+    assert "source.test_chat_scope status=not_found" in caplog.text
 
 
 def test_official_accounts_are_ignored() -> None:

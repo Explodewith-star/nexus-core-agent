@@ -188,10 +188,28 @@ def create_app(
 
     @app.get("/health", tags=["ops"])
     async def health() -> dict[str, object]:
+        vision_enabled = app_container.settings.vision_enabled
+        vision_model_ready = app_container.settings.llm_model == "deepseek-flash"
+        vision_store_ready = app_container.image_store is not None
+        vision_ready = (
+            vision_enabled and vision_model_ready and vision_store_ready and app_container.llm_ready
+        )
         return {
             "status": "ok",
             "version": __version__,
             "llm_ready": app_container.llm_ready,
+            "vision": {
+                "enabled": vision_enabled,
+                "ready": vision_ready,
+                "status": "ready"
+                if vision_ready
+                else "disabled"
+                if not vision_enabled
+                else "not_ready",
+                "image_transfer_to_model_enabled": vision_enabled,
+                "image_store_ready": vision_store_ready,
+                "vision_model_compatible": vision_model_ready,
+            },
             "relay_enabled": enable_relay,
             "auto_reply_ready": enable_auto_reply and app_container.auto_reply_worker is not None,
             "recall_ready": app_container.episodic_recall.enabled,

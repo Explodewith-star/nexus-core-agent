@@ -80,8 +80,14 @@ def _build_source(config: ChannelConfig) -> MessageSource:
         return FixtureSource(Path(path))
 
     image_reader = None
-    if config.vision_enabled:
+    if not config.vision_enabled:
+        LOGGER.warning("media.readiness status=disabled reason=vision_disabled")
+    else:
         try:
+            if config.test_chat_id and config.test_chat_id not in config.whitelist:
+                raise MediaKeyError("media_test_chat_not_allowlisted")
+            if not config.whitelist:
+                raise MediaKeyError("media_vision_scope_unconfigured")
             if not config.media_key_file or not config.self_wxid:
                 raise MediaKeyError("media_keys_unconfigured")
             version, session = running_client_identity()
@@ -90,9 +96,13 @@ def _build_source(config: ChannelConfig) -> MessageSource:
             store.load(scope)
             check_decoder()
             image_reader = LocalImageReader(store, scope)
+            LOGGER.info(
+                "media.readiness status=ready static_images=true scope_chats=%s",
+                len(config.whitelist),
+            )
         except (MediaKeyError, ImageDecodeError, OSError, ImportError, RuntimeError) as error:
             LOGGER.warning(
-                "media.unavailable code=%s; 普通文字继续处理",
+                "media.readiness status=unavailable code=%s; 普通文字继续处理",
                 str(error)
                 if isinstance(error, (MediaKeyError, ImageDecodeError))
                 else "media_decoder_unavailable",
@@ -117,6 +127,7 @@ def _build_source(config: ChannelConfig) -> MessageSource:
         ),
         startup_backlog_seconds=config.startup_backlog_seconds,
         image_reader=image_reader,
+        test_chat_id=config.test_chat_id,
     )
 
 

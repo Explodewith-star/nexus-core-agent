@@ -61,7 +61,7 @@ def running_client_identity() -> tuple[str, str]:
     return versions.pop(), client_session(main_pid)
 
 
-def initialize(args: argparse.Namespace) -> None:
+def initialize(args: argparse.Namespace) -> int:
     version = client_version(args.pid)
     if version != SUPPORTED_VERSION:
         raise MediaKeyError("media_client_version_unsupported")
@@ -70,11 +70,16 @@ def initialize(args: argparse.Namespace) -> None:
         raise MediaKeyError("media_main_process_required")
     scope = KeyScope(args.account, args.instance, version, session)
     scope.binding()
-    # A caller-specified V2 sample, never directory enumeration or "latest image".
-    with Path(args.sample).open("rb") as file:
-        sample = file.read(MAX_BYTES + 1)
-    if not 31 <= len(sample) <= MAX_BYTES or not sample.startswith(b"\x07\x08V2\x08\x07"):
-        raise MediaKeyError("media_sample_v2_required")
+    sample_args = args.sample if isinstance(args.sample, list) else [args.sample]
+    if not 1 <= len(sample_args) <= 2:
+        raise MediaKeyError("media_sample_count_invalid")
+    samples: list[bytes] = []
+    for sample_path in sample_args:
+        with Path(sample_path).open("rb") as file:
+            sample = file.read(MAX_BYTES + 1)
+        if not 31 <= len(sample) <= MAX_BYTES or not sample.startswith(b"\x07\x08V2\x08\x07"):
+            raise MediaKeyError("media_sample_v2_required")
+        samples.append(sample)
     with Win32MemoryReader(args.pid) as reader:
         module_base, module_size = reader.weixin_module()
         seed = probe_media_seed(
@@ -82,10 +87,22 @@ def initialize(args: argparse.Namespace) -> None:
         )
     keys = MediaKeys.derive(seed.value, args.account)
     del seed
-    decode_isolated(decrypt_image(sample, keys))
+    validated = 0
+    last_error: ImageDecodeError | None = None
+    for sample in samples:
+        try:
+            decode_isolated(decrypt_image(sample, keys))
+        except ImageDecodeError as error:
+            if str(error) != "image_animation_unsupported":
+                last_error = error
+                continue
+        validated += 1
+    if not validated:
+        raise last_error or ImageDecodeError("image_decode_failed")
     if running_client_identity() != (version, session):
         raise MediaKeyError("media_client_changed")
     MediaKeyStore(Path(args.output)).save(scope, keys)
+    return validated
 
 
 def main() -> int:
@@ -93,7 +110,12 @@ def main() -> int:
     parser.add_argument("--pid", type=int, required=True)
     parser.add_argument("--account", required=True)
     parser.add_argument("--instance", required=True)
-    parser.add_argument("--sample", required=True, help="One authorized local V2 image file")
+    parser.add_argument(
+        "--sample",
+        required=True,
+        action="append",
+        help="One or two authorized local V2 image files; may be supplied twice",
+    )
     parser.add_argument("--output", required=True, help="DPAPI encrypted key file")
     parser.add_argument("--authorize-runtime-read-and-save", action="store_true", required=True)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -120,7 +142,7 @@ def main() -> int:
         sys.stderr.buffer.write(result.stderr)
         return result.returncode
     try:
-        initialize(args)
+        verified = initialize(args)
     except (MediaKeyError, ImageDecodeError, ProbeError, OSError, psutil.Error) as error:
         print(
             str(error)
@@ -129,7 +151,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
-    print("media_keys_saved")
+    print(f"media_keys_saved verified_samples={verified}")
     return 0
 
 

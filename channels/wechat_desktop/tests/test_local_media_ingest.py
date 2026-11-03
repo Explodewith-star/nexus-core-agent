@@ -20,6 +20,7 @@ CONFIG = ChannelConfig(
     vision_enabled=True,
     internal_api_token="x" * 32,
     self_wxid="wxid_self",
+    whitelist=("wxid_peer",),
 )
 RAW = RawMessage(
     chat_id="wxid_peer",
@@ -85,6 +86,95 @@ def test_disabled_text_or_self_images_do_not_trigger_media_io(
     ImageEventMapper(config=config, read=read, upload=upload)(raw)
     read.assert_not_called()
     upload.assert_not_called()
+
+
+def test_disabled_vision_marks_image_unavailable_without_media_io(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    read, upload = Mock(), Mock()
+    event = ImageEventMapper(
+        config=replace(CONFIG, vision_enabled=False), read=read, upload=upload
+    )(RAW)
+
+    assert event["content_parts"] == [
+        {
+            "type": "system",
+            "event": "media.image_unavailable",
+            "text": "图片识别目前未启用；这条消息只包含图片标记，没有图片内容。",
+        },
+        {"type": "text", "text": "[图片读取失败]"},
+    ]
+    assert "code=vision_disabled" in caplog.text
+    read.assert_not_called()
+    upload.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_native_sticker_is_explicitly_not_visual_content(enabled: bool) -> None:
+    read, upload = Mock(), Mock()
+    event = ImageEventMapper(
+        config=replace(CONFIG, vision_enabled=enabled), read=read, upload=upload
+    )(replace(RAW, msg_type="动画表情"))
+
+    assert event["content_parts"][0]["event"] == "media.image_unavailable"
+    assert "原生表情标记" in event["content_parts"][0]["text"]
+    assert "[表情]" not in str(event["content_parts"])
+    read.assert_not_called()
+    upload.assert_not_called()
+
+
+def test_image_from_non_allowlisted_chat_is_never_read_or_uploaded() -> None:
+    read, upload = Mock(), Mock()
+    event = ImageEventMapper(config=CONFIG, read=read, upload=upload)(
+        replace(RAW, chat_id="other-chat")
+    )
+
+    assert event["content_parts"][0]["event"] == "media.image_unavailable"
+    assert "未获准" in event["content_parts"][0]["text"]
+    read.assert_not_called()
+    upload.assert_not_called()
+
+
+def test_vision_startup_fails_closed_without_media_chat_scope(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from nexus_channel_wechat import __main__ as channel
+
+    monkeypatch.setenv("NEXUS_CHANNEL_SOURCE", "wechat")
+    opened = Mock()
+    monkeypatch.setattr(WechatDbSource, "open", opened)
+    config = replace(CONFIG, whitelist=(), media_key_file="synthetic.dpapi")
+    channel._build_source(config)
+    assert "media_vision_scope_unconfigured" in caplog.text
+    opened.assert_called_once()
+    assert opened.call_args.kwargs["image_reader"] is None
+
+
+def test_test_chat_must_also_be_in_media_allowlist(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from nexus_channel_wechat import __main__ as channel
+
+    monkeypatch.setenv("NEXUS_CHANNEL_SOURCE", "wechat")
+    opened = Mock()
+    monkeypatch.setattr(WechatDbSource, "open", opened)
+    config = replace(CONFIG, test_chat_id="not-allowlisted")
+    channel._build_source(config)
+    assert "media_test_chat_not_allowlisted" in caplog.text
+    opened.assert_called_once()
+    assert opened.call_args.kwargs["image_reader"] is None
+
+
+def test_platform_upload_http_error_has_actionable_code() -> None:
+    response = httpx.Response(401, request=httpx.Request("POST", "http://test"))
+    upload = Mock(
+        side_effect=httpx.HTTPStatusError(
+            "unauthorized", request=response.request, response=response
+        )
+    )
+    event = ImageEventMapper(config=CONFIG, read=lambda _: b"synthetic", upload=upload)(RAW)
+
+    assert "HTTP 401" in event["content_parts"][0]["text"]
 
 
 def test_source_without_key_provider_never_uses_vendor_fallback(

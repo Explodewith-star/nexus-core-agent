@@ -39,6 +39,8 @@ class ChannelAgent:
         """轮询一次并投递。返回本次被接受的事件数。"""
         self.polls += 1
         messages = self._source.poll()
+        if self.polls == 1:
+            LOGGER.info("通道首轮轮询完成：messages=%d", len(messages))
         if not messages:
             return 0
 

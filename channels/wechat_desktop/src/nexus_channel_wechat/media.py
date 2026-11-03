@@ -31,17 +31,54 @@ class ImageEventMapper:
         self._read = read
         self._upload = upload
 
+    @staticmethod
+    def _unavailable(
+        event: dict[str, Any],
+        *,
+        message_id: str,
+        code: str,
+        text: str,
+        error_type: str = "not_attempted",
+    ) -> dict[str, Any]:
+        LOGGER.warning(
+            "image.unavailable message_id=%s code=%s error_type=%s",
+            message_id,
+            code,
+            error_type,
+        )
+        event["content_parts"] = [
+            {"type": "system", "event": "media.image_unavailable", "text": text},
+            {"type": "text", "text": "[图片读取失败]"},
+        ]
+        return event
+
     def __call__(self, raw: RawMessage) -> dict[str, Any]:
         event = to_canonical_event(raw, config=self._config)
-        if (
-            not self._config.vision_enabled
-            or raw.msg_type not in _IMAGES | _STICKERS
-            or raw.sender_id == self._config.self_wxid
-        ):
+        if raw.msg_type not in _IMAGES | _STICKERS or raw.sender_id == self._config.self_wxid:
             return event
+        message_id = event["message"]["message_id"]
+        if raw.msg_type in _STICKERS:
+            return self._unavailable(
+                event,
+                message_id=message_id,
+                code="native_sticker_not_supported",
+                text="收到的是微信原生表情标记，目前不能读取表情图像内容。",
+            )
+        if not self._config.vision_enabled:
+            return self._unavailable(
+                event,
+                message_id=message_id,
+                code="vision_disabled",
+                text="图片识别目前未启用；这条消息只包含图片标记，没有图片内容。",
+            )
+        if raw.chat_id not in self._config.whitelist:
+            return self._unavailable(
+                event,
+                message_id=message_id,
+                code="vision_chat_not_allowlisted",
+                text="此会话未获准进行图片识别；图片不会发送给模型。",
+            )
         try:
-            if raw.msg_type in _STICKERS:
-                raise ValueError("native_sticker_not_supported")
             if self._read is None or self._upload is None:
                 raise ValueError("image_reader_not_ready")
             data = self._read(raw)
@@ -56,14 +93,14 @@ class ImageEventMapper:
             struct.error,
             httpx.HTTPError,
         ) as exc:
-            LOGGER.warning(
-                "image.unavailable message_id=%s error_type=%s code=%s",
-                event["message"]["message_id"],
-                type(exc).__name__,
-                str(exc)
-                if isinstance(exc, (MediaKeyError, ImageDecodeError))
-                else "image_read_failed",
-            )
+            if isinstance(exc, (MediaKeyError, ImageDecodeError)):
+                code = str(exc)
+            elif isinstance(exc, httpx.HTTPStatusError):
+                code = f"image_upload_http_{exc.response.status_code}"
+            elif isinstance(exc, httpx.HTTPError):
+                code = "image_upload_failed"
+            else:
+                code = "image_processing_failed"
             unavailable = (
                 "图片处理暂时不可用，请稍后再试。"
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
@@ -73,21 +110,21 @@ class ImageEventMapper:
                     "这张是动图，目前只能看静态图片，请换成截图发我。"
                     if isinstance(exc, ImageDecodeError)
                     and str(exc) == "image_animation_unsupported"
-                    else "这张图片暂时没读到，请稍后重新发送静态图片。"
+                    else (
+                        f"图片上传被平台拒绝（HTTP {exc.response.status_code}），"
+                        "请检查平台媒体配置。"
+                        if isinstance(exc, httpx.HTTPStatusError)
+                        else "这张图片暂时没读到，请检查通道日志中的错误码。"
+                    )
                 )
             )
-            event["content_parts"] = [
-                {
-                    "type": "system",
-                    "event": "media.image_unavailable",
-                    "text": (
-                        "这类微信表情目前不能直接读取，可以作为普通图片发给我。"
-                        if raw.msg_type in _STICKERS
-                        else unavailable
-                    ),
-                },
-                {"type": "text", "text": "[图片读取失败]"},
-            ]
+            return self._unavailable(
+                event,
+                message_id=message_id,
+                code=code,
+                text=unavailable,
+                error_type=type(exc).__name__,
+            )
         else:
             event["content_parts"] = [part]
         return event
