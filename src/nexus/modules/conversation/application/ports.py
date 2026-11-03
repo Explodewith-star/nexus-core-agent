@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
+from nexus.modules.conversation.application.social import SocialRepository
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceRef
@@ -115,6 +116,15 @@ class HistoryMessage:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ReplyTurn:
+    """A queued reply decision, not a recaptured bubble or an unconfirmed guess."""
+
+    message_id: str
+    sender_channel_user_id: str
+    occurred_at: datetime
+
+
+@dataclass(frozen=True, kw_only=True)
 class HistoryCursor:
     """历史检索的"当前消息"位置。
 
@@ -140,6 +150,12 @@ class ConversationHistoryQuery(Protocol):
 
     只读、自己管理 session——被后台 worker 调用，不参与写事务。
     """
+
+    async def recent_reply_turns(
+        self, *, conversation_id: str, cursor: HistoryCursor, since: datetime, limit: int
+    ) -> Sequence[ReplyTurn]:
+        """Return chronological reply decisions whose source is strictly before cursor."""
+        ...
 
     async def recent_messages(
         self,
@@ -212,6 +228,10 @@ class ConversationStateRepository(Protocol):
 
     async def save(self, conversation_id: str, state: ConversationState) -> None:
         """行不存在时抛 ``NotFoundError``。"""
+        ...
+
+    async def set_group_pause(self, conversation_id: str, until: datetime | None) -> None:
+        """Update only the group-control JSON key; normal state saves must preserve it."""
         ...
 
 
@@ -302,7 +322,15 @@ class EvidenceRepository(Protocol):
     那是 ``verify_claims`` 的职责。
     """
 
-    async def find_existing(self, refs: Sequence[EvidenceRef], *, conversation_id: str) -> set[str]:
+    async def find_existing(
+        self,
+        refs: Sequence[EvidenceRef],
+        *,
+        conversation_id: str,
+        requester: str | None = None,
+        at: datetime | None = None,
+        target_message_id: str | None = None,
+    ) -> set[str]:
         """返回**真实存在且归属于该会话**的引用（``raw`` 形态）。
 
         会话归属是硬约束：``messages.message_id`` 虽然是全局主键，
@@ -461,7 +489,7 @@ class MindContext(Protocol):
 
 
 class PreferenceMatcher(Protocol):
-    """「这条消息和**她**的偏好有多相关」，按偏好逐条打分。
+    """消息与**她**的偏好相关度，按偏好逐条打分。
 
     **与 ``InterestScorer`` 的关键区别**：后者算的是"和**发送者**的兴趣有多像"，
     语义是错的（群里 A 聊他自己喜欢的摄影，她凭什么插话？）。
@@ -474,6 +502,10 @@ class PreferenceMatcher(Protocol):
     async def score_groups(
         self, *, text: str | None, groups: Mapping[str, Sequence[str]]
     ) -> dict[str, float]: ...
+
+    async def score_groups_batch(
+        self, *, texts: Sequence[str | None], groups: Mapping[str, Sequence[str]]
+    ) -> tuple[dict[str, float], ...]: ...
 
 
 class PreferenceRepository(Protocol):
@@ -538,6 +570,7 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     reflections: AgentReflectionRepository
     nudges: NudgeLedger
     preferences: PreferenceRepository
+    social: SocialRepository
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -590,6 +623,7 @@ class ConversationMemory(Protocol):
         channel_user_id: str,
         seen_at: datetime,
         display_name: str | None = None,
+        include_sensitive: bool = True,
     ) -> Sequence[tuple[str, str]]:
         """同上，但返回 ``(ref, 文本)`` 列表，``ref`` 形如 ``fact:<fact_id>``。
 
@@ -609,13 +643,14 @@ class ConversationMemory(Protocol):
         channel_instance_id: str,
         channel_user_id: str,
         conversation_id: str,
+        source_message_id: str,
         text: str,
         history: str,
         occurred_at: datetime,
         workspace_id: str | None = None,
         display_name: str | None = None,
     ) -> object:
-        """把这次对话里的事实记下来。返回实现自定义的结果对象（仅用于日志）。
+        """记录当前消息中有原文证据的事实；历史只能作上下文，不能作事实来源。
 
         同样不得抛异常。
         """
@@ -671,6 +706,28 @@ class MemoryForgetGate(Protocol):
         text: str,
         at: datetime,
     ) -> ForgetIntercept | None: ...
+
+
+class CommitmentMemoryManager(Protocol):
+    """Source-backed, conversation-local commitment records."""
+
+    async def intercept(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str | None,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str,
+        source_message_id: str,
+        text: str,
+        at: datetime,
+    ) -> ForgetIntercept | None: ...
+
+    async def describe(
+        self, *, tenant_id: str, conversation_id: str, channel_user_id: str
+    ) -> str: ...
 
 
 class EpisodicRecall(Protocol):

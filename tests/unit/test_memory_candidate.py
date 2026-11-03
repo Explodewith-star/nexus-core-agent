@@ -24,6 +24,7 @@ def candidate(**overrides: object) -> MemoryCandidate:
         "source_kind": SourceKind.MESSAGE,
         "trust_level": TrustLevel.L2_SELF_STATEMENT,
         "occurred_at": NOW,
+        "source_message_id": "msg:1",
         "stated_by_identity_id": "p-alice",
         "text_snippet": "我喜欢喝茶",
         "source_ref": "msg:1",

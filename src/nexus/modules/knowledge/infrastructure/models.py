@@ -114,6 +114,7 @@ class MemoryCandidateRow(Base):
     source_kind: Mapped[str] = mapped_column(Text, nullable=False)
     trust_level: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     stated_by_identity_id: Mapped[str | None] = mapped_column(Text)
+    source_message_id: Mapped[str | None] = mapped_column(Text)
     source_ref: Mapped[str | None] = mapped_column(Text)
     text_snippet: Mapped[str | None] = mapped_column(Text)
     sensitivity: Mapped[str] = mapped_column(
@@ -143,6 +144,64 @@ class MemoryCandidateRow(Base):
             "tenant_id",
             "validation_status",
             postgresql_where=text("validation_status IN ('pending', 'needs_review')"),
+        ),
+    )
+
+
+class CommitmentRow(Base):
+    """User-confirmed commitment notes, private to their source conversation."""
+
+    __tablename__ = "commitment_records"
+
+    commitment_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    workspace_id: Mapped[str | None] = mapped_column(Text)
+    conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by_identity_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("channel_identities.identity_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_by_channel_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    debtor_channel_user_id: Mapped[str | None] = mapped_column(Text)
+    debtor_label: Mapped[str] = mapped_column(Text, nullable=False)
+    creditor_channel_user_id: Mapped[str | None] = mapped_column(Text)
+    creditor_label: Mapped[str] = mapped_column(Text, nullable=False)
+    obligation: Mapped[str] = mapped_column(Text, nullable=False)
+    source_message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_quote: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completion_message_id: Mapped[str | None] = mapped_column(Text)
+    completion_quote: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('awaiting_confirmation', 'open', 'completed', 'cancelled')",
+            name="ck_commitment_status",
+        ),
+        CheckConstraint("length(obligation) BETWEEN 1 AND 100", name="ck_commitment_obligation"),
+        Index(
+            "ix_commitment_records_scope_status",
+            "tenant_id",
+            "conversation_id",
+            "status",
+        ),
+        Index(
+            "uq_commitment_records_pending_actor",
+            "tenant_id",
+            "conversation_id",
+            "created_by_channel_user_id",
+            unique=True,
+            postgresql_where=text("status = 'awaiting_confirmation'"),
         ),
     )
 
@@ -205,4 +264,11 @@ class EmbeddingRow(Base):
             name="uq_embeddings_object",
         ),
         CheckConstraint(f"dimension = {EMBEDDING_DIM}", name="ck_embeddings_dimension"),
+        Index(
+            "ix_embeddings_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
     )

@@ -13,12 +13,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
+import pytest
+from social_fake import FakeSocial
+
+from nexus.modules.access.api import AccessControl, AccessDecision, Role
+from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
+from nexus.modules.conversation.application.mind import MindService
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
+    EvidenceItem,
     OutboxMessage,
 )
 from nexus.modules.conversation.application.produce_response import (
@@ -53,11 +60,13 @@ from nexus.modules.conversation.domain.world_state import (
 )
 from nexus.shared.application.llm import (
     LlmCallError,
+    LlmImage,
     LlmProvider,
     LlmRequest,
     LlmResponse,
     LlmUsage,
 )
+from nexus.shared.application.pricing import pricing_for
 from nexus.shared.application.result import Err, Ok
 from nexus.shared.domain.errors import DomainError, NotFoundError
 from nexus.shared.domain.sensitivity import Sensitivity
@@ -66,6 +75,190 @@ NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
 EARLIER = datetime(2026, 10, 30, 11, 0, tzinfo=UTC)
 
 STABLE = StableBlocks(rules="你是群聊助手。", persona="人格：大肥鱼。")
+
+
+async def test_group_pause_is_persistent_audited_and_blocks_new_handler_without_llm() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+    pause = command(
+        group_controls_enabled=True,
+        signal=ParticipationSignal(
+            message_id="m1", occurred_at=NOW, sender_id="u1", text="你先潜水吧", mentioned=True
+        ),
+    )
+    result = value_of(await handler(uow, llm).handle(pause))
+    assert not result.sendable
+    assert uow.states.rows["conv-1"].group_paused_until == NOW + timedelta(minutes=30)
+    assert uow.actions.rows[-1].reason_code == "group_paused"
+    assert uow.actions.rows[-1].kind == "no_reply"
+    assert not llm.requests and not uow.outbox.rows
+    result = value_of(await handler(uow, llm).handle(group_chatter(group_controls_enabled=True)))
+    assert not result.sendable and not llm.requests
+    assert uow.actions.rows[-1].reason_code == "group_paused"
+    assert uow.states.rows["conv-1"].group_paused_until == NOW + timedelta(minutes=30)
+    result = value_of(await handler(uow, llm).handle(command(group_controls_enabled=True)))
+    assert result.sendable and len(llm.requests) == 1
+    assert uow.states.rows["conv-1"].group_paused_until == NOW + timedelta(minutes=30)
+
+
+async def test_explicit_resume_clears_only_current_group_without_llm() -> None:
+    uow = FakeUnitOfWork()
+    until = NOW + timedelta(minutes=30)
+    uow.states.rows = {
+        "conv-1": ConversationState(group_paused_until=until),
+        "conv-2": ConversationState(group_paused_until=until),
+    }
+    llm = FakeLlm(ok_reply())
+    result = value_of(
+        await handler(uow, llm).handle(
+            command(
+                group_controls_enabled=True,
+                signal=ParticipationSignal(message_id="m1", occurred_at=NOW, text="可以说话了"),
+            )
+        )
+    )
+    assert not result.sendable and not llm.requests
+    assert uow.states.rows["conv-1"].group_paused_until is None
+    assert uow.states.rows["conv-2"].group_paused_until == until
+    assert uow.actions.rows[-1].reason_code == "group_resumed"
+
+
+async def test_feature_rollback_ignores_but_does_not_destroy_persisted_pause() -> None:
+    uow = FakeUnitOfWork()
+    until = NOW + timedelta(minutes=30)
+    uow.states.rows["conv-1"] = ConversationState(group_paused_until=until)
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            group_chatter(
+                group_controls_enabled=False,
+                signal=ParticipationSignal(
+                    message_id="m9", occurred_at=NOW, text="火锅好吃", interest_score=1
+                ),
+            )
+        )
+    )
+    assert result.sendable
+    assert uow.states.rows["conv-1"].group_paused_until == until
+
+
+@pytest.mark.parametrize("direct,enabled", [(True, True), (False, False)])
+async def test_pause_feature_does_not_change_private_chat_or_disabled_behavior(
+    direct: bool, enabled: bool
+) -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+    result = value_of(
+        await handler(uow, llm).handle(
+            command(
+                group_controls_enabled=enabled,
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    text="你先潜水吧",
+                    mentioned=True,
+                    is_direct_message=direct,
+                ),
+            )
+        )
+    )
+    assert result.sendable and len(llm.requests) == 1
+    assert uow.states.rows["conv-1"].group_paused_until is None
+
+
+async def test_pause_storage_failure_surfaces_and_does_not_generate() -> None:
+    uow = FakeUnitOfWork()
+    uow.states.fail_on_save = True
+    llm = FakeLlm(ok_reply())
+    result = await handler(uow, llm).handle(
+        command(
+            group_controls_enabled=True,
+            signal=ParticipationSignal(
+                message_id="m1", occurred_at=NOW, text="别插嘴", mentioned=True
+            ),
+        )
+    )
+    assert isinstance(result, Err)
+    assert not llm.requests and not uow.outbox.rows and not uow.actions.rows
+
+
+async def test_picture_generation_and_verification_share_original_and_account_all_usage() -> None:
+    generator = SequenceLlm([ok_reply("图片上写着 HTTP 404。")])
+    extractor = SequenceLlm(
+        [
+            json.dumps(
+                {
+                    "claims": [
+                        {
+                            "text": "图片上写着 HTTP 404。",
+                            "subject": "other",
+                            "supported": True,
+                            "refs": ["msg:m0"],
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+    uow = FakeUnitOfWork()
+    uow.evidence.existing.add("msg:m0")
+    image = LlmImage(
+        source_message_id="m0",
+        media_ref="image:test",
+        mime_type="image/png",
+        data=b"synthetic",
+    )
+    result = value_of(
+        await handler(
+            uow,
+            generator,
+            claim_extractor=ClaimExtractor(extractor, model="deepseek-flash"),
+        ).handle(
+            command(
+                images=(image,),
+                evidence=(EvidenceItem(ref="msg:m0", text="[图片]"),),
+                merged_message_ids=("m0",),
+                overflow_message_ids=("m2",),
+            )
+        )
+    )
+    assert result.sendable and len(uow.outbox.rows) == 1
+    assert generator.requests[0].messages[-1].images == (image,)
+    assert extractor.requests[0].messages[-1].images == (image,)
+    assert result.outcome.draft is not None
+    assert result.outcome.draft.usage == LlmUsage(
+        input_tokens=2400,
+        cached_tokens=400,
+        output_tokens=600,
+    )
+    assert [row.kind for row in uow.actions.rows] == ["reply", "merged", "merged"]
+    assert uow.actions.rows[0].cost_micro_usd == pricing_for("deepseek-flash", NOW).cost_micro_usd(
+        result.outcome.draft.usage
+    )
+
+
+async def test_picture_verification_failure_never_sends_unverified_draft() -> None:
+    generator = SequenceLlm([ok_reply("图片上写着 HTTP 404。")] * 2)
+    extractor = SequenceLlm([LlmCallError("offline", retryable=True)] * 2)
+    uow = FakeUnitOfWork()
+    image = LlmImage(
+        source_message_id="m1",
+        media_ref="image:test",
+        mime_type="image/png",
+        data=b"synthetic",
+    )
+    result = value_of(
+        await handler(
+            uow,
+            generator,
+            claim_extractor=ClaimExtractor(extractor, model="deepseek-flash"),
+        ).handle(command(images=(image,)))
+    )
+    assert result.sendable
+    assert len(generator.requests) == len(extractor.requests) == 2
+    assert all(request.messages[-1].images == (image,) for request in generator.requests)
+    assert result.outcome.draft is not None
+    assert "404" not in result.outcome.draft.text
+    assert uow.actions.rows[0].reason_code == "evidence_verification_fallback"
 
 
 class FixedClock:
@@ -92,6 +285,29 @@ class FakeLlm:
         )
 
 
+class FixedAccess:
+    owner_channel_user_id = "u1"
+
+    def __init__(self, *, role: Role, allowed: bool = True) -> None:
+        self.role = role
+        self.allowed = allowed
+
+    async def decide_message(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        conversation_id: str,
+        sender_channel_user_id: str,
+        is_direct_message: bool,
+    ) -> AccessDecision:
+        return AccessDecision(
+            allowed=self.allowed,
+            role=self.role,
+            reason_code="access_allowed" if self.allowed else "access_denied",
+        )
+
+
 @dataclass
 class FakeStates:
     rows: dict[str, ConversationState] = field(default_factory=dict)
@@ -103,7 +319,15 @@ class FakeStates:
     async def save(self, conversation_id: str, state: ConversationState) -> None:
         if self.fail_on_save:
             raise NotFoundError("注入的失败", conversation_id=conversation_id)
-        self.rows[conversation_id] = state
+        existing = self.rows.get(conversation_id, ConversationState())
+        self.rows[conversation_id] = replace(state, group_paused_until=existing.group_paused_until)
+
+    async def set_group_pause(self, conversation_id: str, until: datetime | None) -> None:
+        if self.fail_on_save:
+            raise NotFoundError("注入的失败", conversation_id=conversation_id)
+        self.rows[conversation_id] = replace(
+            self.rows.get(conversation_id, ConversationState()), group_paused_until=until
+        )
 
 
 @dataclass
@@ -168,7 +392,15 @@ class FakeEvidence:
     existing: set[str] = field(default_factory=set)
     queries: list[tuple[tuple[str, ...], str]] = field(default_factory=list)
 
-    async def find_existing(self, refs: Sequence[EvidenceRef], *, conversation_id: str) -> set[str]:
+    async def find_existing(
+        self,
+        refs: Sequence[EvidenceRef],
+        *,
+        conversation_id: str,
+        requester: str | None = None,
+        at: datetime | None = None,
+        target_message_id: str | None = None,
+    ) -> set[str]:
         self.queries.append((tuple(ref.raw for ref in refs), conversation_id))
         # 与 SqlEvidenceRepository 契约一致：只有 msg 类型会被真正查询，
         # fact / doc 等未接入的类型一律视为不存在。
@@ -272,6 +504,7 @@ class FakeUnitOfWork:
         self.mind = FakeMind()
         self.thoughts = FakeThoughts()
         self.reflections = FakeReflections()
+        self.social = FakeSocial()
         self.committed = False
         self.rolled_back = False
         self._snapshot: tuple[Any, ...] | None = None
@@ -289,6 +522,7 @@ class FakeUnitOfWork:
             list(self.mind.saved_relationships),
             list(self.thoughts.rows),
             list(self.reflections.rows),
+            list(self.social.queued),
         )
         return self
 
@@ -305,7 +539,8 @@ class FakeUnitOfWork:
             saved_relationships,
             thoughts,
             reflections,
-        ) = self._snapshot or ({}, {}, [], set(), [], [], [], [], [])
+            social_queued,
+        ) = self._snapshot or ({}, {}, [], set(), [], [], [], [], [], [])
         self.states.rows.clear()
         self.states.rows.update(states)
         self.budgets.rows.clear()
@@ -317,6 +552,7 @@ class FakeUnitOfWork:
         self.mind.saved_relationships = list(saved_relationships)
         self.thoughts.rows = list(thoughts)
         self.reflections.rows = list(reflections)
+        self.social.queued = list(social_queued)
         self.rolled_back = True
 
     async def commit(self) -> None:
@@ -331,6 +567,11 @@ def handler(
     llm: LlmProvider,
     *,
     interest_threshold: float = 0.6,
+    access: AccessControl | None = None,
+    claim_extractor: ClaimExtractor | None = None,
+    social_enabled: bool = False,
+    developer_public: bool = False,
+    mind: MindService | None = None,
 ) -> ProduceResponseHandler:
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(
@@ -339,7 +580,17 @@ def handler(
         generator=ReplyGenerator(llm, FixedClock(), ReplyGenerationConfig(max_chars=100)),
         output_policy=OutputPolicy(),
     )
-    return ProduceResponseHandler(lambda: cast(ConversationUnitOfWork, uow), FixedClock(), pipeline)
+    return ProduceResponseHandler(
+        lambda: cast(ConversationUnitOfWork, uow),
+        FixedClock(),
+        pipeline,
+        claim_extractor=claim_extractor,
+        access=access,
+        social_enabled=social_enabled,
+        developer_public=developer_public,
+        agent_channel_user_id="agent",
+        mind=mind,
+    )
 
 
 def command(**overrides: object) -> ProduceResponseCommand:
@@ -381,6 +632,108 @@ def ok_reply(text: str = "先清日志再扩容。") -> str:
     return json.dumps({"should_send": True, "reply": text, "reason": "direct"})
 
 
+@pytest.mark.parametrize("text", ["2026-11-02T00:02:00+08:00", "2026-11-01T16:02:00+00:00"])
+async def test_midnight_clock_injects_deep_night_into_actual_generation_request(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moment = datetime.fromisoformat(text)
+    monkeypatch.setattr(FixedClock, "now", lambda _: moment)
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply("夜深了。"))
+    result = value_of(await handler(uow, llm, mind=MindService()).handle(command()))
+    assert result.sendable
+    dynamic = llm.requests[0].messages[-1].content
+    assert "## 此刻的你" in dynamic
+    assert "现在是深夜" in dynamic
+    assert "现在是早上" not in dynamic
+    assert "现在是深夜" not in llm.requests[0].messages[0].content
+
+
+async def test_social_queue_uses_actual_parts_but_does_not_count_before_delivery() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(
+        json.dumps(
+            {
+                "should_send": True,
+                "reply": "收到。继续说。",
+                "parts": ["收到。", "继续说。"],
+                "reason": "direct",
+                "feeling": "pleased",
+            }
+        )
+    )
+    result = value_of(
+        await handler(uow, llm, social_enabled=True, mind=MindService()).handle(
+            command(channel_user_id="u1")
+        )
+    )
+    assert result.sendable and uow.committed
+    assert uow.social.queued[0][1] == ("收到。", "继续说。")
+    assert uow.mind.saved_relationships == []
+    assert "社交资料" in llm.requests[0].messages[1].content
+    assert uow.social.loaded[0].user_id == "u1"
+
+
+async def test_social_shadow_does_not_queue_or_count_as_interaction() -> None:
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply()), social_enabled=True, mind=MindService()).handle(
+            command(shadow=True, channel_user_id="u1")
+        )
+    )
+    assert not result.sendable
+    assert uow.social.queued == [] and uow.mind.saved_relationships == []
+    assert uow.outbox.rows == []
+
+
+async def test_verified_developer_can_be_known_in_group_without_permission_change() -> None:
+    llm = FakeLlm(ok_reply("你是本应用开发者。"))
+    extract_llm = FakeLlm(
+        json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "你是本应用开发者",
+                        "supported": True,
+                        "subject": "user",
+                        "refs": ["doc:verified-app-developer"],
+                    }
+                ]
+            }
+        )
+    )
+    result = value_of(
+        await handler(
+            FakeUnitOfWork(),
+            llm,
+            access=FixedAccess(role=Role.CREATOR),
+            developer_public=True,
+            claim_extractor=ClaimExtractor(extract_llm, model="fake"),
+        ).handle(command())
+    )
+    prompt = llm.requests[0].messages[1].content
+    assert "开发和维护这个小鲸鱼应用" in prompt
+    assert "不公开其私聊、管理权限" in prompt
+    assert "doc:verified-app-developer" in "".join(
+        message.content for message in extract_llm.requests[0].messages
+    )
+    assert result.downgrades == ()
+    assert result.sendable and result.outcome.draft is not None
+    assert "你是本应用开发者" in result.outcome.draft.text
+
+
+async def test_creator_role_never_binds_a_different_sender_by_text() -> None:
+    llm = FakeLlm(ok_reply())
+    base = command()
+    message = replace(base.message, sender_channel_user_id="u2")
+    value_of(
+        await handler(
+            FakeUnitOfWork(), llm, access=FixedAccess(role=Role.CREATOR), developer_public=True
+        ).handle(replace(base, message=message))
+    )
+    assert "doc:verified-app-developer" not in llm.requests[0].messages[1].content
+
+
 def value_of(result: object) -> ProduceResponseResult:
     assert isinstance(result, Ok), f"期望 Ok，实际 {result!r}"
     return cast(ProduceResponseResult, result.value)
@@ -418,6 +771,25 @@ async def test_shadow_writes_no_outbox_and_no_budget() -> None:
     assert action.kind == "no_reply", "影子不能记成 reply——那会白吃掉主动额度"
     assert action.reason_code == "interest_shadow"
     assert action.model_reason and action.model_reason.startswith("would_say:")
+
+
+async def test_shadow_burst_audits_every_message_without_outbox() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+    request = command(shadow=True, merged_message_ids=("m0", "m-1"))
+
+    result = value_of(await handler(uow, llm).handle(request))
+
+    assert result.sendable is False
+    assert len(llm.requests) == 1
+    assert uow.outbox.rows == []
+    assert [row.target_message_id for row in uow.actions.rows] == ["m1", "m0", "m-1"]
+    assert [row.kind for row in uow.actions.rows] == ["no_reply", "merged", "merged"]
+    assert [row.reason_code for row in uow.actions.rows] == [
+        "interest_shadow",
+        "merged_into:m1",
+        "merged_into:m1",
+    ]
 
 
 async def test_sendable_reply_spends_budget_and_writes_outbox() -> None:
@@ -679,6 +1051,155 @@ async def test_rule_rejection_calls_no_model_and_writes_no_outbox() -> None:
     assert uow.outbox.rows == []
     assert uow.budgets.rows == {}, "没发言就不该扣预算"
     assert uow.states.rows == {}
+
+
+async def test_access_denial_precedes_model_and_is_audited() -> None:
+    class DenyAccess:
+        owner_channel_user_id = "wxid_owner"
+        calls: list[dict[str, object]]
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        async def decide_message(self, **kwargs: object) -> AccessDecision:
+            self.calls.append(kwargs)
+            return AccessDecision(allowed=False, role=Role.MEMBER, reason_code="access_denied")
+
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+    access = DenyAccess()
+    request = command(
+        merged_message_ids=("m0",),
+        overflow_message_ids=("m2",),
+    )
+
+    result = value_of(await handler(uow, llm, access=access).handle(request))
+
+    assert result.sendable is False
+    assert llm.requests == []
+    assert uow.outbox.rows == []
+    assert uow.budgets.rows == {}
+    assert uow.states.rows == {}
+    assert [row.reason_code for row in uow.actions.rows] == [
+        "access_denied",
+        "merged_into:m1",
+        "merged_overflow",
+    ]
+    assert access.calls == [
+        {
+            "tenant_id": "t1",
+            "channel_instance_id": "wx-1",
+            "conversation_id": "conv-1",
+            "sender_channel_user_id": "u1",
+            "is_direct_message": False,
+        }
+    ]
+
+
+async def test_forced_admin_reply_uses_closed_system_audit_code() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+
+    result = value_of(
+        await handler(uow, llm).handle(
+            command(
+                forced_reply="要加入白名单吗？",
+                system_action_code="admin_confirm_requested",
+            )
+        )
+    )
+
+    assert result.sendable
+    assert llm.requests == []
+    assert uow.actions.rows[0].reason_code == "admin_confirm_requested"
+
+
+async def test_forced_nudge_reply_skips_post_generation_claim_gate() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply())
+    extraction_llm = FakeLlm(
+        json.dumps(
+            {
+                "claims": [
+                    {
+                        "subject": "peer",
+                        "text": "你上个月搬到成都了",
+                        "refs": [],
+                        "supported": False,
+                    }
+                ]
+            }
+        )
+    )
+
+    result = value_of(
+        await handler(
+            uow,
+            llm,
+            claim_extractor=ClaimExtractor(extraction_llm, model="test"),
+        ).handle(
+            command(
+                forced_reply="你上个月搬到成都了",
+                system_action_code="nudge_reply",
+            )
+        )
+    )
+
+    assert result.sendable
+    assert extraction_llm.requests == []
+    assert uow.actions.rows[0].kind == "reply"
+    assert uow.actions.rows[0].reason_code == "nudge_reply"
+    assert uow.outbox.rows
+
+
+@pytest.mark.parametrize(
+    ("text", "origin"), [("晚上好", False), ("是我训练了你的基础模型吗？", True)]
+)
+async def test_creator_partner_context_is_dynamic_and_private_only(text: str, origin: bool) -> None:
+    direct_llm = FakeLlm(ok_reply())
+    direct = command(
+        conversation_id="u1",
+        message=IncomingMessage(
+            message_id="m-direct",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+            channel_sequence=1,
+        ),
+        signal=ParticipationSignal(
+            message_id="m-direct",
+            occurred_at=NOW,
+            text=text,
+            is_direct_message=True,
+        ),
+    )
+    direct_result = value_of(
+        await handler(FakeUnitOfWork(), direct_llm, access=FixedAccess(role=Role.CREATOR)).handle(
+            direct
+        )
+    )
+    assert direct_result.sendable
+    direct_prompt = direct_llm.requests[0].messages
+    assert direct_prompt[0].content == STABLE.render()
+    assert "开发和维护这个小鲸鱼应用的开发者" in direct_prompt[1].content
+    assert ("不是训练基础模型" in direct_prompt[1].content) is origin
+
+    group_llm = FakeLlm(ok_reply())
+    group = command(
+        signal=ParticipationSignal(
+            message_id="m1",
+            occurred_at=NOW,
+            text="磁盘满了怎么处理",
+            mentioned=True,
+            sender_id="u1",
+            is_direct_message=False,
+        )
+    )
+    value_of(
+        await handler(FakeUnitOfWork(), group_llm, access=FixedAccess(role=Role.CREATOR)).handle(
+            group
+        )
+    )
+    assert "## 你在跟谁说话" not in group_llm.requests[0].messages[1].content
 
 
 async def test_rejection_still_records_audit_with_reason() -> None:
@@ -943,3 +1464,207 @@ async def test_partially_supported_with_missing_evidence_is_downgraded() -> None
 
     assert result.sendable is False
     assert result.downgrades[0].claim_id == "c1"
+
+
+class SequenceLlm:
+    def __init__(self, responses: list[str | LlmCallError]) -> None:
+        self.responses = responses
+        self.requests: list[LlmRequest] = []
+
+    async def complete(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        response = self.responses.pop(0)
+        if isinstance(response, LlmCallError):
+            raise response
+        return LlmResponse(
+            text=response,
+            model=request.model,
+            usage=LlmUsage(input_tokens=1200, cached_tokens=200, output_tokens=300),
+        )
+
+
+def unsupported_extraction(text: str) -> str:
+    return json.dumps(
+        {"claims": [{"text": text, "subject": "other", "supported": False, "refs": []}]}
+    )
+
+
+async def test_directed_redaction_retries_once_and_accounts_for_all_calls() -> None:
+    text = "你以前说过在学摄影。"
+    generator = SequenceLlm([ok_reply(text), ok_reply("你现在想聊什么？")])
+    extractor = SequenceLlm([unsupported_extraction(text), '{"claims": []}'])
+    uow = FakeUnitOfWork()
+
+    result = value_of(
+        await handler(
+            uow, generator, claim_extractor=ClaimExtractor(extractor, model="deepseek-flash")
+        ).handle(command(merged_message_ids=("m0",), overflow_message_ids=("m2",)))
+    )
+
+    assert result.sendable
+    assert result.outcome.draft is not None
+    assert result.outcome.draft.text == "你现在想聊什么？"
+    assert result.outcome.draft.usage == LlmUsage(
+        input_tokens=4800, cached_tokens=800, output_tokens=1200
+    )
+    assert len(generator.requests) == len(extractor.requests) == 2
+    assert len(uow.outbox.rows) == 1
+    assert [row.kind for row in uow.actions.rows] == ["reply", "merged", "merged"]
+    assert uow.actions.rows[0].reason_code == "evidence_recovered"
+    assert uow.actions.rows[0].cost_micro_usd > 0
+    assert uow.budgets.rows["conv-1"].energy == 100 - result.outcome.decision.estimated_cost
+    assert generator.requests[0].messages[:-1] == generator.requests[1].messages[:-1]
+    assert generator.requests[0].max_output_tokens == generator.requests[1].max_output_tokens
+    expected_cost = pricing_for(result.outcome.draft.model, NOW).cost_micro_usd(
+        LlmUsage(input_tokens=4800, cached_tokens=800, output_tokens=1200)
+    )
+    assert uow.actions.rows[0].cost_micro_usd == expected_cost
+
+
+async def test_directed_repeated_redaction_has_fixed_explicit_fallback() -> None:
+    text = "你以前说过在学摄影。"
+    generator = SequenceLlm([ok_reply(text), ok_reply(text)])
+    extractor = SequenceLlm([unsupported_extraction(text), unsupported_extraction(text)])
+    uow = FakeUnitOfWork()
+
+    result = value_of(
+        await handler(
+            uow, generator, claim_extractor=ClaimExtractor(extractor, model="deepseek-flash")
+        ).handle(command())
+    )
+
+    assert result.sendable
+    assert result.outcome.draft is not None
+    assert result.outcome.draft.text == "这条回复里的信息我没能核实，请换个说法再告诉我。"
+    assert result.outcome.draft.parts == ()
+    assert text not in result.outcome.draft.text
+    assert len(generator.requests) == len(extractor.requests) == 2
+    assert uow.actions.rows[0].reason_code == "evidence_verification_fallback"
+    assert len(uow.outbox.rows) == 1
+
+
+async def test_redaction_retry_failure_does_not_leave_message_pending() -> None:
+    text = "你以前说过在学摄影。"
+    generator = SequenceLlm([ok_reply(text), LlmCallError("offline", retryable=True)])
+    extractor = SequenceLlm([unsupported_extraction(text)])
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(
+            uow, generator, claim_extractor=ClaimExtractor(extractor, model="deepseek-flash")
+        ).handle(command())
+    )
+    assert result.sendable
+    assert uow.committed
+    assert len(generator.requests) == 2
+    assert len(uow.actions.rows) == len(uow.outbox.rows) == 1
+    assert uow.actions.rows[0].reason_code == "evidence_verification_fallback"
+
+
+async def test_unverified_proactive_reply_stays_silent_without_retry() -> None:
+    text = "你以前说过在学摄影。"
+    generator = SequenceLlm([ok_reply(text)])
+    extractor = SequenceLlm([unsupported_extraction(text)])
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(
+            uow, generator, claim_extractor=ClaimExtractor(extractor, model="deepseek-flash")
+        ).handle(
+            group_chatter(
+                signal=ParticipationSignal(
+                    message_id="m1", occurred_at=NOW, text="摄影", interest_score=0.9
+                )
+            )
+        )
+    )
+    assert not result.sendable
+    assert len(generator.requests) == len(extractor.requests) == 1
+    assert not uow.outbox.rows
+
+
+@pytest.mark.parametrize("retry_extraction", ["bad-json", LlmCallError("offline", retryable=True)])
+async def test_recovery_requires_successful_second_verification(
+    retry_extraction: str | LlmCallError,
+) -> None:
+    text = "你以前说过在学摄影。"
+    generator = SequenceLlm([ok_reply(text), ok_reply("你以前去过成都。")])
+    extractor = SequenceLlm([unsupported_extraction(text), retry_extraction])
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(
+            uow, generator, claim_extractor=ClaimExtractor(extractor, model="deepseek-flash")
+        ).handle(command())
+    )
+    assert result.sendable
+    assert result.outcome.draft is not None
+    assert result.outcome.draft.text == "这条回复里的信息我没能核实，请换个说法再告诉我。"
+    assert uow.actions.rows[0].reason_code == "evidence_verification_fallback"
+    assert len(generator.requests) == len(extractor.requests) == 2
+
+
+async def test_current_evidence_is_verified_against_the_repository() -> None:
+    text = "你刚刚说过在学摄影。"
+    generator = SequenceLlm([ok_reply(text)])
+    extractor = SequenceLlm(
+        [
+            json.dumps(
+                {
+                    "claims": [
+                        {
+                            "text": text,
+                            "subject": "other",
+                            "supported": True,
+                            "refs": ["msg:m1"],
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+    uow = FakeUnitOfWork()
+    uow.evidence.existing = {"msg:m1"}
+    result = value_of(
+        await handler(
+            uow, generator, claim_extractor=ClaimExtractor(extractor, model="deepseek-flash")
+        ).handle(command(evidence=(EvidenceItem(ref="msg:m1", text="我在学摄影"),)))
+    )
+    assert result.sendable
+    assert len(generator.requests) == 1
+    assert uow.evidence.queries == [(("msg:m1",), "conv-1")]
+
+
+async def test_partial_redaction_keeps_verified_remainder_without_regeneration() -> None:
+    unsupported = "你以前说过在学摄影。"
+    generator = SequenceLlm([ok_reply(unsupported + "先清日志。")])
+    extractor = SequenceLlm([unsupported_extraction(unsupported)])
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(
+            uow, generator, claim_extractor=ClaimExtractor(extractor, model="deepseek-flash")
+        ).handle(command())
+    )
+    assert result.sendable
+    assert result.outcome.draft is not None
+    assert result.outcome.draft.text == "先清日志。"
+    assert len(generator.requests) == len(extractor.requests) == 1
+
+
+async def test_naming_proposal_reaches_outbox_intact_despite_mislabeled_fragment() -> None:
+    parts = ["我想叫你阿林，可以吗？", "这称呼算我给你面子。"]
+    generator = SequenceLlm([json.dumps({"should_send": True, "parts": parts, "reason": "direct"})])
+    extractor = SequenceLlm([unsupported_extraction("叫你阿林")])
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(
+            uow, generator, claim_extractor=ClaimExtractor(extractor, model="deepseek-flash")
+        ).handle(
+            command(
+                signal=ParticipationSignal(
+                    message_id="m1", occurred_at=NOW, text="你想怎么称呼我？", mentioned=True
+                )
+            )
+        )
+    )
+    assert result.sendable
+    assert [part["text"] for part in uow.outbox.rows[0].payload["content_parts"]] == parts
+    assert len(generator.requests) == len(extractor.requests) == 1
+    assert len(uow.actions.rows) == 1 and uow.actions.rows[0].kind == "reply"

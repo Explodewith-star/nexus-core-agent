@@ -59,6 +59,7 @@ from nexus.shared.application.llm import (
 from nexus.shared.application.result import Err, Ok, Result
 from nexus.shared.domain.base import ValueObject
 from nexus.shared.domain.errors import DomainError, LlmUnavailableError
+from nexus.shared.domain.time import local_day_start
 
 logger = structlog.get_logger(__name__)
 
@@ -197,6 +198,8 @@ class MindService:
         now: datetime,
         text: str | None = None,
         include_reflections: bool = True,
+        relationship_override: Relationship | None = None,
+        reflections_override: tuple[Reflection, ...] | None = None,
     ) -> MindSnapshot:
         band = time_band(now, utc_offset_hours=self._config.utc_offset_hours)
         if not self._config.enabled:
@@ -215,7 +218,7 @@ class MindService:
         reflections: tuple[Reflection, ...] = ()
         silence: timedelta | None = None
         if channel_user_id:
-            relationship = await uow.mind.load_relationship(
+            relationship = relationship_override or await uow.mind.load_relationship(
                 agent_id=self._config.agent_id, channel_user_id=channel_user_id
             )
             if relationship is not None:
@@ -226,7 +229,9 @@ class MindService:
                 )
                 relationship = relationship.settle(now=now)
                 relationship_note = relationship.explain(now=now)
-            if include_reflections:
+            if include_reflections and reflections_override is not None:
+                reflections = reflections_override
+            elif include_reflections:
                 # **群里不注入反思**：反思是对一个人的私密判断，在群里说出来
                 # 就是把私聊内容泄露给第三方。知识体现在私聊；群里靠关系状态
                 # （熟悉度、态度）体现——那是不会被念出来的东西。
@@ -364,8 +369,7 @@ class ReflectionWriter:
         since = last_at or (now - timedelta(days=1))
         # "今天"按本地时区算。用 UTC 的 00:00 会让配额在早上八点被重置一次，
         # 表现是"同一天里能反思六次"。
-        shift = timedelta(hours=self._utc_offset_hours)
-        today_start = (now + shift).replace(hour=0, minute=0, second=0, microsecond=0) - shift
+        today_start = local_day_start(now, utc_offset_hours=self._utc_offset_hours)
         today_count = await uow.reflections.count_since(agent_id=self._agent_id, since=today_start)
         new_messages = sum(1 for item in recent if item.occurred_at >= since)
         gate = ReflectionGate(

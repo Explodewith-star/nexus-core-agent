@@ -3,6 +3,11 @@ from __future__ import annotations
 import time
 from typing import Any
 
+import pytest
+import zstandard
+
+from nexus_channel_wechat.config import ChannelConfig
+from nexus_channel_wechat.mapper import to_canonical_event
 from nexus_channel_wechat.source import WechatDbSource
 
 
@@ -254,3 +259,48 @@ def test_mention_by_wxid_still_works() -> None:
     )
 
     assert source.poll()[0].mentions_me is True
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_real_mention_list_survives_source_and_mapper(compressed: bool) -> None:
+    db = _db_with_mention("@肥鱼\u2005这里的同名昵称不是机器人")
+    xml = b"<msgsource><atuserlist><![CDATA[wxid_other,wxid_other]]></atuserlist></msgsource>"
+    row = db._messages["12345@chatroom"][0]
+    row["source"] = zstandard.ZstdCompressor().compress(xml) if compressed else xml.decode()
+    raw = WechatDbSource(db, self_wxid="wxid_bot", startup_backlog_seconds=60).poll()[0]
+    assert raw.mentions_me is False
+    assert raw.mentioned_user_ids == ("wxid_other",)
+    event = to_canonical_event(raw, config=ChannelConfig(self_wxid="wxid_bot"))
+    assert event["mentions"] == [{"kind": "user", "channel_user_id": "wxid_other"}]
+
+
+def test_mixed_mentions_preserve_both_targets_without_duplicate_self() -> None:
+    db = _db_with_mention("@肥鱼\u2005@小明\u2005一起看看")
+    db._messages["12345@chatroom"][0]["source"] = (
+        "<msgsource><atuserlist>wxid_bot,wxid_friend</atuserlist></msgsource>"
+    )
+    raw = WechatDbSource(db, self_wxid="wxid_bot", startup_backlog_seconds=60).poll()[0]
+    assert raw.mentions_me
+    event = to_canonical_event(raw, config=ChannelConfig(self_wxid="wxid_bot"))
+    assert [item["channel_user_id"] for item in event["mentions"]] == ["wxid_bot", "wxid_friend"]
+
+
+def test_invalid_mention_xml_is_logged_without_leaking_source(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db = _db_with_mention("普通消息")
+    db._messages["12345@chatroom"][0]["source"] = "<msgsource>private-invalid"
+    raw = WechatDbSource(db, self_wxid="wxid_bot", startup_backlog_seconds=60).poll()[0]
+    assert raw.mentioned_user_ids == ()
+    assert "mention_source_invalid" in caplog.text
+    assert "private-invalid" not in caplog.text
+
+
+def test_compressed_mention_metadata_is_bounded(caplog: pytest.LogCaptureFixture) -> None:
+    db = _db_with_mention("普通消息")
+    db._messages["12345@chatroom"][0]["source"] = zstandard.ZstdCompressor().compress(
+        b"<msgsource>" + b" " * (64 * 1024) + b"</msgsource>"
+    )
+    raw = WechatDbSource(db, self_wxid="wxid_bot", startup_backlog_seconds=60).poll()[0]
+    assert raw.mentioned_user_ids == ()
+    assert "mention_source_invalid" in caplog.text

@@ -15,13 +15,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, time
-from zoneinfo import ZoneInfo
 
+from nexus.shared.application.clock import BEIJING
 from nexus.shared.application.llm import LlmUsage
 from nexus.shared.domain.base import ValueObject
 from nexus.shared.domain.errors import InvalidValueError
-
-BEIJING = ZoneInfo("Asia/Shanghai")
 
 #: DeepSeek 官方高峰时段（北京时间，工作日）：09:00-12:00、14:00-18:00
 _PEAK_WINDOWS: tuple[tuple[time, time], ...] = (

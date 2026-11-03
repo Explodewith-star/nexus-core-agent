@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +30,27 @@ class Settings(BaseSettings):
         description="必须使用 asyncpg 驱动",
     )
     redis_url: str = Field(default="redis://localhost:6379/0")
+    owner_channel_user_id: str = Field(
+        default="",
+        description="唯一通过环境配置绑定的创造者 wxid；空值时管理命令不可用。",
+    )
+    internal_api_token: str = Field(
+        default="",
+        description="平台与本机通道共享的 Bearer token；启用创造者管理命令时必填。",
+    )
+    channel_tenant_id: str = Field(default="t1")
+    channel_instance_id: str = Field(default="wx-1")
+    channel_whitelist: str = Field(
+        default="",
+        description="兼容迁移用的一次性旧通道白名单导入源；逗号分隔 chat_id。",
+    )
+    admin_nl_enabled: bool = Field(
+        default=True,
+        description="是否允许授权私聊中的关键词命中后使用 JSON 模式抽取管理意图。",
+    )
+    admin_confirmation_ttl_seconds: int = Field(
+        default=600, gt=0, description="名单/角色写操作的确认有效期（秒）。"
+    )
 
     deepseek_api_key: str = Field(
         default="", description="DeepSeek 官方 API Key，禁止写入代码或提交"
@@ -38,6 +59,11 @@ class Settings(BaseSettings):
     llm_model: str = Field(
         default="deepseek-flash", description="必须支持 Vision 时用 deepseek-flash"
     )
+    vision_enabled: bool = Field(
+        default=False, description="图片理解；启用即允许授权范围图片传给已配置的模型服务"
+    )
+    vision_media_ttl_seconds: int = Field(default=3600, ge=300, le=86400)
+    vision_max_images: int = Field(default=3, ge=1, le=3)
 
     siliconflow_api_key: str = Field(
         default="",
@@ -67,6 +93,13 @@ class Settings(BaseSettings):
     )
     auto_reply_enabled: bool = Field(
         default=True, description="入站消息是否自动触发回复生成（仍受参与策略与预算约束）"
+    )
+    social_memory_enabled: bool = Field(
+        default=False, description="Source-backed names and delivery-confirmed social relationships"
+    )
+    developer_public: bool = Field(
+        default=False,
+        description="Allow verified application developer identity in relevant group replies",
     )
     mind_enabled: bool = Field(
         default=True,
@@ -108,13 +141,13 @@ class Settings(BaseSettings):
         description="Prompt 里装配多少条历史消息。0 关闭（模型看不到上文）。",
     )
     auto_reply_merge_quiet_seconds: float = Field(
-        default=1.5,
+        default=6.0,
         ge=0,
         description="消息聚合静默窗（W5）：这个会话安静这么久才算「这一批说完了」。"
-        "必须不大于 think_delay 下限，否则等于给每条回复都加延迟。0 表示关闭聚合",
+        "按实测连发间隔设定；think_delay 会吸收大部分等待。0 表示关闭聚合",
     )
     auto_reply_merge_max_wait_seconds: float = Field(
-        default=10.0,
+        default=20.0,
         ge=0,
         description="消息聚合硬上限（W5）：对方一直不停发，到这个时间也必须先回一次。"
         "没有它，一个连续刷屏的用户能让它永远不开口",
@@ -206,6 +239,10 @@ class Settings(BaseSettings):
         default=False,
         description="是否允许「主动接话」（W4）。默认关：阈值未校准前放开等于让它在群里乱插嘴",
     )
+    group_controls_enabled: bool = Field(
+        default=False,
+        description="启用当前群30分钟潜水／恢复控制；明确@或引用仍回复，不影响私聊及其他群",
+    )
     interest_min_terms: int = Field(
         default=3,
         ge=1,
@@ -255,6 +292,10 @@ class Settings(BaseSettings):
         default=8,
         ge=0,
         description="抽取时附带的最近对话条数。太多会稀释提示词，太少看不出上下文。",
+    )
+    episode_memory_enabled: bool = Field(
+        default=False,
+        description="跨会话情节记忆：独立来源、日常低风险自动公开、自然衰减。迁移后启用。",
     )
 
     recall_enabled: bool = Field(
@@ -316,6 +357,20 @@ class Settings(BaseSettings):
     rerank_model: str = Field(
         default="BAAI/bge-reranker-v2-m3", description="硅基流动上的 rerank 模型"
     )
+
+    @model_validator(mode="after")
+    def validate_access_setup(self) -> Settings:
+        if self.internal_api_token and len(self.internal_api_token) < 32:
+            raise ValueError("NEXUS_INTERNAL_API_TOKEN 至少需要 32 个字符")
+        if self.owner_channel_user_id and not self.internal_api_token:
+            raise ValueError(
+                "设置 NEXUS_OWNER_CHANNEL_USER_ID 时必须同时设置 NEXUS_INTERNAL_API_TOKEN"
+            )
+        return self
+
+    @property
+    def legacy_channel_whitelist(self) -> tuple[str, ...]:
+        return tuple(item.strip() for item in self.channel_whitelist.split(",") if item.strip())
 
 
 @lru_cache(maxsize=1)

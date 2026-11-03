@@ -268,3 +268,9 @@ async def test_health_reports_llm_readiness(make_client) -> None:  # type: ignor
 
     assert body["status"] == "ok"
     assert body["llm_ready"] is True
+    assert body["business_timezone"] == "Asia/Shanghai"
+    assert body["message_merge"] == {
+        "quiet_seconds": 6.0,
+        "max_wait_seconds": 20.0,
+        "max_messages": 5,
+    }

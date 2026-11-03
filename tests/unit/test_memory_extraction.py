@@ -35,7 +35,7 @@ from nexus.modules.knowledge.domain.taxonomy import (
     redact,
     value_kind,
 )
-from nexus.modules.knowledge.domain.validation import ValidationResult
+from nexus.modules.knowledge.domain.validation import ValidationReason, ValidationResult
 from nexus.shared.application.llm import (
     LlmCallError,
     LlmMessage,
@@ -151,6 +151,7 @@ def observation(**overrides: object) -> ObservationRequest:
         "channel_instance_id": "wx-1",
         "channel_user_id": "wxid_friend",
         "conversation_id": "wxid_friend",
+        "source_message_id": "wxid_friend:1",
         "text": "我最近在学摄影",
         "occurred_at": NOW,
     }
@@ -173,6 +174,30 @@ def llm_json(*items: dict[str, object]) -> str:
     import json
 
     return json.dumps({"candidates": list(items)}, ensure_ascii=False)
+
+
+async def test_scoped_name_is_not_promoted_to_global_fact() -> None:
+    facts = FakeFacts()
+    candidates = FakeCandidates()
+    service = MemoryExtractor(
+        llm=FakeLlm(
+            llm_json(
+                {
+                    "predicate": "nickname",
+                    "value": "阿林",
+                    "snippet": "叫我阿林",
+                    "confidence": 0.95,
+                }
+            )
+        ),
+        identity=FakeIdentity(),
+        facts=facts,
+        candidates=candidates,
+        scoped_names=True,
+    )
+    outcome = await service.observe(observation(text="叫我阿林"))
+    assert outcome.rejected == 1 and outcome.accepted == 0
+    assert facts.saved == [] and candidates.rows == []
 
 
 def active(facts: FakeFacts, predicate: str) -> FactRecord | None:
@@ -234,7 +259,7 @@ def test_normal_chat_is_not_flagged() -> None:
 
 async def test_self_statement_becomes_active_fact() -> None:
     facts, candidates = FakeFacts(), FakeCandidates()
-    llm = FakeLlm(llm_json({"predicate": "interest", "value": "摄影", "snippet": "我在学摄影"}))
+    llm = FakeLlm(llm_json({"predicate": "interest", "value": "摄影", "snippet": "我最近在学摄影"}))
 
     outcome = await extractor(llm, facts, candidates).observe(observation())
 
@@ -269,7 +294,15 @@ async def test_sensitive_text_only_redacts_snippet_not_the_fact() -> None:
     也不能原样存。
     """
     facts, candidates = FakeFacts(), FakeCandidates()
-    llm = FakeLlm(llm_json({"predicate": "interest", "value": "摄影"}))
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "interest",
+                "value": "摄影",
+                "snippet": "我电话 13812345678，最近在学摄影",
+            }
+        )
+    )
 
     outcome = await extractor(llm, facts, candidates).observe(
         observation(text="我电话 13812345678，最近在学摄影")
@@ -281,6 +314,7 @@ async def test_sensitive_text_only_redacts_snippet_not_the_fact() -> None:
     stored = candidates.rows[0].candidate.text_snippet
     assert "13812345678" not in stored
     assert "摄影" in stored
+    assert candidates.rows[0].candidate.source_message_id == "wxid_friend:1"
 
 
 def test_redact_replaces_sensitive_spans_and_keeps_the_rest() -> None:
@@ -314,9 +348,10 @@ async def test_set_predicate_merges_instead_of_replacing() -> None:
         status=FactStatus.ACTIVE,
         valid_from=NOW,
         source_candidate_id="cand_old",
+        source_message_id="old-message",
     )
     facts.ledger = FactLedger(facts=(existing,))
-    llm = FakeLlm(llm_json({"predicate": "interest", "value": "摄影"}))
+    llm = FakeLlm(llm_json({"predicate": "interest", "value": "摄影", "snippet": "我最近在学摄影"}))
 
     await extractor(llm, facts, candidates).observe(observation())
 
@@ -339,9 +374,10 @@ async def test_scalar_predicate_supersedes_on_change() -> None:
         status=FactStatus.ACTIVE,
         valid_from=NOW,
         source_candidate_id="cand_old",
+        source_message_id="old-message",
     )
     facts.ledger = FactLedger(facts=(existing,))
-    llm = FakeLlm(llm_json({"predicate": "city", "value": "杭州"}))
+    llm = FakeLlm(llm_json({"predicate": "city", "value": "杭州", "snippet": "我搬到杭州了"}))
 
     await extractor(llm, facts, candidates).observe(observation(text="我搬到杭州了"))
 
@@ -363,11 +399,12 @@ async def test_unchanged_value_produces_no_new_version() -> None:
         status=FactStatus.ACTIVE,
         valid_from=NOW,
         source_candidate_id="cand_old",
+        source_message_id="old-message",
     )
     facts.ledger = FactLedger(facts=(existing,))
-    llm = FakeLlm(llm_json({"predicate": "city", "value": "成都"}))
+    llm = FakeLlm(llm_json({"predicate": "city", "value": "成都", "snippet": "我在成都"}))
 
-    outcome = await extractor(llm, facts, candidates).observe(observation())
+    outcome = await extractor(llm, facts, candidates).observe(observation(text="我在成都"))
 
     assert outcome.facts_written == 0
     assert facts.saved == []
@@ -390,10 +427,11 @@ async def test_same_timestamp_supersede_does_not_collapse() -> None:
                 status=FactStatus.ACTIVE,
                 valid_from=NOW,
                 source_candidate_id="cand_old",
+                source_message_id="old-message",
             ),
         )
     )
-    llm = FakeLlm(llm_json({"predicate": "city", "value": "杭州"}))
+    llm = FakeLlm(llm_json({"predicate": "city", "value": "杭州", "snippet": "我搬到杭州了"}))
 
     # occurred_at 与旧事实的 valid_from 完全相同
     await extractor(llm, facts, candidates).observe(
@@ -417,8 +455,18 @@ async def test_conflicting_scalar_candidates_in_one_message_keep_highest_confide
     facts, candidates = FakeFacts(), FakeCandidates()
     llm = FakeLlm(
         llm_json(
-            {"predicate": "city", "value": "成都", "confidence": 0.4},
-            {"predicate": "city", "value": "重庆", "confidence": 0.9},
+            {
+                "predicate": "city",
+                "value": "成都",
+                "confidence": 0.4,
+                "snippet": "我在成都",
+            },
+            {
+                "predicate": "city",
+                "value": "重庆",
+                "confidence": 0.9,
+                "snippet": "我在成都，不过也可能在重庆",
+            },
         )
     )
 
@@ -435,8 +483,18 @@ async def test_multiple_values_for_set_predicate_are_all_merged() -> None:
     facts, candidates = FakeFacts(), FakeCandidates()
     llm = FakeLlm(
         llm_json(
-            {"predicate": "interest", "value": "摄影", "confidence": 0.9},
-            {"predicate": "interest", "value": "骑行", "confidence": 0.5},
+            {
+                "predicate": "interest",
+                "value": "摄影",
+                "confidence": 0.9,
+                "snippet": "我最近在学摄影",
+            },
+            {
+                "predicate": "interest",
+                "value": "骑行",
+                "confidence": 0.5,
+                "snippet": "我爱骑行",
+            },
         )
     )
 
@@ -455,17 +513,143 @@ async def test_third_person_statement_is_not_extracted_as_own_fact() -> None:
     候选的 stated_by 必须等于 subject，validator 才认它是自述。
     """
     facts, candidates = FakeFacts(), FakeCandidates()
-    llm = FakeLlm(llm_json({"predicate": "pet", "value": "老王养的狗"}))
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "pet",
+                "value": "老王养的狗",
+                "snippet": "老王养的狗挺可爱",
+            }
+        )
+    )
 
     await extractor(llm, facts, candidates).observe(observation(text="老王养的狗挺可爱"))
 
     stored = candidates.rows[0].candidate
     assert stored.stated_by_identity_id == stored.subject_identity_id == IDENTITY
+    assert candidates.rows[0].validation.status.value == "rejected"
+    assert active(facts, "pet") is None
+
+
+async def test_history_quote_cannot_become_a_speaker_fact() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "favorite_food",
+                "value": "只吃红汤",
+                "snippet": "鸳鸯锅我只吃红的那半边",
+            }
+        )
+    )
+
+    outcome = await extractor(llm, facts, candidates).observe(
+        observation(
+            source_message_id="wxid_friend:2",
+            text="那你现在应该有这个功能了",
+            history="鲸鱼宝宝：鸳鸯锅我只吃红的那半边",
+        )
+    )
+
+    assert outcome.rejected == 1
+    assert candidates.rows[0].validation.reasons == (ValidationReason.SOURCE_EVIDENCE_MISMATCH,)
+    assert candidates.rows[0].candidate.source_message_id == "wxid_friend:2"
+    assert candidates.rows[0].candidate.text_snippet == ""
+    assert active(facts, "favorite_food") is None
+
+
+async def test_quoted_words_in_current_message_are_not_self_evidence() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "favorite_food",
+                "value": "喜欢火锅",
+                "snippet": "我喜欢火锅",
+            }
+        )
+    )
+    text = "我转述了朋友的话：“我喜欢火锅”"
+
+    outcome = await extractor(llm, facts, candidates).observe(observation(text=text))
+
+    assert outcome.rejected == 1
+    assert candidates.rows[0].validation.reasons == (ValidationReason.SOURCE_EVIDENCE_MISMATCH,)
+    assert active(facts, "favorite_food") is None
+
+
+async def test_implicit_preference_without_first_person_is_not_persisted() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "favorite_food",
+                "value": "偏爱鸳鸯锅",
+                "snippet": "鸳鸯锅比较有力气",
+            }
+        )
+    )
+
+    outcome = await extractor(llm, facts, candidates).observe(observation(text="鸳鸯锅比较有力气"))
+
+    assert outcome.rejected == 1
+    assert candidates.rows[0].validation.reasons == (ValidationReason.SELF_REFERENCE_MISSING,)
+    assert active(facts, "favorite_food") is None
+
+
+async def test_opinion_about_food_is_not_stored_as_a_food_preference() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "favorite_food",
+                "value": "偏爱鸳鸯锅",
+                "snippet": "我觉得鸳鸯锅比较有力气",
+            }
+        )
+    )
+
+    outcome = await extractor(llm, facts, candidates).observe(
+        observation(text="我觉得鸳鸯锅比较有力气")
+    )
+
+    assert outcome.rejected == 1
+    assert candidates.rows[0].validation.reasons == (ValidationReason.EXPLICIT_PREFERENCE_MISSING,)
+    assert active(facts, "favorite_food") is None
+
+
+async def test_hearsay_about_speaker_is_not_self_evidence() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "favorite_food",
+                "value": "喜欢火锅",
+                "snippet": "我朋友说我喜欢火锅",
+            }
+        )
+    )
+    text = "我朋友说我喜欢火锅"
+
+    outcome = await extractor(llm, facts, candidates).observe(observation(text=text))
+
+    assert outcome.rejected == 1
+    assert candidates.rows[0].validation.reasons == (ValidationReason.SELF_REFERENCE_MISSING,)
+    assert active(facts, "favorite_food") is None
 
 
 async def test_low_confidence_still_stored_but_confidence_recorded() -> None:
     facts, candidates = FakeFacts(), FakeCandidates()
-    llm = FakeLlm(llm_json({"predicate": "interest", "value": "摄影", "confidence": 0.2}))
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "interest",
+                "value": "摄影",
+                "confidence": 0.2,
+                "snippet": "我最近在学摄影",
+            }
+        )
+    )
 
     await extractor(llm, facts, candidates).observe(observation())
 
@@ -505,7 +689,7 @@ async def test_empty_candidates_skip_storage() -> None:
     assert candidates.rows == []
 
 
-async def test_prompt_carries_known_facts_to_avoid_duplicates() -> None:
+async def test_prompt_carries_source_verified_facts_to_avoid_duplicates() -> None:
     facts, candidates = FakeFacts(), FakeCandidates()
     facts.ledger = FactLedger(
         facts=(
@@ -517,6 +701,7 @@ async def test_prompt_carries_known_facts_to_avoid_duplicates() -> None:
                 status=FactStatus.ACTIVE,
                 valid_from=NOW,
                 source_candidate_id="c1",
+                source_message_id="old-message",
             ),
         )
     )
@@ -526,6 +711,61 @@ async def test_prompt_carries_known_facts_to_avoid_duplicates() -> None:
 
     user = next(m for m in llm.requests[0].messages if m.role.value == "user")
     assert "interest: 骑行" in user.content
+
+
+async def test_prompt_omits_legacy_facts_without_message_provenance() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    facts.ledger = FactLedger(
+        facts=(
+            FactRecord(
+                fact_id="legacy",
+                subject_identity_id=IDENTITY,
+                predicate="interest",
+                value="摄影",
+                status=FactStatus.ACTIVE,
+                valid_from=NOW,
+                source_candidate_id="legacy_candidate",
+            ),
+        )
+    )
+    llm = FakeLlm(llm_json())
+
+    await extractor(llm, facts, candidates).observe(observation())
+
+    user = next(message for message in llm.requests[0].messages if message.role.value == "user")
+    assert "interest: 摄影" not in user.content
+
+
+async def test_new_verified_fact_replaces_legacy_unverified_set_value() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    legacy = FactRecord(
+        fact_id="legacy_food",
+        subject_identity_id=IDENTITY,
+        predicate="favorite_food",
+        value="偏爱鸳鸯锅",
+        status=FactStatus.ACTIVE,
+        valid_from=NOW,
+        source_candidate_id="legacy_candidate",
+    )
+    facts.ledger = FactLedger(facts=(legacy,))
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "favorite_food",
+                "value": "喜欢火锅",
+                "snippet": "我喜欢火锅",
+            }
+        )
+    )
+
+    await extractor(llm, facts, candidates).observe(observation(text="我喜欢火锅"))
+
+    current = active(facts, "favorite_food")
+    assert current is not None
+    assert current.value == "喜欢火锅"
+    assert current.source_message_id == "wxid_friend:1"
+    replaced = next(item for item in facts.ledger.facts if item.fact_id == "legacy_food")
+    assert replaced.status is FactStatus.SUPERSEDED
 
 
 # ------------------------------------------------------------------ 渲染
@@ -542,6 +782,7 @@ def fact(predicate: str, value: str, status: FactStatus = FactStatus.ACTIVE) -> 
         valid_to=CLOSED_AT if status is not FactStatus.ACTIVE else None,
         superseded_by_id="f-next" if status is FactStatus.SUPERSEDED else None,
         source_candidate_id="c1",
+        source_message_id="message:c1",
         sensitivity=Sensitivity.INTERNAL,
     )
 

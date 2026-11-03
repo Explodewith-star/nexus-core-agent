@@ -25,7 +25,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.contracts.canonical_event import CanonicalEvent
-from nexus.modules.conversation.application.auto_reply import AutoReplyConfig, AutoReplyWorker
+from nexus.modules.conversation.application.auto_reply import (
+    AutoReplyConfig,
+    AutoReplyWorker,
+    derive_turn_context,
+)
+from nexus.modules.conversation.application.ports import HistoryCursor
 from nexus.modules.conversation.application.produce_response import ProduceResponseHandler
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
 from nexus.modules.conversation.application.reply import ReplyGenerationConfig, ReplyGenerator
@@ -35,8 +40,11 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationConfig,
     ParticipationPolicy,
 )
+from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.modules.conversation.infrastructure.repositories import (
+    SqlChatActionRepository,
     SqlConversationHistoryQuery,
+    SqlConversationStateRepository,
     SqlPendingMessageQuery,
 )
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
@@ -140,6 +148,7 @@ def worker_for(
     history_limit: int = 12,
     merge_quiet: float = 0.0,
     merge_max_messages: int = 5,
+    group_controls_enabled: bool = False,
 ) -> AutoReplyWorker:
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(ParticipationConfig()),
@@ -157,6 +166,7 @@ def worker_for(
         clock=FixedClock(),
         config=AutoReplyConfig(
             agent_channel_user_id=AGENT,
+            group_controls_enabled=group_controls_enabled,
             lookback_seconds=lookback,
             history_limit=history_limit,
             # 拟人延迟对断言无意义，只在单元测试里用注入的 sleep 验证
@@ -185,6 +195,143 @@ async def outbox_types(factory: async_sessionmaker[AsyncSession]) -> list[str]:
         factory, "SELECT event_type FROM outbox WHERE event_type = 'response.ready'"
     )
     return [row.event_type for row in result]
+
+
+async def test_reply_ledger_uses_sources_not_bubbles_and_strict_same_second_cursor(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await ingest(
+        factory,
+        *(
+            event(local_id=index, text_body="synthetic", sender="u1" if index < 5 else "u2")
+            for index in range(1, 7)
+        ),
+    )
+    async with factory() as session:
+        actions = SqlChatActionRepository(session)
+        for index, reason in (
+            (1, "direct_mention"),
+            (3, "continuation"),
+            (4, "evidence_recovered"),
+            (5, "nudge_reply"),
+            (6, "direct_mention"),
+        ):
+            await actions.record(
+                tenant_id=TENANT_ID,
+                conversation_id=CONVERSATION_ID,
+                kind="reply",
+                occurred_at=NOW,
+                target_message_id=f"{CONVERSATION_ID}:{index}",
+                reason_code=reason,
+            )
+        await session.commit()
+    replies = await SqlConversationHistoryQuery(factory).recent_reply_turns(
+        conversation_id=CONVERSATION_ID,
+        cursor=HistoryCursor(
+            occurred_at=NOW, channel_sequence=6, message_id=f"{CONVERSATION_ID}:6"
+        ),
+        since=NOW - timedelta(minutes=10),
+        limit=3,
+    )
+    assert [reply.message_id for reply in replies] == [
+        f"{CONVERSATION_ID}:{index}" for index in (1, 3, 4)
+    ]
+    context = derive_turn_context(replies)
+    assert context.partner_id == "u1" and context.consecutive_agent_replies == 3
+
+
+async def test_normal_state_save_and_message_ingest_preserve_group_pause(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await ingest(factory, event(local_id=1, text_body="synthetic"))
+    until = NOW + timedelta(minutes=30)
+    async with factory() as session:
+        states = SqlConversationStateRepository(session)
+        await states.set_group_pause(CONVERSATION_ID, until)
+        await session.commit()
+    async with factory() as session:
+        # A writer holding a pre-control snapshot must not clear the new pause.
+        await SqlConversationStateRepository(session).save(CONVERSATION_ID, ConversationState())
+        await session.commit()
+    await ingest(factory, event(local_id=2, text_body="another message"))
+    async with factory() as session:
+        states = SqlConversationStateRepository(session)
+        state = await states.load(CONVERSATION_ID)
+        assert state is not None and state.group_paused_until == until
+        await states.set_group_pause(CONVERSATION_ID, None)
+        await session.commit()
+    async with factory() as session:
+        state = await SqlConversationStateRepository(session).load(CONVERSATION_ID)
+        assert state is not None and state.group_paused_until is None
+
+
+async def test_group_pause_resume_and_explicit_call_use_real_state_and_audit(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    llm = StubLlm()
+    await ingest(factory, event(local_id=1, text_body="你先潜水吧"))
+    assert not (await worker_for(factory, llm, group_controls_enabled=True).run_once()).replied
+    assert llm.calls == 0
+    assert await action_kinds(factory) == ["no_reply:group_paused"]
+    await ingest(factory, event(local_id=2, text_body="继续闲聊", mentions_agent=False))
+    result = await worker_for(factory, llm, group_controls_enabled=True).run_once()
+    assert not result.replied and result.reason_code == "group_paused"
+    await ingest(factory, event(local_id=3, text_body="明确叫你答一个问题"))
+    assert (await worker_for(factory, llm, group_controls_enabled=True).run_once()).replied
+    await ingest(factory, event(local_id=4, text_body="可以说话了"))
+    result = await worker_for(factory, llm, group_controls_enabled=True).run_once()
+    assert not result.replied and result.reason_code == "group_resumed"
+    assert llm.calls == 1
+    assert len(await outbox_types(factory)) == 1
+    assert len(await action_kinds(factory)) == 4
+
+
+async def test_group_supplement_is_generated_once_and_each_message_gets_audit(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await ingest(
+        factory,
+        event(local_id=1, text_body="他们欺负我", occurred_at=NOW - timedelta(seconds=13)),
+        event(
+            local_id=2,
+            text_body="帮我主持公道",
+            mentions_agent=False,
+            occurred_at=NOW - timedelta(seconds=7),
+        ),
+    )
+    llm = StubLlm()
+    result = await worker_for(factory, llm, merge_quiet=6).run_once()
+    assert result.replied and llm.calls == 1
+    # AutoReplyTick reports the reply target first, then its merged predecessors.
+    assert result.covered == (f"{CONVERSATION_ID}:2", f"{CONVERSATION_ID}:1")
+    prompt = "\n".join(message.content for message in llm.requests[0].messages)
+    assert "他们欺负我" in prompt and "帮我主持公道" in prompt
+    records = await rows(
+        factory, "SELECT target_message_id,kind FROM chat_actions ORDER BY target_message_id"
+    )
+    assert [(row.target_message_id, row.kind) for row in records] == [
+        (f"{CONVERSATION_ID}:1", "merged"),
+        (f"{CONVERSATION_ID}:2", "reply"),
+    ]
+    assert len(await outbox_types(factory)) == 1
+
+
+async def test_three_alternating_decisions_stop_without_waiting_for_self_recapture(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    llm = StubLlm()
+    for index in range(1, 5):
+        await ingest(
+            factory,
+            event(local_id=index, text_body="接着聊这个具体问题", mentions_agent=index == 1),
+        )
+        result = await worker_for(factory, llm).run_once()
+        assert result.replied is (index < 4)
+    assert result.reason_code == "continuation_limit"
+    assert llm.calls == 3
+    await ingest(factory, event(local_id=5, text_body="这次明确叫你"))
+    assert (await worker_for(factory, llm).run_once()).replied
+    assert llm.calls == 4
 
 
 # ------------------------------------------------------------------ 主路径

@@ -26,6 +26,7 @@ from nexus.modules.conversation.application.ports import (
     OutboxRepository,
     PreferenceRepository,
 )
+from nexus.modules.conversation.application.social import SocialRepository
 from nexus.modules.conversation.infrastructure.repositories import (
     SqlAgentMindRepository,
     SqlAgentReflectionRepository,
@@ -41,6 +42,7 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlOutboxRepository,
     SqlPreferenceRepository,
 )
+from nexus.modules.conversation.infrastructure.social import SqlSocialRepository
 
 
 class SqlAlchemyUnitOfWork:
@@ -59,6 +61,7 @@ class SqlAlchemyUnitOfWork:
     reflections: AgentReflectionRepository
     nudges: NudgeLedger
     preferences: PreferenceRepository
+    social: SocialRepository
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
@@ -82,6 +85,7 @@ class SqlAlchemyUnitOfWork:
         self.reflections = SqlAgentReflectionRepository(session)
         self.nudges = SqlNudgeLedger(session)
         self.preferences = SqlPreferenceRepository(session)
+        self.social = SqlSocialRepository(session)
         return self
 
     async def __aexit__(

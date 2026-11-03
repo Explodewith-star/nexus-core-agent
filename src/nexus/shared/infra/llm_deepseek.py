@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -22,6 +23,7 @@ from nexus.shared.application.llm import (
     LlmCallError,
     LlmRequest,
     LlmResponse,
+    LlmRole,
     LlmUsage,
 )
 
@@ -102,12 +104,38 @@ class DeepSeekProvider:
 
     # ------------------------------------------------------------------ 内部
     def _build_payload(self, request: LlmRequest) -> dict[str, Any]:
+        messages: list[dict[str, Any]] = []
+        for message in request.messages:
+            content: str | list[dict[str, Any]] = message.content
+            if message.images:
+                if message.role is not LlmRole.USER:
+                    raise LlmCallError("图片只能出现在 user 消息中", retryable=False)
+                if (request.model or self._default_model) != "deepseek-flash":
+                    raise LlmCallError("当前模型未启用原生图片能力", retryable=False)
+                content = [{"type": "text", "text": message.content}]
+                for image in message.images:
+                    if image.mime_type not in {"image/png", "image/jpeg"} or not image.data:
+                        raise LlmCallError("图片输入格式无效", retryable=False)
+                    content.extend(
+                        [
+                            {
+                                "type": "text",
+                                "text": f"以下图片来源：msg:{image.source_message_id}",
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:{image.mime_type};base64,"
+                                    + base64.b64encode(image.data).decode("ascii"),
+                                    "detail": "high",
+                                },
+                            },
+                        ]
+                    )
+            messages.append({"role": message.role.value, "content": content})
         payload: dict[str, Any] = {
             "model": request.model or self._default_model,
-            "messages": [
-                {"role": message.role.value, "content": message.content}
-                for message in request.messages
-            ],
+            "messages": messages,
             "temperature": request.temperature,
             "stream": False,
         }

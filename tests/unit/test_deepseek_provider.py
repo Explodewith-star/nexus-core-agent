@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -8,6 +10,7 @@ import pytest
 
 from nexus.shared.application.llm import (
     LlmCallError,
+    LlmImage,
     LlmMessage,
     LlmRequest,
     LlmRole,
@@ -93,6 +96,62 @@ async def test_request_payload_is_openai_compatible() -> None:
     assert body["response_format"] == {"type": "json_object"}
     assert body["stream"] is False
     assert body["messages"][0] == {"role": "system", "content": "你是助手"}
+
+
+async def test_image_payload_uses_user_data_blocks_and_preserves_system_prefix() -> None:
+    provider, _, calls = provider_with(respond)
+    image = LlmImage(
+        source_message_id="m1",
+        media_ref="image:test",
+        mime_type="image/png",
+        data=b"test-image",
+    )
+    await provider.complete(
+        replace(
+            REQUEST,
+            messages=(
+                REQUEST.messages[0],
+                replace(REQUEST.messages[1], images=(image,)),
+            ),
+        )
+    )
+    messages = json.loads(calls[0].content)["messages"]
+    assert messages[0] == {"role": "system", "content": "你是助手"}
+    assert messages[1]["content"][1]["text"].endswith("msg:m1")
+    url = messages[1]["content"][2]["image_url"]
+    assert base64.b64decode(url["url"].split(",", 1)[1]) == image.data
+    assert url["detail"] == "high"
+    assert "test-image" not in repr(image)
+
+
+@pytest.mark.parametrize(
+    "role,model",
+    [
+        (LlmRole.SYSTEM, "deepseek-flash"),
+        (LlmRole.ASSISTANT, "deepseek-flash"),
+        (LlmRole.USER, "deepseek-chat"),
+    ],
+)
+async def test_images_are_rejected_for_non_user_or_unapproved_models(
+    role: LlmRole,
+    model: str,
+) -> None:
+    provider, _, calls = provider_with(respond)
+    image = LlmImage(
+        source_message_id="m1",
+        media_ref="image:test",
+        mime_type="image/jpeg",
+        data=b"test-image",
+    )
+    with pytest.raises(LlmCallError):
+        await provider.complete(
+            replace(
+                REQUEST,
+                model=model,
+                messages=(LlmMessage(role=role, content="test", images=(image,)),),
+            )
+        )
+    assert not calls
 
 
 async def test_retries_on_429_then_succeeds() -> None:

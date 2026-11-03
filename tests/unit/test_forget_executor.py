@@ -40,8 +40,10 @@ class FakeStore:
         default_factory=lambda: ForgotFacts(fact_ids=("f1", "f2"), values=("成都", "摄影、爬山"))
     )
     deleted_candidates: int = 3
+    deleted_commitments: int = 2
     fact_calls: list[tuple[str, ...]] = field(default_factory=list)
     candidate_calls: list[tuple[str, ...]] = field(default_factory=list)
+    commitment_calls: list[tuple[str, ...]] = field(default_factory=list)
     error: Exception | None = None
 
     async def delete_facts(
@@ -59,6 +61,16 @@ class FakeStore:
         if self.error is not None:
             raise self.error
         return self.deleted_candidates
+
+    async def delete_commitments(
+        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+    ) -> int:
+        self.commitment_calls.append(tuple(predicates))
+        if predicates and "commitment" not in predicates:
+            return 0
+        if self.error is not None:
+            raise self.error
+        return self.deleted_commitments
 
 
 @dataclass
@@ -134,6 +146,31 @@ class FakeAudit:
         self.entries.append(entry)
 
 
+class FakeEpisodes:
+    async def forget(
+        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+    ) -> int:
+        return 4 if not predicates or "episode" in predicates else 0
+
+
+async def test_implemented_social_target_is_counted_and_audited() -> None:
+    _, store, vectors, requests, audit = executor()
+    service = ForgetExecutor(
+        store=store,
+        vectors=vectors,
+        requests=requests,
+        audit=audit,
+        clock=FixedClock(),
+        social=FakeEpisodes(),
+        episodes=FakeEpisodes(),
+    )
+    outcome = await service.execute(request(), tenant_id=TENANT)
+    assert outcome.deleted_social == 4
+    assert "social" in outcome.completed_targets
+    assert "social" not in outcome.not_applicable_targets
+    assert audit.entries[0].detail["deleted_social"] == 4
+
+
 def executor(
     *,
     store: FakeStore | None = None,
@@ -152,6 +189,7 @@ def executor(
             requests=requests,
             audit=audit,
             clock=FixedClock(),
+            episodes=FakeEpisodes(),
         ),
         store,
         vectors,
@@ -193,6 +231,7 @@ async def test_unimplemented_subsystems_are_not_counted_as_done() -> None:
         ForgetTarget.GRAPH_PROJECTION.value,
         ForgetTarget.SUMMARY.value,
         ForgetTarget.CACHE.value,
+        ForgetTarget.SOCIAL.value,
     }
     assert ForgetTarget.GRAPH_PROJECTION.value not in outcome.completed_targets
 
@@ -204,8 +243,10 @@ async def test_fact_and_candidate_deletion_are_both_executed() -> None:
 
     assert store.fact_calls == [("city",)]
     assert store.candidate_calls == [("city",)]
+    assert store.commitment_calls == [("city",)]
     assert outcome.deleted_facts == 2
     assert outcome.deleted_candidates == 3
+    assert outcome.deleted_commitments == 0
 
 
 async def test_empty_predicates_means_everything() -> None:
@@ -216,7 +257,17 @@ async def test_empty_predicates_means_everything() -> None:
 
     assert store.fact_calls == [()]
     assert store.candidate_calls == [()]
+    assert store.commitment_calls == [()]
     assert requests.opened[0][1] == ()
+
+
+async def test_commitment_predicate_forgets_confirmed_conversation_notes() -> None:
+    ex, store, _, _, _ = executor()
+
+    outcome = await ex.execute(request(predicates=("commitment",)), tenant_id=TENANT)
+
+    assert store.commitment_calls == [("commitment",)]
+    assert outcome.deleted_commitments == 2
 
 
 # ------------------------------------------------------------ 向量清理
@@ -316,6 +367,7 @@ async def test_single_target_failure_does_not_skip_the_rest() -> None:
 
     assert outcome.status == "partial"
     assert set(outcome.failed_targets) == {
+        ForgetTarget.COMMITMENT.value,
         ForgetTarget.STRUCTURED_FACT.value,
         ForgetTarget.FACT_HISTORY.value,
         ForgetTarget.PENDING_CANDIDATE.value,

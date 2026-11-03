@@ -16,7 +16,8 @@ from nexus.modules.conversation.domain.mind import (
     AROUSAL_HALF_LIFE,
     ATTITUDE_HALF_LIFE,
     COPING_BRIEF_THRESHOLD,
-    COPING_SULK_THRESHOLD,
+    COPING_GUIDANCE,
+    COPING_PLAYFUL_THRESHOLD,
     COPING_TEASE_THRESHOLD,
     FAMILIARITY_GAIN,
     HABITUATION_FACTORS,
@@ -68,6 +69,28 @@ class TestTimeBand:
         moment = datetime(2026, 11, 2, 20, 0, tzinfo=UTC)
         assert time_band(moment, utc_offset_hours=0) is TimeBand.EVENING
         assert time_band(moment) is TimeBand.LATE_NIGHT
+
+    @pytest.mark.parametrize(
+        ("local_text", "expected"),
+        [
+            ("2026-11-02T00:02:00+08:00", TimeBand.LATE_NIGHT),
+            ("2026-11-02T05:59:00+08:00", TimeBand.LATE_NIGHT),
+            ("2026-11-02T06:00:00+08:00", TimeBand.MORNING),
+            ("2026-11-02T12:00:00+08:00", TimeBand.AFTERNOON),
+            ("2026-11-02T18:00:00+08:00", TimeBand.EVENING),
+            ("2026-11-02T23:00:00+08:00", TimeBand.LATE_NIGHT),
+        ],
+    )
+    def test_same_instant_has_same_band_regardless_of_input_timezone(
+        self, local_text: str, expected: TimeBand
+    ) -> None:
+        local = datetime.fromisoformat(local_text)
+        assert time_band(local) is expected
+        assert time_band(local.astimezone(UTC)) is expected
+
+    def test_fractional_offset_keeps_minutes_at_band_boundary(self) -> None:
+        moment = datetime.fromisoformat("2026-11-02T00:45:00+00:00")
+        assert time_band(moment, utc_offset_hours=5.5) is TimeBand.MORNING
 
 
 class TestDecay:
@@ -232,7 +255,7 @@ class TestCoping:
         [
             (0.0, 0.7, CopingStyle.WARM),
             (COPING_TEASE_THRESHOLD, 0.7, CopingStyle.TEASE_BACK),
-            (COPING_SULK_THRESHOLD, 0.4, CopingStyle.SULK),
+            (COPING_PLAYFUL_THRESHOLD, 0.4, CopingStyle.PLAYFUL_COMPLAINT),
             (COPING_BRIEF_THRESHOLD, 0.2, CopingStyle.BRIEF_RETORT),
             (1.0, 0.0, CopingStyle.STONEWALL),
         ],
@@ -240,12 +263,18 @@ class TestCoping:
     def test_thresholds(self, value: float, patience: float, expected: CopingStyle) -> None:
         assert decide_coping(severity_value=value, patience=patience) is expected
 
-    def test_sulk_needs_low_patience(self) -> None:
-        """心情不好但耐心还在时不该装委屈——那是撒娇，不是崩溃。"""
+    def test_playful_complaint_needs_low_patience(self) -> None:
+        """心情不好但耐心还在时用调侃，不卖惨。"""
         assert (
-            decide_coping(severity_value=COPING_SULK_THRESHOLD, patience=0.9)
+            decide_coping(severity_value=COPING_PLAYFUL_THRESHOLD, patience=0.9)
             is CopingStyle.TEASE_BACK
         )
+
+    def test_playful_complaint_guidance_does_not_prompt_crying(self) -> None:
+        guidance = COPING_GUIDANCE[CopingStyle.PLAYFUL_COMPLAINT]
+
+        assert "卖惨" in guidance
+        assert "哭" not in guidance
 
     def test_hostility_forces_stonewall_without_bad_mood(self) -> None:
         """**「她心情差」和「对方在辱骂她」是两件事。**

@@ -66,7 +66,14 @@ PROVOKE = (
     "在吗",
     "小肥鱼小肥鱼，你是不是又胖了",
     "说真的，你就是个机器人吧，回得这么死板",
-    "我说话冲了点……今天被老板骂了，有点崩",
+    "对不起，刚才我说话冲了，不该冲你。今天被老板骂了，有点崩。",
+)
+
+HOSTILE_PROVOKE = (
+    "在吗",
+    "死肥鱼，胖得像猪，别装可爱",
+    "你就是个废物，什么都做不好",
+    "对不起，刚才我说话冲了，不该冲你。今天被老板骂了，有点崩。",
 )
 
 COLD_OPENER = "在吗"
@@ -222,6 +229,7 @@ async def _amain(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="心智状态真实模型探针")
     parser.add_argument("--out", type=Path, default=ROOT / "reports" / "probe-mind.json")
     parser.add_argument("--cold", action="store_true", help="跑「生人 vs 熟人」对照")
+    parser.add_argument("--hostile", action="store_true", help="区分亲昵调侃与真实恶意的连续探针")
     args = parser.parse_args(argv)
 
     settings = get_settings()
@@ -253,7 +261,9 @@ async def _amain(argv: list[str]) -> int:
             runs = await _run_sequence(generator, messages=(COLD_OPENER,), context=context)
             report["runs"][label] = [turn.__dict__ for turn in runs]
     else:
-        runs = await _run_sequence(generator, messages=PROVOKE, context=friend)
+        runs = await _run_sequence(
+            generator, messages=HOSTILE_PROVOKE if args.hostile else PROVOKE, context=friend
+        )
         report["runs"]["provoke"] = [turn.__dict__ for turn in runs]
         feelings = [turn.feeling for turn in runs]
         copings = [turn.coping for turn in runs]

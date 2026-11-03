@@ -69,6 +69,8 @@ _SYSTEM_PROMPT = """你在判断用户是不是要求助手忘掉/删除关于�
 
 可选的记忆类别（predicate）：
 {menu}
+commitment：当前会话里由用户明确确认的欠账/承诺记录
+episode：本人说过的经历/情节（饮食、休闲等，包含跨会话记录）
 
 输出 JSON：
 {{"forget": true/false, "predicates": ["city"], "scope": "some" | "all"}}
@@ -299,7 +301,13 @@ def _result_text(outcome: ForgetOutcome, predicates: Sequence[str]) -> str:
     if not outcome.succeeded:
         return "删除没有完全成功，稍后我再试一次。"
     labels = "、".join(f"「{label_of(item)}」" for item in predicates) if predicates else "全部"
-    deleted = outcome.deleted_facts + outcome.deleted_candidates + outcome.deleted_vectors
+    deleted = (
+        outcome.deleted_facts
+        + outcome.deleted_candidates
+        + outcome.deleted_commitments
+        + outcome.deleted_episodes
+        + outcome.deleted_vectors
+    )
     return f"已经删掉了{labels}相关的内容（{deleted} 条记录，含历史与向量索引）。"
 
 
@@ -322,6 +330,14 @@ def _known_predicates(raw: Any) -> tuple[str, ...]:
         return ()
     known: list[str] = []
     for item in raw:
+        if str(item).casefold() in {"episode", "episodes", "经历", "情节"}:
+            if "episode" not in known:
+                known.append("episode")
+            continue
+        if str(item).casefold() in {"commitment", "commitments", "欠账", "承诺"}:
+            if "commitment" not in known:
+                known.append("commitment")
+            continue
         try:
             predicate = Predicate(str(item))
         except ValueError:

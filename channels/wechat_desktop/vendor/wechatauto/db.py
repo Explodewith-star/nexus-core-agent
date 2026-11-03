@@ -493,6 +493,19 @@ def _find_account_dirs(db_dir: str) -> List[str]:
     return sorted(out)
 
 
+class _SnapshotConnection(sqlite3.Connection):
+    """关闭最后一个读者后，才回收已被新版本取代的只读快照。"""
+
+    def close(self):
+        super().close()
+        cleanup = self.__dict__.pop("_snapshot_cleanup", None)
+        if cleanup is not None:
+            cleanup()
+
+    def __del__(self):
+        self.close()
+
+
 class WeChatDB:
     """微信 4.x 本地数据库读取器"""
 
@@ -514,6 +527,8 @@ class WeChatDB:
         )
         self.keys_file = keys_file or os.path.join(self.workdir, "keys.json")
         self._keys: Dict[str, bytes] = {}
+        self._build_locks = {}
+        self._build_locks_guard = threading.Lock()
         self._db_files = self._collect_db_files()
         self.master_key: Optional[str] = None
         self.cfg_dword: Optional[int] = None
@@ -1371,7 +1386,17 @@ class WeChatDB:
                 % (rel, self.keys_file)
             )
         src = self._db_path(rel)
-        dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
+        # 密钥仍在原 workdir；查询副本按读取器隔离，发布新版本不覆盖活跃连接。
+        with self._build_locks_guard:
+            if not hasattr(self, "_snapshot_dir"):
+                os.makedirs(self.workdir, exist_ok=True)
+                self._snapshot_dir = tempfile.TemporaryDirectory(
+                    prefix="read-snapshots-", dir=self.workdir)
+                self._snapshot_paths = {}
+                self._snapshot_readers = {}
+                self._snapshot_rels = {}
+        dst = self._snapshot_paths.get(src, os.path.join(
+            self._snapshot_dir.name, rel.replace(os.sep, "__")))
         key = self._keys[rel]
         if len(key) == 48:
             # 兼容历史上误存的形式：48 字节 = key+salt，仅适用于「明文头」库；
@@ -1466,17 +1491,53 @@ class WeChatDB:
                         best_applied = -1          # 标记：本轮未合并 WAL
                         wxlog.warning('WAL 合并失败（微信持续写入），改用仅主库快照'
                                       '（可能缺少最近消息）: %s' % rel)
-                os.replace(best, dst)
+                previous = self._snapshot_paths.get(src)
+                fd, published = tempfile.mkstemp(
+                    prefix="snapshot-", suffix=".db", dir=self._snapshot_dir.name)
+                os.close(fd)
+                try:
+                    os.replace(best, published)
+                except OSError:
+                    os.remove(published)
+                    raise
+                dst = published
+                stamp = dst + ".stamp"
                 applied = best_applied
                 os.makedirs(os.path.dirname(stamp), exist_ok=True)
                 with open(stamp, "w") as f:
                     f.write("%d,%r,%d,%r,%d,%d"
                             % (STAMP_VERSION, src_mtime, src_size, wal_mtime, wal_size, applied))
+                self._snapshot_paths[src] = dst
+                self._snapshot_rels[src] = rel
+                if previous and not self._snapshot_readers.get(previous, 0):
+                    self._remove_snapshot(previous)
             build = False
-        conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True, factory=_SnapshotConnection)
         conn.row_factory = sqlite3.Row
         conn.text_factory = _sqlite_text_factory
+        self._snapshot_readers[dst] = self._snapshot_readers.get(dst, 0) + 1
+        conn._snapshot_cleanup = lambda: self._release_snapshot(rel, src, dst)
         return conn
+
+    def _release_snapshot(self, rel: str, src: str, dst: str):
+        with self._build_lock_for(rel):
+            remaining = self._snapshot_readers[dst] - 1
+            if remaining:
+                self._snapshot_readers[dst] = remaining
+            else:
+                del self._snapshot_readers[dst]
+                if self._snapshot_paths.get(src) != dst:
+                    self._remove_snapshot(dst)
+
+    @staticmethod
+    def _remove_snapshot(dst: str):
+        for path in (dst, dst + ".stamp"):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                wxlog.warning('无法回收已关闭的数据库快照 %s: %r' % (path, exc))
 
     @staticmethod
     def _check_merged(dst: str) -> bool:
@@ -1639,22 +1700,22 @@ class WeChatDB:
         return found
 
     def _invalidate_cache(self) -> None:
-        """删除 workdir 中全部解密缓存(.db/.stamp)，key 缓存除外。
-
-        下一次 _open 会对每份库全量解密重建。media 图片等副产物不受影响。
-        """
-        try:
-            names = os.listdir(self.workdir)
-        except OSError:
-            return
+        """作废本读取器的快照戳，下一次打开重建；不删除活跃读者的文件。"""
+        with self._build_locks_guard:
+            sources = list(getattr(self, "_snapshot_rels", {}).items())
         removed = 0
-        for n in names:
-            if n.endswith(".db") or n.endswith(".stamp") or n.endswith(".tmp"):
+        for src, rel in sources:
+            with self._build_lock_for(rel):
+                dst = self._snapshot_paths.get(src)
+                if dst is None:
+                    continue
                 try:
-                    os.remove(os.path.join(self.workdir, n))
+                    os.remove(dst + ".stamp")
                     removed += 1
-                except OSError:
+                except FileNotFoundError:
                     pass
+                except OSError as exc:
+                    wxlog.warning('无法作废数据库快照 %s: %r' % (dst, exc))
         if removed:
             sys.stderr.write("[wechatauto] 已清 %d 个缓存文件等待重建\n" % removed)
 

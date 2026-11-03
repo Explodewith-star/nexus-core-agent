@@ -14,6 +14,12 @@
     # 只跑前 10 条（省钱，调脚本时用）
     uv run python scripts/eval_reply.py --limit 10
 
+    # 只发送 synthetic 语料给 LLM（real 来源的对话样本不会外发）
+    uv run python scripts/eval_reply.py --synthetic-only
+
+    # 加跑 W5 连发覆盖评估（每个 burst 额外调用一次 LLM judge）
+    uv run python scripts/eval_reply.py --include-bursts --out tests/eval/baseline.json
+
     # 两次报告对比，看哪几条变了
     uv run python scripts/eval_reply.py --compare reports/a.json reports/b.json
 
@@ -45,12 +51,11 @@ from nexus.modules.conversation.application.reply import (
     ReplyGenerator,
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
-from nexus.modules.conversation.domain.conversation import ConversationKind
 from nexus.modules.conversation.domain.participation import (
     ParticipationPolicy,
     ParticipationSignal,
 )
-from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.pricing import pricing_for
 from nexus.shared.application.result import Ok
@@ -174,7 +179,7 @@ def _load(path: Path) -> list[dict[str, Any]]:
             raise SystemExit(f"{path.name}:{line_no} 不是合法 JSON：{exc}") from exc
         if not isinstance(entry, dict):
             raise SystemExit(f"{path.name}:{line_no} 必须是 JSON 对象")
-        cases.append(entry)  # type: ignore[arg-type]
+        cases.append(entry)
     return cases
 
 
@@ -266,6 +271,7 @@ async def _run_case(
         message_text=text,
         decision=decision,
         stable=_stable(config, kind),
+        partner=str(entry.get("partner") or ""),
         recent_messages=render_history(
             _history(entry), agent_id=AGENT_ID, conjunction_members=kind != "direct"
         ),
@@ -355,11 +361,7 @@ def _summarize(results: list[CaseResult], cases: dict[str, dict[str, Any]]) -> d
         "error_count": len(errors),
         "cost_micro_usd": sum(r.cost_micro_usd for r in results),
     }
-    failed = [
-        name
-        for name, limit in THRESHOLDS.items()
-        if float(metrics[name]) > limit  # type: ignore[arg-type]
-    ]
+    failed = [name for name, limit in THRESHOLDS.items() if float(metrics[name]) > limit]
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "metrics": metrics,
@@ -388,12 +390,15 @@ def _summarize(results: list[CaseResult], cases: dict[str, dict[str, Any]]) -> d
 
 
 def _compare(left: Path, right: Path) -> int:
-    before = {c["id"]: c for c in json.loads(left.read_text(encoding="utf-8"))["cases"]}
-    after = {c["id"]: c for c in json.loads(right.read_text(encoding="utf-8"))["cases"]}
+    left_report = json.loads(left.read_text(encoding="utf-8"))
+    right_report = json.loads(right.read_text(encoding="utf-8"))
+    before = {c["id"]: c for c in left_report["cases"]}
+    after = {c["id"]: c for c in right_report["cases"]}
+    common_ids = set(before) & set(after)
     changed = 0
-    for case_id in sorted(set(before) | set(after)):
-        old = before.get(case_id, {})
-        new = after.get(case_id, {})
+    for case_id in sorted(common_ids):
+        old = before[case_id]
+        new = after[case_id]
         fields = ("spoke", "suppressed", "reason")
         if any(old.get(f) != new.get(f) for f in fields):
             changed += 1
@@ -405,7 +410,39 @@ def _compare(left: Path, right: Path) -> int:
         elif abs(int(old.get("chars") or 0) - int(new.get("chars") or 0)) >= 40:
             changed += 1
             print(f"{case_id}: 字数 {old.get('chars')} -> {new.get('chars')}")
-    print(f"\n行为变化的用例：{changed} / {len(set(before) | set(after))}")
+    print(f"\n行为变化的用例：{changed} / {len(common_ids)}")
+    only_before = set(before) - set(after)
+    only_after = set(after) - set(before)
+    if only_before or only_after:
+        print(f"未纳入比较：仅基线 {len(only_before)}，仅新报告 {len(only_after)}")
+
+    before_bursts = {c["id"]: c for c in (left_report.get("bursts") or {}).get("cases", [])}
+    after_bursts = {c["id"]: c for c in (right_report.get("bursts") or {}).get("cases", [])}
+    if before_bursts or after_bursts:
+        common_burst_ids = set(before_bursts) & set(after_bursts)
+        burst_changed = 0
+        for case_id in sorted(common_burst_ids):
+            old = before_bursts[case_id]
+            new = after_bursts[case_id]
+            burst_fields = ("covered_ids", "missing_ids", "reply_messages", "generation_error")
+            if any(old.get(field) != new.get(field) for field in burst_fields):
+                burst_changed += 1
+                print(
+                    f"{case_id}: covered {old.get('covered_ids')} -> {new.get('covered_ids')} | "
+                    f"reply_messages {old.get('reply_messages')} -> {new.get('reply_messages')}"
+                )
+        print(f"连发行为变化的用例：{burst_changed} / {len(common_burst_ids)}")
+        only_before_bursts = set(before_bursts) - set(after_bursts)
+        only_after_bursts = set(after_bursts) - set(before_bursts)
+        if only_before_bursts or only_after_bursts:
+            print(
+                "未纳入连发比较："
+                f"仅基线 {len(only_before_bursts)}，仅新报告 {len(only_after_bursts)}"
+            )
+        for name in ("merged_coverage", "incomplete_burst_rate", "reply_per_burst"):
+            old_metric = (left_report.get("bursts") or {}).get("metrics", {}).get(name)
+            new_metric = (right_report.get("bursts") or {}).get("metrics", {}).get(name)
+            print(f"{name}: {old_metric} -> {new_metric}")
     return 0
 
 
@@ -413,6 +450,16 @@ async def _amain(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="微信聊天行为评估跑批")
     parser.add_argument("--out", type=Path, default=ROOT / "reports" / "eval-latest.json")
     parser.add_argument("--limit", type=int, default=0, help="只跑前 N 条（0 = 全部）")
+    parser.add_argument(
+        "--synthetic-only",
+        action="store_true",
+        help="只评估 provenance=synthetic 的语料，不把 real 来源对话发送给 LLM",
+    )
+    parser.add_argument(
+        "--include-bursts",
+        action="store_true",
+        help="加跑 W5 连发语料；每批额外调用一次 LLM 覆盖判定器并产生费用",
+    )
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
     args = parser.parse_args(argv)
 
@@ -426,6 +473,8 @@ async def _amain(argv: list[str]) -> int:
     cases: list[dict[str, Any]] = []
     for name in ("group", "direct"):
         cases.extend(_load(CORPUS_DIR / f"{name}.jsonl"))
+    if args.synthetic_only:
+        cases = [case for case in cases if case.get("provenance") == "synthetic"]
     if args.limit:
         cases = cases[: args.limit]
     by_id = {str(c["id"]): c for c in cases}
@@ -447,6 +496,19 @@ async def _amain(argv: list[str]) -> int:
         print(f"[{index}/{len(cases)}] {result.id} {mark} chars={result.chars} {result.error}")
 
     report = _summarize(results, by_id)
+    if args.include_bursts:
+        from eval_bursts import evaluate_bursts, load_bursts
+
+        burst_cases = load_bursts(CORPUS_DIR / "bursts.jsonl", limit=args.limit)
+        burst_report = await evaluate_bursts(
+            burst_cases,
+            config=config,
+            generator=generator,
+            provider=provider,
+            model=settings.llm_model,
+        )
+        report["bursts"] = burst_report
+        report["metrics"]["cost_micro_usd"] += burst_report["metrics"]["cost_micro_usd"]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -463,15 +525,30 @@ async def _amain(argv: list[str]) -> int:
         "sentence_reuse_rate",
     ):
         limit = THRESHOLDS[name]
-        flag = "OK " if float(metrics[name]) <= limit else "FAIL"  # type: ignore[arg-type]
+        flag = "OK " if float(metrics[name]) <= limit else "FAIL"
         print(f"{flag} {name:18} {metrics[name]:>8}  (门槛 <= {limit})")
     print(f"     同一句最多重复   {metrics['max_sentence_repeat']}")
     print(f"     每轮平均句数     {metrics['avg_sentences_per_turn']}")
     print(f"     成本             {metrics['cost_micro_usd']} 微美元")
     print(f"     错误             {metrics['error_count']}")
+    burst_summary = report.get("bursts")
+    if isinstance(burst_summary, dict):
+        burst_metrics = burst_summary["metrics"]
+        print("\n=== W5 连发指标 ===")
+        for name in (
+            "merged_coverage",
+            "incomplete_burst_rate",
+            "reply_per_burst",
+            "coverage_judge_error_count",
+            "generation_error_count",
+        ):
+            print(f"     {name:28} {burst_metrics[name]}")
     print(f"\n报告：{args.out}")
     if report["failed_thresholds"]:
         print(f"未达标：{', '.join(report['failed_thresholds'])}")
+        return 1
+    if isinstance(burst_summary, dict) and burst_summary["metrics"]["error_count"]:
+        print("W5 连发评估存在生成/判定错误，请先处理错误记录，不能把它当作通过。")
         return 1
     return 0
 

@@ -38,9 +38,21 @@ from typing import Any
 
 import structlog
 
+from nexus.modules.access.api import (
+    AccessAdminGate,
+    AccessPolicyNotReadyError,
+    AccessStoreUnavailableError,
+    AdminMessageContext,
+)
+from nexus.modules.conversation.application.episode_memory import (
+    EpisodeMemoryManager,
+    EpisodeRecall,
+)
+from nexus.modules.conversation.application.images import image_failure, image_refs, load_images
 from nexus.modules.conversation.application.mind import ReflectionRunner
 from nexus.modules.conversation.application.nudge import NudgeResponder
 from nexus.modules.conversation.application.ports import (
+    CommitmentMemoryManager,
     ConversationHistoryQuery,
     ConversationMemory,
     EpisodicRecall,
@@ -51,6 +63,7 @@ from nexus.modules.conversation.application.ports import (
     PendingMessage,
     PendingMessageQuery,
     RecalledMessage,
+    ReplyTurn,
     SendLedgerQuery,
 )
 from nexus.modules.conversation.application.preference import (
@@ -70,8 +83,12 @@ from nexus.modules.conversation.application.prompt import (
 )
 from nexus.modules.conversation.domain.hanging import detect, follow_up_instruction
 from nexus.modules.conversation.domain.participation import (
+    CONTINUATION_MAX_TURNS,
+    CONTINUATION_WINDOW,
     ParticipationSignal,
     TurnContext,
+    group_control,
+    is_continuation,
     is_low_information,
 )
 from nexus.modules.conversation.domain.send_quota import (
@@ -83,6 +100,8 @@ from nexus.modules.conversation.domain.send_quota import (
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.shared.application.clock import Clock
+from nexus.shared.application.llm import LlmImage
+from nexus.shared.application.media import ImageStore
 from nexus.shared.application.result import Err
 from nexus.shared.domain.errors import InvalidValueError
 
@@ -97,6 +116,9 @@ class AutoReplyConfig:
     """
 
     agent_channel_user_id: str
+    vision_enabled: bool = False
+    group_controls_enabled: bool = False
+    vision_max_images: int = 3
     lookback_seconds: int = 300
     batch_limit: int = 1
     persona: str = DEFAULT_PERSONA
@@ -338,6 +360,12 @@ class AutoReplyTick:
     """同批被合并进这一条回复的消息数（不含批尾本身）。"""
 
 
+@dataclass(frozen=True, kw_only=True)
+class _CommitmentFailureIntercept:
+    reply: str
+    action: str
+
+
 # ---------------------------------------------------------------- 信号提取
 
 
@@ -416,6 +444,17 @@ def _mentions_other(content: Mapping[str, Any], agent_id: str) -> bool:
     if not isinstance(mentions, list) or not mentions:
         return False
     return not _mentions(content, agent_id)
+
+
+def _quotes_other(content: Mapping[str, Any], agent_id: str) -> bool:
+    parts = content.get("parts")
+    return isinstance(parts, list) and any(
+        isinstance(part, dict)
+        and part.get("type") == "quote"
+        and part.get("quoted_sender_id")
+        and part["quoted_sender_id"] != agent_id
+        for part in parts
+    )
 
 
 def _is_nudge(item: PendingMessage) -> bool:
@@ -611,6 +650,7 @@ def select_turn(
     head: PendingMessage,
     agent_id: str,
     max_messages: int,
+    quiet_seconds: float = 0.0,
 ) -> PendingTurn:
     """挑出与 ``head`` 同属一批的消息。**纯函数，不看时钟。**
 
@@ -620,8 +660,8 @@ def select_turn(
     三条规则（逐条都有理由）：
 
     * **只取同一会话**：跨会话合并会让 A 群的上下文被用来回答 B 群；
-    * **群里遇到第一条非 directed 就停**：``@`` 之后别人的闲聊不该被当成
-      要回答的内容，否则答非所问；
+    * **群里非 directed 默认截断**：仅接纳批首指向Agent、同一发送者在静默窗内的
+      连续补充；换人、@／引用别人及控制指令截断；
     * **超上限取最后 N 条**：一个人刷 20 句时人也只回最后几句的要点，
       更早的记 ``merged_overflow`` 而不是悄悄丢掉。
     """
@@ -633,10 +673,22 @@ def select_turn(
 
     selected: list[PendingMessage] = []
     for item in same:
+        supplement = (
+            bool(selected)
+            and _is_directed(head, agent_id)
+            and item.sender_channel_user_id == head.sender_channel_user_id
+            and selected[-1].sender_channel_user_id == head.sender_channel_user_id
+            and not _mentions_other(item.content, agent_id)
+            and not _quotes_other(item.content, agent_id)
+            and group_control(_text_of(item.content)) is None
+            and 0 <= (item.occurred_at - selected[-1].occurred_at).total_seconds() <= quiet_seconds
+            and quiet_seconds > 0
+        )
         if (
             item.message_id != head.message_id
             and item.conversation_kind is not ConversationKind.DIRECT
             and not _is_directed(item, agent_id)
+            and not supplement
         ):
             break
         selected.append(item)
@@ -644,6 +696,58 @@ def select_turn(
     dropped = tuple(item.message_id for item in selected[:-limit]) if len(selected) > limit else ()
     kept = tuple(selected[-limit:])
     return PendingTurn(items=kept, dropped=dropped)
+
+
+def select_interest_burst(
+    pending: Sequence[PendingMessage],
+    *,
+    head: PendingMessage,
+    agent_id: str,
+    max_messages: int,
+    quiet_seconds: float,
+) -> PendingTurn:
+    """挑出同一发言人的非 directed 群聊兴趣候选连发。
+
+    这条选择器只服务兴趣接话；不能用它放宽普通群聊的同人补充边界。
+    """
+    if (
+        head.conversation_kind is ConversationKind.DIRECT
+        or _is_directed(head, agent_id)
+        or _mentions_other(head.content, agent_id)
+        or _quotes_other(head.content, agent_id)
+        or quiet_seconds <= 0
+    ):
+        return PendingTurn(items=(head,))
+
+    same = [item for item in pending if item.conversation_id == head.conversation_id]
+    head_index = next(
+        (index for index, item in enumerate(same) if item.message_id == head.message_id),
+        None,
+    )
+    if head_index is None:
+        same.insert(0, head)
+        head_index = 0
+
+    selected = [head]
+    previous = head
+    for item in same[head_index + 1 :]:
+        if (
+            item.sender_channel_user_id != head.sender_channel_user_id
+            or item.conversation_kind is ConversationKind.DIRECT
+            or _is_directed(item, agent_id)
+            or _mentions_other(item.content, agent_id)
+            or _quotes_other(item.content, agent_id)
+        ):
+            break
+        gap = (item.occurred_at - previous.occurred_at).total_seconds()
+        if gap < 0 or gap > quiet_seconds:
+            break
+        selected.append(item)
+        previous = item
+
+    limit = max(1, max_messages)
+    dropped = tuple(item.message_id for item in selected[:-limit]) if len(selected) > limit else ()
+    return PendingTurn(items=tuple(selected[-limit:]), dropped=dropped)
 
 
 def render_turn(
@@ -736,32 +840,24 @@ def _render_parts(content: Mapping[str, Any]) -> str:
     return " ".join(rendered) or "[无内容]"
 
 
-def derive_turn_context(history: Sequence[HistoryMessage], *, agent_id: str) -> TurnContext:
-    """从已装配好的历史里读出"上一轮是谁在跟她说"。
-
-    **不额外查库**：worker 本来就要读这份历史（要拼 prompt），再查一次是纯浪费，
-    而且两次读之间可能插进新消息，导致 prompt 里的历史和判定用的历史不一致。
-
-    判定用的是**她最后一段连续发言**：那一段之前的那条消息的发送者，
-    就是"她上一轮在跟谁说话"。
-    """
-    last_index = None
-    for index in range(len(history) - 1, -1, -1):
-        if history[index].sender_channel_user_id == agent_id:
-            last_index = index
-            break
-    if last_index is None:
+def derive_turn_context(replies: Sequence[ReplyTurn]) -> TurnContext:
+    """Use reply decisions: interleaved bubbles cannot steal the partner or reset turns."""
+    if not replies:
         return TurnContext()
-
+    latest = replies[-1]
     consecutive = 0
-    cursor = last_index
-    while cursor >= 0 and history[cursor].sender_channel_user_id == agent_id:
+    previous_at = latest.occurred_at
+    for reply in reversed(replies):
+        if (
+            reply.sender_channel_user_id != latest.sender_channel_user_id
+            or not timedelta(0) <= previous_at - reply.occurred_at <= CONTINUATION_WINDOW
+        ):
+            break
         consecutive += 1
-        cursor -= 1
-    partner = history[cursor].sender_channel_user_id if cursor >= 0 else None
+        previous_at = reply.occurred_at
     return TurnContext(
-        last_agent_reply_at=history[last_index].occurred_at,
-        partner_id=partner,
+        last_agent_reply_at=latest.occurred_at,
+        partner_id=latest.sender_channel_user_id,
         consecutive_agent_replies=consecutive,
     )
 
@@ -774,6 +870,7 @@ def to_produce_command(
     memory: str = "",
     recalled: str = "",
     forced_reply: str = "",
+    system_action_code: str = "",
     evidence: tuple[EvidenceItem, ...] = (),
     quota: SendQuotaDecision | None = None,
     addressed_to: str = "",
@@ -788,6 +885,8 @@ def to_produce_command(
     follow_up: str = "",
     proactive: bool = False,
     shadow: bool = False,
+    images: tuple[LlmImage, ...] = (),
+    image_error: str = "",
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -812,6 +911,8 @@ def to_produce_command(
     text = batch_text or _text_of(pending.content)
     return ProduceResponseCommand(
         tenant_id=pending.tenant_id,
+        images=images,
+        image_error=image_error,
         workspace_id=pending.workspace_id,
         conversation_id=pending.conversation_id,
         channel_type=pending.channel_type,
@@ -831,7 +932,10 @@ def to_produce_command(
             replies_to_agent=replies_to_agent,
             interest_score=interest_score,
             nudged=nudged,
-            mentions_other=_mentions_other(pending.content, agent_id),
+            mentions_other=(
+                _mentions_other(pending.content, agent_id)
+                or _quotes_other(pending.content, agent_id)
+            ),
             # 有 follow_up 说明这一轮是她自己挑起的（P5），不是对方找她。
             proactive=bool(follow_up),
         ),
@@ -843,6 +947,7 @@ def to_produce_command(
         recent_messages=history,
         recalled_messages=recalled,
         forced_reply=forced_reply,
+        system_action_code=system_action_code,
         evidence=evidence,
         max_chars=(
             config.proactive_max_chars
@@ -861,6 +966,7 @@ def to_produce_command(
         preference=preference,
         follow_up=follow_up,
         shadow=shadow,
+        group_controls_enabled=config.group_controls_enabled,
     )
 
 
@@ -886,6 +992,8 @@ class AutoReplyWorker:
         config: AutoReplyConfig,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         memory: ConversationMemory | None = None,
+        commitments: CommitmentMemoryManager | None = None,
+        episodes: EpisodeMemoryManager | None = None,
         recall: EpisodicRecall | None = None,
         forget_gate: MemoryForgetGate | None = None,
         budget: MonthlyBudgetExceeded | None = None,
@@ -893,6 +1001,8 @@ class AutoReplyWorker:
         reflection: ReflectionRunner | None = None,
         nudge: NudgeResponder | None = None,
         preferences: PreferenceService | None = None,
+        admin_gate: AccessAdminGate | None = None,
+        image_store: ImageStore | None = None,
     ) -> None:
         self._source = source
         self._history = history
@@ -901,8 +1011,12 @@ class AutoReplyWorker:
         self._config = config
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
         self._memory = memory
+        self._commitments = commitments
+        self._episodes = episodes
         self._recall = recall
         self._forget_gate = forget_gate
+        self._admin_gate = admin_gate
+        self._image_store = image_store
         self._budget = budget
         self._send_ledger = send_ledger
         self._quota = SendQuotaPolicy(config.quota)
@@ -919,16 +1033,16 @@ class AutoReplyWorker:
     async def run_once(self) -> AutoReplyTick:
         now = self._clock.now()
         # 预算闸在扫描之前：这个月已经超了就别再花钱生成。
-        # 消息保持 pending 不写 chat_actions——等下个月自动恢复，
-        # 而超期的消息本来就会被 lookback 自然淘汰。
-        if self._budget is not None and not await self._budget.allows():
-            return AutoReplyTick(error="budget_exhausted")
+        # 精确管理命令/待确认操作不调模型，预算耗尽时仍可用；自然语言命令与普通回复仍受预算约束。
+        budget_allowed = self._budget is None or await self._budget.allows()
         pending = await self._source.find_pending(
             since=now - timedelta(seconds=self._config.lookback_seconds),
             exclude_sender=self._config.agent_channel_user_id,
             limit=self._config.batch_limit,
         )
         if not pending:
+            if not budget_allowed:
+                return AutoReplyTick(error="budget_exhausted")
             # 没有待决策的消息 = 没有人刚找她。这正是"她可以自己开口"的时机
             # （P5）——话头悬着没人接，才是真人补位的时候，而不是"到点了"。
             return await self._follow_up_once(now)
@@ -953,35 +1067,182 @@ class AutoReplyWorker:
         # 而机器在这个维度上是稳定的 2~3 秒。
         await self._think_delay()
 
+        if self._admin_gate is not None:
+            try:
+                admin_intercept = await self._admin_gate.intercept(
+                    AdminMessageContext(
+                        tenant_id=head.tenant_id,
+                        channel_type=head.channel_type,
+                        channel_instance_id=head.channel_instance_id,
+                        conversation_id=head.conversation_id,
+                        sender_channel_user_id=head.sender_channel_user_id,
+                        message_id=head.message_id,
+                        is_direct_message=head.conversation_kind is ConversationKind.DIRECT,
+                        text=_text_of(head.content) or "",
+                        occurred_at=head.occurred_at,
+                    ),
+                    allow_natural_language=budget_allowed,
+                )
+            except (AccessPolicyNotReadyError, AccessStoreUnavailableError) as access_error:
+                return AutoReplyTick(
+                    scanned=len(pending),
+                    message_id=head.message_id,
+                    error=access_error.code,
+                )
+            if admin_intercept is not None:
+                if admin_intercept.reason_code == "admin_confirmation_missing":
+                    # A bare confirmation may belong to another deterministic workflow.
+                    forget = await self._intercept_forget(head)
+                    if forget is not None:
+                        return await self._handle_forced(head, forget, scanned=len(pending))
+                    commitment = await self._intercept_commitment(head)
+                    if commitment is not None:
+                        return await self._handle_forced(head, commitment, scanned=len(pending))
+                if admin_intercept.reply is None:
+                    command = to_produce_command(
+                        head,
+                        config=self._config,
+                        system_action_code=admin_intercept.reason_code,
+                    )
+                    await self._produce.abandon(command, reason_code=admin_intercept.reason_code)
+                    return AutoReplyTick(
+                        scanned=len(pending),
+                        message_id=head.message_id,
+                        replied=False,
+                        reason_code=admin_intercept.reason_code,
+                        covered=(head.message_id,),
+                    )
+                return await self._handle_forced(head, admin_intercept, scanned=len(pending))
+
+        if (
+            self._config.group_controls_enabled
+            and head.conversation_kind is ConversationKind.GROUP
+            and _is_directed(head, self._config.agent_channel_user_id)
+            and group_control(_text_of(head.content)) is not None
+        ):
+            result = await self._produce.handle(to_produce_command(head, config=self._config))
+            if isinstance(result, Err):
+                return AutoReplyTick(
+                    scanned=len(pending), message_id=head.message_id, error=result.error.code
+                )
+            return AutoReplyTick(
+                scanned=len(pending),
+                message_id=head.message_id,
+                replied=result.value.sendable,
+                reason_code=result.value.outcome.decision.reason.value,
+                covered=(head.message_id,),
+            )
+
+        if not budget_allowed:
+            return AutoReplyTick(error="budget_exhausted")
+
         # 遗忘门逐条判定，**绝不合并**：确认/取消的判据是"整句就是短词"，
         # 和别的话拼在一起就永远命中不了（W5 边界规则 5）。
         intercept = await self._intercept_forget(head)
         if intercept is not None:
             return await self._handle_forced(head, intercept, scanned=len(pending))
+        commitment_intercept = await self._intercept_commitment(head)
+        if commitment_intercept is not None:
+            return await self._handle_forced(head, commitment_intercept, scanned=len(pending))
 
+        interest_burst = self._uses_interest_burst(head)
         turn = await self._resolve_turn(head)
+        now = self._clock.now()
         if turn.tail.message_id != head.message_id:
             tail_intercept = await self._intercept_forget(turn.tail)
             if tail_intercept is not None:
                 # 批尾才是遗忘请求/确认：只处理它，前面几条留给下一轮。
                 # 宁可少合并一次，也不能把「确认」当成普通闲聊回掉。
                 return await self._handle_forced(turn.tail, tail_intercept, scanned=len(pending))
+            tail_commitment = await self._intercept_commitment(turn.tail)
+            if tail_commitment is not None:
+                return await self._handle_forced(turn.tail, tail_commitment, scanned=len(pending))
 
         item = turn.tail
         merged = turn.merged
         history, history_messages = await self._load_history(item, cursor_message=turn.head)
         history_ids = tuple(message.message_id for message in history_messages)
+        episode_recall = EpisodeRecall()
+        if self._episodes is not None:
+            # Protect all members before any memory enters the model, not just the batch tail.
+            for member in turn.items:
+                await self._episodes.protect(member)
+            try:
+                episode_recall = await self._episodes.recall(item, now=now)
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.episode_recall_failed", error=str(exc)
+                )
         memory = await self._describe_memory(item)
+        commitment_memory = await self._describe_commitments(item)
+        if commitment_memory:
+            memory = "\n\n".join(part for part in (memory, commitment_memory) if part)
         recalled, recalled_hits = await self._recall_messages(item, history_ids=history_ids)
+        if episode_recall.text:
+            recalled = "\n\n".join(part for part in (recalled, episode_recall.text) if part)
         evidence = await self._evidence_pool(
-            item, history_messages=history_messages, recalled_hits=recalled_hits
+            item,
+            current_messages=turn.items,
+            history_messages=history_messages,
+            recalled_hits=recalled_hits,
         )
-        quota = await self._quota_decision(item, now)
-        snapshot = await self._preference_snapshot(item)
+        evidence = (*evidence, *episode_recall.evidence)
+        try:
+            replies = (
+                await self._history.recent_reply_turns(
+                    conversation_id=item.conversation_id,
+                    cursor=HistoryCursor.of(turn.head),
+                    since=now - CONTINUATION_WINDOW * CONTINUATION_MAX_TURNS,
+                    limit=CONTINUATION_MAX_TURNS,
+                )
+                if item.conversation_kind is ConversationKind.GROUP
+                else ()
+            )
+        except Exception as exc:
+            structlog.get_logger(__name__).exception(
+                "auto_reply.reply_turns_failed",
+                conversation_id=item.conversation_id,
+                error=str(exc),
+            )
+            return AutoReplyTick(
+                scanned=len(pending), message_id=item.message_id, error="reply_turns_unavailable"
+            )
+        turn_context = derive_turn_context(replies)
+        turn_messages = (*merged, item)
+        continuation = (
+            item.conversation_kind is not ConversationKind.DIRECT
+            and not any(
+                _is_directed(message, self._config.agent_channel_user_id)
+                for message in turn_messages
+            )
+            and not any(
+                (
+                    _mentions_other(message.content, self._config.agent_channel_user_id)
+                    or _quotes_other(message.content, self._config.agent_channel_user_id)
+                )
+                for message in turn_messages
+            )
+            and is_continuation(
+                speaker_id=item.sender_channel_user_id,
+                now=now,
+                context=turn_context,
+            )
+        )
+        quota = await self._quota_decision(item, now, continuation=continuation)
+        snapshot = (
+            await self._preference_snapshot_for_turn(turn)
+            if interest_burst
+            else await self._preference_snapshot(item)
+        )
         # 命中分同时用于两件事：参与决策（要不要开口）与注入（她会怎么反应）。
         # 注意"被拦住"只影响**要不要开口**，不影响注入：那条消息 @ 了别人时
         # 她不该插嘴，但如果里面踩了她的雷，她仍然该知道自己被踩了。
-        blocker = self._chime_in_blocker(item, history_messages, now=now)
+        blocker = self._chime_in_blocker(
+            item,
+            history_messages,
+            now=now,
+            current_message_count=len(turn) + len(turn.dropped) if interest_burst else 1,
+        )
         interest = (
             snapshot.hit.score
             if self._config.interest_open
@@ -1026,9 +1287,30 @@ class AutoReplyWorker:
                 sender_id=item.sender_channel_user_id,
                 conjunction_members=conjunction,
             )
+        images, image_error = (
+            await load_images(
+                turn.items,
+                history_messages,
+                store=self._image_store,
+                at=now,
+                max_images=self._config.vision_max_images,
+                agent_id=self._config.agent_channel_user_id,
+                follow_up_text=batch_text or _text_of(item.content) or "",
+            )
+            if (
+                any(
+                    _is_directed(member, self._config.agent_channel_user_id)
+                    for member in turn.items
+                )
+                or continuation
+            )
+            else ((), "")
+        )
         command = to_produce_command(
             item,
             config=self._config,
+            images=images,
+            image_error=image_error,
             history=history,
             memory=memory,
             recalled=recalled,
@@ -1040,14 +1322,13 @@ class AutoReplyWorker:
             batch_text=batch_text,
             overflow=turn.dropped,
             channel_user_id=item.sender_channel_user_id,
-            # 对话延续（第二阶段）：她刚回过这个人，他接着说 → 该她。
-            # 从**已经装配好**的历史里算，不额外查库。
-            turn=derive_turn_context(history_messages, agent_id=self._config.agent_channel_user_id),
+            # 决策账本提供对象与轮数，不依赖发送后的微信回采时机。
+            turn=turn_context,
             nudged=_is_nudge(item),
             preference=preference_hint,
             # 有命中分 = 这一轮是"她自己想说话"，不是对方找她。
-            proactive=interest > 0.0,
-            shadow=interest > 0.0 and self._config.interest_shadow,
+            proactive=interest > 0.0 and not continuation,
+            shadow=interest > 0.0 and not continuation and self._config.interest_shadow,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -1076,6 +1357,17 @@ class AutoReplyWorker:
         # 逐条做（不是只做批尾）：批内每句话都可能有可抽取的事实，
         # 只处理批尾等于把同批其他消息的内容挡在记忆之外。
         for member in turn.items:
+            if image_failure(member.content):
+                continue
+            if self._episodes is not None:
+                try:
+                    await self._episodes.observe(member, history=history_messages, now=now)
+                except Exception as exc:
+                    structlog.get_logger(__name__).warning(
+                        "auto_reply.episode_observe_failed",
+                        message_id=member.message_id,
+                        error=str(exc),
+                    )
             await self._observe(member, history)
             await self._index(member)
 
@@ -1100,18 +1392,32 @@ class AutoReplyWorker:
         不写 ``chat_actions`` 就会让这条消息被反复重扫、反复问一遍——
         「那张表兼作决策标记」是这个桥接的前提。
         """
-        forced = to_produce_command(item, config=self._config, forced_reply=intercept.reply)
+        forced = to_produce_command(
+            item,
+            config=self._config,
+            forced_reply=intercept.reply,
+            system_action_code=intercept.action,
+        )
         forced_result = await self._produce.handle(forced)
         if isinstance(forced_result, Err):
             error = forced_result.error
             if error.retryable:
                 return AutoReplyTick(scanned=scanned, message_id=item.message_id, error=error.code)
-            await self._produce.abandon(forced, reason_code=f"forget_failed:{error.code}")
+            failure_reason = (
+                "admin_failed"
+                if intercept.action.startswith("admin_")
+                else (
+                    f"commitment_failed:{error.code}"
+                    if intercept.action.startswith("commitment_")
+                    else f"forget_failed:{error.code}"
+                )
+            )
+            await self._produce.abandon(forced, reason_code=failure_reason)
             return AutoReplyTick(
                 scanned=scanned,
                 message_id=item.message_id,
                 replied=False,
-                reason_code=f"forget_failed:{error.code}",
+                reason_code=failure_reason,
                 covered=(item.message_id,),
             )
         return AutoReplyTick(
@@ -1141,6 +1447,7 @@ class AutoReplyWorker:
             item,
             config=self._config,
             forced_reply=decision.text,
+            system_action_code=f"nudge_{decision.verdict.value}",
             channel_user_id=item.sender_channel_user_id,
             nudged=True,
         )
@@ -1227,7 +1534,10 @@ class AutoReplyWorker:
         deadline = self._clock.now() + timedelta(seconds=self._config.merge_max_wait_seconds)
         for _ in range(_MERGE_MAX_ROUNDS):
             now = self._clock.now()
-            if _has_non_text(turn.items) or now >= deadline:
+            image_turn = self._config.vision_enabled and any(
+                image_refs(item.content) for item in turn.items
+            )
+            if (_has_non_text(turn.items) and not image_turn) or now >= deadline:
                 break
             tail_age = (now - turn.tail.occurred_at).total_seconds()
             if tail_age >= quiet:
@@ -1240,11 +1550,56 @@ class AutoReplyWorker:
         return turn
 
     def _select_turn(self, pending: Sequence[PendingMessage], head: PendingMessage) -> PendingTurn:
+        if self._config.group_controls_enabled and head.conversation_kind is ConversationKind.GROUP:
+            if group_control(_text_of(head.content)) is not None:
+                return PendingTurn(items=(head,))
+            before_control: list[PendingMessage] = []
+            for item in pending:
+                if (
+                    item.conversation_id == head.conversation_id
+                    and group_control(_text_of(item.content)) is not None
+                ):
+                    break
+                before_control.append(item)
+            pending = before_control
+        if self._admin_gate is not None and head.conversation_kind is ConversationKind.DIRECT:
+            if AccessAdminGate.is_command_boundary(_text_of(head.content) or ""):
+                return PendingTurn(items=(head,))
+            before_command: list[PendingMessage] = []
+            for item in pending:
+                if (
+                    item.conversation_id == head.conversation_id
+                    and AccessAdminGate.is_command_boundary(_text_of(item.content) or "")
+                ):
+                    break
+                before_command.append(item)
+            pending = before_command
+        if self._uses_interest_burst(head):
+            return select_interest_burst(
+                pending,
+                head=head,
+                agent_id=self._config.agent_channel_user_id,
+                max_messages=self._config.merge_max_messages,
+                quiet_seconds=self._config.merge_quiet_seconds,
+            )
         return select_turn(
             pending,
             head=head,
             agent_id=self._config.agent_channel_user_id,
             max_messages=self._config.merge_max_messages,
+            quiet_seconds=self._config.merge_quiet_seconds,
+        )
+
+    def _uses_interest_burst(self, item: PendingMessage) -> bool:
+        return (
+            self._config.interest_open
+            and self._preferences is not None
+            and self._preferences.config.enabled
+            and item.conversation_kind is ConversationKind.GROUP
+            and not _is_directed(item, self._config.agent_channel_user_id)
+            and not _mentions_other(item.content, self._config.agent_channel_user_id)
+            and not _quotes_other(item.content, self._config.agent_channel_user_id)
+            and bool(_text_of(item.content))
         )
 
     async def _pending_snapshot(self) -> Sequence[PendingMessage]:
@@ -1289,6 +1644,78 @@ class AutoReplyWorker:
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
             structlog.get_logger(__name__).warning("auto_reply.forget_gate_failed", error=str(exc))
             return None
+
+    async def _intercept_commitment(self, item: PendingMessage):  # type: ignore[no-untyped-def]
+        text = _text_of(item.content)
+        if not text:
+            return None
+        if not any(
+            cue in text
+            for cue in (
+                "记住",
+                "记一下",
+                "记着",
+                "帮我记",
+                "谁欠",
+                "谁答应",
+                "谁请",
+                "有哪些承诺",
+                "记了哪些",
+                "结清",
+                "完成承诺",
+                "标记承诺完成",
+                "确认",
+                "确定",
+                "取消",
+                "不用",
+                "算了",
+            )
+        ):
+            return None
+        if self._commitments is None:
+            return _CommitmentFailureIntercept(
+                reply="承诺记忆服务暂不可用，这次没有记录。",
+                action="commitment_unavailable",
+            )
+        try:
+            return await self._commitments.intercept(
+                tenant_id=item.tenant_id,
+                workspace_id=item.workspace_id,
+                channel_type=item.channel_type,
+                channel_instance_id=item.channel_instance_id,
+                channel_user_id=item.sender_channel_user_id,
+                conversation_id=item.conversation_id,
+                source_message_id=item.message_id,
+                text=text,
+                at=item.occurred_at,
+            )
+        except Exception as exc:  # pragma: no cover - operational failures are surfaced
+            structlog.get_logger(__name__).exception(
+                "auto_reply.commitment_gate_failed",
+                message_id=item.message_id,
+                error=str(exc),
+            )
+            return _CommitmentFailureIntercept(
+                reply="承诺记忆暂时不可用，这次没有记录。请稍后再试。",
+                action="commitment_failed",
+            )
+
+    async def _describe_commitments(self, item: PendingMessage) -> str:
+        if self._commitments is None:
+            return ""
+        try:
+            return await self._commitments.describe(
+                tenant_id=item.tenant_id,
+                conversation_id=item.conversation_id,
+                channel_user_id=item.sender_channel_user_id,
+            )
+        except Exception as exc:  # pragma: no cover - read failure does not alter source facts
+            structlog.get_logger(__name__).warning(
+                "auto_reply.commitment_describe_failed",
+                conversation_id=item.conversation_id,
+                error=str(exc),
+            )
+            return ""
 
     def _recall_senders(self, item: PendingMessage) -> tuple[str, ...] | None:
         """群聊要按发言人收窄召回；私聊不需要。
@@ -1376,6 +1803,7 @@ class AutoReplyWorker:
         self,
         item: PendingMessage,
         *,
+        current_messages: tuple[PendingMessage, ...],
         history_messages: tuple[HistoryMessage, ...],
         recalled_hits: tuple[RecalledMessage, ...],
     ) -> tuple[EvidenceItem, ...]:
@@ -1384,10 +1812,16 @@ class AutoReplyWorker:
         为什么不把整个会话的历史都放进去：池是"模型可以说'我依据这个'"的白名单，
         放进没喂过的材料等于允许它引用看不见的东西——那和没有核验是一回事。
 
-        失败一律返回空池（等于放弃核验），不阻断回复。
+        本轮消息保留原 ID；历史游标仍用批首，不把当前批重复塞进历史。
         """
         pool: list[EvidenceItem] = []
         seen: set[str] = set()
+
+        for current in current_messages:
+            ref = f"msg:{current.message_id}"
+            if ref not in seen:
+                seen.add(ref)
+                pool.append(EvidenceItem(ref=ref, text=_render_parts(current.content)))
 
         for message in history_messages:
             ref = f"msg:{message.message_id}"
@@ -1409,6 +1843,7 @@ class AutoReplyWorker:
                     channel_instance_id=item.channel_instance_id,
                     channel_user_id=item.sender_channel_user_id,
                     seen_at=item.occurred_at,
+                    include_sensitive=item.conversation_kind is ConversationKind.DIRECT,
                 )
             except Exception as exc:  # pragma: no cover - Port 约定不抛
                 structlog.get_logger(__name__).warning(
@@ -1471,7 +1906,12 @@ class AutoReplyWorker:
             return ""
 
     async def _quota_decision(
-        self, item: PendingMessage, now: datetime, *, force_proactive: bool = False
+        self,
+        item: PendingMessage,
+        now: datetime,
+        *,
+        force_proactive: bool = False,
+        continuation: bool = False,
     ) -> SendQuotaDecision | None:
         """查最近 24 小时的发送流水，判定现在还能不能再发。
 
@@ -1492,12 +1932,15 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning("auto_reply.send_ledger_failed", error=str(exc))
             return None
 
-        # 主动/被动由"对方有没有直接找我"决定，而不是由调用方猜：
-        # 私聊与 @ 都是对方挑起的，其余都是 Agent 自己想插话。
+        # 主动/被动由"对方有没有直接找我"决定；同一人的有效对话延续也算被动。
         directed = _is_directed(item, self._config.agent_channel_user_id)
         # ``force_proactive``：主动接话头时，那条旧消息在私聊里本来算 directed，
         # 但这一轮是她自己挑起的，必须计主动额度（比被动严一个量级）。
-        kind = SendKind.PASSIVE if directed and not force_proactive else SendKind.PROACTIVE
+        kind = (
+            SendKind.PASSIVE
+            if (directed or continuation) and not force_proactive
+            else SendKind.PROACTIVE
+        )
 
         # **跨会话**的主动总次数。单群上限只能保证"她在一个群里不吵"，
         # 群一多就会线性放大，而主动发言量恰好是风控重点看的维度。
@@ -1584,7 +2027,12 @@ class AutoReplyWorker:
         return AutoReplyTick(scanned=len(threads))
 
     def _chime_in_blocker(
-        self, item: PendingMessage, history_messages: Sequence[HistoryMessage], *, now: datetime
+        self,
+        item: PendingMessage,
+        history_messages: Sequence[HistoryMessage],
+        *,
+        now: datetime,
+        current_message_count: int = 1,
     ) -> str | None:
         """除了"她关心这个话题"，还要过这几关才允许主动插话。
 
@@ -1601,15 +2049,21 @@ class AutoReplyWorker:
         text = _text_of(item.content)
         if not text:
             return "empty_text"
-        if _mentions_other(item.content, agent_id):
+        if _mentions_other(item.content, agent_id) or _quotes_other(item.content, agent_id):
             return "mentions_other"
         if item.conversation_kind is not ConversationKind.DIRECT and not self._group_is_alive(
-            history_messages, now=now
+            history_messages, now=now, current_message_count=current_message_count
         ):
             return "group_not_alive"
         return None
 
-    def _group_is_alive(self, history_messages: Sequence[HistoryMessage], *, now: datetime) -> bool:
+    def _group_is_alive(
+        self,
+        history_messages: Sequence[HistoryMessage],
+        *,
+        now: datetime,
+        current_message_count: int = 1,
+    ) -> bool:
         """群里现在有人在聊吗。
 
         **含当前这条消息**：历史查询是按 ``< cursor`` 取的，不含它，
@@ -1620,7 +2074,8 @@ class AutoReplyWorker:
         模型调用都会变成延迟和成本，而"群里热不热"用时间窗就够准。
         """
         cutoff = now - self._config.interest_alive_window
-        others = 1  # 当前这条，发送者是别人（她自己的消息会被 find_pending 排除）
+        # 兴趣连发批次中的每条消息都算当前群聊活动，不能只把批尾算成"当前这条"。
+        others = max(1, current_message_count)
         for message in history_messages:
             if message.sender_channel_user_id == self._config.agent_channel_user_id:
                 continue
@@ -1657,6 +2112,23 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning("auto_reply.preference_failed", error=str(exc))
             return PreferenceSnapshot()
 
+    async def _preference_snapshot_for_turn(self, turn: PendingTurn) -> PreferenceSnapshot:
+        if self._preferences is None:
+            return PreferenceSnapshot()
+        texts = tuple(_text_of(item.content) for item in turn.items)
+        try:
+            return await self._preferences.load_batch(
+                agent_id=self._config.agent_channel_user_id,
+                texts=texts,
+            )
+        except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            structlog.get_logger(__name__).warning(
+                "auto_reply.preference_batch_failed",
+                message_count=len(turn),
+                error=str(exc),
+            )
+            return PreferenceSnapshot()
+
     async def _observe(self, item: PendingMessage, history: str) -> None:
         """抽取本条消息里的事实。
 
@@ -1676,6 +2148,7 @@ class AutoReplyWorker:
                 channel_instance_id=item.channel_instance_id,
                 channel_user_id=item.sender_channel_user_id,
                 conversation_id=item.conversation_id,
+                source_message_id=item.message_id,
                 text=text,
                 history=history,
                 occurred_at=item.occurred_at,

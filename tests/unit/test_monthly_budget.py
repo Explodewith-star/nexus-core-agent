@@ -130,6 +130,9 @@ class StubSource:
 
 
 class StubHistory:
+    async def recent_reply_turns(self, **kwargs):  # type: ignore[no-untyped-def]
+        return ()
+
     async def recent_messages(self, *, conversation_id, cursor, limit):  # type: ignore[no-untyped-def]
         return ()
 
@@ -146,13 +149,14 @@ class StubProduce:
         return None
 
 
-async def test_worker_skips_the_scan_entirely_when_over_budget() -> None:
-    """超预算时连扫描都不做：扫描本身不花钱，但没意义的扫描会掩盖真实原因。"""
+async def test_worker_allows_non_model_admin_commands_when_over_budget() -> None:
+    """预算耗尽仍扫描命令，但不调用生成器，确保精确管理操作可用。"""
     source = StubSource()
+    produce = StubProduce()
     worker = AutoReplyWorker(
         source=source,
         history=StubHistory(),
-        produce=cast(ProduceResponseHandler, StubProduce()),
+        produce=cast(ProduceResponseHandler, produce),
         clock=FixedClock(),
         config=AutoReplyConfig(agent_channel_user_id="wxid_self", think_delay_seconds=(0.0, 0.0)),
         budget=guard(Spent(5000), limit=1000),
@@ -161,7 +165,8 @@ async def test_worker_skips_the_scan_entirely_when_over_budget() -> None:
     tick = await worker.run_once()
 
     assert tick.error == "budget_exhausted"
-    assert source.calls == 0
+    assert source.calls == 1
+    assert produce.commands == []
 
 
 async def test_worker_scans_normally_when_budget_is_fine() -> None:

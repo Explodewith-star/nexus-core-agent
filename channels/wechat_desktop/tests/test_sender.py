@@ -67,9 +67,13 @@ class FakeGui:
         self._uia = uia
         self.sent: list[tuple[str, str, bool]] = []
         self.restored_calls = 0
+        self.uia_only_calls: list[bool] = []
 
-    def send_msg(self, text: str, who: str | None = None, verify: bool = False) -> Any:
+    def send_msg(
+        self, text: str, who: str | None = None, verify: bool = False, *, uia_only: bool = False
+    ) -> Any:
         self.sent.append((text, str(who), verify))
+        self.uia_only_calls.append(uia_only)
         if isinstance(self._resp, Exception):
             raise self._resp
         return self._resp
@@ -109,6 +113,29 @@ def sender_with(
 # ---------------------------------------------------------------- 三态判定
 
 
+@pytest.mark.parametrize("char_count", [0, 1, 100, 360, 1000])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_typing_wait_halves_including_cap(
+    monkeypatch: pytest.MonkeyPatch, char_count: int, seed: int
+) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr("nexus_channel_wechat.sender.time.sleep", waits.append)
+    old = UiaSender(ChannelConfig(typing_speed_cps=4.0, typing_max_seconds=90.0))
+    new = UiaSender(ChannelConfig(typing_speed_cps=8.0, typing_max_seconds=45.0))
+    old._jitter.seed(seed)
+    new._jitter.seed(seed)
+    old._type_delay(char_count)
+    new._type_delay(char_count)
+    if char_count == 0:
+        assert waits == []
+    else:
+        assert len(waits) == 2
+        assert waits[1] == pytest.approx(waits[0] / 2)
+        assert 0 < waits[1] <= 45.0
+        assert waits[1] >= min(char_count / 8.0 * 0.75, 45.0)
+        assert waits[1] <= min(char_count / 8.0 * 1.25, 45.0)
+
+
 def test_judge_success() -> None:
     ok, _detail, retryable = UiaSender._judge({"status": "成功", "message": "消息已发送并确认"})
     assert ok is True
@@ -131,6 +158,28 @@ def test_judge_window_invisible_is_retryable() -> None:
     )
     assert ok is False
     assert retryable is True, "窗口不可见 = 确定没发出去"
+
+
+def test_missing_watermark_before_any_input_is_retryable() -> None:
+    ok, _, retryable = UiaSender._judge(
+        {
+            "status": "失败",
+            "message": "安全发送已中止：发送前数据库水位不可用，未操作发送",
+            "data": {"send_attempted": False},
+        }
+    )
+    assert not ok and retryable
+
+
+def test_enter_attempt_is_never_retryable_even_when_uia_returns_false() -> None:
+    ok, _, retryable = UiaSender._judge(
+        {
+            "status": "失败",
+            "message": "安全发送已中止：UIA 输入框、焦点或内容无法确认",
+            "data": {"send_attempted": True},
+        }
+    )
+    assert not ok and not retryable
 
 
 def test_judge_input_box_missing_is_retryable() -> None:
@@ -167,6 +216,28 @@ def test_private_id_resolves_to_nickname() -> None:
     assert sender._resolve_display_name(FRIEND_ID) == "张三"
 
 
+def test_transient_contact_lookup_failure_does_not_cache_chat_id() -> None:
+    class FlakyDb(FakeDb):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def get_nickname(self, wxid: str) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                raise PermissionError("contact database is temporarily locked")
+            return "张三"
+
+    db = FlakyDb()
+    sender = sender_with(gui=FakeGui(), db=db)
+
+    assert sender._resolve_display_name(FRIEND_ID) == FRIEND_ID
+    assert FRIEND_ID not in sender._name_cache
+    assert sender._resolve_display_name(FRIEND_ID) == "张三"
+    assert sender._name_cache[FRIEND_ID] == "张三"
+    assert db.calls == 2
+
+
 def test_file_helper_is_special_cased() -> None:
     sender = sender_with(gui=FakeGui(), db=FakeDb())
     assert sender._resolve_display_name("filehelper") == "文件传输助手"
@@ -183,6 +254,29 @@ def test_sends_when_already_on_target_chat() -> None:
 
     assert result.ok is True
     assert gui.sent == [("你好", "测试群", True)]
+    assert gui.uia_only_calls == [True]
+
+
+def test_target_is_rechecked_after_typing_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    uia = FakeUia(current="测试群", openable=False)
+    gui = FakeGui(uia=uia)
+    sender = sender_with(gui=gui)
+
+    def switch_during_wait(_: int) -> None:
+        uia._current = "别的群"
+
+    monkeypatch.setattr(sender, "_type_delay", switch_during_wait)
+    result = sender.send_text(GROUP_ID, "你好")
+    assert not result.ok
+    assert not gui.sent
+
+
+def test_safe_input_abort_is_not_automatically_retried() -> None:
+    ok, _detail, retryable = UiaSender._judge(
+        {"status": "失败", "message": "安全发送已中止：输入框焦点或内容无法确认"}
+    )
+    assert not ok
+    assert not retryable
 
 
 def test_switches_chat_then_sends() -> None:

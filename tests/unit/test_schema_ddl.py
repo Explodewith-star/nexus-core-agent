@@ -12,6 +12,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql.ddl import CreateIndex, CreateTable
 
 # 必须导入，否则 Base.metadata 为空（ORM 模型靠导入注册）
+from nexus.modules.access.infrastructure import models as access_models  # noqa: F401
 from nexus.modules.conversation.infrastructure import models  # noqa: F401
 from nexus.modules.identity.infrastructure import models as identity_models  # noqa: F401
 from nexus.modules.knowledge.infrastructure import models as knowledge_models  # noqa: F401
@@ -25,6 +26,14 @@ EXPECTED_TABLES = {
     "messages",
     "autonomy_budgets",
     "chat_actions",
+    "episode_records",
+    "episode_sources",
+    "episode_source_blocks",
+    "episode_privacy",
+    "episode_usage",
+    "social_names",
+    "social_relationships",
+    "social_deliveries",
     # conversation · 心智状态（M1-M6）
     "agent_moods",
     "agent_preferences",
@@ -32,6 +41,11 @@ EXPECTED_TABLES = {
     "agent_thoughts",
     "agent_reflections",
     "nudge_log",
+    # access
+    "access_roles",
+    "chat_grants",
+    "admin_commands",
+    "access_policy_state",
     # identity
     "persons",
     "channel_identities",
@@ -39,6 +53,7 @@ EXPECTED_TABLES = {
     # knowledge
     "fact_records",
     "memory_candidates",
+    "commitment_records",
     "forget_requests",
     "embeddings",
     # governance
@@ -132,6 +147,24 @@ def test_candidate_trust_level_range_check() -> None:
     names = {constraint.name for constraint in table.constraints if constraint.name}
 
     assert "ck_candidate_trust" in names
+
+
+def test_memory_candidate_tracks_the_source_message() -> None:
+    column = Base.metadata.tables["memory_candidates"].c.source_message_id
+
+    assert column.nullable is True
+
+
+def test_commitment_records_are_conversation_scoped_and_confirmation_gated() -> None:
+    table = Base.metadata.tables["commitment_records"]
+    names = {constraint.name for constraint in table.constraints if constraint.name}
+    pending_index = next(
+        index for index in table.indexes if index.name == "uq_commitment_records_pending_actor"
+    )
+
+    assert "ck_commitment_status" in names
+    assert pending_index.unique is True
+    assert pending_index.dialect_options["postgresql"].get("where") is not None
 
 
 # --------------------------------------------------------------------- 向量

@@ -29,8 +29,14 @@ from nexus_channel_wechat.agent import ChannelAgent
 from nexus_channel_wechat.breaker import CircuitBreaker
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.consumer import ResponseConsumer
-from nexus_channel_wechat.mapper import to_canonical_event
+from nexus_channel_wechat.contact_lookup import ContactLookupServer
+from nexus_channel_wechat.local_images import LocalImageReader
+from nexus_channel_wechat.media import ImageEventMapper
+from nexus_channel_wechat.media_codec import ImageDecodeError, check_decoder
+from nexus_channel_wechat.media_keys import KeyScope, MediaKeyError, MediaKeyStore
+from nexus_channel_wechat.media_setup import running_client_identity
 from nexus_channel_wechat.messages import MessageSource
+from nexus_channel_wechat.policy import PolicyRefresher
 from nexus_channel_wechat.preflight import run_preflight
 from nexus_channel_wechat.sender import OutboundSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
@@ -73,18 +79,51 @@ def _build_source(config: ChannelConfig) -> MessageSource:
             raise SystemExit("fixture 模式需要 NEXUS_CHANNEL_FIXTURE_PATH")
         return FixtureSource(Path(path))
 
+    image_reader = None
+    if config.vision_enabled:
+        try:
+            if not config.media_key_file or not config.self_wxid:
+                raise MediaKeyError("media_keys_unconfigured")
+            version, session = running_client_identity()
+            scope = KeyScope(config.self_wxid, config.channel_instance_id, version, session)
+            store = MediaKeyStore(Path(config.media_key_file))
+            store.load(scope)
+            check_decoder()
+            image_reader = LocalImageReader(store, scope)
+        except (MediaKeyError, ImageDecodeError, OSError, ImportError, RuntimeError) as error:
+            LOGGER.warning(
+                "media.unavailable code=%s; 普通文字继续处理",
+                str(error)
+                if isinstance(error, (MediaKeyError, ImageDecodeError))
+                else "media_decoder_unavailable",
+            )
     return WechatDbSource.open(
         config.wechatauto_path,
         self_wxid=config.self_wxid,
         whitelist=config.whitelist,
+        policy_refresher=(
+            PolicyRefresher(
+                platform_url=config.platform_url,
+                tenant_id=config.tenant_id,
+                channel_instance_id=config.channel_instance_id,
+                token=config.internal_api_token,
+                fallback_whitelist=config.whitelist,
+                creator_chat_id=config.owner_channel_user_id,
+                refresh_seconds=config.access_policy_refresh_seconds,
+                max_stale_seconds=config.access_policy_max_stale_seconds,
+            )
+            if config.internal_api_token
+            else None
+        ),
         startup_backlog_seconds=config.startup_backlog_seconds,
+        image_reader=image_reader,
     )
 
 
 def _build_sink(config: ChannelConfig) -> EventSink:
     if os.environ.get("NEXUS_CHANNEL_SINK", "http") == "stdout":
         return StdoutSink()
-    return HttpSink(config.platform_url)
+    return HttpSink(config.platform_url, internal_api_token=config.internal_api_token)
 
 
 def _build_consumer(config: ChannelConfig, sender: OutboundSender) -> ResponseConsumer | None:
@@ -137,7 +176,6 @@ def main() -> int:
     sender = build_sender(config)
     source = _build_source(config)
     sink = _build_sink(config)
-
     LOGGER.info(
         "配置：instance=%s backend=%s platform=%s redis=%s",
         config.channel_instance_id,
@@ -148,12 +186,34 @@ def main() -> int:
 
     agent = ChannelAgent(
         source=source,
-        mapper=lambda raw: to_canonical_event(raw, config=config),
+        mapper=ImageEventMapper(
+            config=config,
+            read=source.read_local_image if isinstance(source, WechatDbSource) else None,
+            upload=sink.upload_image if isinstance(sink, HttpSink) else None,
+        ),
         sink=sink,
         poll_interval_seconds=config.poll_interval_seconds,
     )
 
     consumer = _build_consumer(config, sender)
+    contact_lookup_server: ContactLookupServer | None = None
+    if config.owner_channel_user_id and config.internal_api_token:
+        if not isinstance(source, WechatDbSource):
+            LOGGER.error("已配置访问控制，但当前消息源不支持本机联系人精确查找")
+            return 2
+        contact_lookup_server = ContactLookupServer(
+            source.resolve_contacts_exact,
+            token=config.internal_api_token,
+            tenant_id=config.tenant_id,
+            channel_instance_id=config.channel_instance_id,
+        )
+        try:
+            contact_lookup_server.start()
+        except OSError:
+            source.close()
+            LOGGER.exception("本机联系人查找服务无法启动")
+            return 2
+
     outbound_stop = threading.Event()
     outbound: threading.Thread | None = None
     if consumer is not None:
@@ -165,19 +225,22 @@ def main() -> int:
         )
         outbound.start()
 
-    if os.environ.get("NEXUS_CHANNEL_ONCE", "") in {"1", "true", "yes"}:
-        accepted = agent.run_once()
-        LOGGER.info("单轮完成：入站接受 %d 条", accepted)
-        if consumer is not None:
-            LOGGER.info("单轮完成：出站 %s", consumer.run_once())
-        return 0
-
     try:
+        if os.environ.get("NEXUS_CHANNEL_ONCE", "") in {"1", "true", "yes"}:
+            accepted = agent.run_once()
+            LOGGER.info("单轮完成：入站接受 %d 条", accepted)
+            if consumer is not None:
+                LOGGER.info("单轮完成：出站 %s", consumer.run_once())
+            return 0
         agent.run_forever()
     finally:
         outbound_stop.set()
         if outbound is not None:
             outbound.join(timeout=5)
+        if contact_lookup_server is not None:
+            contact_lookup_server.close()
+        if isinstance(source, WechatDbSource):
+            source.close()
     return 0
 
 

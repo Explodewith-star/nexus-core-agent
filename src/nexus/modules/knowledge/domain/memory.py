@@ -60,7 +60,7 @@ class SourceKind(StrEnum):
 
 @dataclass(frozen=True, kw_only=True)
 class MemoryCandidate(ValueObject):
-    """待验证的记忆候选。**模型只能产出候选，不能产出事实。**"""
+    """待验证的记忆候选。模型只能产出候选，且每条候选必须指向原始消息。"""
 
     candidate_id: str
     subject_identity_id: str
@@ -69,13 +69,19 @@ class MemoryCandidate(ValueObject):
     source_kind: SourceKind
     trust_level: TrustLevel
     occurred_at: datetime
+    source_message_id: str
     source_ref: str = ""
     stated_by_identity_id: str | None = None
     text_snippet: str = ""
     sensitivity: Sensitivity = Sensitivity.INTERNAL
 
     def __post_init__(self) -> None:
-        for name in ("candidate_id", "subject_identity_id", "predicate"):
+        for name in (
+            "candidate_id",
+            "subject_identity_id",
+            "predicate",
+            "source_message_id",
+        ):
             if not getattr(self, name):
                 raise InvalidValueError(f"{name} 不能为空", candidate_id=self.candidate_id)
         if not self.value.strip():

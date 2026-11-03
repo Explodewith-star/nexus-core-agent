@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+from nexus.modules.knowledge.domain.commitment import Commitment
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord
 from nexus.modules.knowledge.domain.forget import ForgetRequest
 from nexus.modules.knowledge.domain.memory import MemoryCandidate
@@ -76,6 +77,40 @@ class MemoryCandidateRepository(Protocol):
     ) -> None: ...
 
 
+class CommitmentRepository(Protocol):
+    """Source-backed commitments scoped to one conversation."""
+
+    async def find_pending(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        created_by_channel_user_id: str,
+    ) -> Commitment | None: ...
+
+    async def add_proposal(self, commitment: Commitment) -> Commitment: ...
+
+    async def confirm(
+        self, *, commitment_id: str, created_by_channel_user_id: str, at: datetime
+    ) -> Commitment | None: ...
+
+    async def cancel(
+        self, *, commitment_id: str, created_by_channel_user_id: str, at: datetime
+    ) -> bool: ...
+
+    async def complete(
+        self,
+        *,
+        commitment_id: str,
+        created_by_channel_user_id: str,
+        completion_message_id: str,
+        completion_quote: str,
+        at: datetime,
+    ) -> Commitment | None: ...
+
+    async def list_open(self, *, tenant_id: str, conversation_id: str) -> Sequence[Commitment]: ...
+
+
 class ForgetStore(Protocol):
     """遗忘要删掉的用户数据。**物理删除**，不是标记。
 
@@ -94,6 +129,12 @@ class ForgetStore(Protocol):
         self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
     ) -> int:
         """删除该主体的候选，返回行数。``predicates`` 为空表示全部。"""
+        ...
+
+    async def delete_commitments(
+        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+    ) -> int:
+        """删除该主体创建的会话内承诺。"""
         ...
 
 

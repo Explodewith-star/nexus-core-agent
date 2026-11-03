@@ -7,7 +7,8 @@
   → LLM 产出候选（只能是候选，不能是事实）
   → 谓词校验（必须在受控词表内，模型不能自由发明）
   → 隐私黑名单（手机号/证件号/地址… 直接丢弃，连候选表都不进）
-  → MemoryValidator（信任等级 / 否定 / 敏感性 / 来源）
+  → 原文定位（引文必须逐字出现在当前 source_message_id，且不是引用内容）
+  → MemoryValidator（信任等级 / 自我指代 / 否定 / 敏感性 / 来源）
   → 落 memory_candidates（含被拒的，供回答"为什么没记住"）
   → 通过的写入 fact_records（标量替换、集合并集）
 ```
@@ -49,6 +50,7 @@ from nexus.modules.knowledge.domain.taxonomy import (
 )
 from nexus.modules.knowledge.domain.validation import (
     MemoryValidator,
+    ValidationReason,
     ValidationResult,
     ValidationStatus,
 )
@@ -63,35 +65,41 @@ from nexus.shared.domain.sensitivity import Sensitivity
 
 LOGGER = structlog.get_logger(__name__)
 
+_QUOTE_PAIRS = {'"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』"}
+
 SYSTEM_PROMPT = """你在维护一份「关于聊天对象的基本印象」，用于之后聊天时更自然。
 
 只做一件事：从对话里找出**对方明确说出的、关于他自己**的稳定信息。
 
 严格要求：
-1. 只抽对方亲口说的。别人说他、你自己推测的、玩笑话，一律不要。
+1. 只从「当前消息原文」抽对方亲口说的内容。背景历史只用于理解，绝不能作为证据。
+   别人说他、助手说的话、模型推测和玩笑一律不要。
 2. 只抽有长期价值的。当下的情绪、当天天气、一次性的客套，不要。
 3. 宁可少抽，也不要乱抽。没有合适的就返回空数组。
 4. 不要抽联系方式、证件号、住址、精确生日、密码、密钥等隐私信息。
-5. value 用简短中文短语，不要整句照抄原话。
+5. 每个候选必须提供「当前消息原文」中逐字连续出现的短引文；不能改写、拼接或引用背景历史。
+6. 只记录说话人明确表达的本人信息。引文必须能看出是说话人本人，不要把亲友的事记到说话人名下。
+7. value 用简短中文短语，不要整句照抄原话。
 
 谓词只能取下面这些（scalar 表示替换旧值，set 表示与已有值合并）：
 {menu}
 
 输出 JSON：
 {{"candidates": [{{"predicate": "...", "value": "...",
-  "snippet": "对方原话片段", "confidence": 0.9}}]}}
+  "snippet": "当前消息中的逐字原文", "confidence": 0.9}}]}}
 """
 
 
 @dataclass(frozen=True, kw_only=True)
 class ObservationRequest:
-    """一次"读到的对话"。"""
+    """一次"读到的对话"及唯一允许作为事实证据的源消息。"""
 
     tenant_id: str
     channel_type: str
     channel_instance_id: str
     channel_user_id: str
     conversation_id: str
+    source_message_id: str
     text: str
     occurred_at: datetime
     workspace_id: str | None = None
@@ -132,8 +140,10 @@ class MemoryExtractor:
         candidates: MemoryCandidateRepository,
         validator: MemoryValidator | None = None,
         model: str = "deepseek-flash",
+        scoped_names: bool = False,
     ) -> None:
         self._llm = llm
+        self._scoped_names = scoped_names
         self._identity = identity
         self._facts = facts
         self._candidates = candidates
@@ -162,7 +172,8 @@ class MemoryExtractor:
             LOGGER.warning("memory.ledger_failed", error=str(exc))
             return ExtractionOutcome(error="ledger_failed")
 
-        raw = await self._extract(request, ledger.facts)
+        known = tuple(fact for fact in ledger.facts if fact.source_message_id is not None)
+        raw = await self._extract(request, known)
         if raw is None:
             return ExtractionOutcome(error="llm_failed")
         if not raw:
@@ -204,7 +215,17 @@ class MemoryExtractor:
         pending: list[tuple[MemoryCandidate, ValidationResult, str | None]] = []
 
         for item in raw:
-            candidate = _to_candidate(request, identity_id, item)
+            if self._scoped_names and item.predicate is Predicate.NICKNAME:
+                LOGGER.info("memory.scoped_name_deferred", message_id=request.source_message_id)
+                rejected += 1
+                continue
+            source_matches = _is_unquoted_source_quote(request.text, item.snippet)
+            candidate = _to_candidate(
+                request,
+                identity_id,
+                item,
+                text_snippet=item.snippet if source_matches else "",
+            )
 
             # 敏感内容进值里才拒绝整条；原文只打码——一句话里顺带提了手机号
             # 不该连带丢掉"我喜欢摄影"，但手机号也绝不能写进库。
@@ -212,7 +233,14 @@ class MemoryExtractor:
                 rejected += 1
                 continue
 
-            validation = self._validator.validate(candidate)
+            validation = (
+                ValidationResult(
+                    status=ValidationStatus.REJECTED,
+                    reasons=(ValidationReason.SOURCE_EVIDENCE_MISMATCH,),
+                )
+                if not source_matches
+                else self._validator.validate(candidate)
+            )
             fact_id: str | None = None
             if validation.accepted:
                 ledger, changed = _apply(
@@ -293,18 +321,19 @@ def _apply(
             status=FactStatus.ACTIVE,
             valid_from=at,
             source_candidate_id=candidate.candidate_id,
+            source_message_id=candidate.source_message_id,
             sensitivity=candidate.sensitivity,
             confidence=confidence,
         )
         return ledger.publish(fresh), (fresh,)
 
     value = candidate.value
-    if value_kind(Predicate(predicate)) is ValueKind.SET:
+    if current.source_message_id is not None and value_kind(Predicate(predicate)) is ValueKind.SET:
         merged = merge_values(current.value, value)
         if merged == current.value:
             return ledger, ()
         value = merged
-    elif current.value == value:
+    elif current.source_message_id is not None and current.value == value:
         return ledger, ()
 
     # 微信 create_time 只到秒，同一条消息里的两条候选、或同一秒内的两条消息，
@@ -320,6 +349,7 @@ def _apply(
         value=value,
         effective_at=effective_at,
         source_candidate_id=candidate.candidate_id,
+        source_message_id=candidate.source_message_id,
         sensitivity=candidate.sensitivity,
         confidence=confidence,
     )
@@ -385,12 +415,34 @@ def _user_message(request: ObservationRequest, known: Sequence[FactRecord]) -> s
         lines.extend(f"- {fact.predicate}: {fact.value}" for fact in active)
         lines.append("")
     if request.history:
-        lines.append("最近对话：")
+        lines.append("背景历史（仅用于理解上下文，不是事实证据，不得从中抽取）：")
         lines.append(request.history)
         lines.append("")
-    lines.append("对方刚说：")
+    lines.append("当前说话人的原文（唯一允许作为事实证据的来源）：")
+    lines.append("<source_message>")
     lines.append(request.text)
+    lines.append("</source_message>")
     return "\n".join(lines)
+
+
+def _is_unquoted_source_quote(source_text: str, quote: str) -> bool:
+    if not quote or quote not in source_text:
+        return False
+    trimmed = quote.strip()
+    if len(trimmed) >= 2 and _QUOTE_PAIRS.get(trimmed[0]) == trimmed[-1]:
+        return False
+    start = 0
+    while (index := source_text.find(quote, start)) >= 0:
+        before = source_text[index - 1] if index > 0 else ""
+        end = index + len(quote)
+        after = source_text[end] if end < len(source_text) else ""
+        quoted = any(
+            before == opening and after == closing for opening, closing in _QUOTE_PAIRS.items()
+        )
+        if not quoted:
+            return True
+        start = index + 1
+    return False
 
 
 def _parse_candidates(raw: str) -> list[_RawCandidate]:
@@ -432,10 +484,20 @@ def _parse_candidates(raw: str) -> list[_RawCandidate]:
 
 
 def _to_candidate(
-    request: ObservationRequest, identity_id: str, item: _RawCandidate
+    request: ObservationRequest,
+    identity_id: str,
+    item: _RawCandidate,
+    *,
+    text_snippet: str,
 ) -> MemoryCandidate:
     return MemoryCandidate(
-        candidate_id=_candidate_id(identity_id, item.predicate, request.text, item.value),
+        candidate_id=_candidate_id(
+            identity_id,
+            item.predicate,
+            request.source_message_id,
+            request.text,
+            item.value,
+        ),
         subject_identity_id=identity_id,
         predicate=item.predicate.value,
         value=item.value,
@@ -443,23 +505,30 @@ def _to_candidate(
         source_kind=SourceKind.MESSAGE,
         trust_level=TrustLevel.L2_SELF_STATEMENT,
         occurred_at=request.occurred_at,
+        source_message_id=request.source_message_id,
         source_ref=request.conversation_id,
         # 主语就是说话人本人，validator 靠这个判断 is_about_speaker。
         stated_by_identity_id=identity_id,
         # 片段要落库，落库前必须打码；它是"这条事实从哪来的"的唯一线索，不能整条丢。
-        text_snippet=redact(item.snippet or request.text[:200]),
+        text_snippet=redact(text_snippet)[:200],
         sensitivity=Sensitivity.INTERNAL,
     )
 
 
-def _candidate_id(identity_id: str, predicate: Predicate, text: str, value: str) -> str:
+def _candidate_id(
+    identity_id: str,
+    predicate: Predicate,
+    source_message_id: str,
+    text: str,
+    value: str,
+) -> str:
     """确定性 ID：同一条消息重复抽取不会产生两条候选。
 
     消息会因通道重投而被看到两次，抽取也可能重跑。用内容哈希做 ID，
     配合 ``ON CONFLICT DO NOTHING`` 天然去重。
     """
     digest = hashlib.sha256(
-        f"{identity_id}\x00{predicate.value}\x00{text}\x00{value}".encode()
+        f"{identity_id}\x00{predicate.value}\x00{source_message_id}\x00{text}\x00{value}".encode()
     ).hexdigest()
     return f"cand_{digest[:32]}"
 

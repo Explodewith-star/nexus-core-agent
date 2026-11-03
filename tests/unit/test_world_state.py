@@ -18,6 +18,14 @@ T0 = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
 EMPTY = ConversationState()
 
 
+def test_group_pause_round_trip_and_old_snapshots_are_supported() -> None:
+    state = ConversationState(group_paused_until=T0 + timedelta(minutes=30))
+    assert ConversationState.from_dict(state.to_dict()) == state
+    assert ConversationState.from_dict({}).group_paused_until is None
+    observed = reduce(state, MessageObserved(message_id="m1", channel_user_id="u1", occurred_at=T0))
+    assert observed.group_paused_until == state.group_paused_until
+
+
 def message(
     message_id: str,
     *,

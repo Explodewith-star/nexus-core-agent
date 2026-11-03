@@ -7,6 +7,7 @@ from nexus.modules.knowledge.domain.forget import (
     ForgetRequest,
     ForgetTarget,
 )
+from nexus.modules.knowledge.infrastructure.repositories import _targets_from
 from nexus.shared.domain.errors import InvalidValueError
 
 
@@ -65,3 +66,11 @@ def test_predicate_filter_limits_scope() -> None:
 def test_every_forget_target_is_reachable_from_defaults() -> None:
     """新增目标后必须明确它是否属于默认清理范围。"""
     assert set(ForgetTarget) - DEFAULT_TARGETS == {ForgetTarget.AUDIT_NOTE}
+
+
+def test_legacy_forget_requests_include_new_commitment_target() -> None:
+    old_targets = sorted(
+        item.value for item in DEFAULT_TARGETS if item is not ForgetTarget.COMMITMENT
+    )
+
+    assert ForgetTarget.COMMITMENT in _targets_from(old_targets)

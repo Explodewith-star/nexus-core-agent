@@ -121,6 +121,10 @@ def label_of(predicate: str) -> str:
     确认语必须说人话："要忘掉『所在城市』吗" 比 "要忘掉 city 吗" 强得多——
     用户看不懂后者，也就无法判断自己确认的是什么。
     """
+    if predicate == "commitment":
+        return "承诺/欠账"
+    if predicate == "episode":
+        return "说过的经历/情节"
     try:
         return _LABELS[Predicate(predicate)]
     except ValueError:
@@ -136,7 +140,11 @@ def render_facts(facts: tuple[FactRecord, ...], *, group_visible_only: bool = Fa
     跨会话记忆的隐私边界就在这一个参数上——事实本来就按人跨会话共享，
     所以"她在私聊里知道的"会自然流到群里；这张白名单是唯一闸门。
     """
-    active = [fact for fact in facts if fact.status is FactStatus.ACTIVE]
+    active = [
+        fact
+        for fact in facts
+        if fact.status is FactStatus.ACTIVE and fact.source_message_id is not None
+    ]
     if group_visible_only:
         active = [fact for fact in active if is_group_visible(fact.predicate)]
     if not active:
@@ -154,7 +162,7 @@ class ConversationMemory:
     两个方法对应两个时机：
 
     * ``describe`` 在**决定要不要回之前**调用，把对方画像拼进 Prompt；
-    * ``observe`` 在**回复落库之后**调用，抽取本次对话里的事实。
+    * ``observe`` 在**回复落库之后**调用，仅允许当前 source message 支持画像事实。
 
     两者都不抛异常：记忆是增强项，坏了最多"答得笨一点"，不该拖垮回复。
     """
@@ -165,10 +173,12 @@ class ConversationMemory:
         identity: IdentityResolver,
         facts: FactRepository,
         extractor: MemoryExtractor | None = None,
+        scoped_names: bool = False,
     ) -> None:
         self._identity = identity
         self._facts = facts
         self._extractor = extractor
+        self._scoped_names = scoped_names
 
     async def describe(
         self,
@@ -201,7 +211,14 @@ class ConversationMemory:
         except Exception as exc:
             LOGGER.warning("memory.describe_failed", error=str(exc))
             return ""
-        return render_facts(ledger.facts, group_visible_only=not include_sensitive)
+        return render_facts(
+            tuple(
+                fact
+                for fact in ledger.facts
+                if not self._scoped_names or fact.predicate != Predicate.NICKNAME
+            ),
+            group_visible_only=not include_sensitive,
+        )
 
     async def evidence(
         self,
@@ -212,6 +229,7 @@ class ConversationMemory:
         channel_user_id: str,
         seen_at: datetime,
         display_name: str | None = None,
+        include_sensitive: bool = True,
     ) -> tuple[tuple[str, str], ...]:
         """画像的「引用 + 文本」形态，供陈述核验做证据池。
 
@@ -236,6 +254,9 @@ class ConversationMemory:
             (f"fact:{fact.fact_id}", f"{label_of(fact.predicate)}：{fact.value}")
             for fact in ledger.facts
             if fact.status is FactStatus.ACTIVE
+            and (not self._scoped_names or fact.predicate != Predicate.NICKNAME)
+            and fact.source_message_id is not None
+            and (include_sensitive or is_group_visible(fact.predicate))
         )
 
     async def interest_terms(
@@ -273,7 +294,9 @@ class ConversationMemory:
         return tuple(
             fact.value
             for fact in ledger.facts
-            if fact.status is FactStatus.ACTIVE and fact.predicate in _INTEREST_PREDICATES
+            if fact.status is FactStatus.ACTIVE
+            and fact.source_message_id is not None
+            and fact.predicate in _INTEREST_PREDICATES
         )
 
     async def observe(
@@ -284,6 +307,7 @@ class ConversationMemory:
         channel_instance_id: str,
         channel_user_id: str,
         conversation_id: str,
+        source_message_id: str,
         text: str,
         history: str,
         occurred_at: datetime,
@@ -300,6 +324,7 @@ class ConversationMemory:
                     channel_instance_id=channel_instance_id,
                     channel_user_id=channel_user_id,
                     conversation_id=conversation_id,
+                    source_message_id=source_message_id,
                     text=text,
                     occurred_at=occurred_at,
                     workspace_id=workspace_id,

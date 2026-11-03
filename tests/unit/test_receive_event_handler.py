@@ -14,9 +14,11 @@ Fake UoW 具备真实事务语义：未提交的退出会恢复到进入时的�
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, cast
+
+from social_fake import FakeSocial
 
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
@@ -175,7 +177,17 @@ class FakeStates:
         return self.rows.get(conversation_id)
 
     async def save(self, conversation_id: str, state: ConversationState) -> None:
-        self.rows[conversation_id] = state
+        from dataclasses import replace
+
+        existing = self.rows.get(conversation_id, ConversationState())
+        self.rows[conversation_id] = replace(state, group_paused_until=existing.group_paused_until)
+
+    async def set_group_pause(self, conversation_id: str, until: datetime | None) -> None:
+        from dataclasses import replace
+
+        self.rows[conversation_id] = replace(
+            self.rows.get(conversation_id, ConversationState()), group_paused_until=until
+        )
 
 
 @dataclass
@@ -235,6 +247,7 @@ class FakeUnitOfWork:
         self.mind = FakeMind()
         self.thoughts = FakeThoughts()
         self.reflections = FakeReflections()
+        self.social = FakeSocial()
         self.committed = False
         self.rolled_back = False
         self._snapshot: tuple[Any, ...] | None = None
@@ -250,20 +263,25 @@ class FakeUnitOfWork:
             dict(self.budgets.rows),
             list(self.actions.rows),
             list(self.outbox.rows),
+            list(self.social.confirmed),
         )
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         if self.committed:
             return
-        inbound, conversations, messages, states, budgets, actions, outbox = self._snapshot or (
-            {},
-            {},
-            [],
-            {},
-            {},
-            [],
-            [],
+        inbound, conversations, messages, states, budgets, actions, outbox, social_confirmed = (
+            self._snapshot
+            or (
+                {},
+                {},
+                [],
+                [],
+                {},
+                {},
+                [],
+                [],
+            )
         )
         self.inbound_events.rows.clear()
         self.inbound_events.rows.update(inbound)
@@ -276,6 +294,7 @@ class FakeUnitOfWork:
         self.budgets.rows.update(budgets)
         self.actions.rows = list(actions)
         self.outbox.rows = list(outbox)
+        self.social.confirmed = list(social_confirmed)
         self.rolled_back = True
 
     async def commit(self) -> None:
@@ -333,6 +352,28 @@ def make_handler(uow: FakeUnitOfWork) -> ReceiveEventHandler:
         uow_factory=lambda: cast(ConversationUnitOfWork, uow),
         clock=FakeClock(),
     )
+
+
+async def test_only_agent_recapture_confirms_social_delivery_once() -> None:
+    uow = FakeUnitOfWork()
+    handler = ReceiveEventHandler(
+        lambda: cast(ConversationUnitOfWork, uow),
+        FakeClock(),
+        social_enabled=True,
+        agent_channel_user_id="agent",
+    )
+    first = make_command()
+    result = await handler.handle(first)
+    assert isinstance(result, Ok) and uow.social.confirmed == []
+    own = make_command(
+        idempotency_key="own-idem", event_id="own-evt", message_id="own-msg", sequence=11
+    )
+    assert own.message is not None
+    own = replace(own, message=replace(own.message, sender_channel_user_id="agent"))
+    result = await handler.handle(own)
+    assert isinstance(result, Ok) and uow.social.confirmed == ["own-msg"]
+    await handler.handle(own)
+    assert uow.social.confirmed == ["own-msg"]
 
 
 async def test_first_event_creates_conversation_and_outbox() -> None:

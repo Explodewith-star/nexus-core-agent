@@ -650,17 +650,21 @@ class WeChatUIA:
             return ""
 
     @staticmethod
-    def _clip_set(text: str) -> None:
+    def _clip_set(text: str) -> bool:
         try:
             import pyperclip
             pyperclip.copy(text)
-            return
+            return True
         except Exception:
             pass
         try:
-            auto.SetClipboardText(text)
-        except Exception:
-            pass
+            ok = bool(auto.SetClipboardText(text))
+            if not ok:
+                wxlog.warning("系统剪贴板写入返回失败，停止输入")
+            return ok
+        except Exception as exc:
+            wxlog.warning("剪贴板写入失败，停止输入：%s", exc)
+            return False
 
     @staticmethod
     def _set_cursor(x: int, y: int) -> None:
@@ -840,16 +844,35 @@ class WeChatUIA:
             return None
         # 1) 旧版：aid 短名精确匹配
         e = win.EditControl(AutomationId=CHAT_INPUT_AID)
-        if e.Exists(1.0, 0.2):
+        if e.Exists(1.0, 0.2) and self._is_chat_input(e):
             return e
         # 2) 新版：aid 点分路径 → 容错匹配
-        hit = _find_by(win, lambda c: _aid_hit(getattr(c, "AutomationId", ""),
-                                               CHAT_INPUT_AIDS))
-        if hit is not None:
-            return hit
-        # 3) 结构兜底：聊天区里可编辑的 Edit（排除搜索框）
-        return _find_by(win, lambda c: (c.ControlTypeName == "EditControl"
-                                        and SEARCH_EDIT_NAME not in (c.Name or "")))
+        return _find_by(win, self._is_chat_input)
+
+    @staticmethod
+    def _is_chat_input(ctrl) -> bool:
+        try:
+            r = ctrl.BoundingRectangle
+            return (
+                ctrl.ControlTypeName == "EditControl"
+                and _aid_hit(ctrl.AutomationId, CHAT_INPUT_AIDS)
+                and not ctrl.IsOffscreen
+                and r.width() > 0 and r.height() > 0
+            )
+        except Exception as exc:
+            wxlog.warning("聊天输入框身份无法确认：%s", exc)
+            return False
+
+    @staticmethod
+    def _has_focus(ctrl) -> bool:
+        try:
+            focused = bool(ctrl.HasKeyboardFocus)
+        except Exception as exc:
+            wxlog.warning("输入框焦点无法确认：%s", exc)
+            return False
+        if not focused:
+            wxlog.warning("目标输入框未获得键盘焦点，停止输入/发送")
+        return focused
 
     def current_chat(self) -> Optional[str]:
         e = self._chat_input()
@@ -1075,7 +1098,8 @@ class WeChatUIA:
                 # 搜索框优先 SetValue：点击一旦没抢到焦点，Ctrl+V 就会把词打进
                 # 当时聚焦的别的控件里（实测落进过聊天输入框）。
                 if not self._set_text(box, kw):
-                    self._paste_into(box, kw, clear=True)
+                    if not self._paste_into(box, kw, clear=True):
+                        return False
                 rhythm.nap(0.8)
                 got = self._collect_results(kw)
                 if got:
@@ -1114,47 +1138,59 @@ class WeChatUIA:
         return False
 
     def send_text(self, text: str, clear: bool = True,
-                  contains: bool = False) -> bool:
+                  contains: bool = False, expected_chat: Optional[str] = None) -> bool:
         """在已打开会话的输入框发送文本。返回是否成功。
 
-        回车之前先回读输入框内容比对（阈值 ``WxParam.SEND_CONTENT_RATIO``）：
+        粘贴前与回车前都核对输入框身份/焦点；回车前严格回读比对内容：
         Ctrl+V 有可能整个落空（焦点没落到输入框上），这时按键照样打下去，
         发出去的会是空消息或上一轮残留的内容。判不达标就不回车并清空。
 
         ``clear=False`` 用于引用回复：输入框里已有引用卡片，清空会把它删掉；
         此时 ``contains=True`` 改为「输入框包含正文」校验，而不是整串相似度。
         """
+        self._last_send_attempted = False
         if not self.ensure_window():
             return False
         e = self._chat_input()
-        if e is None:
+        if e is None or not self._is_chat_input(e):
+            wxlog.warning("聊天输入框无法定位，停止发送")
             return False
-        self._paste_into(e, text, clear=clear)
+        target = expected_chat or self.current_chat()
+        if not target or self.current_chat() != target:
+            wxlog.warning("目标会话已变化，停止发送")
+            return False
+        if self._read_edit_value(e) is None:
+            wxlog.warning("聊天输入框内容不可读，停止发送而非跳过校验")
+            return False
+        if not self._paste_into(e, text, clear=clear):
+            return False
         rhythm.gate('send')
         rhythm.nap(0.2)
-        ok, got, score = self._paste_landed(e, text, contains=contains)
+        if not self._has_focus(e) or self.current_chat() != target:
+            wxlog.warning("粘贴后焦点/目标会话已变化，不回车、不清空其它控件")
+            return False
+        ok, _, score = self._paste_landed(e, text, contains=contains)
         if not ok:
             wxlog.warning(
-                "内容未落进输入框（相似度 %.2f < 阈值 %.2f），不回车；读回=%r",
-                score, float(WxParam.SEND_CONTENT_RATIO), (got or "")[:80])
-            try:
-                e.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
-            except Exception:
-                pass
+                "聊天输入框内容未严格匹配（相似度 %.2f），不回车", score)
+            return False
+        if not self._has_focus(e) or self.current_chat() != target:
             return False
         try:
-            e.SendKeys("{Enter}", waitTime=0.05)
-        except Exception:
+            self._last_send_attempted = True
+            auto.SendKeys("{Enter}", waitTime=0.05)
+        except Exception as exc:
+            wxlog.warning("发送回车异常，结果不确定：%s", exc)
             return False
         return True
 
     def send_text_to(self, text: str, who: str) -> bool:
         """打开会话并发送文本（组合动作）。"""
         if self.current_chat() == who:
-            return self.send_text(text)
+            return self.send_text(text, expected_chat=who)
         if not self.open_chat(who):
             return False
-        return self.send_text(text)
+        return self.send_text(text, expected_chat=who)
 
     def voice_call(self, who: Optional[str] = None, video: bool = False) -> bool:
         """发起语音/视频通话（点击标题栏通话按钮 → 选择菜单项）。
@@ -1604,39 +1640,54 @@ class WeChatUIA:
         time.sleep(0.1)
         return True
 
-    def _paste_into(self, ctrl, text: str, clear: bool = True) -> None:
-        """点击控件拿焦点，再走剪贴板 Ctrl+V（发送类输入框用这条）。"""
-        self._click_ctrl(ctrl)
+    def _paste_into(self, ctrl, text: str, clear: bool = True) -> bool:
+        """核对真实焦点后再发按键；SendKeys 自带的 SetFocus 不保证成功。"""
+        if not self._click_ctrl(ctrl):
+            wxlog.warning("输入框点击失败，停止输入")
+            return False
         rhythm.nap(0.1)
-        if clear:
-            try:
-                ctrl.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
-            except Exception:
-                pass
-        self._clip_set(text)
+        if not self._has_focus(ctrl) or not self._clip_set(text):
+            return False
         try:
-            ctrl.SendKeys("{Ctrl}v", waitTime=0.05)
-        except Exception as e:
-            # 落不进去时由 send_text 的回读校验拦下回车，这里不静默当作成功。
-            wxlog.debug("Ctrl+V 投递异常：%s", e)
+            if not self._has_focus(ctrl):
+                return False
+            if clear:
+                auto.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
+            if not self._has_focus(ctrl):
+                return False
+            auto.SendKeys("{Ctrl}v", waitTime=0.05)
+            return self._has_focus(ctrl)
+        except Exception as exc:
+            wxlog.warning("Ctrl+V 投递异常，停止发送：%s", exc)
+            return False
 
     @staticmethod
     def _read_edit_value(ctrl) -> Optional[str]:
         """读输入框当前内容；控件不暴露值时返回 None（表示"读不到"，不是"空"）。
 
         本依赖版本的 ``Control`` 没有 ``GetValue()``，只能走 pattern：
-        ``ValuePattern`` 优先，``LegacyIAccessiblePattern`` 兜底。
+        ``ValuePattern`` 优先，``LegacyIAccessiblePattern`` / ``TextPattern`` 兜底。
         """
         try:
             vp = ctrl.GetValuePattern()
             if vp is not None:
-                return vp.Value
+                value = vp.Value
+                if isinstance(value, str):
+                    return value
         except Exception:
             pass
         try:
             ap = ctrl.GetLegacyIAccessiblePattern()
             if ap is not None:
-                return ap.Value
+                value = ap.Value
+                if isinstance(value, str):
+                    return value
+        except Exception:
+            pass
+        try:
+            tp = ctrl.GetTextPattern()
+            if tp is not None:
+                return tp.DocumentRange.GetText(-1)
         except Exception:
             pass
         return None
@@ -1657,16 +1708,12 @@ class WeChatUIA:
                       contains: bool = False) -> Tuple[bool, str, float]:
         """回读输入框并与待发内容比相似度。返回 (是否达标, 读回值, 相似度)。
 
-        读不回值时判达标 —— 没有探测能力不等于内容错了。若把"读不到"当失败，
-        控件改版哪天不暴露 ValuePattern 了，发送功能会全线锁死。
+        读不回值必须失败；普通文本只允许归一化后相等，不以相似文本代替正确回复。
         """
-        need = float(getattr(WxParam, "SEND_CONTENT_RATIO", 0.6) or 0)
-        if need <= 0:
-            return True, "", 1.0
         got = cls._read_edit_value(ctrl)
         if got is None:
-            wxlog.debug("输入框不暴露内容，跳过发送前回读校验")
-            return True, "", 1.0
+            wxlog.warning("输入框不暴露内容，无法确认粘贴，禁止发送")
+            return False, "", 0.0
         want = cls._compare_norm(text)
         have = cls._compare_norm(got)
         if not want:
@@ -1675,7 +1722,7 @@ class WeChatUIA:
             # 引用状态下输入框还带着被引用原文/卡片，只能判"正文在里面"
             return want in have, got, 1.0 if want in have else 0.0
         score = difflib.SequenceMatcher(None, want, have, autojunk=False).ratio()
-        return score >= need, got, score
+        return want == have, got, score
 
     # ------------------------------------------------------------------ 消息列表定位
     def _message_list(self, win=None):

@@ -56,9 +56,17 @@ class EmbeddingPreferenceMatcher:
     async def score_groups(
         self, *, text: str | None, groups: Mapping[str, Sequence[str]]
     ) -> dict[str, float]:
-        body = (text or "").strip()
-        if not body or not groups:
-            return {}
+        return (await self.score_groups_batch(texts=(text,), groups=groups))[0]
+
+    async def score_groups_batch(
+        self, *, texts: Sequence[str | None], groups: Mapping[str, Sequence[str]]
+    ) -> tuple[dict[str, float], ...]:
+        scores_by_text: list[dict[str, float]] = [{} for _ in texts]
+        text_inputs = [
+            (index, text.strip()) for index, text in enumerate(texts) if text and text.strip()
+        ]
+        if not text_inputs or not groups:
+            return tuple(scores_by_text)
 
         # 扁平化：[(pref_id, topic), ...]，同时守住总输入上限。
         flattened: list[tuple[str, str]] = []
@@ -72,28 +80,38 @@ class EmbeddingPreferenceMatcher:
             if len(flattened) >= self._max_topics:
                 break
         if not flattened:
-            return {}
+            return tuple(scores_by_text)
 
-        inputs = (body, *(topic for _, topic in flattened))
+        inputs = (
+            *(text for _, text in text_inputs),
+            *(topic for _, topic in flattened),
+        )
         try:
             response = await self._provider.embed(EmbeddingRequest(inputs=inputs))
         except Exception as exc:
             # 偏好分是增强项：算不出来就当"她不关心"（不主动说话），
             # 而不是让整条消息失败。
-            LOGGER.warning("preference.embed_failed", error=str(exc))
-            return {}
+            LOGGER.warning(
+                "preference.embed_failed",
+                message_count=len(text_inputs),
+                error=str(exc),
+            )
+            return tuple(scores_by_text)
 
-        message_vector = response.vectors[0]
-        scores: dict[str, float] = {}
-        for index, (pref_id, _) in enumerate(flattened, start=1):
-            if index >= len(response.vectors):
+        text_count = len(text_inputs)
+        for text_vector_index, (result_index, _) in enumerate(text_inputs):
+            if text_vector_index >= len(response.vectors):
                 break
-            value = cosine(message_vector, response.vectors[index])
-            # 余弦可能为负（语义相反），参与策略只接受 [0, 1]
-            clamped = max(0.0, min(1.0, value))
-            # 同一条偏好取它的 topics 里的最大值——这正是"逐条取 max"，
-            # 而不是"全部取 max"（后者会让任意一条偏好的任意一个词
-            # 代表整个人的兴趣）。
-            if clamped > scores.get(pref_id, 0.0):
-                scores[pref_id] = clamped
-        return scores
+            message_vector = response.vectors[text_vector_index]
+            scores = scores_by_text[result_index]
+            for index, (pref_id, _) in enumerate(flattened, start=text_count):
+                if index >= len(response.vectors):
+                    break
+                value = cosine(message_vector, response.vectors[index])
+                # 余弦可能为负（语义相反），参与策略只接受 [0, 1]。
+                clamped = max(0.0, min(1.0, value))
+                # 每条消息对同一偏好取 topics 最大值，但绝不把多条消息
+                # 合成一个向量中心，避免不同话题相互稀释。
+                if clamped > scores.get(pref_id, 0.0):
+                    scores[pref_id] = clamped
+        return tuple(scores_by_text)

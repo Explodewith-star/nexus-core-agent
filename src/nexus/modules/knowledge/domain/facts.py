@@ -42,6 +42,7 @@ class FactRecord(ValueObject):
     status: FactStatus
     valid_from: datetime
     source_candidate_id: str
+    source_message_id: str | None = None
     sensitivity: Sensitivity = Sensitivity.INTERNAL
     valid_to: datetime | None = None
     supersedes_id: str | None = None
@@ -135,6 +136,7 @@ class FactLedger(ValueObject):
         value: str,
         effective_at: datetime,
         source_candidate_id: str,
+        source_message_id: str | None = None,
         sensitivity: Sensitivity = Sensitivity.INTERNAL,
         confidence: float = 1.0,
         recorded_at: datetime | None = None,
@@ -163,6 +165,7 @@ class FactLedger(ValueObject):
             status=FactStatus.ACTIVE,
             valid_from=effective_at,
             source_candidate_id=source_candidate_id,
+            source_message_id=source_message_id,
             sensitivity=sensitivity,
             supersedes_id=current.fact_id,
             confidence=confidence,

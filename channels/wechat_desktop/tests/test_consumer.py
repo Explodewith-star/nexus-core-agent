@@ -20,7 +20,7 @@ import redis
 from redis import Redis
 
 from nexus_channel_wechat.consumer import ResponseConsumer
-from nexus_channel_wechat.sender import SendResult
+from nexus_channel_wechat.sender import SendResult, UiaSender
 
 REDIS_URL = os.environ.get("NEXUS_CHANNEL_TEST_REDIS_URL", "redis://127.0.0.1:6380/0")
 INSTANCE = "wx-test"
@@ -320,21 +320,78 @@ def test_ambiguous_send_is_acked_to_prevent_duplicates(client, names) -> None:  
     assert len(sender.calls) == 1
 
 
-def test_failed_message_is_retried_on_next_run(client, names) -> None:  # type: ignore[no-untyped-def]
-    """可重试的失败，下一轮应被重新读到（走 PEL 分支）。"""
-    sender = RecordingSender(ok=False, retryable=True)
+def test_pre_send_failure_waits_before_retry_and_is_not_acked(client, names, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    clock = [1000.0]
+    monkeypatch.setattr("nexus_channel_wechat.consumer.time.monotonic", lambda: clock[0])
+    ok, detail, retryable = UiaSender._judge(
+        {
+            "status": "失败",
+            "message": "安全发送已中止：发送前数据库水位不可用，未操作发送",
+            "data": {"send_attempted": False},
+        }
+    )
+    sender = RecordingSender(ok=ok, detail=detail, retryable=retryable)
     consumer_ = consumer(client, sender, names)
     push(client, names[0], payload())
 
     consumer_.run_once()
     assert len(sender.calls) == 1
+    assert client.xpending(names[0], names[1])["pending"] == 1
 
     sender.ok = True
+    assert consumer_.run_once().deferred == 1
+    assert len(sender.calls) == 1
+    clock[0] += 15.0
     stats = consumer_.run_once()
 
     assert stats.sent == 1
     assert len(sender.calls) == 2, "重试必须重新调用发送"
     assert client.xpending(names[0], names[1])["pending"] == 0
+
+
+def test_safe_failure_deferral_expires_with_actual_reason_in_warning(
+    client, names, monkeypatch, caplog
+) -> None:  # type: ignore[no-untyped-def]
+    clock = [1000.0]
+    monkeypatch.setattr("nexus_channel_wechat.consumer.time.monotonic", lambda: clock[0])
+    reason = "发送前数据库水位不可用，未操作发送"
+    sender = RecordingSender(ok=False, detail=reason, retryable=True)
+    consumer_ = consumer(client, sender, names, defer_max_seconds=30.0)
+    push(client, names[0], payload())
+    consumer_.run_once()
+    clock[0] += 30.0
+    assert consumer_.run_once().skipped == 1
+    assert len(sender.calls) == 1
+    assert client.xpending(names[0], names[1])["pending"] == 0
+    assert any(
+        record.levelname == "WARNING" and reason in record.message for record in caplog.records
+    )
+
+
+def test_partial_reply_safe_failure_retries_only_unsent_part(client, names, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    clock = [1000.0]
+    monkeypatch.setattr("nexus_channel_wechat.consumer.time.monotonic", lambda: clock[0])
+
+    class FailSecondOnce(RecordingSender):
+        def send_text(self, conversation_id: str, text: str) -> SendResult:
+            self.calls.append((conversation_id, text))
+            return SendResult(
+                ok=len(self.calls) != 2, detail="确定未发", retryable=True, dry_run=True
+            )
+
+    sender = FailSecondOnce()
+    consumer_ = consumer(client, sender, names)
+    body = payload()
+    body["content_parts"] = [
+        {"type": "text", "text": "第一段"},
+        {"type": "text", "text": "第二段"},
+    ]
+    push(client, names[0], body)
+    assert consumer_.run_once().failed == 1
+    assert consumer_.run_once().deferred == 1
+    clock[0] += 15.0
+    assert consumer_.run_once().sent == 1
+    assert [text for _, text in sender.calls] == ["第一段", "第二段", "第二段"]
 
 
 # ------------------------------------------------------ 全屏保护（跳过≠丢弃）

@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 
 from nexus.modules.knowledge.domain.memory import MemoryCandidate, SourceKind, TrustLevel
+from nexus.modules.knowledge.domain.taxonomy import Predicate
 from nexus.shared.domain.base import ValueObject
 from nexus.shared.domain.errors import InvalidValueError
 from nexus.shared.domain.sensitivity import Sensitivity
@@ -25,6 +27,9 @@ class ValidationReason(StrEnum):
     MODEL_INFERENCE_NEVER_FACT = "model_inference_never_fact"
     SECRET_SENSITIVITY = "secret_sensitivity"
     SELF_STATEMENT_MISMATCH = "self_statement_mismatch"
+    SOURCE_EVIDENCE_MISMATCH = "source_evidence_mismatch"
+    SELF_REFERENCE_MISSING = "self_reference_missing"
+    EXPLICIT_PREFERENCE_MISSING = "explicit_preference_missing"
     NEGATION_DETECTED = "negation_detected"
     SOURCE_TRUST_MISMATCH = "source_trust_mismatch"
     THIRD_PARTY_NEEDS_REVIEW = "third_party_needs_review"
@@ -80,6 +85,8 @@ _ALLOWED_SOURCES: dict[TrustLevel, frozenset[SourceKind]] = {
     ),
     TrustLevel.L4_THIRD_PARTY: frozenset({SourceKind.MESSAGE}),
 }
+_EXPLICIT_PREFERENCE_MARKERS = ("喜欢", "爱吃", "偏爱", "最爱", "最喜欢", "只吃", "不吃", "讨厌")
+_EXPLICIT_DISLIKE_MARKERS = ("不喜欢", "不爱", "不吃", "讨厌", "受不了")
 
 
 class MemoryValidator:
@@ -98,8 +105,27 @@ class MemoryValidator:
         if candidate.trust_level is TrustLevel.L2_SELF_STATEMENT and not candidate.is_about_speaker:
             return self._reject(ValidationReason.SELF_STATEMENT_MISMATCH)
 
-        if self._has_negation(candidate.text_snippet):
+        if (
+            candidate.trust_level is TrustLevel.L2_SELF_STATEMENT
+            and not candidate.text_snippet.strip()
+        ):
+            return self._reject(ValidationReason.SOURCE_EVIDENCE_MISMATCH)
+
+        is_dislike = candidate.predicate == Predicate.DISLIKE.value
+        if not is_dislike and self._has_negation(candidate.text_snippet):
             return self._reject(ValidationReason.NEGATION_DETECTED)
+
+        speaker_statement = candidate.trust_level is TrustLevel.L2_SELF_STATEMENT
+        if speaker_statement and not _explicitly_refers_to_speaker(candidate.text_snippet):
+            return self._reject(ValidationReason.SELF_REFERENCE_MISSING)
+
+        if is_dislike:
+            if not any(marker in candidate.text_snippet for marker in _EXPLICIT_DISLIKE_MARKERS):
+                return self._reject(ValidationReason.EXPLICIT_PREFERENCE_MISSING)
+        elif candidate.predicate == Predicate.FAVORITE_FOOD.value and not any(
+            marker in candidate.text_snippet for marker in _EXPLICIT_PREFERENCE_MARKERS
+        ):
+            return self._reject(ValidationReason.EXPLICIT_PREFERENCE_MISSING)
 
         allowed = _ALLOWED_SOURCES.get(candidate.trust_level)
         if allowed is not None and candidate.source_kind not in allowed:
@@ -120,3 +146,34 @@ class MemoryValidator:
     @staticmethod
     def _reject(reason: ValidationReason) -> ValidationResult:
         return ValidationResult(status=ValidationStatus.REJECTED, reasons=(reason,))
+
+
+def _explicitly_refers_to_speaker(text: str) -> bool:
+    if re.search(
+        r"(?:听说|据说|朋友|同事|家人|爸爸|妈妈|哥哥|姐姐|弟弟|妹妹|室友|同学)"
+        r".{0,8}(?:说|觉得|认为|告诉|提醒).{0,4}我",
+        text,
+    ):
+        return False
+    for marker in ("我", "咱们", "本人"):
+        start = 0
+        while (index := text.find(marker, start)) >= 0:
+            following = text[index + len(marker) :]
+            if not following.startswith(
+                (
+                    "朋友",
+                    "同事",
+                    "家人",
+                    "爸爸",
+                    "妈妈",
+                    "哥哥",
+                    "姐姐",
+                    "弟弟",
+                    "妹妹",
+                    "室友",
+                    "同学",
+                )
+            ):
+                return True
+            start = index + len(marker)
+    return False

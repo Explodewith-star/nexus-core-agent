@@ -21,9 +21,10 @@ from __future__ import annotations
 
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 
 from nexus.modules.conversation.application.ports import EvidenceRepository
-from nexus.modules.conversation.domain.evidence import EvidenceRef
+from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
 from nexus.modules.conversation.domain.output_policy import Claim, ClaimVerification
 from nexus.shared.domain.errors import InvalidValueError
 
@@ -65,6 +66,9 @@ async def verify_claims(
     repository: EvidenceRepository,
     conversation_id: str,
     trusted_refs: Collection[str] = (),
+    requester: str | None = None,
+    at: datetime | None = None,
+    target_message_id: str | None = None,
 ) -> VerificationOutcome:
     """核验每条 claim 的证据引用，把验不过的降级为 ``UNSUPPORTED``。
 
@@ -91,10 +95,23 @@ async def verify_claims(
 
     all_refs = [ref for refs in parsed.values() for ref in refs]
     existing = (
-        await repository.find_existing(all_refs, conversation_id=conversation_id)
+        await repository.find_existing(
+            all_refs,
+            conversation_id=conversation_id,
+            requester=requester,
+            at=at,
+            target_message_id=target_message_id,
+        )
         if all_refs
         else set()
-    ) | set(trusted_refs)
+    )
+    # Cross-session events must be both in the admitted pool and still authorized.
+    existing -= {
+        ref.raw
+        for ref in all_refs
+        if ref.kind is EvidenceKind.EPISODE and ref.raw not in trusted_refs
+    }
+    existing |= {raw for raw in trusted_refs if raw.startswith(("fact:", "doc:"))}
 
     verified: list[Claim] = []
     downgrades: list[Downgrade] = []

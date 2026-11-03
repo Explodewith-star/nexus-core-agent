@@ -26,11 +26,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import structlog
 
-from nexus.contracts.canonical_response import CanonicalResponse
+from nexus.contracts.canonical_response import CanonicalResponse, OutboundPart1
+from nexus.modules.access.api import AccessControl, Role
 from nexus.modules.conversation.application.claim_extraction import (
     ClaimExtractor,
     drop_claims,
@@ -62,8 +63,17 @@ from nexus.modules.conversation.domain.output_policy import (
     Claim,
     DisclosureScope,
 )
-from nexus.modules.conversation.domain.participation import ParticipationSignal, TurnContext
+from nexus.modules.conversation.domain.participation import (
+    GroupControl,
+    ParticipationDecision,
+    ParticipationReason,
+    ParticipationSignal,
+    TurnContext,
+    group_control,
+    is_continuation,
+)
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
+from nexus.modules.conversation.domain.social import SocialScope, developer_context
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import (
     AgentActed,
@@ -71,7 +81,7 @@ from nexus.modules.conversation.domain.world_state import (
     reduce,
 )
 from nexus.shared.application.clock import Clock
-from nexus.shared.application.llm import LlmUsage
+from nexus.shared.application.llm import LlmImage, LlmUsage
 from nexus.shared.application.result import Err, Ok, Result
 from nexus.shared.domain.errors import DomainError
 from nexus.shared.domain.sensitivity import Sensitivity
@@ -79,6 +89,14 @@ from nexus.shared.domain.sensitivity import Sensitivity
 LOGGER = structlog.get_logger(__name__)
 
 UNSUPPORTED_CLAIMS_REASON = "unsupported_claims"
+EVIDENCE_RECOVERED_REASON = "evidence_recovered"
+EVIDENCE_FALLBACK_REASON = "evidence_verification_fallback"
+_EVIDENCE_FALLBACK = "这条回复里的信息我没能核实，请换个说法再告诉我。"
+_EVIDENCE_REPAIR_INSTRUCTION = (
+    "上一版回复包含无法核实的陈述，必须重新作答。只依据本轮消息和已提供的材料，"
+    "不要编造对方以前说过、做过的事，也不要声称任何名单或权限操作已经完成。"
+    "材料不足时直接回答当前问题或明确问一句，不得沉默。"
+)
 #: 影子模式下"本来会发"的审计码。用独立理由码而不是复用 ``interest_match``：
 #: 审查时要能一条 SQL 只捞影子记录，混在一起就分不清哪些是真发过的。
 SHADOW_REASON = "interest_shadow"
@@ -107,6 +125,8 @@ class ProduceResponseCommand:
     """
 
     tenant_id: str
+    images: tuple[LlmImage, ...] = ()
+    image_error: str = ""
     conversation_id: str
     message: IncomingMessage
     signal: ParticipationSignal
@@ -125,8 +145,10 @@ class ProduceResponseCommand:
     用途是遗忘确认这类"必须是确定性文案"的回复：让模型生成"要删吗"的问句，
     它可能在问句里自行判断该删哪些、甚至在没人确认时就说"已经删好了"。
     """
+    system_action_code: str = ""
+    """Closed audit code for a deterministic system reply."""
     evidence: tuple[EvidenceItem, ...] = ()
-    """本轮真的喂给过模型的材料（最近对话 / 召回片段 / 画像事实）。
+    """本轮真的喂给过模型的材料（当前消息 / 最近对话 / 召回片段 / 画像事实）。
 
     陈述核验的证据池只从这里取：模型引用了池外的 id 就说明它在编。
     """
@@ -189,9 +211,9 @@ class ProduceResponseCommand:
     turn: TurnContext | None = None
     """这个会话里"上一轮是谁在跟她说"。对话延续判定要它（第二阶段）。
 
-    由 ``AutoReplyWorker`` 从已装配好的历史里算出来传入——它本来就要读那份历史，
-    再查一次库是纯浪费。
+    由 ``AutoReplyWorker`` 从回复决策账本的目标消息算出；不能从相邻气泡猜对象。
     """
+    group_controls_enabled: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -215,6 +237,10 @@ class ProduceResponseHandler:
         claim_extractor: ClaimExtractor | None = None,
         mind: MindService | None = None,
         preferences: PreferenceService | None = None,
+        access: AccessControl | None = None,
+        social_enabled: bool = False,
+        developer_public: bool = False,
+        agent_channel_user_id: str = "",
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -224,15 +250,181 @@ class ProduceResponseHandler:
         self._preferences = preferences
         #: ``None`` = 没接入心智状态，回复与引入之前逐字节一致。
         self._mind = mind
+        self._access = access
+        self._social_enabled = social_enabled
+        self._developer_public = developer_public
+        self._agent_channel_user_id = agent_channel_user_id
 
     async def handle(
         self, command: ProduceResponseCommand
     ) -> Result[ProduceResponseResult, DomainError]:
         now = self._clock.now()
         downgrades: tuple[Downgrade, ...] = ()
+        partner_context = ""
         try:
+            if self._access is not None:
+                access_decision = await self._access.decide_message(
+                    tenant_id=command.tenant_id,
+                    channel_instance_id=command.channel_instance_id,
+                    conversation_id=command.conversation_id,
+                    sender_channel_user_id=command.message.sender_channel_user_id,
+                    is_direct_message=command.signal.is_direct_message,
+                )
+                if (
+                    access_decision.role is Role.CREATOR
+                    and command.message.sender_channel_user_id == self._access.owner_channel_user_id
+                ):
+                    partner_context = developer_context(
+                        verified=True,
+                        direct=command.signal.is_direct_message,
+                        public=self._developer_public,
+                        message_text=command.signal.text,
+                    )
+                    if partner_context:
+                        command = replace(
+                            command,
+                            evidence=(
+                                *command.evidence,
+                                EvidenceItem(
+                                    ref="doc:verified-app-developer",
+                                    text="系统核验：本轮发送者是本应用的开发维护者，不是基础模型训练者。",
+                                ),
+                            ),
+                        )
+                elif access_decision.role is Role.OPERATOR and command.signal.is_direct_message:
+                    partner_context = (
+                        "对方是创造者授权的管理员，可以管理会话名单。管理命令由系统执行；"
+                        "没有收到系统确认结果之前，绝不能说名单或权限已经改好。"
+                    )
+                if not access_decision.allowed:
+                    reply = ReplyOutcome(
+                        decision=ParticipationDecision(
+                            should_reply=False,
+                            reason=ParticipationReason.ACCESS_DENIED,
+                            message_id=command.message.message_id,
+                            estimated_cost=0,
+                            confidence=1.0,
+                        )
+                    )
+                    response = _assemble(command, reply, now)
+                    async with self._uow_factory() as uow:
+                        await uow.actions.record(
+                            tenant_id=command.tenant_id,
+                            conversation_id=command.conversation_id,
+                            kind="no_reply",
+                            occurred_at=now,
+                            target_message_id=command.message.message_id,
+                            reason_code=ParticipationReason.ACCESS_DENIED.value,
+                        )
+                        await _record_merged(uow, command, now)
+                        await uow.commit()
+                    return Ok(
+                        ProduceResponseResult(
+                            outcome=reply,
+                            response=response.model_dump(mode="json"),
+                            sendable=False,
+                        )
+                    )
+
             async with self._uow_factory() as uow:
                 state, budget_created, budget = await _load_state_and_budget(uow, command, now)
+                control = (
+                    group_control(command.signal.text)
+                    if command.group_controls_enabled
+                    and not command.signal.is_direct_message
+                    and not command.forced_reply
+                    and not command.signal.proactive
+                    and (
+                        command.signal.mentioned
+                        or command.signal.replies_to_agent
+                        or (
+                            state.group_paused_until is not None
+                            and state.group_paused_until > now
+                            and not command.signal.mentions_other
+                            and group_control(command.signal.text) is GroupControl.RESUME
+                        )
+                        or (
+                            command.turn is not None
+                            and not command.signal.mentions_other
+                            and is_continuation(
+                                speaker_id=command.signal.sender_id or "",
+                                now=now,
+                                context=command.turn,
+                            )
+                        )
+                    )
+                    else None
+                )
+                if control is not None:
+                    await uow.states.set_group_pause(
+                        command.conversation_id,
+                        command.message.occurred_at + timedelta(minutes=30)
+                        if control is GroupControl.PAUSE
+                        else None,
+                    )
+                    control_reason = (
+                        ParticipationReason.GROUP_PAUSED
+                        if control is GroupControl.PAUSE
+                        else ParticipationReason.GROUP_RESUMED
+                    )
+                    reply = ReplyOutcome(
+                        decision=ParticipationDecision(
+                            should_reply=False,
+                            reason=control_reason,
+                            message_id=command.message.message_id,
+                            estimated_cost=0,
+                            confidence=1.0,
+                        )
+                    )
+                    await uow.actions.record(
+                        tenant_id=command.tenant_id,
+                        conversation_id=command.conversation_id,
+                        kind="no_reply",
+                        occurred_at=now,
+                        target_message_id=command.message.message_id,
+                        reason_code=control_reason.value,
+                    )
+                    await _record_merged(uow, command, now)
+                    await uow.commit()
+                    return Ok(
+                        ProduceResponseResult(
+                            outcome=reply,
+                            response=_assemble(command, reply, now).model_dump(mode="json"),
+                            sendable=False,
+                        )
+                    )
+                if not command.group_controls_enabled:
+                    state = replace(state, group_paused_until=None)
+                social_scope = SocialScope(
+                    tenant_id=command.tenant_id,
+                    channel_type=command.channel_type,
+                    channel_instance_id=command.channel_instance_id,
+                    agent_id=self._agent_channel_user_id,
+                    user_id=command.message.sender_channel_user_id,
+                    conversation_id=command.conversation_id,
+                    direct=command.signal.is_direct_message,
+                )
+                social = None
+                if self._social_enabled and self._agent_channel_user_id:
+                    social = await uow.social.context(
+                        social_scope,
+                        message_ids=(*command.merged_message_ids, command.message.message_id),
+                        at=now,
+                    )
+                    partner_context = "\n".join(
+                        part for part in (partner_context, social.text) if part
+                    )
+                    if social.evidence_ref:
+                        command = replace(
+                            command,
+                            evidence=(
+                                *command.evidence,
+                                EvidenceItem(
+                                    ref=social.evidence_ref,
+                                    text=social.evidence_text,
+                                ),
+                            ),
+                        )
 
                 snapshot = (
                     await self._mind.load(
@@ -242,6 +434,8 @@ class ProduceResponseHandler:
                         text=command.signal.text,
                         # 私聊才注入反思：见 ``MindService.load`` 的说明。
                         include_reflections=command.signal.is_direct_message,
+                        relationship_override=social.relationship if social is not None else None,
+                        reflections_override=social.reflections if social is not None else None,
                     )
                     if self._mind is not None
                     else None
@@ -251,40 +445,45 @@ class ProduceResponseHandler:
                     command.claims,
                     repository=uow.evidence,
                     conversation_id=command.conversation_id,
+                    requester=command.message.sender_channel_user_id,
+                    at=command.message.occurred_at,
+                    target_message_id=command.message.message_id,
                 )
                 downgrades = verified.downgrades
 
-                outcome = await self._pipeline.run(
-                    ReplyPipelineCommand(
-                        conversation_id=command.conversation_id,
-                        message=command.message,
-                        signal=command.signal,
-                        state=state,
-                        budget=budget,
-                        stable=command.stable,
-                        scope=command.scope,
-                        sensitivity=command.sensitivity,
-                        now=now,
-                        memory=command.memory,
-                        recent_messages=command.recent_messages,
-                        recalled_messages=command.recalled_messages,
-                        forced_reply=command.forced_reply,
-                        claims=verified.claims,
-                        max_chars=command.max_chars,
-                        quota=command.quota,
-                        addressed_to=command.addressed_to,
-                        batch_size=command.batch_size,
-                        mind=snapshot.render() if snapshot is not None else "",
-                        preference=command.preference,
-                        extra_instruction=command.follow_up,
-                        # 总开关同时决定"要不要产出独白"：关掉时提示词逐字回到
-                        # 引入之前，这样它才真的能用来隔离问题。
-                        collect_thought=snapshot is not None,
-                        turn=command.turn,
-                        stonewalled=snapshot.stonewalled if snapshot is not None else False,
-                        hostility=count_hostility(command.signal.text),
-                    )
+                pipeline_command = ReplyPipelineCommand(
+                    conversation_id=command.conversation_id,
+                    message=command.message,
+                    signal=command.signal,
+                    state=state,
+                    budget=budget,
+                    stable=command.stable,
+                    scope=command.scope,
+                    sensitivity=command.sensitivity,
+                    now=now,
+                    memory=command.memory,
+                    recent_messages=command.recent_messages,
+                    recalled_messages=command.recalled_messages,
+                    images=command.images,
+                    image_error=command.image_error,
+                    forced_reply=command.forced_reply,
+                    claims=verified.claims,
+                    max_chars=command.max_chars,
+                    quota=command.quota,
+                    addressed_to=command.addressed_to,
+                    batch_size=command.batch_size,
+                    mind=snapshot.render() if snapshot is not None else "",
+                    partner=partner_context,
+                    preference=command.preference,
+                    extra_instruction=command.follow_up,
+                    # 总开关同时决定"要不要产出独白"：关掉时提示词逐字回到
+                    # 引入之前，这样它才真的能用来隔离问题。
+                    collect_thought=snapshot is not None,
+                    turn=command.turn,
+                    stonewalled=snapshot.stonewalled if snapshot is not None else False,
+                    hostility=count_hostility(command.signal.text),
                 )
+                outcome = await self._pipeline.run(pipeline_command)
                 if not isinstance(outcome, Ok):
                     return outcome
 
@@ -293,6 +492,10 @@ class ProduceResponseHandler:
                     command, reply, repository=uow.evidence
                 )
                 downgrades = (*downgrades, *extra_downgrades)
+                reply, recovery_downgrades = await self._recover_evidence_reply(
+                    command, pipeline_command, reply, repository=uow.evidence
+                )
+                downgrades = (*downgrades, *recovery_downgrades)
                 response = _assemble(command, reply, now)
                 # 影子模式只拦"本来会真的发出去"的那一档：被规则或门禁
                 # 拦下的回复本来就不发，加影子标记只会把审计搞乱。
@@ -308,12 +511,33 @@ class ProduceResponseHandler:
                     kind="reply" if sendable else "no_reply",
                     occurred_at=now,
                     target_message_id=reply.decision.message_id,
-                    reason_code=SHADOW_REASON if shadowed else reason_code(reply),
+                    reason_code=command.system_action_code
+                    or (SHADOW_REASON if shadowed else reason_code(reply)),
                     model_reason=(_shadow_note(reply) if shadowed else suppression_reason(reply)),
                     cost_micro_usd=total_cost_micro_usd(
                         response.audit.model_dump() if response.audit is not None else {}
                     ),
                 )
+                if (
+                    sendable
+                    and response.action.value == "reply"
+                    and social is not None
+                    and reply.draft is not None
+                ):
+                    await uow.social.queue(
+                        social_scope,
+                        response_id=response.response_id,
+                        source_message_id=command.message.message_id,
+                        parts=tuple(
+                            part.root.text
+                            for part in response.content_parts
+                            if isinstance(part.root, OutboundPart1)
+                        )
+                        if response.content_parts is not None
+                        else (reply.draft.text,),
+                        appraisal=reply.draft.feeling,
+                        queued_at=now,
+                    )
                 await _record_merged(uow, command, now)
 
                 if sendable:
@@ -337,7 +561,7 @@ class ProduceResponseHandler:
                         snapshot=snapshot,
                         # 只有真的说了话才算一次互动。沉默时心情照样变，
                         # 但关系不前进——见 ``MindService.observe``。
-                        spoke=sendable,
+                        spoke=sendable and social is None,
                         text=command.signal.text,
                     )
                 await self._learn_preference(command, reply, now)
@@ -395,6 +619,7 @@ class ProduceResponseHandler:
         reply: ReplyOutcome,
         *,
         repository: EvidenceRepository,
+        require_verification: bool = False,
     ) -> tuple[ReplyOutcome, tuple[Downgrade, ...]]:
         """从回复正文里抽陈述、绑证据、重跑门禁（P5-R6 + P4-R5）。
 
@@ -408,7 +633,12 @@ class ProduceResponseHandler:
         * 只有真的抽到 unsupported 陈述才拦。
         """
         draft = reply.draft
-        if self._claim_extractor is None or draft is None or draft.suppressed:
+        if (
+            self._claim_extractor is None
+            or draft is None
+            or draft.suppressed
+            or reply.system_action
+        ):
             return reply, ()
         if not draft.text.strip():
             return reply, ()
@@ -417,9 +647,14 @@ class ProduceResponseHandler:
             # 再抽一遍既多花一次调用，也会让两套 claim 打架。显式优先。
             return reply, ()
 
-        extraction = await self._claim_extractor.extract(
-            reply_text=draft.text, evidence=command.evidence
-        )
+        if command.images:
+            extraction = await self._claim_extractor.extract(
+                reply_text=draft.text, evidence=command.evidence, images=command.images
+            )
+        else:
+            extraction = await self._claim_extractor.extract(
+                reply_text=draft.text, evidence=command.evidence
+            )
         # 核验也是真实模型调用，用量必须并进来——否则成本核算会少算这一趟，
         # 而 "cost_micro_usd 系统性偏低" 正是 P4-R8 要防的那种账。
         reply = replace(
@@ -427,6 +662,17 @@ class ProduceResponseHandler:
         )
         draft = reply.draft
         assert draft is not None  # noqa: S101 - 上面刚构造出来
+
+        if (require_verification or command.images) and extraction.error:
+            LOGGER.warning(
+                "claims.recovery_verification_failed",
+                message_id=command.message.message_id,
+                error=extraction.error,
+            )
+            return replace(
+                reply,
+                draft=replace(draft, suppressed=True, reason=UNSUPPORTED_CLAIMS_REASON),
+            ), ()
 
         if not extraction.claims:
             return reply, ()
@@ -437,6 +683,9 @@ class ProduceResponseHandler:
             repository=repository,
             conversation_id=command.conversation_id,
             trusted_refs=trusted,
+            requester=command.message.sender_channel_user_id,
+            at=command.message.occurred_at,
+            target_message_id=command.message.message_id,
         )
         policy = self._pipeline.evaluate_claims(
             claims=verified.claims, scope=command.scope, sensitivity=command.sensitivity
@@ -449,6 +698,7 @@ class ProduceResponseHandler:
             downgrades=[item.claim_id for item in verified.downgrades],
             untrusted_refs=list(extraction.dropped_refs),
             decision=policy.decision.value,
+            reasons=list(policy.reasons),
         )
         if policy.allowed:
             return reply, verified.downgrades
@@ -458,9 +708,16 @@ class ProduceResponseHandler:
         # 为什么不整条拦下：抽查实测，6 条真实提问里有 1 条因为抽取器误判
         # 一句"你之前说过在学摄影"而整条被沉默——用户看到的是"它突然不理人"。
         # 而删掉那一句既满足了"不说没依据的话"，也保住了回复的其余部分。
-        # 只有一句都留不下时才不发。
+        # 全删时标记 suppressed，必回路径随后最多恢复一次。
         target_ids = set(policy.redacted_claim_ids) | set(policy.blocked_claim_ids)
         offending = tuple(claim for claim in verified.claims if claim.claim_id in target_ids)
+        LOGGER.warning(
+            "claims.unsupported",
+            conversation_id=command.conversation_id,
+            message_id=command.message.message_id,
+            claim_ids=[claim.claim_id for claim in offending],
+            evidence_refs=[ref for claim in offending for ref in claim.evidence_refs],
+        )
         text, removed = drop_claims(draft.text, offending)
         if removed and text:
             LOGGER.info(
@@ -498,6 +755,92 @@ class ProduceResponseHandler:
             ),
             verified.downgrades,
         )
+
+    async def _recover_evidence_reply(
+        self,
+        command: ProduceResponseCommand,
+        pipeline_command: ReplyPipelineCommand,
+        reply: ReplyOutcome,
+        *,
+        repository: EvidenceRepository,
+    ) -> tuple[ReplyOutcome, tuple[Downgrade, ...]]:
+        draft = reply.draft
+        if (
+            draft is None
+            or not draft.suppressed
+            or draft.reason != UNSUPPORTED_CLAIMS_REASON
+            or not reply.decision.should_reply
+            or not reply.decision.reason.is_directed
+            or reply.policy is None
+            or not reply.policy.allowed
+            or command.claims
+            or reply.system_action
+        ):
+            return reply, ()
+
+        LOGGER.warning(
+            "claims.recovery_started",
+            conversation_id=command.conversation_id,
+            message_id=command.message.message_id,
+        )
+        regenerated = await self._pipeline.generate(
+            replace(
+                pipeline_command,
+                extra_instruction="\n".join(
+                    part
+                    for part in (pipeline_command.extra_instruction, _EVIDENCE_REPAIR_INSTRUCTION)
+                    if part
+                ),
+            ),
+            decision=reply.decision,
+        )
+        downgrades: tuple[Downgrade, ...] = ()
+        if isinstance(regenerated, Ok):
+            recovered, downgrades = await self._verify_extracted_claims(
+                command, regenerated.value, repository=repository, require_verification=True
+            )
+            if recovered.draft is not None:
+                recovered_draft = replace(
+                    recovered.draft,
+                    usage=_merge_usage(draft.usage, recovered.draft.usage),
+                    latency_ms=draft.latency_ms + recovered.draft.latency_ms,
+                )
+                recovered = replace(recovered, draft=recovered_draft)
+                if recovered.sendable:
+                    LOGGER.info("claims.recovered", message_id=command.message.message_id)
+                    return replace(
+                        recovered,
+                        draft=replace(recovered_draft, reason=EVIDENCE_RECOVERED_REASON),
+                    ), downgrades
+                reply = recovered
+                draft = recovered_draft
+        else:
+            LOGGER.warning(
+                "claims.recovery_generation_failed",
+                message_id=command.message.message_id,
+                error=regenerated.error.code,
+            )
+
+        LOGGER.warning(
+            "claims.recovery_fallback",
+            conversation_id=command.conversation_id,
+            message_id=command.message.message_id,
+        )
+        return replace(
+            reply,
+            draft=replace(
+                draft,
+                text=_EVIDENCE_FALLBACK,
+                parts=(),
+                suppressed=False,
+                reason=EVIDENCE_FALLBACK_REASON,
+                thought="",
+                noticed="",
+                feeling="neutral",
+                truncated=False,
+            ),
+            system_action=True,
+        ), downgrades
 
     async def abandon(
         self,
@@ -696,6 +1039,13 @@ def reason_code(reply: ReplyOutcome) -> str:
     """
     if not reply.decision.should_reply:
         return reply.decision.reason.value
+    if (
+        reply.draft is not None
+        and reply.sendable
+        and reply.draft.reason
+        in {EVIDENCE_RECOVERED_REASON, EVIDENCE_FALLBACK_REASON, "media_unavailable"}
+    ):
+        return reply.draft.reason
     if reply.draft is not None and reply.draft.suppressed:
         # 「抽出来的陈述验不过被拦」和「模型自己不想说」必须分开记。
         # 混成同一个码会让人以为模型在装死，而实际是门禁拦的——

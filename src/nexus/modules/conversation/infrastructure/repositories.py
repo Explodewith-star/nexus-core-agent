@@ -20,9 +20,11 @@ from nexus.modules.conversation.application.ports import (
     MoodState,
     OutboxMessage,
     PendingMessage,
+    ReplyTurn,
 )
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.conversation import Conversation
+from nexus.modules.conversation.domain.episode import disclosure
 from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
 from nexus.modules.conversation.domain.mind import (
     Appraisal,
@@ -43,6 +45,7 @@ from nexus.modules.conversation.domain.value_objects import (
     IncomingMessage,
 )
 from nexus.modules.conversation.domain.world_state import ConversationState
+from nexus.modules.conversation.infrastructure.episode_memory import _episode
 from nexus.modules.conversation.infrastructure.models import (
     AgentMoodRow,
     AgentPreferenceRow,
@@ -51,6 +54,8 @@ from nexus.modules.conversation.infrastructure.models import (
     AutonomyBudgetRow,
     ChatActionRow,
     ConversationRow,
+    EpisodeRow,
+    EpisodeSourceBlockRow,
     InboundEventRow,
     MessageRow,
     NudgeLogRow,
@@ -200,6 +205,57 @@ class SqlConversationHistoryQuery:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
+    async def recent_reply_turns(
+        self, *, conversation_id: str, cursor: HistoryCursor, since: datetime, limit: int
+    ) -> Sequence[ReplyTurn]:
+        if limit <= 0:
+            return []
+        seq = func.coalesce(MessageRow.channel_sequence, -1)
+        cursor_seq = cursor.channel_sequence if cursor.channel_sequence is not None else -1
+        stmt = (
+            select(
+                MessageRow.message_id,
+                MessageRow.sender_channel_user_id,
+                ChatActionRow.occurred_at,
+            )
+            .join(
+                ChatActionRow,
+                (ChatActionRow.target_message_id == MessageRow.message_id)
+                & (ChatActionRow.conversation_id == MessageRow.conversation_id),
+            )
+            .where(
+                MessageRow.conversation_id == conversation_id,
+                ChatActionRow.kind == "reply",
+                or_(
+                    ChatActionRow.reason_code.is_(None),
+                    ~ChatActionRow.reason_code.like("nudge%"),
+                ),
+                ChatActionRow.occurred_at >= since,
+                tuple_(MessageRow.occurred_at, seq, MessageRow.message_id)
+                < tuple_(cursor.occurred_at, cursor_seq, cursor.message_id),
+                ~select(EpisodeSourceBlockRow.message_id)
+                .where(EpisodeSourceBlockRow.message_id == MessageRow.message_id)
+                .exists(),
+            )
+            .order_by(
+                MessageRow.occurred_at.desc(),
+                seq.desc(),
+                MessageRow.message_id.desc(),
+                ChatActionRow.occurred_at.desc(),
+            )
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return [
+            ReplyTurn(
+                message_id=row.message_id,
+                sender_channel_user_id=row.sender_channel_user_id,
+                occurred_at=row.occurred_at,
+            )
+            for row in reversed(rows)
+        ]
+
     async def recent_messages(
         self,
         *,
@@ -225,6 +281,13 @@ class SqlConversationHistoryQuery:
                 MessageRow.content,
             )
             .where(MessageRow.conversation_id == conversation_id)
+            .where(
+                ~select(EpisodeSourceBlockRow.message_id)
+                .where(
+                    EpisodeSourceBlockRow.message_id == MessageRow.message_id,
+                )
+                .exists()
+            )
             .where(
                 tuple_(MessageRow.occurred_at, seq, MessageRow.message_id)
                 < tuple_(cursor.occurred_at, cursor_seq, cursor.message_id)
@@ -415,14 +478,29 @@ class SqlConversationStateRepository:
         return ConversationState.from_dict(row.state or {})
 
     async def save(self, conversation_id: str, state: ConversationState) -> None:
+        snapshot = state.to_dict()
+        snapshot.pop("group_paused_until")
         stmt = (
             update(ConversationRow)
             .where(ConversationRow.conversation_id == conversation_id)
-            .values(state=state.to_dict())
+            .values(state=ConversationRow.state.op("||")(snapshot))
         )
         result = await self._session.execute(stmt)
         if getattr(result, "rowcount", 0) == 0:
             raise NotFoundError("会话不存在，无法保存 World State", conversation_id=conversation_id)
+
+    async def set_group_pause(self, conversation_id: str, until: datetime | None) -> None:
+        result = await self._session.execute(
+            update(ConversationRow)
+            .where(ConversationRow.conversation_id == conversation_id)
+            .values(
+                state=ConversationRow.state.op("||")(
+                    {"group_paused_until": until.isoformat() if until is not None else None}
+                )
+            )
+        )
+        if getattr(result, "rowcount", 0) == 0:
+            raise NotFoundError("会话不存在，无法设置群聊暂停", conversation_id=conversation_id)
 
 
 class SqlAutonomyBudgetRepository:
@@ -579,18 +657,81 @@ class SqlEvidenceRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def find_existing(self, refs: Sequence[EvidenceRef], *, conversation_id: str) -> set[str]:
+    async def find_existing(
+        self,
+        refs: Sequence[EvidenceRef],
+        *,
+        conversation_id: str,
+        requester: str | None = None,
+        at: datetime | None = None,
+        target_message_id: str | None = None,
+    ) -> set[str]:
         message_ids = [ref.ref_id for ref in refs if ref.kind is EvidenceKind.MESSAGE]
-        if not message_ids:
-            return set()
-
-        rows = await self._session.execute(
-            select(MessageRow.message_id).where(
-                MessageRow.message_id.in_(message_ids),
-                MessageRow.conversation_id == conversation_id,
+        existing: set[str] = set()
+        if message_ids:
+            rows = await self._session.execute(
+                select(MessageRow.message_id).where(
+                    MessageRow.message_id.in_(message_ids),
+                    MessageRow.conversation_id == conversation_id,
+                    ~select(EpisodeSourceBlockRow.message_id)
+                    .where(
+                        EpisodeSourceBlockRow.message_id == MessageRow.message_id,
+                    )
+                    .exists(),
+                )
             )
-        )
-        return {f"{EvidenceKind.MESSAGE.value}:{row[0]}" for row in rows}
+            existing |= {f"msg:{row[0]}" for row in rows}
+        episode_ids = [ref.ref_id for ref in refs if ref.kind is EvidenceKind.EPISODE]
+        current = await self._session.get(ConversationRow, conversation_id) if episode_ids else None
+        if current is not None and requester is not None and at is not None:
+            target = (
+                await self._session.get(MessageRow, target_message_id)
+                if target_message_id
+                else None
+            )
+            cursor_key = (
+                tuple_(
+                    target.occurred_at,
+                    target.channel_sequence if target.channel_sequence is not None else -1,
+                    target.message_id,
+                )
+                if target is not None and target.conversation_id == conversation_id
+                else tuple_(at, -1, "")
+            )
+            episode_rows = (
+                await self._session.scalars(
+                    select(EpisodeRow)
+                    .where(
+                        EpisodeRow.episode_id.in_(episode_ids),
+                        EpisodeRow.tenant_id == current.tenant_id,
+                        EpisodeRow.channel_type == current.channel_type,
+                        EpisodeRow.channel_instance_id == current.channel_instance_id,
+                        select(MessageRow.message_id)
+                        .where(
+                            MessageRow.message_id == EpisodeRow.source_message_id,
+                            tuple_(
+                                MessageRow.occurred_at,
+                                func.coalesce(MessageRow.channel_sequence, -1),
+                                MessageRow.message_id,
+                            )
+                            < cursor_key,
+                        )
+                        .exists(),
+                        EpisodeRow.expires_at > at,
+                    )
+                    .with_for_update()
+                )
+            ).all()
+            for row in episode_rows:
+                if disclosure(
+                    _episode(row),
+                    requester=requester,
+                    direct=current.kind == "direct",
+                    conversation_id=conversation_id,
+                    now=at,
+                ):
+                    existing.add(f"episode:{row.episode_id}")
+        return existing
 
 
 class SqlOutboxRepository:

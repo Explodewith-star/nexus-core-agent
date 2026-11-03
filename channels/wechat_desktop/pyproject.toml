@@ -14,6 +14,7 @@ dependencies = [
     # wechatauto（vendor）的运行期依赖，见 fishDev/requirements.txt。
     # 缺任一项的症状是 import 期就报 ModuleNotFoundError，由 preflight 拦下。
     "pillow>=9.0.0",
+    "imageio-ffmpeg>=0.6.0,<0.7",
     "numpy>=1.24",
     "pyperclip>=1.8.2",
     "pywin32>=305; sys_platform == 'win32'",
@@ -62,7 +63,7 @@ files = ["src", "tests"]
 exclude = ['^vendor/']
 
 [[tool.mypy.overrides]]
-module = ["wechatauto.*", "defusedxml.*"]
+module = ["wechatauto.*", "defusedxml.*", "imageio_ffmpeg.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

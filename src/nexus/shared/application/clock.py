@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Protocol, runtime_checkable
+from zoneinfo import ZoneInfo
+
+BEIJING = ZoneInfo("Asia/Shanghai")
 
 
 @runtime_checkable
@@ -15,5 +18,5 @@ class Clock(Protocol):
     """时钟抽象。"""
 
     def now(self) -> datetime:
-        """返回带时区的当前时间（UTC）。"""
+        """返回带时区的北京时间（Asia/Shanghai）。"""
         ...

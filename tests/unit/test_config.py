@@ -10,6 +10,9 @@ def test_defaults() -> None:
     assert settings.app_env == "local"
     assert settings.database_url.startswith("postgresql+asyncpg://")
     assert settings.outbox_batch_size > 0
+    assert settings.auto_reply_merge_quiet_seconds == 6.0
+    assert settings.auto_reply_merge_max_wait_seconds == 20.0
+    assert settings.auto_reply_merge_max_messages == 5
 
 
 def test_env_prefix_override(monkeypatch: pytest.MonkeyPatch) -> None:

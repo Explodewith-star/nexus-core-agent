@@ -23,6 +23,7 @@ from enum import StrEnum
 
 from nexus.shared.domain.base import ValueObject
 from nexus.shared.domain.errors import InvalidValueError
+from nexus.shared.domain.time import local_time
 
 # ------------------------------------------------------------------ 时段
 
@@ -44,10 +45,10 @@ class TimeBand(StrEnum):
 def time_band(now: datetime, *, utc_offset_hours: float = 8.0) -> TimeBand:
     """按本地小时判断时段。
 
-    传入偏移而不是时区对象：``ZoneInfo`` 要读 tzdata，那是 IO。
-    领域层只接受朴素算术，"现在几点"由调用方按配置算好。
+    输入可以是任意带时区的同一时刻，只转换一次到配置偏移。
+    使用固定偏移而非读取 tzdata，保持领域层纯函数。
     """
-    local_hour = (now.hour + utc_offset_hours) % 24
+    local_hour = local_time(now, utc_offset_hours=utc_offset_hours).hour
     if local_hour >= LATE_NIGHT_HOUR or local_hour < DAY_START_HOUR:
         return TimeBand.LATE_NIGHT
     if local_hour < NOON_HOUR:
@@ -302,7 +303,7 @@ class CopingStyle(StrEnum):
 
     WARM = "warm"  # 正常
     TEASE_BACK = "tease_back"  # 阴阳回怼，带调侃
-    SULK = "sulk"  # 装委屈 / 卖萌假哭
+    PLAYFUL_COMPLAINT = "playful_complaint"  # 轻松表达不满，不卖惨
     BRIEF_RETORT = "brief_retort"  # 一句话顶回去
     STONEWALL = "stonewall"  # 一段时间不理（极端）
 
@@ -311,7 +312,7 @@ class CopingStyle(StrEnum):
 #:
 #: 顺序即优先级，见 :func:`decide_coping`。
 COPING_BRIEF_THRESHOLD = 0.45
-COPING_SULK_THRESHOLD = 0.26
+COPING_PLAYFUL_THRESHOLD = 0.26
 COPING_TEASE_THRESHOLD = 0.10
 #: 态度低到这个程度才考虑彻底不理（配合极端词表，见 ``extremity``）。
 COPING_STONEWALL_ATTITUDE = 0.85
@@ -333,8 +334,8 @@ def decide_coping(*, severity_value: float, patience: float, hostility: int = 0)
         return CopingStyle.STONEWALL
     if severity_value >= COPING_BRIEF_THRESHOLD:
         return CopingStyle.BRIEF_RETORT
-    if severity_value >= COPING_SULK_THRESHOLD and patience <= 0.5:
-        return CopingStyle.SULK
+    if severity_value >= COPING_PLAYFUL_THRESHOLD and patience <= 0.5:
+        return CopingStyle.PLAYFUL_COMPLAINT
     if severity_value >= COPING_TEASE_THRESHOLD:
         return CopingStyle.TEASE_BACK
     return CopingStyle.WARM
@@ -346,16 +347,19 @@ def decide_coping(*, severity_value: float, patience: float, hostility: int = 0)
 COPING_GUIDANCE: dict[CopingStyle, str] = {
     CopingStyle.WARM: "",
     CopingStyle.TEASE_BACK: (
-        "这会儿你会阴阳一句过去：带点调侃、可以损他两句，但**不要冷下来**。"
+        "你对刚才那件事有点意见，用一句具体、轻松的话说明，但**不要冷下来**。"
+        "对方表达难过、压力或道歉时，先接住情绪，不拿他的处境开玩笑，也不说他活该。"
         "不要用「哦」「行吧」「随你」这种冷淡的短句表达不满。"
     ),
-    CopingStyle.SULK: (
-        "这会儿你会装委屈、撒娇式抱怨、甚至假哭，把不满说出口而不是憋着。"
-        "可以夸大一点（「我要哭了啊」），但**不要真的翻脸**，也不要用冷淡的短句。"
+    CopingStyle.PLAYFUL_COMPLAINT: (
+        "这会儿用一句轻松、具体的话表达不满，不卖惨、不撒娇求关注，也不夸大情绪。"
+        "对方表达难过、压力或道歉时，先接住情绪，不拿他的处境开玩笑或说他活该。"
+        "不要用冷淡的短句。"
     ),
     CopingStyle.BRIEF_RETORT: (
-        "这会儿你没什么耐心，一句话顶回去就行，别说多。"
-        "可以怼，但**不要阴阳怪气到伤人的地步**，也不要解释自己为什么烦。"
+        "这会儿你没什么耐心，用一句短话划清边界，别说多。"
+        "普通昵称打趣仍是玩笑；对方有具体问题就先答，对方道歉或难过就先接住情绪。"
+        "不要羞辱、卖惨或用冷场惩罚对方，也不要反复解释自己为什么烦。"
     ),
     CopingStyle.STONEWALL: ("你现在不想再理他。保持沉默，不要回复。"),
 }

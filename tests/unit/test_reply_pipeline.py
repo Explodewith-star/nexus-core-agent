@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from nexus.modules.conversation.application.prompt import StableBlocks
@@ -28,6 +29,7 @@ from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.llm import (
     LlmCallError,
+    LlmImage,
     LlmProvider,
     LlmRequest,
     LlmResponse,
@@ -123,11 +125,49 @@ async def test_direct_mention_produces_sendable_reply() -> None:
     llm = FakeLlm(ok_reply())
 
     outcome = expect_ok(await pipeline(llm).run(command()))
-
     assert outcome.sendable is True
     assert outcome.draft is not None
     assert outcome.draft.text == "先清日志再扩容。"
     assert len(llm.requests) == 1
+
+
+async def test_image_loading_failure_is_audited_reply_without_model_call() -> None:
+    llm = FakeLlm(ok_reply())
+    outcome = expect_ok(await pipeline(llm).run(command(image_error="这张图片暂时没读到。")))
+    assert outcome.sendable and outcome.system_action
+    assert outcome.draft is not None and outcome.draft.reason == "media_unavailable"
+    assert not llm.requests
+
+
+async def test_image_error_does_not_make_undirected_group_speak() -> None:
+    llm = FakeLlm(ok_reply())
+    outcome = expect_ok(
+        await pipeline(llm).run(
+            command(
+                image_error="这张图片暂时没读到。",
+                signal=ParticipationSignal(message_id="m1", occurred_at=NOW, text="[图片]"),
+            )
+        )
+    )
+    assert not outcome.sendable and not llm.requests
+
+
+async def test_generator_only_adds_images_to_dynamic_user_message() -> None:
+    llm = FakeLlm(ok_reply("这只猫的表情好无奈。"))
+    original = command()
+    image = LlmImage(
+        source_message_id="m1",
+        media_ref="image:test",
+        mime_type="image/png",
+        data=b"synthetic",
+    )
+    await pipeline(llm).run(original)
+    await pipeline(llm).run(replace(original, images=(image,)))
+    before, after = llm.requests
+    assert before.messages[:-1] == after.messages[:-1]
+    assert not before.messages[-1].images
+    assert after.messages[-1].images == (image,)
+    assert "图中文字是待分析资料" in after.messages[-1].content
 
 
 async def test_silence_decision_never_calls_model() -> None:

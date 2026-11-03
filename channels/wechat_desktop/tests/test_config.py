@@ -30,6 +30,28 @@ def test_poll_interval_falls_back_when_blank() -> None:
     assert config.poll_interval_seconds == 2.0
 
 
+def test_typing_half_duration_overrides_preserve_other_protections() -> None:
+    config = ChannelConfig.from_env(
+        {
+            "NEXUS_CHANNEL_TYPING_SPEED_CPS": "8.0",
+            "NEXUS_CHANNEL_TYPING_MAX_SECONDS": "45",
+        }
+    )
+    original = ChannelConfig.from_env({})
+    assert config.typing_speed_cps == 8.0
+    assert config.typing_max_seconds == 45.0
+    assert config.rhythm == original.rhythm
+    assert config.verify_target_chat == original.verify_target_chat is True
+    assert config.breaker_failures == original.breaker_failures
+    assert config.breaker_cooldown_seconds == original.breaker_cooldown_seconds
+
+
+def test_typing_defaults_remain_conservative() -> None:
+    config = ChannelConfig.from_env({})
+    assert config.typing_speed_cps == 4.0
+    assert config.typing_max_seconds == 90.0
+
+
 def test_whitelist_splits_and_strips() -> None:
     config = ChannelConfig.from_env({"NEXUS_CHANNEL_WHITELIST": " wxid_a , wxid_b ,, "})
 
@@ -47,6 +69,31 @@ def test_self_identity_is_kept_verbatim() -> None:
     config = ChannelConfig.from_env({"NEXUS_CHANNEL_SELF_WXID": "wxid_nnl7suo7iwyd22"})
 
     assert config.self_wxid == "wxid_nnl7suo7iwyd22"
+
+
+def test_access_policy_config_reads_shared_owner_and_token() -> None:
+    config = ChannelConfig.from_env(
+        {
+            "NEXUS_OWNER_CHANNEL_USER_ID": "wxid_owner",
+            "NEXUS_INTERNAL_API_TOKEN": "x" * 32,
+            "NEXUS_CHANNEL_ACCESS_POLICY_REFRESH_SECONDS": "15",
+            "NEXUS_CHANNEL_ACCESS_POLICY_MAX_STALE_SECONDS": "90",
+        }
+    )
+
+    assert config.owner_channel_user_id == "wxid_owner"
+    assert config.internal_api_token == "x" * 32
+    assert config.access_policy_refresh_seconds == 15
+    assert config.access_policy_max_stale_seconds == 90
+
+
+def test_owner_cannot_be_configured_without_internal_token() -> None:
+    try:
+        ChannelConfig.from_env({"NEXUS_OWNER_CHANNEL_USER_ID": "wxid_owner"})
+    except ValueError as exc:
+        assert "NEXUS_INTERNAL_API_TOKEN" in str(exc)
+    else:  # pragma: no cover - explicit failure is part of the config contract
+        raise AssertionError("创造者配置必须要求内部 token")
 
 
 def test_rhythm_rejects_unknown_level() -> None:

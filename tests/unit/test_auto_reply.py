@@ -18,21 +18,30 @@ from typing import Any, cast
 
 import pytest
 
+from nexus.modules.access.api import AccessAdminGate, AdminIntercept, AdminMessageContext
 from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     AutoReplyWorker,
+    MonthlyBudgetExceeded,
     addressed_label,
+    derive_turn_context,
     render_history,
+    select_interest_burst,
     select_turn,
     to_produce_command,
 )
+from nexus.modules.conversation.application.episode_memory import EpisodeRecall
+from nexus.modules.conversation.application.nudge import NudgeDecision, NudgeResponder, NudgeVerdict
 from nexus.modules.conversation.application.ports import (
+    EvidenceItem,
     HistoryCursor,
     HistoryMessage,
     PendingMessage,
     RecalledMessage,
+    ReplyTurn,
 )
 from nexus.modules.conversation.application.preference import (
+    PreferenceConfig,
     PreferenceSnapshot,
 )
 from nexus.modules.conversation.application.produce_response import (
@@ -58,6 +67,8 @@ from nexus.modules.conversation.domain.send_quota import (
     SendRecord,
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind
+from nexus.shared.application.llm import LlmImage
+from nexus.shared.application.media import ImageScope
 from nexus.shared.application.result import Err, Ok
 from nexus.shared.domain.errors import InvalidValueError, LlmUnavailableError
 
@@ -71,6 +82,110 @@ CONFIG = AutoReplyConfig(
     # 需要验证聚合的用例显式传一个正数并配 SteppingClock。
     merge_quiet_seconds=0.0,
 )
+
+
+async def test_vision_image_waits_for_following_text_and_keeps_batch_head_cursor() -> None:
+    clock = SteppingClock()
+    photo = pending(
+        conversation_kind=ConversationKind.DIRECT,
+        content={"parts": [{"type": "image", "media_ref": "image:test"}]},
+    )
+    source = FakeSource(rows=[photo])
+    producer = FakeProduce(result=sendable())
+    sleeps: list[float] = []
+
+    async def advance(seconds: float) -> None:
+        clock.advance(seconds)
+        sleeps.append(seconds)
+        if len(source.rows) == 1:
+            source.rows.append(
+                pending(
+                    message_id="conv-1:2",
+                    conversation_kind=ConversationKind.DIRECT,
+                    occurred_at=clock.now(),
+                    channel_sequence=2,
+                    content={"parts": [{"type": "text", "text": "这张截图的错误是什么意思"}]},
+                )
+            )
+
+    class Images:
+        def __init__(self) -> None:
+            self.scopes: list[ImageScope] = []
+
+        async def read(self, ref: str, scope: ImageScope, *, at: datetime) -> LlmImage:
+            self.scopes.append(scope)
+            return LlmImage(
+                source_message_id=scope.message_id,
+                media_ref=ref,
+                mime_type="image/png",
+                data=b"synthetic",
+            )
+
+        async def save(self, scope: ImageScope, data: bytes, *, at: datetime) -> Any:
+            raise AssertionError("worker must only read uploaded media")
+
+    images = Images()
+    history = FakeHistory()
+    auto = AutoReplyWorker(
+        source=source,
+        history=history,
+        produce=cast(ProduceResponseHandler, producer),
+        clock=clock,
+        config=replace(CONFIG, vision_enabled=True, merge_quiet_seconds=6.0),
+        sleep=advance,
+        image_store=images,
+    )
+    result = await auto.run_once()
+    assert result.replied
+    assert sleeps == [6.0, 6.0]
+    command = producer.commands[0]
+    assert command.message.message_id == "conv-1:2"
+    assert command.merged_message_ids == ("conv-1:1",)
+    assert command.images[0].source_message_id == "conv-1:1"
+    assert "截图的错误" in command.signal.text
+    assert history.calls[0]["cursor"].message_id == "conv-1:1"
+    assert images.scopes[0].sender_channel_user_id == "u1"
+    assert "msg:conv-1:1" in {item.ref for item in command.evidence}
+
+
+async def test_single_text_follow_up_loads_same_sender_recent_image() -> None:
+    from unittest.mock import AsyncMock
+
+    message = pending(
+        message_id="conv-1:2",
+        conversation_kind=ConversationKind.DIRECT,
+        content={"parts": [{"type": "text", "text": "这张图是什么意思"}]},
+    )
+    history = FakeHistory(
+        rows=[
+            HistoryMessage(
+                message_id="conv-1:1",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(seconds=30),
+                content={"parts": [{"type": "image", "media_ref": "image:previous"}]},
+            ),
+        ]
+    )
+    images = AsyncMock()
+    images.read.return_value = LlmImage(
+        source_message_id="conv-1:1",
+        media_ref="image:previous",
+        mime_type="image/png",
+        data=b"synthetic",
+    )
+    producer = FakeProduce(result=sendable())
+    auto = AutoReplyWorker(
+        source=FakeSource(rows=[message]),
+        history=history,
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, vision_enabled=True),
+        image_store=images,
+    )
+    assert (await auto.run_once()).replied
+    assert producer.commands[0].images[0].source_message_id == "conv-1:1"
+    assert images.read.call_args.args[0] == "image:previous"
+    assert history.calls[0]["cursor"].message_id == "conv-1:2"
 
 
 class FixedClock:
@@ -132,6 +247,44 @@ class FakeProduce:
         self.abandoned.append(reason_code)
 
 
+class FakeEpisodes:
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    async def protect(self, item: PendingMessage) -> None:
+        self.events.append("protect")
+
+    async def recall(self, item: PendingMessage, *, now: datetime, limit: int = 5) -> EpisodeRecall:
+        self.events.append("recall")
+        return EpisodeRecall(
+            text="本人说过的经历：昨晚吃火锅",
+            evidence=(EvidenceItem(ref="episode:e1", text="昨晚吃火锅"),),
+        )
+
+    async def observe(
+        self, item: PendingMessage, *, history: Sequence[HistoryMessage], now: datetime
+    ) -> None:
+        self.events.append("observe")
+
+
+async def test_episode_recall_and_evidence_are_both_wired_with_privacy_first() -> None:
+    episodes = FakeEpisodes()
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        episodes=episodes,
+    )
+    await subject.run_once()
+    command = producer.commands[0]
+    assert "昨晚吃火锅" in command.recalled_messages
+    assert "episode:e1" in {item.ref for item in command.evidence}
+    assert episodes.events == ["protect", "recall", "observe"]
+
+
 def pending(**overrides: object) -> PendingMessage:
     base: dict[str, object] = {
         "message_id": "conv-1:1",
@@ -184,8 +337,17 @@ def silent() -> Ok[Any]:
 @dataclass
 class FakeHistory:
     rows: list[HistoryMessage] = field(default_factory=list)
+    replies: list[ReplyTurn] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
     error: Exception | None = None
+    reply_error: Exception | None = None
+
+    async def recent_reply_turns(
+        self, *, conversation_id: str, cursor: HistoryCursor, since: datetime, limit: int
+    ) -> Sequence[ReplyTurn]:
+        if self.reply_error is not None:
+            raise self.reply_error
+        return self.replies[-limit:]
 
     async def recent_messages(
         self,
@@ -213,6 +375,7 @@ def worker(
     history: FakeHistory | None = None,
     recall: Any = None,
     forget_gate: Any = None,
+    commitments: Any = None,
 ) -> AutoReplyWorker:
     return AutoReplyWorker(
         source=source,
@@ -222,6 +385,7 @@ def worker(
         config=config,
         recall=recall,
         forget_gate=forget_gate,
+        commitments=commitments,
     )
 
 
@@ -425,6 +589,61 @@ async def test_directed_message_is_billed_as_passive() -> None:
     assert producer.commands[0].quota.allowed is True
 
 
+async def test_same_speaker_continuation_is_not_blocked_by_proactive_quota() -> None:
+    config = replace(
+        OPEN_CONFIG,
+        quota=SendQuotaConfig(proactive_daily=1, group_hourly=5, group_daily=10),
+        interest_shadow=True,
+    )
+    history = FakeHistory(
+        replies=[
+            ReplyTurn(
+                message_id="before-reply",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(seconds=20),
+            )
+        ],
+        rows=[
+            HistoryMessage(
+                message_id="before-reply",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(seconds=30),
+                content={"parts": [{"type": "text", "text": "接着聊"}]},
+            ),
+            HistoryMessage(
+                message_id="agent-reply",
+                sender_channel_user_id=AGENT,
+                occurred_at=NOW - timedelta(seconds=20),
+                content={"parts": [{"type": "text", "text": "上一句回复"}]},
+            ),
+        ],
+    )
+    ledger = FakeSendLedger(
+        records=[sent_record(10, kind=SendKind.PROACTIVE)],
+        proactive_total=1,
+    )
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=history,
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=config,
+        preferences=cast(Any, FakePreferenceService(hit=_hotpot_hit(0.71))),
+        send_ledger=ledger,
+    )
+
+    await subject.run_once()
+
+    command = producer.commands[0]
+    assert command.turn is not None
+    assert command.turn.partner_id == "u1"
+    assert command.quota is not None and command.quota.allowed
+    assert command.max_chars == config.group_max_chars
+    assert command.signal.interest_score == 0.71
+    assert command.shadow is False
+
+
 # ------------------------------------------------------- 她自己的口味（P 系列）
 
 
@@ -432,12 +651,20 @@ async def test_directed_message_is_billed_as_passive() -> None:
 class FakePreferenceService:
     """只做三件事：给出命中、判断值不值得开口、记下被问过什么。"""
 
+    config: PreferenceConfig = field(default_factory=PreferenceConfig)
     hit: PreferenceHit | None = None
     chimed: bool = True
     texts: list[str | None] = field(default_factory=list)
+    batch_texts: list[tuple[str | None, ...]] = field(default_factory=list)
 
     async def load(self, *, agent_id: str, text: str | None) -> PreferenceSnapshot:
         self.texts.append(text)
+        return PreferenceSnapshot(seeds=HOTPOT, hit=self.hit)
+
+    async def load_batch(self, *, agent_id: str, texts: Sequence[str | None]) -> PreferenceSnapshot:
+        batch = tuple(texts)
+        self.batch_texts.append(batch)
+        self.texts.extend(batch)
         return PreferenceSnapshot(seeds=HOTPOT, hit=self.hit)
 
     def should_chime_in(self, hit: PreferenceHit | None) -> bool:
@@ -877,6 +1104,46 @@ def test_text_excludes_quote_and_system_parts() -> None:
     assert command.signal.text == "这句怎么理解"
 
 
+async def test_pat_uses_forced_reply_and_nudge_audit_code() -> None:
+    class FixedNudge:
+        async def decide(
+            self, *, agent_id: str, channel_user_id: str, conversation_id: str
+        ) -> NudgeDecision:
+            return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
+
+    producer = FakeProduce(result=sendable())
+    source = FakeSource(
+        rows=[
+            pending(
+                content={
+                    "parts": [
+                        {
+                            "type": "system",
+                            "event": "message.patted",
+                            "text": "有人拍了拍你",
+                        }
+                    ],
+                    "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                }
+            )
+        ]
+    )
+    subject = AutoReplyWorker(
+        source=source,
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        nudge=cast(NudgeResponder, FixedNudge()),
+    )
+
+    await subject.run_once()
+
+    assert len(producer.commands) == 1
+    assert producer.commands[0].forced_reply == "哎，我在这儿呢"
+    assert producer.commands[0].system_action_code == "nudge_reply"
+
+
 def test_text_is_none_when_only_media_parts() -> None:
     command = to_produce_command(
         pending(content={"parts": [{"type": "image", "media_ref": "m/1.jpg"}], "mentions": []}),
@@ -1014,16 +1281,12 @@ def test_rules_for_dispatches_on_kind() -> None:
     assert CONFIG.rules_for(ConversationKind.CHANNEL) == GROUP_RULES
 
 
-def test_group_rules_make_the_nickname_correction_a_requirement() -> None:
-    """群聊里「肥鱼→鲸鱼宝宝」必须写成**约束**，不能写成「可以」。
-
-    真机对比（2026-10-31）：私聊会纠正、群聊直接默认。第一版群聊写的是
-    "可以轻轻纠正一句"——按 W3 的老教训，给模型的选项写成可能性它就不执行
-    （分条指令第一版"可以用 parts"只触发 1/100）。
-    """
-    assert "必须" in GROUP_RULES
-    assert "鲸鱼宝宝" in GROUP_RULES
-    assert "可以轻轻纠正" not in GROUP_RULES
+def test_group_rules_answer_questions_without_fixed_nickname_script() -> None:
+    """昵称互动是角色表达，具体问题仍必须答；不再强制同一句纠正。"""
+    assert "必须先回答具体问题" in GROUP_RULES
+    assert "不强制固定纠正句" in GROUP_RULES
+    assert "普通昵称打趣不是恶意辱骂" in GROUP_RULES
+    assert "是鲸鱼宝宝啦" not in GROUP_RULES
 
 
 def test_max_chars_is_carried_into_command() -> None:
@@ -1408,9 +1671,69 @@ class FakeForgetGate:
 
 
 @dataclass
+class FakeCommitmentGate:
+    result: Any = None
+    description: str = ""
+    calls: list[dict[str, Any]] = field(default_factory=list)
+
+    async def intercept(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return self.result
+
+    async def describe(self, **kwargs: Any) -> str:
+        return self.description
+
+
+@dataclass
 class FakeIntercept:
     reply: str
     action: str
+
+
+class OrphanAdminGate:
+    async def intercept(
+        self, context: AdminMessageContext, *, allow_natural_language: bool = True
+    ) -> AdminIntercept:
+        return AdminIntercept(
+            reply="没有待确认的名单操作，名单未修改。", reason_code="admin_confirmation_missing"
+        )
+
+
+@pytest.mark.parametrize("workflow", ["forget", "commitment", "none"])
+async def test_orphan_admin_confirmation_defers_to_other_pending_workflows(workflow: str) -> None:
+    intercept = FakeIntercept(reply="系统确认成功", action=f"{workflow}_executed")
+    produce = FakeProduce(result=sendable())
+    auto = AutoReplyWorker(
+        source=FakeSource(rows=[pending(content={"parts": [{"type": "text", "text": "确定"}]})]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, produce),
+        clock=FixedClock(),
+        config=CONFIG,
+        admin_gate=cast(AccessAdminGate, OrphanAdminGate()),
+        forget_gate=FakeForgetGate(result=intercept if workflow == "forget" else None),
+        commitments=FakeCommitmentGate(result=intercept if workflow == "commitment" else None),
+    )
+    tick = await auto.run_once()
+    expected = "admin_confirmation_missing" if workflow == "none" else f"{workflow}_executed"
+    assert tick.reason_code == expected
+    assert produce.commands[0].system_action_code == expected
+    assert produce.commands[0].forced_reply
+
+
+async def test_admin_commands_and_confirmations_are_not_merged_into_other_text() -> None:
+    auto = AutoReplyWorker(
+        source=FakeSource(),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, FakeProduce()),
+        clock=FixedClock(),
+        config=MERGE_CONFIG,
+        admin_gate=cast(AccessAdminGate, OrphanAdminGate()),
+    )
+    for text in ("把 小鱼 踢出白名单", "确认", "确定"):
+        rows = burst("先聊一句", text, "再聊一句", conversation_kind=ConversationKind.DIRECT)
+        turn = auto._select_turn(rows, rows[0])
+        assert [item.message_id for item in turn.items] == [rows[0].message_id]
+        assert not turn.dropped
 
 
 async def test_forget_gate_reply_skips_the_llm_but_still_marks_decided() -> None:
@@ -1451,6 +1774,38 @@ async def test_forget_gate_failure_does_not_block_reply() -> None:
     assert tick.error is None
     assert tick.replied is True
     assert produce.commands[0].forced_reply == ""
+
+
+async def test_commitment_recording_uses_a_confirmed_forced_reply() -> None:
+    gate = FakeCommitmentGate(
+        result=FakeIntercept(
+            reply="我准备记录，回复确认保存。",
+            action="commitment_confirmation_requested",
+        )
+    )
+    item = pending(
+        content={
+            "parts": [{"type": "text", "text": "记一下：小王欠我：一顿饭"}],
+            "mentions": [],
+        }
+    )
+    produce = FakeProduce(result=silent())
+
+    tick = await worker(FakeSource(rows=[item]), produce, commitments=gate).run_once()
+
+    assert gate.calls[0]["source_message_id"] == item.message_id
+    assert produce.commands[0].forced_reply == "我准备记录，回复确认保存。"
+    assert produce.commands[0].system_action_code == "commitment_confirmation_requested"
+    assert tick.reason_code == "commitment_confirmation_requested"
+
+
+async def test_open_commitments_are_passed_as_separate_context() -> None:
+    gate = FakeCommitmentGate(description="小王欠你：一顿饭")
+    produce = FakeProduce(result=sendable())
+
+    await worker(FakeSource(rows=[pending()]), produce, commitments=gate).run_once()
+
+    assert "小王欠你：一顿饭" in produce.commands[0].memory
 
 
 # ------------------------------------------------------------------ worker
@@ -1617,6 +1972,170 @@ def burst(*texts: str, **overrides: object) -> list[PendingMessage]:
 MERGE_CONFIG = replace(CONFIG, merge_quiet_seconds=0.01)
 
 
+def test_reply_decisions_not_interleaved_bubbles_define_partner_and_turn_count() -> None:
+    replies = [
+        ReplyTurn(
+            message_id=f"u1:{index}",
+            sender_channel_user_id="u1",
+            occurred_at=NOW - timedelta(seconds=60 - index * 10),
+        )
+        for index in range(3)
+    ]
+    context = derive_turn_context(replies)
+    assert context.partner_id == "u1"
+    assert context.consecutive_agent_replies == 3
+    assert context.last_agent_reply_at == replies[-1].occurred_at
+    switched = derive_turn_context(
+        [*replies, ReplyTurn(message_id="u2:1", sender_channel_user_id="u2", occurred_at=NOW)]
+    )
+    assert switched.partner_id == "u2"
+    assert switched.consecutive_agent_replies == 1
+
+
+async def test_queued_reply_allows_supplement_before_agent_message_is_recaptured() -> None:
+    history = FakeHistory(
+        rows=[
+            HistoryMessage(
+                message_id="random-sticker",
+                sender_channel_user_id="other",
+                occurred_at=NOW - timedelta(seconds=1),
+                content={"parts": [{"type": "text", "text": "[表情]"}]},
+            )
+        ],
+        replies=[
+            ReplyTurn(
+                message_id="previous-question",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(seconds=2),
+            )
+        ],
+    )
+    producer = FakeProduce(result=sendable())
+    auto = worker(FakeSource(rows=[pending()]), producer, history=history)
+    await auto.run_once()
+    assert producer.commands[0].turn.partner_id == "u1"
+
+
+async def test_reply_ledger_failure_is_visible_and_leaves_message_undecided() -> None:
+    producer = FakeProduce(result=sendable())
+    auto = worker(
+        FakeSource(rows=[pending()]),
+        producer,
+        history=FakeHistory(reply_error=RuntimeError("ledger offline")),
+    )
+    result = await auto.run_once()
+    assert result.error == "reply_turns_unavailable"
+    assert not producer.commands and not producer.abandoned
+
+
+async def test_private_chat_does_not_depend_on_group_reply_ledger() -> None:
+    producer = FakeProduce(result=sendable())
+    auto = worker(
+        FakeSource(rows=[pending(conversation_kind=ConversationKind.DIRECT)]),
+        producer,
+        history=FakeHistory(reply_error=RuntimeError("group ledger unavailable")),
+    )
+    result = await auto.run_once()
+    assert result.replied and not result.error
+    assert len(producer.commands) == 1
+
+
+def test_directed_group_turn_includes_same_sender_supplement_only_within_quiet_window() -> None:
+    head = pending(
+        content={
+            "parts": [{"type": "text", "text": "@小鲸鱼\u2005他们欺负我"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        }
+    )
+    supplement = pending(
+        message_id="conv-1:2",
+        occurred_at=NOW + timedelta(seconds=6),
+        content={"parts": [{"type": "text", "text": "帮我主持公道"}]},
+    )
+    turn = select_turn(
+        [head, supplement], head=head, agent_id=AGENT, max_messages=5, quiet_seconds=6
+    )
+    assert [item.message_id for item in turn.items] == ["conv-1:1", "conv-1:2"]
+    too_late = replace(supplement, occurred_at=NOW + timedelta(seconds=7))
+    assert (
+        len(
+            select_turn(
+                [head, too_late], head=head, agent_id=AGENT, max_messages=5, quiet_seconds=6
+            ).items
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {
+            "parts": [{"type": "text", "text": "@别人\u2005你来"}],
+            "mentions": [{"kind": "user", "channel_user_id": "other"}],
+        },
+        {"parts": [{"type": "quote", "quoted_sender_id": "other", "quoted_text": "来聊"}]},
+    ],
+)
+def test_group_supplement_cannot_cross_other_recipient(content: dict[str, Any]) -> None:
+    head = pending(content={"mentions": [{"kind": "user", "channel_user_id": AGENT}]})
+    other = pending(message_id="conv-1:2", content=content)
+    assert (
+        len(
+            select_turn(
+                [head, other], head=head, agent_id=AGENT, max_messages=5, quiet_seconds=6
+            ).items
+        )
+        == 1
+    )
+
+
+def test_group_control_is_a_standalone_batch_boundary() -> None:
+    head = pending(content={"mentions": [{"kind": "user", "channel_user_id": AGENT}]})
+    control = pending(
+        message_id="conv-1:2",
+        content={
+            "parts": [{"type": "text", "text": "@小鲸鱼\u2005先潜水吧"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    auto = worker(
+        FakeSource(),
+        FakeProduce(),
+        config=replace(MERGE_CONFIG, group_controls_enabled=True),
+    )
+    assert auto._select_turn([head, control], head).items == (head,)
+    assert auto._select_turn([control, pending(message_id="conv-1:3")], control).items == (control,)
+
+
+async def test_explicit_group_control_remains_available_when_monthly_budget_is_exhausted() -> None:
+    async def spent() -> int:
+        return 100
+
+    head = pending(
+        content={
+            "parts": [{"type": "text", "text": "你先潜水吧"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        }
+    )
+    producer = FakeProduce(result=silent())
+    history = FakeHistory(reply_error=RuntimeError("should not query the reply ledger"))
+    auto = AutoReplyWorker(
+        source=FakeSource(rows=[head]),
+        history=history,
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, group_controls_enabled=True),
+        budget=MonthlyBudgetExceeded(
+            spent, limit_micro_usd=1, interval_seconds=60, clock=FixedClock()
+        ),
+    )
+    result = await auto.run_once()
+    assert not result.error and result.covered == (head.message_id,)
+    assert len(producer.commands) == 1
+    assert producer.commands[0].group_controls_enabled
+
+
 def test_select_turn_keeps_only_the_same_conversation() -> None:
     """跨会话合并会让 A 群的上下文被拿去回答 B 群。"""
     rows = [
@@ -1652,6 +2171,65 @@ def test_select_turn_stops_at_first_undirected_message_in_a_group() -> None:
     turn = select_turn(rows, head=rows[0], agent_id=AGENT, max_messages=5)
 
     assert [item.message_id for item in turn.items] == ["conv-1:1"]
+
+
+def test_select_interest_burst_uses_same_sender_and_quiet_gap() -> None:
+    rows = burst(
+        "晚上吃个火锅算了",
+        "天气冷吃个火锅挺好的",
+        "但是不知道吃什么锅",
+    )
+    rows[0] = replace(rows[0], occurred_at=NOW)
+    rows[1] = replace(rows[1], occurred_at=NOW + timedelta(seconds=6.19))
+    rows[2] = replace(rows[2], occurred_at=NOW + timedelta(seconds=10.32))
+
+    first = select_interest_burst(
+        rows,
+        head=rows[0],
+        agent_id=AGENT,
+        max_messages=5,
+        quiet_seconds=6.0,
+    )
+    later = select_interest_burst(
+        rows[1:],
+        head=rows[1],
+        agent_id=AGENT,
+        max_messages=5,
+        quiet_seconds=6.0,
+    )
+
+    assert tuple(item.message_id for item in first.items) == ("conv-1:1",)
+    assert tuple(item.message_id for item in later.items) == ("conv-1:2", "conv-1:3")
+
+
+def test_select_interest_burst_stops_at_sender_switch_or_other_mention() -> None:
+    rows = burst("火锅挺好", "我也想吃", "你们聊")
+    rows[1] = replace(rows[1], sender_channel_user_id="u2")
+    different_sender = select_interest_burst(
+        rows,
+        head=rows[0],
+        agent_id=AGENT,
+        max_messages=5,
+        quiet_seconds=6.0,
+    )
+    rows[1] = replace(
+        rows[1],
+        sender_channel_user_id=rows[0].sender_channel_user_id,
+        content={
+            "parts": [{"type": "text", "text": "@张三 我也想吃"}],
+            "mentions": [{"kind": "user", "channel_user_id": "u2"}],
+        },
+    )
+    mentions_other = select_interest_burst(
+        rows,
+        head=rows[0],
+        agent_id=AGENT,
+        max_messages=5,
+        quiet_seconds=6.0,
+    )
+
+    assert tuple(item.message_id for item in different_sender.items) == ("conv-1:1",)
+    assert tuple(item.message_id for item in mentions_other.items) == ("conv-1:1",)
 
 
 def test_select_turn_keeps_every_message_in_a_private_chat() -> None:
@@ -1701,6 +2279,78 @@ async def test_burst_produces_one_generation_for_the_whole_turn() -> None:
     assert command.message.message_id == "conv-1:3", "回的是批尾（最新那条）"
     assert command.merged_message_ids == ("conv-1:1", "conv-1:2")
     assert command.signal.text == "我想问下\n服务器磁盘满了\n怎么处理"
+
+
+async def test_turn_evidence_contains_each_current_message_but_not_overflow() -> None:
+    rows = burst(
+        "溢出一",
+        "溢出二",
+        "我是创造者",
+        "你在吗",
+        "请回答",
+        conversation_kind=ConversationKind.DIRECT,
+    )
+    produce = FakeProduce(result=silent())
+    config = replace(MERGE_CONFIG, merge_max_messages=3)
+    await worker(FakeSource(rows=rows), produce, config).run_once()
+
+    command = produce.commands[0]
+    assert {entry.ref: entry.text for entry in command.evidence} == {
+        f"msg:{rows[2].message_id}": "我是创造者",
+        f"msg:{rows[3].message_id}": "你在吗",
+        f"msg:{rows[4].message_id}": "请回答",
+    }
+    assert command.overflow_message_ids == (rows[0].message_id, rows[1].message_id)
+
+
+async def test_single_message_is_admitted_as_current_evidence() -> None:
+    produce = FakeProduce(result=silent())
+    await worker(FakeSource(rows=[pending()]), produce).run_once()
+    assert [(item.ref, item.text) for item in produce.commands[0].evidence] == [
+        ("msg:conv-1:1", "磁盘满了怎么处理")
+    ]
+
+
+async def test_interest_group_burst_uses_one_shadow_generation() -> None:
+    rows = burst(
+        "天气冷吃个火锅挺好的",
+        "但是不知道吃什么锅",
+        conversation_kind=ConversationKind.GROUP,
+    )
+    source = FakeSource(rows=rows)
+    producer = FakeProduce(result=silent())
+    preference_service = FakePreferenceService(hit=_hotpot_hit(0.71))
+    clock = SteppingClock()
+
+    async def advance(seconds: float) -> None:
+        clock.advance(seconds)
+
+    config = replace(
+        OPEN_CONFIG,
+        interest_shadow=True,
+        merge_quiet_seconds=0.01,
+        merge_max_wait_seconds=0.1,
+    )
+    worker = AutoReplyWorker(
+        source=source,
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=clock,
+        config=config,
+        preferences=cast(Any, preference_service),
+        sleep=advance,
+    )
+
+    await worker.run_once()
+
+    assert len(producer.commands) == 1
+    command = producer.commands[0]
+    assert command.batch_size == 2
+    assert command.message.message_id == "conv-1:2"
+    assert command.merged_message_ids == ("conv-1:1",)
+    assert command.signal.interest_score == 0.71
+    assert command.shadow is True
+    assert preference_service.batch_texts == [("天气冷吃个火锅挺好的", "但是不知道吃什么锅")]
 
 
 async def test_single_message_waits_exactly_the_quiet_window() -> None:

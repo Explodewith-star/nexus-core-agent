@@ -7,13 +7,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -108,6 +109,114 @@ class MessageRow(Base):
         # 自动回复桥接按 occurred_at 扫"最近未决策的消息"，没有它每轮都是全表扫。
         Index("ix_messages_occurred_at", "occurred_at"),
     )
+
+
+class EpisodeRow(Base):
+    """Independent event memory; no changes to the stable-fact taxonomy."""
+
+    __tablename__ = "episode_records"
+
+    episode_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_type: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_instance_id: Mapped[str] = mapped_column(Text, nullable=False)
+    subject_identity_id: Mapped[str] = mapped_column(Text, nullable=False)
+    subject_channel_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("conversations.conversation_id", ondelete="CASCADE"), nullable=False
+    )
+    source_message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), nullable=False
+    )
+    context_message_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE")
+    )
+    category: Mapped[str] = mapped_column(Text, nullable=False)
+    quote: Mapped[str] = mapped_column(Text, nullable=False)
+    context_quote: Mapped[str] = mapped_column(Text, nullable=False)
+    event_date: Mapped[date] = mapped_column(Date, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    confirmations: Mapped[int] = mapped_column(Integer, nullable=False)
+    visibility: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "category IN ('meal', 'leisure', 'significant', 'other')", name="ck_episode_category"
+        ),
+        CheckConstraint("visibility IN ('public', 'private')", name="ck_episode_visibility"),
+        CheckConstraint("confirmations BETWEEN 1 AND 8", name="ck_episode_confirmations"),
+        CheckConstraint("last_confirmed_at >= occurred_at", name="ck_episode_clock"),
+        Index(
+            "ix_episode_person",
+            "tenant_id",
+            "channel_instance_id",
+            "subject_channel_user_id",
+            "last_confirmed_at",
+        ),
+        Index("ix_episode_expiry", "expires_at"),
+        Index("ix_episode_identity", "tenant_id", "subject_identity_id"),
+    )
+
+
+class EpisodeSourceRow(Base):
+    __tablename__ = "episode_sources"
+
+    message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), primary_key=True
+    )
+    episode_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("episode_records.episode_id", ondelete="CASCADE"), nullable=False
+    )
+    __table_args__ = (Index("ix_episode_sources_episode", "episode_id"),)
+
+
+class EpisodeSourceBlockRow(Base):
+    """Content-free tombstones prevent raw recall from reviving forgotten events."""
+
+    __tablename__ = "episode_source_blocks"
+
+    message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), primary_key=True
+    )
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    reason_code: Mapped[str] = mapped_column(Text, nullable=False)
+    __table_args__ = (
+        CheckConstraint(
+            "reason_code IN ('private', 'expired', 'forgotten')", name="ck_episode_block_reason"
+        ),
+    )
+
+
+class EpisodePrivacyRow(Base):
+    __tablename__ = "episode_privacy"
+
+    conversation_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("conversations.conversation_id", ondelete="CASCADE"), primary_key=True
+    )
+    subject_channel_user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), nullable=False
+    )
+
+
+class EpisodeUsageRow(Base):
+    """Metadata-only cost ledger, including rejected/no-memory classifier results."""
+
+    __tablename__ = "episode_usage"
+
+    usage_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    cached_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    cost_micro_usd: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (Index("ix_episode_usage_time", "occurred_at"),)
 
 
 class AutonomyBudgetRow(Base):
@@ -215,6 +324,81 @@ class AgentMoodRow(Base):
         CheckConstraint("valence >= -1 AND valence <= 1", name="ck_agent_moods_valence"),
         CheckConstraint("arousal >= 0 AND arousal <= 1", name="ck_agent_moods_arousal"),
         CheckConstraint("patience >= 0 AND patience <= 1", name="ck_agent_moods_patience"),
+    )
+
+
+class SocialNameRow(Base):
+    __tablename__ = "social_names"
+
+    source_message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), primary_key=True
+    )
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_type: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_instance_id: Mapped[str] = mapped_column(Text, nullable=False)
+    agent_id: Mapped[str] = mapped_column(Text, nullable=False)
+    user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("conversations.conversation_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    accepted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    private: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (
+        CheckConstraint("length(name) <= 12", name="ck_social_name_length"),
+        Index("ix_social_name_scope", "tenant_id", "channel_instance_id", "user_id"),
+    )
+
+
+class SocialRelationshipRow(Base):
+    __tablename__ = "social_relationships"
+
+    tenant_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    channel_type: Mapped[str] = mapped_column(Text, primary_key=True)
+    channel_instance_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    familiarity: Mapped[float] = mapped_column(Float, nullable=False)
+    warmth: Mapped[float] = mapped_column(Float, nullable=False)
+    attitude: Mapped[float] = mapped_column(Float, nullable=False)
+    interaction_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    last_interaction_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stonewalled_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint("familiarity BETWEEN 0 AND 1", name="ck_social_familiarity"),
+        CheckConstraint("warmth BETWEEN -1 AND 1", name="ck_social_warmth"),
+        CheckConstraint("attitude BETWEEN -1 AND 1", name="ck_social_attitude"),
+        CheckConstraint("interaction_count >= 0", name="ck_social_count"),
+    )
+
+
+class SocialDeliveryRow(Base):
+    __tablename__ = "social_deliveries"
+
+    response_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    source_message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), nullable=False
+    )
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_type: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_instance_id: Mapped[str] = mapped_column(Text, nullable=False)
+    agent_id: Mapped[str] = mapped_column(Text, nullable=False)
+    user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("conversations.conversation_id", ondelete="CASCADE"), nullable=False
+    )
+    expected_parts: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    received_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    appraisal: Mapped[str] = mapped_column(Text, nullable=False)
+    queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'pending'"))
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'delivered', 'expired')", name="ck_social_delivery_status"
+        ),
+        Index("ix_social_delivery_pending", "conversation_id", "delivered_at", "queued_at"),
     )
 
 

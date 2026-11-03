@@ -29,6 +29,7 @@ def candidate(**overrides: object) -> MemoryCandidate:
         "source_kind": SourceKind.MESSAGE,
         "trust_level": TrustLevel.L2_SELF_STATEMENT,
         "occurred_at": NOW,
+        "source_message_id": "msg:1",
         "stated_by_identity_id": "p-alice",
         "text_snippet": "我喜欢喝茶",
         "source_ref": "msg:1",
@@ -108,6 +109,30 @@ def test_secret_allowed_when_configured() -> None:
 
 def test_private_is_accepted() -> None:
     assert VALIDATOR.validate(candidate(sensitivity=Sensitivity.PRIVATE)).accepted is True
+
+
+def test_explicit_dislike_is_not_mistaken_for_a_rejected_negation() -> None:
+    result = VALIDATOR.validate(
+        candidate(
+            predicate="dislike",
+            value="香菜",
+            text_snippet="我不喜欢香菜",
+        )
+    )
+
+    assert result.accepted is True
+
+
+def test_dislike_without_an_explicit_preference_is_rejected() -> None:
+    result = VALIDATOR.validate(
+        candidate(
+            predicate="dislike",
+            value="香菜",
+            text_snippet="我觉得香菜一般",
+        )
+    )
+
+    assert result.reasons == (ValidationReason.EXPLICIT_PREFERENCE_MISSING,)
 
 
 # --------------------------------------------------------------------- 自我陈述

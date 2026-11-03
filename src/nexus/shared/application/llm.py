@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
@@ -21,9 +21,18 @@ class LlmRole(StrEnum):
 
 
 @dataclass(frozen=True, kw_only=True)
+class LlmImage:
+    source_message_id: str
+    media_ref: str
+    mime_type: str
+    data: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, kw_only=True)
 class LlmMessage:
     role: LlmRole
     content: str
+    images: tuple[LlmImage, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)

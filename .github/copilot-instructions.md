@@ -7,16 +7,17 @@
 
 | 要了解 | 看这里 |
 |---|---|
+| **文档怎么找（`docs/` 目录地图）** | [docs/README.md](docs/README.md) —— 按"我要做什么"索引；搬动文档后跑 `scripts/check_doc_links.py` |
 | 进度、欠账编号、技术债、已完成能力 | [开发进度追踪](docs/全渠道智能会话Agent平台_开发进度追踪.md) —— **唯一进度事实来源** |
 | 人设怎么写、怎么验（三层分离 / 探针） | [config/personas/README.md](config/personas/README.md) —— 改人设前先读 |
-| 「有自己的思想」（心情/关系/反思/独白 M1–M6） | [心智模型设计方案](docs/全渠道智能会话Agent平台_心智模型设计方案_M1-M6.md) |
-| **微信聊天行为（拟人 / 风控 / W1–W4 任务）** | [微信聊天功能开发清单](docs/全渠道智能会话Agent平台_微信聊天功能开发清单_W1-W4.md) —— 改动前先读约束与红线 |
-| **多条消息的聚合（W5「读完整再回」）** | [W5 消息聚合](docs/全渠道智能会话Agent平台_微信聊天功能开发清单_W5.md) —— 含调研对比、六条边界规则、账本语义 |
-| **她自己的偏好与主动发起（P1–P5）** | [偏好与主动发起](docs/全渠道智能会话Agent平台_偏好与主动发起_P1-P5.md) —— **先读 §12（实测推翻了方案两处结论）** |
+| 「有自己的思想」（心情/关系/反思/独白 M1–M6） | [心智模型设计方案](docs/20-会话能力/全渠道智能会话Agent平台_心智模型设计方案_M1-M6.md) |
+| **微信聊天行为（拟人 / 风控 / W1–W4 任务）** | [微信聊天功能开发清单](docs/20-会话能力/全渠道智能会话Agent平台_微信聊天功能开发清单_W1-W4.md) —— 改动前先读约束与红线 |
+| **多条消息的聚合（W5「读完整再回」）** | [W5 消息聚合](docs/20-会话能力/全渠道智能会话Agent平台_微信聊天功能开发清单_W5.md) —— 含调研对比、六条边界规则、账本语义 |
+| **她自己的偏好与主动发起（P1–P5）** | [偏好与主动发起](docs/20-会话能力/全渠道智能会话Agent平台_偏好与主动发起_P1-P5.md) —— **先读 §12（实测推翻了方案两处结论）** |
 | 环境要求、目录结构、环境变量 | [README.md](README.md) |
 | 分层规则（9 条契约） | [.importlinter](.importlinter) |
 | 表结构与删除语义 | [数据库设计 v1](docs/全渠道智能会话Agent平台_数据库设计_v1.md) |
-| 技术选型理由（DR-001~006） | [技术栈决策记录](docs/全渠道智能会话Agent平台_技术栈决策记录.md) |
+| 技术选型理由（DR-001~006） | [技术栈决策记录](docs/10-架构与决策/全渠道智能会话Agent平台_技术栈决策记录.md) |
 
 ## 命令
 
@@ -34,6 +35,8 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **领域层（`*/domain/`）是纯函数**：不读时钟（`now` 显式传入）、不查库、只抛 `DomainError`。
   需要 IO 的判断放到用例层（例：证据核验在 `application/evidence.py`，不在 `domain/output_policy.py`）。
   这条不是洁癖——领域层可重放是灰度对比和故障回放的前提。
+- **生产业务时钟统一使用北京时间 `Asia/Shanghai`**；`Clock.now()` 返回带时区的北京时间，
+  静默时段和业务日历都按它判断。数据库 `TIMESTAMPTZ` 仍存同一绝对时刻（UTC），不得改成无时区本地时间。
 - **生成物禁止手改**：`src/nexus/contracts/`、`alembic/versions/`。改 schema 后跑
   `uv run python scripts/gen_contracts.py`；漂移检查会失败。
 - **模块间只经 `modules.X.api` 通信**，不得引用对方 domain/application/infrastructure。
@@ -60,9 +63,11 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   永远命中不了，`mentions_me` 恒 False。别名的来源是 `get_self_info()` 的昵称/备注，
   边界用 U+2005 或空白。同理**别人发的群消息正文带 `wxid_xxx:\n` 前缀**（自己发的不带），
   不剥掉会让模型和记忆抽取都吃到 wxid。
-- **`ParticipationSignal.interest_score` 全库恒 0（阈值 0.6），所以 Agent 在群里只会在被 @ /
-  被引用时开口**。"群里怎么不理人"不要往阈值或策略上找原因——先确认这条消息有没有真的
-  带上 `mentions`。要在群里主动水群，必须先给 interest 一个真实来源。
+- **兴趣分必须来自 Agent 自己的偏好，不能退回发送者画像。** 当前 likes 用逐条 embedding，
+  最终阈值 **0.64**；dislikes 用字面 `patterns`（第二人称句子的 embedding 会误炸）。
+  群聊兴趣路径受 `interest_open`、白名单、`@` 他人排除、群活跃度、配额与影子模式共同控制；
+  当前本地配置是影子观察，`interest_shadow=true` 时只记 `interest_shadow`，**不发送**。
+  旧 W4 文档里的 `interest_score 恒 0` / 阈值 0.50 是历史状态；现行口径见 P1–P5 §12–13。
 - **被点名时不要给模型"可以不回"的许可**。生成指令按 `ParticipationReason.is_directed` 分岔：
   直接对 Agent 说的消息必须回，沉默许可只留给"它自己判断要不要插话"的那种。早先无条件写
   「不值得回就 `should_send=false`」，实测把「@小号 你在吗」判成了 `model_suppressed`。
@@ -79,6 +84,8 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   每条消息都必须有一行 `chat_actions`（批尾 `reply`、其余 `merged`），
   漏一条就会被反复重判。**溢出也必须留痕**（`merged_overflow`），
   否则它们下一轮各自成批，绕回"连着答采访"。
+- **普通群聊聚合与兴趣接话聚合是两条路径**。普通 `select_turn` 继续只合并 directed 消息；
+  非 directed 兴趣批次必须用独立选择器，并按同一发送者、@ 边界和静默窗收窄，不能放宽普通群聊规则。
   快照条数要取 `2 × 上限`：只取上限的话溢出消息根本看不见，写不进审计。
 - **合并时「最近对话」的游标必须用批首**。用批尾会让同批消息先在历史里出现一遍、
   又在「本轮要求」里出现一遍，模型当成对方在重复强调。这个 bug 不报错、不影响单测，
@@ -110,19 +117,24 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   两个正交维度，`passive_hourly=3` 把私聊限成"一小时只能说三句"，实测第 4 句就被判
   `quota_exceeded`，用户看到的却是"我问了好几句它只回一次"。`decide()` 的 `scope` 是
   **强制关键字参数、无默认值**：默认成其中一个就等于把判断藏起来。
-- **阈值要测，不要拍**。`interest_threshold` 最初沿用 0.6，实测相关消息的中位数才 0.624——
-  那个"看起来保守"的数字实际会让近三成相关消息变成沉默。用
-  `scripts/calibrate_interest.py` 量分布再定（当前 0.50：命中 9/10、零误插）。
+- **Agent 偏好阈值最终为 0.64，不能凭直觉往下调**。这是 bge-m3 第四轮实测的空档中点；
+  相关 0.698~0.791、不相关 0.481~0.581。喜欢项用 topics 做 embedding，厌恶项必须用
+  字面 patterns（embedding 会把普通第二人称句子误判成踩雷）。改前跑
+  `scripts/probe_preferences.py`；旧 `scripts/calibrate_interest.py` 的 0.50 属于发送者画像旧方案。
 - **给模型/给指标加"更聪明"的启发式之前，先想清楚它的误报长什么样**。`degenerate_rate`
   一度把「下次开新窗口我这边是空的」判成"模型没看到消息"——启发式必须能区分
   "没看到这条消息"和"在解释自己看不到旧消息"。
 - **集成测试与真实运行共用同一个库**，用例只在开头 `TRUNCATE`，跑完留下 `outbox` 里的
   `response.ready`。实测残留的 `conv-p4r1` 被 relay 发布、通道消费，`uia` 后端会去"打开会话打字"。
   `gate.py --full` 末尾有 `db cleanup` 兜底，**灰度观察期间不要跑 `--full`**（会清空观察数据）。
-- **改 Prompt / 参与策略 / 字数上限之前必须跑 `uv run python scripts/eval_reply.py`**，
-  并与 `reports/eval-baseline.json` 对比。评估集第一版就跑出 3 个真问题，其中
+- **改 Prompt / 参与策略 / 字数上限之前必须跑 `uv run python scripts/eval_reply.py --synthetic-only`**，
+  并与 `tests/eval/baseline.json` 对比。评估集第一版就跑出 3 个真问题，其中
   `output_token_budget` 太紧会让 5% 的消息被静默丢弃（表现为"它不回我"）。
   指标过了也要**点开几条文本看**——曾经指标全绿而模型在回答"这条我这边没有内容"。
+- **改 W5 消息聚合或批次回复 Prompt 时，单条 W1 评估不够**。另外跑
+  `uv run python scripts/eval_bursts.py`，核对 `merged_coverage`、`incomplete_burst_rate`
+  和 `reply_per_burst`，并检查每个子问题的原文证据。此脚本只用 synthetic burst 语料；
+  不要为了测覆盖率把 `provenance=real` 的消息外发给 LLM。
 - **消息定序必须用 `(occurred_at, channel_sequence, message_id)` 三元组**。微信 `create_time`
   只到秒，同一秒内多条消息只靠时间无法定序：用 `<` 会把上一条一起排掉（历史永远为空），
   用 `<=` + 排除当前 id 会把**还没轮到**的下一条算进来（模型看到"未来的问题"就会答非所问）。

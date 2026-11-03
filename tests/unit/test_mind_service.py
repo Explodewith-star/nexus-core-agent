@@ -8,10 +8,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
+from social_fake import FakeSocial
 
 from nexus.modules.conversation.application.mind import (
     MindConfig,
@@ -77,6 +78,7 @@ class FakeThoughts:
 @dataclass
 class FakeReflections:
     rows: list[Reflection] = field(default_factory=list)
+    count_queries: list[datetime] = field(default_factory=list)
 
     async def recent(self, *, agent_id: str, subject_id: str, limit: int) -> list[Reflection]:
         return self.rows[:limit]
@@ -87,6 +89,7 @@ class FakeReflections:
         self.rows.append(reflection)
 
     async def count_since(self, *, agent_id: str, since: datetime) -> int:
+        self.count_queries.append(since)
         return sum(1 for row in self.rows if row.created_at >= since)
 
     async def last_created_at(self, *, agent_id: str, subject_id: str) -> datetime | None:
@@ -95,6 +98,7 @@ class FakeReflections:
 
 @dataclass
 class FakeUow:
+    social: FakeSocial = field(default_factory=FakeSocial)
     mind: FakeMindRepo = field(default_factory=FakeMindRepo)
     thoughts: FakeThoughts = field(default_factory=FakeThoughts)
     reflections: FakeReflections = field(default_factory=FakeReflections)
@@ -122,6 +126,15 @@ def uow() -> Any:
 
 
 # --------------------------------------------------------------------- 加载
+
+
+@pytest.mark.parametrize("offset", [UTC, timezone(timedelta(hours=8))])
+async def test_real_midnight_renders_deep_night_for_both_clock_representations(offset: Any) -> None:
+    now = datetime.fromisoformat("2026-11-02T00:02:00+08:00").astimezone(offset)
+    snapshot = await MindService().load(FakeUow(), channel_user_id="u1", now=now)
+    assert snapshot.band is TimeBand.LATE_NIGHT
+    assert "现在是深夜" in snapshot.render()
+    assert "现在是早上" not in snapshot.render()
 
 
 async def test_load_without_state_returns_baseline() -> None:
@@ -353,6 +366,22 @@ async def test_reflection_respects_daily_cap() -> None:
     assert isinstance(result, Ok)
     assert result.value == 0
     assert llm.calls == []
+
+
+@pytest.mark.parametrize("offset", [UTC, timezone(timedelta(hours=8))])
+async def test_reflection_daily_query_uses_actual_local_midnight(offset: Any) -> None:
+    now = datetime.fromisoformat("2026-11-02T00:02:00+08:00").astimezone(offset)
+    fake = FakeUow()
+    writer = ReflectionWriter(FakeLlm(), FakeClock(), agent_id="whale")
+    await writer.maybe_reflect(
+        fake,
+        conversation_id="c1",
+        channel_user_id="u1",
+        recent=[],
+        transcript="合成对话",
+        now=now,
+    )
+    assert fake.reflections.count_queries == [datetime.fromisoformat("2026-11-01T16:00:00+00:00")]
 
 
 async def test_reflection_without_user_does_nothing() -> None:

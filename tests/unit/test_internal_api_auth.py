@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from nexus.bootstrap.api import create_app
+from nexus.bootstrap.container import build_container
+from nexus.shared.infra.config import Settings
+
+
+def test_creator_requires_a_long_internal_api_token() -> None:
+    with pytest.raises(ValidationError, match="NEXUS_INTERNAL_API_TOKEN"):
+        Settings(_env_file=None, owner_channel_user_id="wxid_owner")
+    with pytest.raises(ValidationError, match="32 个字符"):
+        Settings(
+            _env_file=None,
+            owner_channel_user_id="wxid_owner",
+            internal_api_token="short",
+        )
+
+
+async def test_internal_routes_require_the_shared_bearer_token() -> None:
+    token = "x" * 32
+    settings = Settings(_env_file=None, internal_api_token=token)
+    container = build_container(settings)
+    app = create_app(container, enable_relay=False, enable_auto_reply=False)
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            missing = await client.post("/internal/events", json={})
+            invalid = await client.post(
+                "/internal/events",
+                json={},
+                headers={"Authorization": "Bearer wrong"},
+            )
+            accepted = await client.post(
+                "/internal/events",
+                json={},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            policy_without_token = await client.get("/internal/access/policy")
+
+        assert missing.status_code == 401
+        assert invalid.status_code == 401
+        assert accepted.status_code == 422
+        assert policy_without_token.status_code == 401
+    finally:
+        await container.aclose()
+
+
+async def test_policy_endpoint_is_disabled_without_internal_token() -> None:
+    container = build_container(Settings(_env_file=None))
+    app = create_app(container, enable_relay=False, enable_auto_reply=False)
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/internal/access/policy")
+
+        assert response.status_code == 503
+    finally:
+        await container.aclose()
+
+
+async def test_media_upload_requires_token_even_before_reading_binary() -> None:
+    token = "x" * 32
+    container = build_container(Settings(_env_file=None, internal_api_token=token))
+    app = create_app(container, enable_relay=False, enable_auto_reply=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.post("/internal/media/images", content=b"not an image")
+        assert response.status_code == 401
+    finally:
+        await container.aclose()

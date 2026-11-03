@@ -25,18 +25,28 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 from collections.abc import AsyncIterator
+from dataclasses import asdict
 
 import structlog
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.requests import Request
+from starlette.responses import Response
 
 from nexus import __version__
 from nexus.bootstrap.container import Container, build_container
+from nexus.bootstrap.media import build_media_router
 from nexus.bootstrap.observability import ObservabilityService
 from nexus.bootstrap.observability import build_router as build_observability_router
+from nexus.modules.access.interface.http import AccessApi
+from nexus.modules.access.interface.http import build_router as build_access_router
 from nexus.modules.conversation.interface.http import InternalApi, build_router
 from nexus.modules.knowledge.interface.http import ForgetApi
 from nexus.modules.knowledge.interface.http import build_router as build_forget_router
+from nexus.shared.application.clock import BEIJING
 
 
 def create_app(
@@ -48,12 +58,20 @@ def create_app(
     """``enable_relay=False`` / ``enable_auto_reply=False`` 供测试使用：
     ASGITransport 本就不会触发 lifespan，但显式关掉比依赖这个实现细节更清楚。"""
     app_container = container or build_container()
+    if app_container.settings.owner_channel_user_id and app_container.access_service is None:
+        raise ValueError("配置创造者后必须装配 AccessService")
     log = structlog.get_logger(__name__)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop = asyncio.Event()
         tasks: list[asyncio.Task[None]] = []
+
+        if app_container.access_service is not None:
+            await app_container.access_service.bootstrap(
+                tenant_id=app_container.settings.channel_tenant_id,
+                channel_instance_id=app_container.settings.channel_instance_id,
+            )
 
         if enable_relay:
             tasks.append(
@@ -95,6 +113,37 @@ def create_app(
             await app_container.aclose()
 
     app = FastAPI(title="nexus", version=__version__, lifespan=lifespan)
+
+    @app.middleware("http")
+    async def authenticate_internal_api(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        token = app_container.settings.internal_api_token
+        if request.url.path == "/internal/access/policy" and not token:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "code": "internal_token_missing",
+                        "message": "策略接口未启用",
+                    }
+                },
+            )
+        if request.url.path.startswith("/internal/") and token:
+            scheme, separator, supplied = request.headers.get("authorization", "").partition(" ")
+            if (
+                not separator
+                or scheme.casefold() != "bearer"
+                or not hmac.compare_digest(supplied, token)
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": {"code": "unauthorized", "message": "需要有效的内部 API token"}
+                    },
+                )
+        return await call_next(request)
+
     app.include_router(
         build_router(
             InternalApi(
@@ -112,6 +161,17 @@ def create_app(
         prefix="/internal",
     )
     app.include_router(
+        build_media_router(
+            app_container.image_store,
+            clock=app_container.clock,
+            access=app_container.access_service,
+            tenant_id=app_container.settings.channel_tenant_id,
+            channel_instance_id=app_container.settings.channel_instance_id,
+            token_configured=bool(app_container.settings.internal_api_token),
+        ),
+        prefix="/internal",
+    )
+    app.include_router(
         build_observability_router(
             ObservabilityService(
                 session_factory=app_container.session_factory,
@@ -120,6 +180,11 @@ def create_app(
         ),
         prefix="/internal",
     )
+    if app_container.access_service is not None:
+        app.include_router(
+            build_access_router(AccessApi(service=app_container.access_service)),
+            prefix="/internal/access",
+        )
 
     @app.get("/health", tags=["ops"])
     async def health() -> dict[str, object]:
@@ -145,6 +210,12 @@ def create_app(
                 app_container.settings.quiet_hours_start,
                 app_container.settings.quiet_hours_end,
             ],
+            "business_timezone": BEIJING.key,
+            "message_merge": {
+                "quiet_seconds": app_container.settings.auto_reply_merge_quiet_seconds,
+                "max_wait_seconds": app_container.settings.auto_reply_merge_max_wait_seconds,
+                "max_messages": app_container.settings.auto_reply_merge_max_messages,
+            },
             # 主动接话（群聊）。默认关闭，开放前必须跑过 calibrate_interest
             "interest": {
                 "open": app_container.settings.interest_open,
@@ -165,6 +236,23 @@ def create_app(
             # 心智状态总开关。放在 /health 里是为了能一眼确认"她到底有没有状态"——
             # 排查"回复怎么突然变冷了"时第一个要问的就是这个。
             "mind_enabled": app_container.settings.mind_enabled,
+            "access": asdict(
+                await app_container.access_service.health(
+                    tenant_id=app_container.settings.channel_tenant_id,
+                    channel_instance_id=app_container.settings.channel_instance_id,
+                )
+            )
+            if (
+                app_container.access_service is not None
+                and app_container.settings.internal_api_token
+            )
+            else {
+                "enabled": False,
+                "owner_bound": False,
+                "allow_count": 0,
+                "deny_count": 0,
+                "pending_commands": 0,
+            },
         }
 
     return app

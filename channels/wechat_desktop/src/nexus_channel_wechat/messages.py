@@ -24,9 +24,11 @@ class RawMessage:
     text: str = ""
     msg_type: str = "text"
     mentions_me: bool = False
+    mentioned_user_ids: tuple[str, ...] = ()
     quotes_me: bool = False
     raw_content: str = ""
     """原始内容（可能是 appmsg XML）。用于解析引用回复与拍一拍。"""
+    source_shard: str = ""
 
 
 class MessageSource(Protocol):

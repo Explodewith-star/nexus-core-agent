@@ -32,6 +32,7 @@ class EvidenceKind(StrEnum):
     MESSAGE = "msg"
     FACT = "fact"
     DOCUMENT = "doc"
+    EPISODE = "episode"
 
 
 @dataclass(frozen=True, kw_only=True)

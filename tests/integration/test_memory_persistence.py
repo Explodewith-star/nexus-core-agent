@@ -96,6 +96,7 @@ async def observe(memory: ConversationMemory, text_body: str, at: datetime) -> E
         channel_instance_id=INSTANCE,
         channel_user_id=WXID,
         conversation_id=WXID,
+        source_message_id=f"{WXID}:{int(at.timestamp())}",
         text=text_body,
         history="",
         occurred_at=at,
@@ -128,29 +129,103 @@ async def active_facts(factory: async_sessionmaker[AsyncSession]) -> list[tuple[
 
 async def test_candidate_links_to_persisted_fact(factory) -> None:  # type: ignore[no-untyped-def]
     """外键必须能落地：候选里的 resulting_fact_id 要真的指向已存在的事实行。"""
-    llm = QueueLlm([{"predicate": "city", "value": "成都", "confidence": 0.9}])
+    llm = QueueLlm(
+        [
+            {
+                "predicate": "city",
+                "value": "成都",
+                "confidence": 0.9,
+                "snippet": "我在成都",
+            }
+        ]
+    )
     memory = memory_for(factory, llm)
 
     outcome = await observe(memory, "我在成都", NOW)
 
     assert outcome.accepted == 1
     async with factory() as session:
-        fact_id = (
-            await session.execute(text("SELECT resulting_fact_id FROM memory_candidates"))
-        ).scalar_one()
+        row = (
+            await session.execute(
+                text("SELECT resulting_fact_id, source_message_id FROM memory_candidates")
+            )
+        ).one()
+        fact_id = row.resulting_fact_id
         exists = (
             await session.execute(
                 text("SELECT count(*) FROM fact_records WHERE fact_id = :f"), {"f": fact_id}
             )
         ).scalar_one()
     assert exists == 1
+    assert row.source_message_id == f"{WXID}:{int(NOW.timestamp())}"
+
+
+async def test_legacy_fact_without_source_message_is_not_injected(factory) -> None:  # type: ignore[no-untyped-def]
+    identity = build_resolve_identity(factory)
+    identity_id = await identity.resolve(
+        tenant_id=TENANT_ID,
+        channel_type="wechat_desktop",
+        channel_instance_id=INSTANCE,
+        channel_user_id=WXID,
+        seen_at=NOW,
+        display_name="小鱼",
+    )
+    async with factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO fact_records "
+                "(fact_id, tenant_id, subject_identity_id, predicate, value, status, "
+                "valid_from, source_candidate_id) "
+                "VALUES ('legacy_fact', :tenant, :identity, 'favorite_food', "
+                "'偏爱鸳鸯锅', 'active', :at, 'legacy_candidate')"
+            ),
+            {"tenant": TENANT_ID, "identity": identity_id, "at": NOW},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO memory_candidates "
+                "(candidate_id, tenant_id, subject_identity_id, predicate, value, source_kind, "
+                "trust_level, stated_by_identity_id, source_ref, text_snippet, occurred_at, "
+                "validation_status, validated_at, resulting_fact_id) "
+                "VALUES ('legacy_candidate', :tenant, :identity, 'favorite_food', "
+                "'偏爱鸳鸯锅', 'message', 2, :identity, :conversation, "
+                "'鸳鸯锅比较有力气', :at, 'accepted', :at, 'legacy_fact')"
+            ),
+            {
+                "tenant": TENANT_ID,
+                "identity": identity_id,
+                "conversation": WXID,
+                "at": NOW,
+            },
+        )
+        await session.commit()
+
+    llm = QueueLlm(
+        [
+            {
+                "predicate": "favorite_food",
+                "value": "喜欢火锅",
+                "snippet": "我喜欢火锅",
+            }
+        ]
+    )
+    memory = memory_for(factory, llm)
+    profile = await describe(memory, NOW)
+
+    assert profile == ""
+    outcome = await observe(memory, "我喜欢火锅", NOW + timedelta(minutes=1))
+    assert outcome.accepted == 1
+    refreshed = await describe(memory, NOW + timedelta(minutes=2))
+    assert "喜欢火锅" in refreshed
+    assert "偏爱鸳鸯锅" not in refreshed
+    assert await active_facts(factory) == [("favorite_food", "喜欢火锅")]
 
 
 async def test_identity_is_stable_across_observations(factory) -> None:  # type: ignore[no-untyped-def]
     """同一个人反复出现只能有一个身份，否则画像会被拆成好几份。"""
     llm = QueueLlm(
-        [{"predicate": "city", "value": "成都"}],
-        [{"predicate": "interest", "value": "摄影"}],
+        [{"predicate": "city", "value": "成都", "snippet": "我在成都"}],
+        [{"predicate": "interest", "value": "摄影", "snippet": "我最近在学摄影"}],
     )
     memory = memory_for(factory, llm)
 
@@ -174,8 +249,8 @@ async def test_identity_is_stable_across_observations(factory) -> None:  # type:
 async def test_changed_scalar_supersedes_and_profile_follows(factory) -> None:  # type: ignore[no-untyped-def]
     """改口要保留旧行并关闭有效期，画像只呈现新值。"""
     llm = QueueLlm(
-        [{"predicate": "city", "value": "成都"}],
-        [{"predicate": "city", "value": "杭州"}],
+        [{"predicate": "city", "value": "成都", "snippet": "我在成都"}],
+        [{"predicate": "city", "value": "杭州", "snippet": "我搬到杭州了"}],
     )
     memory = memory_for(factory, llm)
 
@@ -206,7 +281,7 @@ async def test_partial_unique_index_forbids_two_active_rows(factory) -> None:  #
     这条约束是"集合谓词只能更新成并集"的物理依据，失效了就会出现同一人
     同一谓词两条同时有效的事实。
     """
-    llm = QueueLlm([{"predicate": "interest", "value": "摄影"}])
+    llm = QueueLlm([{"predicate": "interest", "value": "摄影", "snippet": "我最近在学摄影"}])
     memory = memory_for(factory, llm)
     await observe(memory, "我最近在学摄影", NOW)
 
@@ -231,8 +306,8 @@ async def test_partial_unique_index_forbids_two_active_rows(factory) -> None:  #
 async def test_set_predicate_grows_by_union(factory) -> None:  # type: ignore[no-untyped-def]
     """新增爱好要并进同一行，历史里只留一条被取代的旧并集。"""
     llm = QueueLlm(
-        [{"predicate": "interest", "value": "摄影"}],
-        [{"predicate": "interest", "value": "骑行"}],
+        [{"predicate": "interest", "value": "摄影", "snippet": "我最近在学摄影"}],
+        [{"predicate": "interest", "value": "骑行", "snippet": "我还喜欢骑行"}],
     )
     memory = memory_for(factory, llm)
 
@@ -251,7 +326,15 @@ async def test_set_predicate_grows_by_union(factory) -> None:  # type: ignore[no
 
 async def test_sensitive_text_is_redacted_before_storage(factory) -> None:  # type: ignore[no-untyped-def]
     """原文里的手机号绝不能被写进候选表。"""
-    llm = QueueLlm([{"predicate": "interest", "value": "吉他"}])
+    llm = QueueLlm(
+        [
+            {
+                "predicate": "interest",
+                "value": "吉他",
+                "snippet": "我电话 13812345678，最近开始学吉他",
+            }
+        ]
+    )
     memory = memory_for(factory, llm)
 
     await observe(memory, "我电话 13812345678，最近开始学吉他", NOW)

@@ -67,6 +67,7 @@ class ConversationState(ValueObject):
     pending_questions: tuple[PendingQuestion, ...] = ()
     last_agent_action: AgentAction | None = None
     seen_message_ids: tuple[str, ...] = ()
+    group_paused_until: datetime | None = None
 
     def __post_init__(self) -> None:
         if len(self.pending_questions) > MAX_PENDING_QUESTIONS:
@@ -114,6 +115,9 @@ class ConversationState(ValueObject):
                 "target_message_id": self.last_agent_action.target_message_id,
             },
             "seen_message_ids": list(self.seen_message_ids),
+            "group_paused_until": (
+                self.group_paused_until.isoformat() if self.group_paused_until is not None else None
+            ),
         }
 
     @classmethod
@@ -152,6 +156,11 @@ class ConversationState(ValueObject):
             ),
             last_agent_action=action,
             seen_message_ids=tuple(str(item) for item in data.get("seen_message_ids", [])),
+            group_paused_until=(
+                datetime.fromisoformat(str(data["group_paused_until"]))
+                if data.get("group_paused_until") is not None
+                else None
+            ),
         )
 
 

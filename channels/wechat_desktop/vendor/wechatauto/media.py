@@ -94,11 +94,13 @@ class MediaDownloader:
 
     def __init__(self, db, save_dir: Optional[str] = None,
                  image_key: Optional[str] = None,
-                 cfg_dword: Optional[int] = None):
+                 cfg_dword: Optional[int] = None,
+                 local_only: bool = False):
         self.db = db
         self.save_dir = save_dir or DEFAULT_SAVE_PATH
         self._image_key = image_key  # 显式注入的图片 AES 密钥
         self._cfg_dword = cfg_dword  # cfg+0x40, 派生图片密钥(最佳方案)
+        self._local_only = local_only
         self._xor_key: Optional[int] = None
         self._img_key: Optional[Tuple[str, int]] = None
         self._key_probe: Optional[bytes] = None
@@ -119,6 +121,8 @@ class MediaDownloader:
         """cfgDword 派生并验证; 优先显式注入, 否则用 db.cfg_dword(自动提取)。"""
         cfg_dword = self._cfg_dword
         if cfg_dword is None:
+            if self._local_only:
+                return None
             cfg_dword = getattr(self.db, "cfg_dword", None)
         if not cfg_dword:
             return None
@@ -404,9 +408,17 @@ class MediaDownloader:
                       xor_key: Optional[int] = None) -> bytes:
         """解密单个 .dat 为图片字节（自动识别 v1/v2 格式）"""
         with open(dat_path, "rb") as f:
+            if self._local_only:
+                f.seek(0, 2)
+                if f.tell() > 8 * 1024 * 1024 + 1024:
+                    raise ValueError("本机图片超过 8 MiB 限制")
+                f.seek(0)
             data = f.read()
         if not data:
             raise ValueError("空文件: %s" % dat_path)
+        if self._local_only:
+            self._key_probe = None
+            self._probe_ct(dat_path)
         magic = data[:6]
         if magic == V2_MAGIC:
             return self._decrypt_v2(data, dat_path, aes_key, xor_key)
@@ -434,6 +446,8 @@ class MediaDownloader:
         cached = self._load_persisted_key()
         if cached:
             return cached
+        if self._local_only:
+            return None
         key = self._scan_aes_key(monitor=True)
         if key:
             self._persist_key(key)
@@ -445,7 +459,8 @@ class MediaDownloader:
 
         aes_size, xor_size = struct.unpack_from("<LL", data, 6)
         if xor_key is None:
-            xor_key = self._install_xor_key()
+            xor_key = (self._derive_xor_key(dat_path) if self._local_only
+                       else self._install_xor_key())
         if aes_key is None:
             aes_key = self._resolve_aes_key()
             if not aes_key:

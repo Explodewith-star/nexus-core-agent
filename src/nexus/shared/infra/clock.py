@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from nexus.shared.application.clock import BEIJING
+
 
 class SystemClock:
-    """基于系统时间，始终返回 UTC 且带时区。"""
+    """基于系统时间返回北京时间；保留同一绝对时刻。"""
 
     def now(self) -> datetime:
-        return datetime.now(UTC)
+        return datetime.now(UTC).astimezone(BEIJING)

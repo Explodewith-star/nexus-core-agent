@@ -12,11 +12,13 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.knowledge.application.ports import ForgotFacts, PendingForget
+from nexus.modules.knowledge.domain.commitment import Commitment, CommitmentStatus
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord, FactStatus
 from nexus.modules.knowledge.domain.forget import DEFAULT_TARGETS, ForgetRequest, ForgetTarget
-from nexus.modules.knowledge.domain.memory import MemoryCandidate
-from nexus.modules.knowledge.domain.validation import ValidationResult
+from nexus.modules.knowledge.domain.memory import MemoryCandidate, SourceKind, TrustLevel
+from nexus.modules.knowledge.domain.validation import ValidationResult, ValidationStatus
 from nexus.modules.knowledge.infrastructure.models import (
+    CommitmentRow,
     FactRecordRow,
     ForgetRequestRow,
     MemoryCandidateRow,
@@ -32,6 +34,8 @@ class SqlFactRepository:
       所以一次事务里可以同时写"旧记录被取代"和"新记录取代它"，顺序无关；
     * ``status`` 与 ``valid_to`` 的一致性由 ``FactRecord.__post_init__`` 保证，
       库里只存结果，不重复校验。
+    * 画像读取必须回连已接受的候选，并要求当前用户消息来源和主语一致；
+      旧候选没有消息级来源时隔离，不注入 Prompt。
     """
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
@@ -39,7 +43,18 @@ class SqlFactRepository:
 
     async def load_ledger(self, *, tenant_id: str, subject_identity_id: str) -> FactLedger:
         stmt = (
-            select(FactRecordRow)
+            select(FactRecordRow, MemoryCandidateRow.source_message_id)
+            .outerjoin(
+                MemoryCandidateRow,
+                (FactRecordRow.tenant_id == MemoryCandidateRow.tenant_id)
+                & (FactRecordRow.source_candidate_id == MemoryCandidateRow.candidate_id)
+                & (FactRecordRow.subject_identity_id == MemoryCandidateRow.subject_identity_id)
+                & (MemoryCandidateRow.validation_status == ValidationStatus.ACCEPTED.value)
+                & (MemoryCandidateRow.source_message_id.is_not(None))
+                & (MemoryCandidateRow.source_kind == SourceKind.MESSAGE.value)
+                & (MemoryCandidateRow.trust_level == int(TrustLevel.L2_SELF_STATEMENT))
+                & (MemoryCandidateRow.stated_by_identity_id == FactRecordRow.subject_identity_id),
+            )
             .where(
                 FactRecordRow.tenant_id == tenant_id,
                 FactRecordRow.subject_identity_id == subject_identity_id,
@@ -50,8 +65,13 @@ class SqlFactRepository:
             .order_by(FactRecordRow.valid_from)
         )
         async with self._session_factory() as session:
-            rows = (await session.execute(stmt)).scalars().all()
-        return FactLedger(facts=tuple(_to_domain(row) for row in rows))
+            rows = (await session.execute(stmt)).all()
+        return FactLedger(
+            facts=tuple(
+                _to_domain(row, source_message_id=source_message_id)
+                for row, source_message_id in rows
+            )
+        )
 
     async def save(
         self,
@@ -123,6 +143,7 @@ class SqlMemoryCandidateRepository:
                 source_kind=candidate.source_kind.value,
                 trust_level=int(candidate.trust_level),
                 stated_by_identity_id=candidate.stated_by_identity_id,
+                source_message_id=candidate.source_message_id,
                 source_ref=candidate.source_ref or None,
                 text_snippet=candidate.text_snippet or None,
                 sensitivity=candidate.sensitivity.value,
@@ -137,6 +158,148 @@ class SqlMemoryCandidateRepository:
         async with self._session_factory() as session:
             await session.execute(stmt)
             await session.commit()
+
+
+class SqlCommitmentRepository:
+    """Conversation-scoped commitment records and their confirmation state."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def find_pending(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        created_by_channel_user_id: str,
+    ) -> Commitment | None:
+        stmt = (
+            select(CommitmentRow)
+            .where(
+                CommitmentRow.tenant_id == tenant_id,
+                CommitmentRow.conversation_id == conversation_id,
+                CommitmentRow.created_by_channel_user_id == created_by_channel_user_id,
+                CommitmentRow.status == CommitmentStatus.AWAITING_CONFIRMATION.value,
+            )
+            .order_by(CommitmentRow.requested_at.desc())
+            .limit(1)
+        )
+        async with self._session_factory() as session:
+            row = (await session.execute(stmt)).scalar_one_or_none()
+        return None if row is None else _to_commitment(row)
+
+    async def add_proposal(self, commitment: Commitment) -> Commitment:
+        stmt = (
+            pg_insert(CommitmentRow)
+            .values(**_commitment_values(commitment))
+            .on_conflict_do_nothing()
+            .returning(CommitmentRow)
+        )
+        async with self._session_factory() as session:
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                row = (
+                    await session.execute(
+                        select(CommitmentRow)
+                        .where(
+                            CommitmentRow.tenant_id == commitment.tenant_id,
+                            CommitmentRow.conversation_id == commitment.conversation_id,
+                            CommitmentRow.created_by_channel_user_id
+                            == commitment.created_by_channel_user_id,
+                            CommitmentRow.status == CommitmentStatus.AWAITING_CONFIRMATION.value,
+                        )
+                        .order_by(CommitmentRow.requested_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+            await session.commit()
+        if row is None:
+            raise RuntimeError("承诺确认请求未能登记")
+        return _to_commitment(row)
+
+    async def confirm(
+        self, *, commitment_id: str, created_by_channel_user_id: str, at: datetime
+    ) -> Commitment | None:
+        stmt = (
+            update(CommitmentRow)
+            .where(
+                CommitmentRow.commitment_id == commitment_id,
+                CommitmentRow.created_by_channel_user_id == created_by_channel_user_id,
+                CommitmentRow.status == CommitmentStatus.AWAITING_CONFIRMATION.value,
+            )
+            .values(
+                status=CommitmentStatus.OPEN.value,
+                confirmed_at=at,
+                updated_at=at,
+            )
+            .returning(CommitmentRow)
+        )
+        async with self._session_factory() as session:
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            await session.commit()
+        return None if row is None else _to_commitment(row)
+
+    async def cancel(
+        self, *, commitment_id: str, created_by_channel_user_id: str, at: datetime
+    ) -> bool:
+        stmt = (
+            update(CommitmentRow)
+            .where(
+                CommitmentRow.commitment_id == commitment_id,
+                CommitmentRow.created_by_channel_user_id == created_by_channel_user_id,
+                CommitmentRow.status == CommitmentStatus.AWAITING_CONFIRMATION.value,
+            )
+            .values(status=CommitmentStatus.CANCELLED.value, updated_at=at)
+        )
+        async with self._session_factory() as session:
+            result = cast(CursorResult[Any], await session.execute(stmt))
+            await session.commit()
+        return bool(result.rowcount)
+
+    async def complete(
+        self,
+        *,
+        commitment_id: str,
+        created_by_channel_user_id: str,
+        completion_message_id: str,
+        completion_quote: str,
+        at: datetime,
+    ) -> Commitment | None:
+        stmt = (
+            update(CommitmentRow)
+            .where(
+                CommitmentRow.commitment_id == commitment_id,
+                CommitmentRow.created_by_channel_user_id == created_by_channel_user_id,
+                CommitmentRow.status == CommitmentStatus.OPEN.value,
+            )
+            .values(
+                status=CommitmentStatus.COMPLETED.value,
+                completed_at=at,
+                completion_message_id=completion_message_id,
+                completion_quote=completion_quote,
+                updated_at=at,
+            )
+            .returning(CommitmentRow)
+        )
+        async with self._session_factory() as session:
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            await session.commit()
+        return None if row is None else _to_commitment(row)
+
+    async def list_open(self, *, tenant_id: str, conversation_id: str) -> Sequence[Commitment]:
+        stmt = (
+            select(CommitmentRow)
+            .where(
+                CommitmentRow.tenant_id == tenant_id,
+                CommitmentRow.conversation_id == conversation_id,
+                CommitmentRow.status == CommitmentStatus.OPEN.value,
+            )
+            .order_by(CommitmentRow.confirmed_at, CommitmentRow.commitment_id)
+            .limit(50)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return tuple(_to_commitment(row) for row in rows)
 
 
 class SqlForgetStore:
@@ -188,6 +351,20 @@ class SqlForgetStore:
                 CursorResult[Any],
                 await session.execute(delete(MemoryCandidateRow).where(*conditions)),
             )
+            await session.commit()
+        return int(result.rowcount or 0)
+
+    async def delete_commitments(
+        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+    ) -> int:
+        if predicates and "commitment" not in predicates:
+            return 0
+        stmt = delete(CommitmentRow).where(
+            CommitmentRow.tenant_id == tenant_id,
+            CommitmentRow.created_by_identity_id == subject_identity_id,
+        )
+        async with self._session_factory() as session:
+            result = cast(CursorResult[Any], await session.execute(stmt))
             await session.commit()
         return int(result.rowcount or 0)
 
@@ -295,17 +472,19 @@ class SqlForgetRequestLog:
 
 
 def _targets_from(values: Sequence[str]) -> frozenset[ForgetTarget]:
-    """库里存的是字符串数组；认不出的值直接忽略（老数据或未来新增项）。"""
+    """兼容新增目标：旧确认请求也必须覆盖后来加入的承诺记忆。"""
     known: set[ForgetTarget] = set()
     for value in values:
         try:
             known.add(ForgetTarget(value))
         except ValueError:
             continue
+    if "commitment" not in values:
+        known.add(ForgetTarget.COMMITMENT)
     return frozenset(known) or DEFAULT_TARGETS
 
 
-def _to_domain(row: FactRecordRow) -> FactRecord:
+def _to_domain(row: FactRecordRow, *, source_message_id: str | None = None) -> FactRecord:
     from nexus.shared.domain.sensitivity import Sensitivity
 
     return FactRecord(
@@ -316,9 +495,58 @@ def _to_domain(row: FactRecordRow) -> FactRecord:
         status=FactStatus(row.status),
         valid_from=row.valid_from,
         source_candidate_id=row.source_candidate_id,
+        source_message_id=source_message_id,
         sensitivity=Sensitivity(row.sensitivity),
         valid_to=row.valid_to,
         supersedes_id=row.supersedes_id,
         superseded_by_id=row.superseded_by_id,
         confidence=row.confidence,
+    )
+
+
+def _commitment_values(commitment: Commitment) -> dict[str, object]:
+    return {
+        "commitment_id": commitment.commitment_id,
+        "tenant_id": commitment.tenant_id,
+        "workspace_id": commitment.workspace_id,
+        "conversation_id": commitment.conversation_id,
+        "created_by_identity_id": commitment.created_by_identity_id,
+        "created_by_channel_user_id": commitment.created_by_channel_user_id,
+        "debtor_channel_user_id": commitment.debtor_channel_user_id,
+        "debtor_label": commitment.debtor_label,
+        "creditor_channel_user_id": commitment.creditor_channel_user_id,
+        "creditor_label": commitment.creditor_label,
+        "obligation": commitment.obligation,
+        "source_message_id": commitment.source_message_id,
+        "source_quote": commitment.source_quote,
+        "status": commitment.status.value,
+        "requested_at": commitment.requested_at,
+        "confirmed_at": commitment.confirmed_at,
+        "completed_at": commitment.completed_at,
+        "completion_message_id": commitment.completion_message_id,
+        "completion_quote": commitment.completion_quote,
+    }
+
+
+def _to_commitment(row: CommitmentRow) -> Commitment:
+    return Commitment(
+        commitment_id=row.commitment_id,
+        tenant_id=row.tenant_id,
+        workspace_id=row.workspace_id,
+        conversation_id=row.conversation_id,
+        created_by_identity_id=row.created_by_identity_id,
+        created_by_channel_user_id=row.created_by_channel_user_id,
+        debtor_channel_user_id=row.debtor_channel_user_id,
+        debtor_label=row.debtor_label,
+        creditor_channel_user_id=row.creditor_channel_user_id,
+        creditor_label=row.creditor_label,
+        obligation=row.obligation,
+        source_message_id=row.source_message_id,
+        source_quote=row.source_quote,
+        status=CommitmentStatus(row.status),
+        requested_at=row.requested_at,
+        confirmed_at=row.confirmed_at,
+        completed_at=row.completed_at,
+        completion_message_id=row.completion_message_id,
+        completion_quote=row.completion_quote,
     )

@@ -73,6 +73,10 @@ def is_low_information(text: str | None) -> bool:
 
 
 class ParticipationReason(StrEnum):
+    GROUP_PAUSED = "group_paused"
+    GROUP_RESUMED = "group_resumed"
+    ADDRESSED_TO_OTHER = "addressed_to_other"
+    CONTINUATION_LIMIT = "continuation_limit"
     DIRECT_MESSAGE = "direct_message"
     DIRECT_MENTION = "direct_mention"
     REPLY_TO_AGENT = "reply_to_agent"
@@ -83,6 +87,7 @@ class ParticipationReason(StrEnum):
     QUIET_HOURS = "quiet_hours"
     BUDGET_EXHAUSTED = "budget_exhausted"
     NO_SIGNAL = "no_signal"
+    ACCESS_DENIED = "access_denied"
     #: **对话延续**（第二阶段新增）：她刚回过这个人，他接着说 → 该她。
     #:
     #: 真机实测的痛点：群里她答完一句，对方继续追问「你生气了吗」，她因为
@@ -175,7 +180,27 @@ def is_continuation(
         return False
     if context.consecutive_agent_replies >= max_turns:
         return False
-    return now - context.last_agent_reply_at <= window
+    return timedelta(0) <= now - context.last_agent_reply_at <= window
+
+
+class GroupControl(StrEnum):
+    PAUSE = "pause"
+    RESUME = "resume"
+
+
+def group_control(text: str | None) -> GroupControl | None:
+    """Only whole, explicit requests are controls, never quoted or negated fragments."""
+    body = re.sub(r"^(?:@[^\s]+\s+)+", "", (text or "").strip())
+    body = body.strip(" \t\r\n，。！？!?~～")
+    if re.fullmatch(
+        r"(?:你)?(?:先|暂时)?(?:潜水|别插嘴|不要插嘴|别插话|不要插话|别说话|不要说话)"
+        r"(?:一下|一会儿|一会)?(?:吧|了)?",
+        body,
+    ):
+        return GroupControl.PAUSE
+    if re.fullmatch(r"(?:你)?(?:可以说话了|可以出来了|不用潜水了|回来吧|恢复接话)", body):
+        return GroupControl.RESUME
+    return None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -310,6 +335,17 @@ class ParticipationPolicy:
         config = self._config
         cost = self.estimate_cost(signal.text)
 
+        if (
+            state.group_paused_until is not None
+            and now < state.group_paused_until
+            and not signal.is_direct_message
+            and not signal.mentioned
+            and not signal.replies_to_agent
+        ):
+            return self._deny(signal, ParticipationReason.GROUP_PAUSED, cost)
+        if signal.mentions_other and not signal.is_hard_directed:
+            return self._deny(signal, ParticipationReason.ADDRESSED_TO_OTHER, cost)
+
         # 配额是硬上限，排在最前：回复风暴（模型抽风、重试循环）不分
         # "对方有没有 @ 我"，一律拦。
         if quota is not None and not quota.allowed:
@@ -375,6 +411,15 @@ class ParticipationPolicy:
                 estimated_cost=cost,
                 confidence=1.0 if not continuation else 0.8,
             )
+
+        if (
+            turn is not None
+            and signal.sender_id == turn.partner_id
+            and turn.consecutive_agent_replies >= config.continuation_max_turns
+            and turn.last_agent_reply_at is not None
+            and timedelta(0) <= now - turn.last_agent_reply_at <= config.continuation_window
+        ):
+            return self._deny(signal, ParticipationReason.CONTINUATION_LIMIT, cost)
 
         if self._in_cooldown(state, now):
             return self._deny(signal, ParticipationReason.COOLDOWN, cost)

@@ -1,15 +1,75 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from nexus.modules.knowledge.application.conversation_memory import ConversationMemory
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord, FactStatus
 from nexus.shared.domain.errors import InvalidValueError
 from nexus.shared.domain.sensitivity import Sensitivity
 
 T0 = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
 LATER = T0 + timedelta(days=30)
+
+
+class ProfileIdentity:
+    async def resolve(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        display_name: str | None = None,
+    ) -> str:
+        return "p-alice"
+
+
+class ProfileFacts:
+    async def load_ledger(self, *, tenant_id: str, subject_identity_id: str) -> FactLedger:
+        return FactLedger(
+            facts=(
+                record(source_message_id="m1"),
+                record(
+                    fact_id="f2", predicate="favorite_food", value="火锅", source_message_id="m2"
+                ),
+            )
+        )
+
+    async def save(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str | None,
+        records: Sequence[FactRecord],
+    ) -> None:
+        raise AssertionError("Read-only profile rendering must not save facts")
+
+
+async def test_group_profile_and_evidence_have_identical_disclosure_scope() -> None:
+    memory = ConversationMemory(identity=ProfileIdentity(), facts=ProfileFacts())
+    rendered = await memory.describe(
+        tenant_id="t1",
+        channel_type="wechat",
+        channel_instance_id="i1",
+        channel_user_id="u1",
+        seen_at=T0,
+        include_sensitive=False,
+    )
+    evidence = await memory.evidence(
+        tenant_id="t1",
+        channel_type="wechat",
+        channel_instance_id="i1",
+        channel_user_id="u1",
+        seen_at=T0,
+        include_sensitive=False,
+    )
+    assert "北京" not in rendered
+    assert "北京" not in " ".join(text for _, text in evidence)
+    assert {ref for ref, _ in evidence} == {"fact:f2"}
 
 
 def record(**overrides: object) -> FactRecord:

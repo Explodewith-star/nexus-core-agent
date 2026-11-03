@@ -53,9 +53,14 @@ class ReceiveEventHandler:
         self,
         uow_factory: Callable[[], ConversationUnitOfWork],
         clock: Clock,
+        *,
+        social_enabled: bool = False,
+        agent_channel_user_id: str = "",
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
+        self._social_enabled = social_enabled
+        self._agent_channel_user_id = agent_channel_user_id
 
     async def handle(self, command: ReceiveEventCommand) -> Result[ReceiveEventResult, DomainError]:
         conversation_id = command.record.conversation_id
@@ -87,6 +92,21 @@ class ReceiveEventHandler:
 
                 if command.message is not None:
                     await uow.messages.add(conversation_id, command.message, command.content)
+                    if (
+                        self._social_enabled
+                        and self._agent_channel_user_id
+                        and command.message.sender_channel_user_id == self._agent_channel_user_id
+                    ):
+                        await uow.social.confirm(
+                            tenant_id=command.record.tenant_id,
+                            channel_type=command.record.channel_type,
+                            channel_instance_id=command.record.channel_instance_id,
+                            agent_id=self._agent_channel_user_id,
+                            conversation_id=conversation_id,
+                            message_id=command.message.message_id,
+                            occurred_at=command.message.occurred_at,
+                            content=command.content,
+                        )
 
                 for event in conversation.pull_events():
                     await uow.outbox.add(

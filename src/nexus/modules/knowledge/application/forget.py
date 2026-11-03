@@ -72,6 +72,16 @@ class VectorPurger(Protocol):
         ...
 
 
+class EpisodeForgetter(Protocol):
+    async def forget(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+    ) -> int: ...
+
+
 @dataclass(frozen=True, kw_only=True)
 class ForgetOutcome:
     request_id: int
@@ -83,6 +93,9 @@ class ForgetOutcome:
     failed_targets: tuple[str, ...] = ()
     deleted_facts: int = 0
     deleted_candidates: int = 0
+    deleted_commitments: int = 0
+    deleted_episodes: int = 0
+    deleted_social: int = 0
     deleted_vectors: int = 0
     error: str | None = None
 
@@ -108,6 +121,9 @@ class _Progress:
     """
 
     deleted_candidates: int = 0
+    deleted_commitments: int = 0
+    deleted_episodes: int = 0
+    deleted_social: int = 0
     deleted_vectors: int = 0
 
 
@@ -122,12 +138,16 @@ class ForgetExecutor:
         requests: ForgetRequestLog,
         audit: AuditTrail,
         clock: Clock,
+        episodes: EpisodeForgetter | None = None,
+        social: EpisodeForgetter | None = None,
     ) -> None:
         self._store = store
         self._vectors = vectors
         self._requests = requests
         self._audit = audit
         self._clock = clock
+        self._episodes = episodes
+        self._social = social
 
     async def execute(
         self,
@@ -183,7 +203,11 @@ class ForgetExecutor:
                 )
                 progress.failed.append(target.value)
             else:
-                if target in NOT_APPLICABLE:
+                if (
+                    target in NOT_APPLICABLE
+                    or (target is ForgetTarget.EPISODE and self._episodes is None)
+                    or (target is ForgetTarget.SOCIAL and self._social is None)
+                ):
                     progress.not_applicable.append(target.value)
                 else:
                     progress.completed.append(target.value)
@@ -214,6 +238,9 @@ class ForgetExecutor:
                     "failed_targets": list(progress.failed),
                     "deleted_facts": progress.facts.count,
                     "deleted_candidates": progress.deleted_candidates,
+                    "deleted_commitments": progress.deleted_commitments,
+                    "deleted_episodes": progress.deleted_episodes,
+                    "deleted_social": progress.deleted_social,
                     "deleted_vectors": progress.deleted_vectors,
                 },
                 occurred_at=now,
@@ -226,6 +253,7 @@ class ForgetExecutor:
             status=status,
             facts=progress.facts.count,
             candidates=progress.deleted_candidates,
+            commitments=progress.deleted_commitments,
             vectors=progress.deleted_vectors,
             failed=progress.failed,
         )
@@ -237,6 +265,9 @@ class ForgetExecutor:
             failed_targets=tuple(progress.failed),
             deleted_facts=progress.facts.count,
             deleted_candidates=progress.deleted_candidates,
+            deleted_commitments=progress.deleted_commitments,
+            deleted_episodes=progress.deleted_episodes,
+            deleted_social=progress.deleted_social,
             deleted_vectors=progress.deleted_vectors,
         )
 
@@ -250,6 +281,22 @@ class ForgetExecutor:
         progress: _Progress,
     ) -> None:
         if target in NOT_APPLICABLE:
+            return
+        if target is ForgetTarget.SOCIAL:
+            if self._social is not None:
+                progress.deleted_social = await self._social.forget(
+                    tenant_id=tenant_id,
+                    subject_identity_id=request.subject_identity_id,
+                    predicates=request.predicates,
+                )
+            return
+        if target is ForgetTarget.EPISODE:
+            if self._episodes is not None:
+                progress.deleted_episodes = await self._episodes.forget(
+                    tenant_id=tenant_id,
+                    subject_identity_id=request.subject_identity_id,
+                    predicates=request.predicates,
+                )
             return
 
         # 结构化事实与历史版本由同一条 DELETE 一起清掉（按主体+谓词，不按状态筛）。
@@ -266,6 +313,14 @@ class ForgetExecutor:
 
         if target is ForgetTarget.PENDING_CANDIDATE:
             progress.deleted_candidates = await self._store.delete_candidates(
+                tenant_id=tenant_id,
+                subject_identity_id=request.subject_identity_id,
+                predicates=request.predicates,
+            )
+            return
+
+        if target is ForgetTarget.COMMITMENT:
+            progress.deleted_commitments = await self._store.delete_commitments(
                 tenant_id=tenant_id,
                 subject_identity_id=request.subject_identity_id,
                 predicates=request.predicates,

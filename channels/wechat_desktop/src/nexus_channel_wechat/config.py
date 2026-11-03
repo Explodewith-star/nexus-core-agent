@@ -43,7 +43,13 @@ class ChannelConfig:
 
     self_wxid: str = ""
     whitelist: tuple[str, ...] = field(default_factory=tuple)
+    owner_channel_user_id: str = ""
+    internal_api_token: str = ""
+    access_policy_refresh_seconds: float = 30.0
+    access_policy_max_stale_seconds: float = 300.0
     wechatauto_path: str = ""
+    vision_enabled: bool = False
+    media_key_file: str = ""
 
     #: 模拟打字速度（字/秒）。vendor 用「剪贴板 + Ctrl+V」一次性粘贴，
     #: 从客户端看是"输入框突然出现一整段文字"，与真人逐字输入差异极大。
@@ -66,6 +72,18 @@ class ChannelConfig:
             raise ValueError("typing_speed_cps 不能为负")
         if self.typing_max_seconds < 0:
             raise ValueError("typing_max_seconds 不能为负")
+        if self.access_policy_refresh_seconds <= 0:
+            raise ValueError("access_policy_refresh_seconds 必须为正")
+        if self.access_policy_max_stale_seconds < self.access_policy_refresh_seconds:
+            raise ValueError("access_policy_max_stale_seconds 不能小于刷新间隔")
+        if self.internal_api_token and len(self.internal_api_token) < 32:
+            raise ValueError("NEXUS_INTERNAL_API_TOKEN 至少需要 32 个字符")
+        if self.owner_channel_user_id and not self.internal_api_token:
+            raise ValueError(
+                "设置 NEXUS_OWNER_CHANNEL_USER_ID 时必须同时设置 NEXUS_INTERNAL_API_TOKEN"
+            )
+        if self.vision_enabled and not self.internal_api_token:
+            raise ValueError("图片理解必须配置 NEXUS_INTERNAL_API_TOKEN")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> ChannelConfig:
@@ -109,7 +127,14 @@ class ChannelConfig:
             restore_foreground=get("RESTORE_FOREGROUND", "true").lower() in {"1", "true", "yes"},
             self_wxid=get("SELF_WXID"),
             whitelist=whitelist,
+            owner_channel_user_id=source.get("NEXUS_OWNER_CHANNEL_USER_ID", "").strip(),
+            internal_api_token=source.get("NEXUS_INTERNAL_API_TOKEN", "").strip(),
+            access_policy_refresh_seconds=float(get_or("ACCESS_POLICY_REFRESH_SECONDS", "30")),
+            access_policy_max_stale_seconds=float(get_or("ACCESS_POLICY_MAX_STALE_SECONDS", "300")),
             wechatauto_path=get("WECHATAUTO_PATH"),
+            vision_enabled=source.get("NEXUS_VISION_ENABLED", "false").lower()
+            in {"1", "true", "yes"},
+            media_key_file=get("MEDIA_KEY_FILE"),
             typing_speed_cps=float(get_or("TYPING_SPEED_CPS", "4.0")),
             typing_max_seconds=float(get_or("TYPING_MAX_SECONDS", "90")),
             breaker_failures=int(get_or("BREAKER_FAILURES", "3")),

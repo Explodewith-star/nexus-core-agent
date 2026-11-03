@@ -24,6 +24,7 @@ from enum import StrEnum
 from nexus.modules.conversation.application.ports import ConversationUnitOfWork
 from nexus.shared.application.clock import Clock
 from nexus.shared.domain.base import ValueObject
+from nexus.shared.domain.time import local_day_start
 
 #: 同一个人在这个窗口内只回应一次。
 NUDGE_COOLDOWN = timedelta(minutes=5)
@@ -40,20 +41,20 @@ NUDGE_DECLINE_WINDOW = timedelta(minutes=30)
 #: 俏皮感，但没有合规尾巴。
 NUDGE_REPLIES: tuple[str, ...] = (
     "哎，我在这儿呢",
-    "手都拍红了",
-    "再拍我原地装睡",
+    "尾巴被你拍到了",
+    "再拍我就把尾巴藏起来",
     "你再拍，我就当你在叫我起床了",
     "拍这么勤，是有什么话想说吗",
     "拍我干嘛，想我了？",
-    "听到了听到了，两只耳朵都听到了",
+    "听到了，小鲸鱼上线",
 )
 
 #: 被拍太多次之后的"玩笑式拒收"。
 NUDGE_DECLINES: tuple[str, ...] = (
     "手不酸吗，歇会儿",
-    "再拍我要装死了啊",
+    "再拍尾巴就不给摸了",
     "你再这样我要生气了，真的（并没有）",
-    "拍我一下我少一条命，你还挺会玩",
+    "尾巴都快被你拍成螺旋桨了",
     "知道了知道了，我在呢，别拍了",
 )
 
@@ -202,5 +203,4 @@ class NudgeResponder:
 
 
 def _day_start(now: datetime, utc_offset_hours: float) -> datetime:
-    shift = timedelta(hours=utc_offset_hours)
-    return (now + shift).replace(hour=0, minute=0, second=0, microsecond=0) - shift
+    return local_day_start(now, utc_offset_hours=utc_offset_hours)

@@ -62,16 +62,30 @@ conversation（会话）
 ├─ autonomy_budgets       ⬜ 0002
 └─ chat_actions           ⬜ 0002   决策与行为的审计流
 
+conversation（情节记忆扩展，64bbce645b21）
+├─ episode_records        有来源、时间、主体与披露等级的事件
+├─ episode_sources        实际用户确认来源，message_id 唯一
+├─ episode_source_blocks  不含正文的私密/过期/遗忘阻断标记
+├─ episode_privacy        原会话原用户的保密声明
+└─ episode_usage          不含正文的实际分类调用用量与成本
+
 knowledge（知识）
 ├─ fact_records           ⬜ 0003
 ├─ memory_candidates      ⬜ 0003
 ├─ forget_requests        ⬜ 0003
-└─ embeddings             ⬜ 0003
+├─ embeddings             ⬜ 0003
+└─ commitment_records     ⬜ fdf0c3a9615b / 1d014271ae20  当前会话内确认的承诺账本
 
 identity（身份）
 ├─ persons                ⬜ 0004
 ├─ channel_identities     ⬜ 0004
 └─ identity_aliases       ⬜ 0004
+
+access（权限与准入）
+├─ access_roles           ⬜ 0008   谁有资格下指令（creator / operator；缺席即 member）
+├─ chat_grants            ⬜ 0008   她能跟谁说话（allow / deny，同一会话至多一条 active）
+├─ admin_commands         ⬜ 0008   指令提议与确认（单次消费，见《权限与准入 AC1–AC8》）
+└─ access_policy_state    ⬜ 0008   初始化标记、allowlist_enabled、频率熔断与策略版本/ETag
 
 governance（治理）
 ├─ consent_ledger         ⬜ 0004
@@ -96,6 +110,11 @@ shared（跨模块）
 | `0004_reason_code_and_indexes` | `chat_actions.model_reason` + 两个扫描索引 | P4-R13 ✅ |
 | `0004_identity_governance` | `persons` / `channel_identities` / `identity_aliases` / `consent_ledger` / `audit_log` / `channel_instances` | P4-R4、P7-R5 |
 | `0005_platform` | `external_resource_mapping` / `cost_ledger` | P4-R8、P6-R3 |
+| `0008_access_control` | `access_roles` / `chat_grants` / `admin_commands` / `access_policy_state` | AC-1（见《权限与准入 AC1–AC8》） |
+| `fdf0c3a9615b` | 候选来源消息 + 会话内承诺账本 | 记忆归属与欠账记录 |
+| `1d014271ae20` | 承诺完成来源 | 承诺状态可追溯 |
+| `fdf0c3a9615b` | 候选来源消息 + 会话内承诺账本 | 记忆归属与欠账记录 |
+| `1d014271ae20` | 承诺完成来源 | 承诺状态可追溯 |
 
 **先做 0002 与 0003** —— 它们对应已写完的领域代码，边写边验证。
 
@@ -215,7 +234,8 @@ CREATE TABLE memory_candidates (
     source_kind         TEXT        NOT NULL,
     trust_level         SMALLINT    NOT NULL,   -- 0..5，与 TrustLevel 对应
     stated_by_identity_id TEXT,
-    source_ref          TEXT,
+    source_message_id   TEXT,       -- 0009；旧行为空，新候选必须提供当前说话人的消息 ID
+    source_ref          TEXT,       -- 来源会话 ID
     text_snippet        TEXT,
     sensitivity         TEXT        NOT NULL DEFAULT 'internal',
     occurred_at         TIMESTAMPTZ NOT NULL,
@@ -234,6 +254,38 @@ CREATE INDEX ix_memory_candidates_pending
 ```
 
 **为什么 `validation_reasons` 用 `TEXT[]` 而不是 JSONB**：它是有限的枚举值列表，数组可以直接 `WHERE 'negation_detected' = ANY(validation_reasons)` 查询，JSONB 做不到。
+
+### 3.4.1 `commitment_records`（`fdf0c3a9615b` / `1d014271ae20`）
+
+只保存用户明确要求且**二次确认**的承诺；记录按 `conversation_id` 隔离，群聊记录不会被其它群或私聊检索。`source_message_id` 与 `source_quote` 追溯原始请求；完成状态另记确认完成的消息来源。
+
+```sql
+CREATE TABLE commitment_records (
+    commitment_id             TEXT PRIMARY KEY,
+    tenant_id                 TEXT NOT NULL,
+    workspace_id              TEXT,
+    conversation_id           TEXT NOT NULL,
+    created_by_identity_id    TEXT NOT NULL REFERENCES channel_identities(identity_id) ON DELETE CASCADE,
+    created_by_channel_user_id TEXT NOT NULL,
+    debtor_channel_user_id    TEXT,
+    debtor_label              TEXT NOT NULL,
+    creditor_channel_user_id  TEXT,
+    creditor_label            TEXT NOT NULL,
+    obligation                TEXT NOT NULL,
+    source_message_id         TEXT NOT NULL,
+    source_quote              TEXT NOT NULL,
+    status                    TEXT NOT NULL,
+    requested_at              TIMESTAMPTZ NOT NULL,
+    confirmed_at              TIMESTAMPTZ,
+    completed_at              TIMESTAMPTZ,
+    completion_message_id     TEXT,
+    completion_quote          TEXT,
+    created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+`awaiting_confirmation` 记录不进入 Prompt；仅由原发起人在 TTL 内回复确认才转为 `open`。用“结清：谁欠谁：事项”匹配唯一未完成记录后，状态转为 `completed` 并保存完成来源。遗忘按创建者身份物理删除其记录；`conversation_id` 是检索与披露的硬边界。
 
 ### 3.5 `forget_requests`（0003）
 
@@ -378,7 +430,94 @@ CREATE TABLE channel_instances (
 
 ---
 
+### 3.10 `access_roles` / `chat_grants` / `admin_commands` / `access_policy_state`（0008）
+
+权限与准入的四张表由 `access` 模块拥有。迁移只建结构；创造者绑定与旧环境白名单的一次性导入由启动事务完成，
+数据库之后是名单策略的权威来源。
+
+```text
+access_roles(
+    role_id TEXT PK, tenant_id TEXT NOT NULL, channel_instance_id TEXT NOT NULL,
+    channel_user_id TEXT NOT NULL, identity_id TEXT NOT NULL,
+    role TEXT CHECK (creator | operator), source TEXT CHECK (bootstrap | command | cli),
+    granted_by TEXT NULL, granted_at TIMESTAMPTZ NOT NULL, revoked_at TIMESTAMPTZ NULL
+)
+
+chat_grants(
+    grant_id TEXT PK, tenant_id TEXT NOT NULL, channel_instance_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL, kind TEXT CHECK (direct | group),
+    effect TEXT CHECK (allow | deny), display_name TEXT NULL,
+    source TEXT CHECK (seed_env | command | cli), created_by TEXT NULL,
+    created_at TIMESTAMPTZ NOT NULL, revoked_at TIMESTAMPTZ NULL, revoked_by TEXT NULL
+)
+
+admin_commands(
+    command_id TEXT PK, tenant_id TEXT NOT NULL, channel_instance_id TEXT NOT NULL,
+    actor_type TEXT CHECK (channel_user | console_user), actor_identity_id TEXT NOT NULL,
+    actor_channel_user_id TEXT NULL, conversation_id TEXT NOT NULL, source_message_id TEXT NOT NULL,
+    action TEXT NOT NULL, target_chat_id TEXT NULL, target_kind TEXT NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb, status TEXT NOT NULL, resolution TEXT NULL,
+    requested_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+    resolved_at TIMESTAMPTZ NULL, resolved_by_message_id TEXT NULL
+)
+
+access_policy_state(
+    tenant_id TEXT, channel_instance_id TEXT,  -- composite PK
+    bootstrap_complete BOOLEAN NOT NULL DEFAULT false,
+    allowlist_enabled BOOLEAN NOT NULL DEFAULT false,
+    admin_blocked_until TIMESTAMPTZ NULL,
+    version INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)
+```
+
+`access_roles`、`chat_grants` 各以部分唯一索引保证同一主体至多一条 active 记录；
+`admin_commands` 以来源消息唯一键、待确认命令唯一索引和 `resolved_by_message_id` 唯一索引分别保证提议、
+待确认与确认消息幂等。有效期、角色、来源、动作、状态及会话类型均由数据库 CHECK 约束。
+确认消费、名单/角色变更、审计和策略版本递增在一个事务内完成。详细能力矩阵见
+[权限与准入 AC1–AC8](20-会话能力/全渠道智能会话Agent平台_权限与准入_AC1-AC8.md)。
+
+---
+
 ## 4. 跨表约定
+
+### P5-R7 情节记忆补充
+
+事件属于 conversation，不把临时饮食写入稳定偏好，不在 knowledge 读取 messages。
+`episode_records`：主键 `episode_id`，保存租户/渠道类型/实例、subject identity/渠道用户、
+来源会话、来源消息、可选助手问题、原文/问题打码副本、日期锚点、写入/最后确认时间、
+确认次数、category、visibility、expires_at。确认次数限定 1–8，时间不得倒退；
+类别闭集 meal/leisure/significant/other，可见性 public/private。
+按主体、身份与到期时间建索引；来源 FK 在删除原消息/会话时 CASCADE。
+
+`episode_sources` 用 `message_id` 主键保证一条来源不重复强化，事件 FK CASCADE。
+`episode_source_blocks` 只保存 message_id、tenant_id 与 private/expired/forgotten 机器码；
+阻断优先级不从过期/遗忘降回 private，防止旧消息复活。
+`episode_privacy` 主键为会话与渠道用户二元组，保密声明仅由原用户解除，解除不更新旧秘密。
+`episode_usage` 保存模型、三项 token 用量、整数微美元成本和调用时钟，
+包含未形成事件的调用；无原文，纳入预算/统计/trace，遗忘不删除成本审计。
+
+`embeddings.object_type` 增加应用使用值 episode；仍含 model_id/revision 参与唯一键。
+清理事件与来源/派生回复向量在同一事务内完成。自然清理保留无内容来源阻断，
+显式遗忘同样阻断原用户消息和原会话的 Agent 旧回复，不能从原文/复述再次检索。
+详细边界见[情节记忆与情境披露](20-会话能力/全渠道智能会话Agent平台_情节记忆与情境披露_P5-R7.md)。
+
+### W6-R1 微信社交补充（21c045e7ae9f）
+
+- `social_names`：消息来源 FK/主键，租户/渠道/实例/Agent/用户/原会话、称呼、
+  accepted/private、来源时钟。非空拒绝名称是禁止项，空名称拒绝表示整体撤回；
+  读取使用消息三元游标，私聊名称不会进入群。
+- `social_relationships`：tenant/type/instance/agent/user 五元主键，
+  familiarity/warmth/attitude、有效对话段次数、最近实采互动和冷落截止时间。
+  范围与计数由 CHECK 守卫；旧作用域不明确的状态不继承。
+- `social_deliveries`：response_id 主键，目标消息与原会话 FK，同作用域人物、
+  实发 parts、已回采 ID、appraisal、入队/确认时钟及 pending/delivered/expired 闭集。
+  只有分条全量实际回采才更新关系，与入站消息同事务；确认/到期后清匹配正文。
+- 删会话/消息级联删除相关命名与交付来源记录，不擅自把跨会话关系当会话所有物。
+  主体遗忘则按身份完整作用域删除关系、命名、待确认与私密印象，
+  并清理含被忘名称的消息/事件向量与来源事件，阻断旧消息召回复活。
+  成本审计保留，原始消息不做无差别删除。
+
+详见[可信身份与微信社交学习](20-会话能力/全渠道智能会话Agent平台_可信身份与微信社交学习_W6-R1.md)。
 
 ### 4.1 时间语义
 
@@ -396,6 +535,7 @@ valid_from    事实生效时间（可用于回填历史）
 |---|---|---|
 | `fact_records` | **物理删除**（遗忘请求） | 残留即可被检索到，等于没删 |
 | `memory_candidates` | **物理删除** | 同上 |
+| `commitment_records` | **物理删除**（按创建者身份；支持谓词 `commitment`） | 承诺来源和参与者信息属于用户记忆 |
 | `embeddings` | **物理删除** | 同上 |
 | `conversations` | 软删除（`deleted_at`） | 需要保留消息链完整性 |
 | `audit_log` | **永不删除** | 遗忘本身必须留痕 |

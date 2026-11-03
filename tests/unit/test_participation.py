@@ -6,16 +6,20 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.participation import (
+    GroupControl,
     ParticipationConfig,
     ParticipationPolicy,
     ParticipationReason,
     ParticipationSignal,
+    TurnContext,
+    group_control,
+    is_continuation,
     is_low_information,
 )
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
@@ -24,10 +28,76 @@ from nexus.modules.conversation.domain.world_state import (
     AgentAction,
     ConversationState,
 )
+from nexus.shared.application.clock import BEIJING
 
-T0 = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
+T0 = datetime(2026, 10, 30, 12, 0, tzinfo=BEIJING)
 EMPTY = ConversationState()
 RICH = AutonomyBudget.full(T0, AutonomyRules(max_energy=100))
+
+
+@pytest.mark.parametrize(
+    "text", ["你先潜水吧", "别插嘴", "@小鲸鱼\u2005先别说话", "暂时不要插话了"]
+)
+def test_explicit_whole_group_pause_control(text: str) -> None:
+    assert group_control(text) is GroupControl.PAUSE
+
+
+@pytest.mark.parametrize("text", ["可以说话了", "@小鲸鱼\u2005不用潜水了", "恢复接话"])
+def test_explicit_group_resume_control(text: str) -> None:
+    assert group_control(text) is GroupControl.RESUME
+
+
+@pytest.mark.parametrize(
+    "text", ["我去潜水了", "他说别插嘴", "不要潜水", "你别潜水", "潜水是什么", "“别插嘴”"]
+)
+def test_discussion_of_pause_is_not_a_control(text: str) -> None:
+    assert group_control(text) is None
+
+
+def test_group_pause_blocks_interest_and_continuation_but_not_explicit_calls() -> None:
+    state = ConversationState(group_paused_until=T0 + timedelta(minutes=30))
+    policy = ParticipationPolicy()
+    turn = TurnContext(last_agent_reply_at=T0, partner_id="u1", consecutive_agent_replies=1)
+    for sig in (signal(interest_score=1), signal(sender_id="u1"), signal(proactive=True)):
+        decision = policy.decide(sig, state, RICH, T0, turn=turn)
+        assert not decision.should_reply
+        assert decision.reason is ParticipationReason.GROUP_PAUSED
+    for sig in (
+        signal(mentioned=True),
+        signal(replies_to_agent=True),
+        signal(is_direct_message=True),
+    ):
+        assert policy.decide(sig, state, RICH, T0).should_reply
+    assert policy.decide(
+        signal(interest_score=1), state, RICH, T0 + timedelta(minutes=30)
+    ).should_reply
+
+
+def test_third_dialogue_turn_cannot_restart_as_interest() -> None:
+    turn = TurnContext(last_agent_reply_at=T0, partner_id="u1", consecutive_agent_replies=3)
+    policy = ParticipationPolicy()
+    result = policy.decide(signal(sender_id="u1", interest_score=1), EMPTY, RICH, T0, turn=turn)
+    assert result.reason is ParticipationReason.CONTINUATION_LIMIT
+    assert not result.should_reply
+    assert policy.decide(
+        signal(sender_id="u1", mentioned=True), EMPTY, RICH, T0, turn=turn
+    ).should_reply
+
+
+def test_other_recipient_blocks_even_high_interest_but_explicit_self_mention_wins() -> None:
+    policy = ParticipationPolicy()
+    result = policy.decide(signal(mentions_other=True, interest_score=1), EMPTY, RICH, T0)
+    assert result.reason is ParticipationReason.ADDRESSED_TO_OTHER
+    assert not result.should_reply
+    assert policy.decide(signal(mentions_other=True, mentioned=True), EMPTY, RICH, T0).should_reply
+
+
+def test_future_agent_reply_cannot_authorize_continuation() -> None:
+    assert not is_continuation(
+        speaker_id="u1",
+        now=T0,
+        context=TurnContext(last_agent_reply_at=T0 + timedelta(seconds=1), partner_id="u1"),
+    )
 
 
 def signal(**overrides: object) -> ParticipationSignal:
@@ -131,6 +201,25 @@ def test_quiet_hours_block_until_directed() -> None:
     night = T0.replace(hour=23)
 
     assert decide(policy, signal(occurred_at=night), now=night) is ParticipationReason.QUIET_HOURS
+
+
+def test_beijing_noon_is_outside_quiet_hours() -> None:
+    policy = ParticipationPolicy(
+        ParticipationConfig(
+            quiet_hours=QuietHours(start_hour=23, end_hour=8),
+            group_interest_threshold=0.5,
+        )
+    )
+    noon = datetime(2026, 10, 30, 12, 0, tzinfo=BEIJING)
+
+    assert (
+        decide(
+            policy,
+            signal(text="中午吃火锅算了", interest_score=0.8),
+            now=noon,
+        )
+        is ParticipationReason.INTEREST_MATCH
+    )
 
 
 def test_low_information_in_group() -> None:

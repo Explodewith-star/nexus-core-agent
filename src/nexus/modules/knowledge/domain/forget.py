@@ -24,6 +24,9 @@ class ForgetTarget(StrEnum):
     SUMMARY = "summary"
     CACHE = "cache"
     PENDING_CANDIDATE = "pending_candidate"
+    COMMITMENT = "commitment"
+    EPISODE = "episode"
+    SOCIAL = "social"
     AUDIT_NOTE = "audit_note"
 
 
@@ -38,6 +41,9 @@ DEFAULT_TARGETS: frozenset[ForgetTarget] = frozenset(
         ForgetTarget.SUMMARY,
         ForgetTarget.CACHE,
         ForgetTarget.PENDING_CANDIDATE,
+        ForgetTarget.COMMITMENT,
+        ForgetTarget.EPISODE,
+        ForgetTarget.SOCIAL,
     }
 )
 

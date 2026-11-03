@@ -76,6 +76,75 @@ async def test_no_claims_means_gate_stays_out() -> None:
     assert outcome.error is None
 
 
+@pytest.mark.parametrize(
+    "proposal",
+    ["我可以叫你阿林吗？", "叫你小林可以吗？", "我想叫你小林，可以吗？"],
+)
+async def test_name_proposal_fragment_is_not_a_claim_about_existing_user_identity(
+    proposal: str,
+) -> None:
+    text = "叫你" + ("阿林" if "阿林" in proposal else "小林")
+    draft = proposal + "\n不过刚那事我还没消气，这称呼算我给你面子。"
+    outcome = await extract(
+        StubLlm(payload({"subject": "peer", "text": text, "refs": [], "supported": False})),
+        reply=draft,
+        evidence=(),
+    )
+    assert outcome.claims == ()
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "你之前让我叫你阿林。",
+        "我可以叫你阿林吗？\n你昨天让我叫你阿林。",
+        "我可以叫你阿林吗？你住在成都。",
+    ],
+)
+async def test_proposed_name_does_not_exempt_history_or_adjacent_user_facts(draft: str) -> None:
+    text = "你住在成都" if "成都" in draft else "叫你阿林"
+    outcome = await extract(
+        StubLlm(payload({"subject": "peer", "text": text, "refs": [], "supported": False})),
+        reply=draft,
+        evidence=(),
+    )
+    assert len(outcome.claims) == 1
+    assert outcome.claims[0].verification is ClaimVerification.UNSUPPORTED
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "本鲸鱼娘这是标准体型",
+        "本小姐只是体积比较有安全感",
+        "我的尾巴都竖起来了",
+        "我尾巴被你拍到了",
+    ],
+)
+async def test_new_whale_self_imagery_is_exempt_even_when_model_mislabels(text: str) -> None:
+    outcome = await extract(
+        StubLlm(payload({"subject": "peer", "text": text, "refs": [], "supported": False})),
+        reply=text,
+    )
+    assert outcome.claims == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "你昨天吃了番茄锅，本鲸鱼娘记得",
+        "你说你的猫尾巴受伤了",
+    ],
+)
+async def test_whale_reference_does_not_exempt_user_history(text: str) -> None:
+    outcome = await extract(
+        StubLlm(payload({"subject": "peer", "text": text, "refs": [], "supported": False})),
+        reply=text,
+    )
+    assert len(outcome.claims) == 1
+    assert outcome.claims[0].verification is ClaimVerification.UNSUPPORTED
+
+
 async def test_llm_failure_does_not_block_anything() -> None:
     outcome = await extract(StubLlm(LlmCallError("boom", retryable=True)), reply="随便说点什么")
 

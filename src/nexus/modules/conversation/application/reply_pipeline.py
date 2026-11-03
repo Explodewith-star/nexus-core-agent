@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from nexus.modules.conversation.application.prompt import StableBlocks
@@ -42,7 +42,7 @@ from nexus.modules.conversation.domain.participation import (
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
-from nexus.shared.application.llm import LlmUsage
+from nexus.shared.application.llm import LlmImage, LlmUsage
 from nexus.shared.application.result import Ok, Result
 from nexus.shared.domain.errors import DomainError
 from nexus.shared.domain.sensitivity import Sensitivity
@@ -50,6 +50,8 @@ from nexus.shared.domain.sensitivity import Sensitivity
 
 @dataclass(frozen=True, kw_only=True)
 class ReplyPipelineCommand:
+    images: tuple[LlmImage, ...] = ()
+    image_error: str = ""
     conversation_id: str
     message: IncomingMessage
     signal: ParticipationSignal
@@ -91,6 +93,8 @@ class ReplyPipelineCommand:
 
     默认 ``False``：HTTP 调试入口这类不经心智模型的调用方保持原来的输出契约。
     """
+    partner: str = ""
+    """本轮对端的可信角色上下文，位于动态 Prompt 段。"""
     turn: TurnContext | None = None
     """这个会话里"上一轮是谁在跟她说"。对话延续判定要它（第二阶段）。"""
     stonewalled: bool = False
@@ -175,9 +179,28 @@ class ReplyPipeline:
         if not decision.should_reply:
             return Ok(ReplyOutcome(decision=decision))
 
+        if command.image_error:
+            outcome = _forced_outcome(replace(command, forced_reply=command.image_error))
+            return Ok(
+                replace(
+                    outcome,
+                    decision=decision,
+                    draft=replace(outcome.draft, reason="media_unavailable")
+                    if outcome.draft is not None
+                    else None,
+                )
+            )
+
+        return await self.generate(command, decision=decision)
+
+    async def generate(
+        self, command: ReplyPipelineCommand, *, decision: ParticipationDecision
+    ) -> Result[ReplyOutcome, DomainError]:
+        """Generate against an existing decision without re-running participation."""
         generated = await self._generator.generate(
             GenerateReplyCommand(
                 conversation_id=command.conversation_id,
+                images=command.images,
                 message=command.message,
                 decision=decision,
                 stable=command.stable,
@@ -189,6 +212,7 @@ class ReplyPipeline:
                 addressed_to=command.addressed_to,
                 batch_size=command.batch_size,
                 mind=command.mind,
+                partner=command.partner,
                 preference=command.preference,
                 extra_instruction=command.extra_instruction,
                 collect_thought=command.collect_thought,

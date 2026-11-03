@@ -1,0 +1,733 @@
+"""Scoped names and delivery-confirmed relationships, all within the caller's transaction."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime, timedelta
+from typing import Any
+
+import structlog
+from sqlalchemy import (
+    Text,
+    and_,
+    bindparam,
+    cast,
+    delete,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    tuple_,
+    update,
+)
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from nexus.modules.conversation.application.mind import REFLECTION_INJECT_LIMIT
+from nexus.modules.conversation.application.social import SocialContext
+from nexus.modules.conversation.domain.mind import (
+    Reflection,
+    Relationship,
+    count_hostility,
+    parse_appraisal,
+)
+from nexus.modules.conversation.domain.social import (
+    SOCIAL_RULES,
+    SocialScope,
+    confirmed_relationship,
+    name_directive,
+    proposed_name,
+)
+from nexus.modules.conversation.infrastructure.models import (
+    AgentReflectionRow,
+    ConversationRow,
+    EpisodeRow,
+    EpisodeSourceBlockRow,
+    EpisodeSourceRow,
+    MessageRow,
+    RelationshipStateRow,
+    SocialDeliveryRow,
+    SocialNameRow,
+    SocialRelationshipRow,
+)
+from nexus.modules.knowledge.api import redact_memory_text
+from nexus.shared.domain.errors import InvalidValueError
+
+LOGGER = structlog.get_logger(__name__)
+
+
+def _text(content: Mapping[str, Any]) -> str:
+    parts = content.get("parts", [])
+    if not isinstance(parts, list):
+        return ""
+    return (
+        "\n".join(
+            part["text"]
+            for part in parts
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        )
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+    )
+
+
+def _key(scope: SocialScope) -> dict[str, str]:
+    return {
+        "tenant_id": scope.tenant_id,
+        "channel_type": scope.channel_type,
+        "channel_instance_id": scope.channel_instance_id,
+        "agent_id": scope.agent_id,
+        "user_id": scope.user_id,
+    }
+
+
+def _relationship(row: SocialRelationshipRow | RelationshipStateRow | None) -> Relationship:
+    if row is None:
+        return Relationship()
+    return Relationship(
+        familiarity=row.familiarity,
+        warmth=row.warmth,
+        attitude=row.attitude,
+        interaction_count=row.interaction_count,
+        last_interaction_at=row.last_interaction_at,
+        stonewalled_until=row.stonewalled_until,
+    )
+
+
+async def _observed_scopes(session: AsyncSession, user_id: str) -> list[tuple[str, str, str]]:
+    rows = (
+        await session.execute(
+            select(
+                ConversationRow.tenant_id,
+                ConversationRow.channel_type,
+                ConversationRow.channel_instance_id,
+            )
+            .join(MessageRow, MessageRow.conversation_id == ConversationRow.conversation_id)
+            .where(MessageRow.sender_channel_user_id == user_id)
+            .distinct()
+            .limit(2)
+        )
+    ).all()
+    return [(row[0], row[1], row[2]) for row in rows]
+
+
+class SqlSocialRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def _state(self, scope: SocialScope) -> SocialRelationshipRow:
+        key = _key(scope)
+        await self._session.execute(
+            pg_insert(SocialRelationshipRow)
+            .values(**key, familiarity=0, warmth=0, attitude=0, interaction_count=0)
+            .on_conflict_do_nothing()
+        )
+        row = await self._session.get(SocialRelationshipRow, key, with_for_update=True)
+        if row is None:
+            raise InvalidValueError("社交状态初始化后未找到对应记录")
+        # Preserve legacy familiarity only when the old user's observed scope is unambiguous.
+        if row.interaction_count == 0 and row.last_interaction_at is None:
+            forgotten = await self._session.scalar(
+                select(
+                    exists().where(
+                        MessageRow.sender_channel_user_id == scope.user_id,
+                        MessageRow.conversation_id == ConversationRow.conversation_id,
+                        ConversationRow.tenant_id == scope.tenant_id,
+                        ConversationRow.channel_type == scope.channel_type,
+                        ConversationRow.channel_instance_id == scope.channel_instance_id,
+                        EpisodeSourceBlockRow.message_id == MessageRow.message_id,
+                        EpisodeSourceBlockRow.reason_code == "forgotten",
+                    )
+                )
+            )
+            legacy = await self._session.get(RelationshipStateRow, (scope.agent_id, scope.user_id))
+            if legacy is not None and not forgotten:
+                scopes = await _observed_scopes(self._session, scope.user_id)
+                if scopes == [(scope.tenant_id, scope.channel_type, scope.channel_instance_id)]:
+                    for field in (
+                        "familiarity",
+                        "warmth",
+                        "attitude",
+                        "interaction_count",
+                        "last_interaction_at",
+                        "stonewalled_until",
+                    ):
+                        setattr(row, field, getattr(legacy, field))
+                else:
+                    LOGGER.warning("social.legacy_scope_ambiguous", agent_id=scope.agent_id)
+        return row
+
+    async def context(
+        self, scope: SocialScope, *, message_ids: Sequence[str], at: datetime
+    ) -> SocialContext:
+        await self._session.flush()
+        conversation = await self._session.get(ConversationRow, scope.conversation_id)
+        if (
+            conversation is None
+            or (conversation.tenant_id, conversation.channel_type, conversation.channel_instance_id)
+            != (scope.tenant_id, scope.channel_type, scope.channel_instance_id)
+            or (conversation.kind == "direct") != scope.direct
+        ):
+            raise InvalidValueError("社交上下文与真实会话范围不匹配")
+        messages = (
+            await self._session.scalars(
+                select(MessageRow)
+                .where(MessageRow.message_id.in_(message_ids))
+                .order_by(
+                    MessageRow.occurred_at,
+                    func.coalesce(MessageRow.channel_sequence, -1),
+                    MessageRow.message_id,
+                )
+            )
+        ).all()
+        for message in messages:
+            await self._observe_name(scope, message, at=at)
+        state = await self._state(scope)
+        relationship = _relationship(state).settle(now=at)
+        name_events = (
+            await self._session.scalars(
+                select(SocialNameRow)
+                .join(MessageRow, SocialNameRow.source_message_id == MessageRow.message_id)
+                .where(
+                    *[getattr(SocialNameRow, key) == value for key, value in _key(scope).items()],
+                    or_(
+                        SocialNameRow.conversation_id == scope.conversation_id,
+                        and_(SocialNameRow.private.is_(True), literal(scope.direct)),
+                    ),
+                    or_(SocialNameRow.private.is_(False), literal(scope.direct)),
+                    SocialNameRow.occurred_at <= at,
+                    tuple_(
+                        MessageRow.occurred_at,
+                        func.coalesce(MessageRow.channel_sequence, -1),
+                        MessageRow.message_id,
+                    )
+                    <= (
+                        messages[-1].occurred_at,
+                        messages[-1].channel_sequence
+                        if messages[-1].channel_sequence is not None
+                        else -1,
+                        messages[-1].message_id,
+                    )
+                    if messages
+                    else literal(True),
+                    ~exists().where(
+                        EpisodeSourceBlockRow.message_id == SocialNameRow.source_message_id,
+                        EpisodeSourceBlockRow.reason_code == "forgotten",
+                    ),
+                )
+                .order_by(
+                    SocialNameRow.occurred_at.desc(),
+                    func.coalesce(MessageRow.channel_sequence, -1).desc(),
+                    SocialNameRow.source_message_id.desc(),
+                )
+                .limit(50)
+            )
+        ).all()
+        alias = None
+        rejected_names: set[str] = set()
+        for event in name_events:
+            if not event.accepted and event.name:
+                rejected_names.add(event.name)
+            elif event.name not in rejected_names:
+                alias = event
+                break
+        text = SOCIAL_RULES
+        ref = quote = ""
+        if rejected_names:
+            text += (
+                "\n本人拒绝的称呼：" + "、".join(sorted(rejected_names)) + "；不得使用或反复提议。"
+            )
+        if alias is not None:
+            if alias.accepted:
+                quote = f"当前用户本人允许在当前场合被称作「{alias.name}」。"
+                ref = f"msg:{alias.source_message_id}"
+                # Admit only the authorized naming metadata, never another chat's raw message.
+                if alias.conversation_id != scope.conversation_id:
+                    ref = "doc:scoped-accepted-name"
+                text += "\n" + quote + "日常自然使用，不必每句喊名字。"
+            else:
+                text += "\n对方已撤回本场合的旧称呼，必须停用，不复用旧别名。"
+        reflections: tuple[Reflection, ...] = ()
+        if scope.direct:
+            rows = (
+                await self._session.scalars(
+                    select(AgentReflectionRow)
+                    .join(
+                        ConversationRow,
+                        ConversationRow.conversation_id == AgentReflectionRow.conversation_id,
+                    )
+                    .where(
+                        AgentReflectionRow.agent_id == scope.agent_id,
+                        AgentReflectionRow.subject_id == scope.user_id,
+                        AgentReflectionRow.scope == "person",
+                        ConversationRow.tenant_id == scope.tenant_id,
+                        ConversationRow.channel_type == scope.channel_type,
+                        ConversationRow.channel_instance_id == scope.channel_instance_id,
+                        ConversationRow.kind == "direct",
+                        AgentReflectionRow.created_at <= at,
+                        AgentReflectionRow.created_at >= at - timedelta(days=7),
+                    )
+                    .order_by(
+                        AgentReflectionRow.created_at.desc(),
+                        AgentReflectionRow.reflection_id.desc(),
+                    )
+                    .limit(REFLECTION_INJECT_LIMIT)
+                )
+            ).all()
+            reflections = tuple(
+                Reflection(
+                    insight=row.insight,
+                    confidence=row.confidence,
+                    created_at=row.created_at,
+                )
+                for row in rows
+            )
+        return SocialContext(
+            relationship=relationship,
+            text=text,
+            evidence_ref=ref,
+            evidence_text=quote,
+            reflections=reflections,
+        )
+
+    async def _observe_name(self, scope: SocialScope, message: MessageRow, *, at: datetime) -> None:
+        conversation = await self._session.get(ConversationRow, message.conversation_id)
+        if (
+            conversation is None
+            or message.sender_channel_user_id != scope.user_id
+            or message.conversation_id != scope.conversation_id
+            or message.occurred_at > at
+            or (conversation.tenant_id, conversation.channel_type, conversation.channel_instance_id)
+            != (scope.tenant_id, scope.channel_type, scope.channel_instance_id)
+        ):
+            raise InvalidValueError("社交来源主体或会话范围不匹配")
+        block = await self._session.get(EpisodeSourceBlockRow, message.message_id)
+        if block is not None and block.reason_code == "forgotten":
+            return
+        text = _text(message.content)
+        previous = await self._session.scalar(
+            select(MessageRow)
+            .where(
+                MessageRow.conversation_id == scope.conversation_id,
+                tuple_(
+                    MessageRow.occurred_at,
+                    func.coalesce(MessageRow.channel_sequence, -1),
+                    MessageRow.message_id,
+                )
+                < (
+                    message.occurred_at,
+                    message.channel_sequence if message.channel_sequence is not None else -1,
+                    message.message_id,
+                ),
+            )
+            .order_by(
+                MessageRow.occurred_at.desc(),
+                func.coalesce(MessageRow.channel_sequence, -1).desc(),
+                MessageRow.message_id.desc(),
+            )
+            .limit(1)
+        )
+        proposal = ""
+        addressed = False
+        if previous is not None and previous.sender_channel_user_id == scope.agent_id:
+            addressed = bool(
+                await self._session.scalar(
+                    select(
+                        exists().where(
+                            SocialDeliveryRow.received_ids.contains([previous.message_id]),
+                            *[
+                                getattr(SocialDeliveryRow, key) == value
+                                for key, value in _key(scope).items()
+                            ],
+                            SocialDeliveryRow.conversation_id == scope.conversation_id,
+                        )
+                    )
+                )
+            )
+        if (
+            previous is not None
+            and previous.sender_channel_user_id == scope.agent_id
+            and message.occurred_at - previous.occurred_at <= timedelta(minutes=10)
+            and (
+                scope.direct
+                or addressed
+                or any(
+                    isinstance(mention, dict) and mention.get("channel_user_id") == scope.user_id
+                    for mention in previous.content.get("mentions", [])
+                )
+            )
+        ):
+            proposal = proposed_name(_text(previous.content))
+        try:
+            directive = name_directive(text, proposed=proposal)
+        except InvalidValueError as error:
+            LOGGER.warning(
+                "social.name_rejected", message_id=message.message_id, reason_code=error.code
+            )
+            return
+        if directive is None:
+            return
+        if redact_memory_text(directive.name) != directive.name:
+            LOGGER.warning(
+                "social.name_rejected",
+                message_id=message.message_id,
+                reason_code="private_identifier",
+            )
+            return
+        await self._session.execute(
+            pg_insert(SocialNameRow)
+            .values(
+                source_message_id=message.message_id,
+                **_key(scope),
+                conversation_id=scope.conversation_id,
+                name=directive.name,
+                accepted=directive.accepted,
+                private=directive.private or scope.direct,
+                occurred_at=message.occurred_at,
+            )
+            .on_conflict_do_nothing()
+        )
+
+    async def queue(
+        self,
+        scope: SocialScope,
+        *,
+        response_id: str,
+        source_message_id: str,
+        parts: Sequence[str],
+        appraisal: str,
+        queued_at: datetime,
+    ) -> None:
+        if not parts or scope.user_id == scope.agent_id:
+            raise InvalidValueError("有效互动必须有对端和发送正文")
+        expired = await self._session.execute(
+            update(SocialDeliveryRow)
+            .where(
+                SocialDeliveryRow.tenant_id == scope.tenant_id,
+                SocialDeliveryRow.status == "pending",
+                SocialDeliveryRow.queued_at < queued_at - timedelta(hours=24),
+            )
+            .values(expected_parts=[], status="expired")
+            .returning(SocialDeliveryRow.response_id)
+        )
+        if expired_ids := expired.scalars().all():
+            LOGGER.warning("social.confirmation_expired", unconfirmed_turns=len(expired_ids))
+        await self._session.execute(
+            pg_insert(SocialDeliveryRow)
+            .values(
+                response_id=response_id,
+                source_message_id=source_message_id,
+                **_key(scope),
+                conversation_id=scope.conversation_id,
+                expected_parts=[
+                    part.replace("\r\n", "\n").replace("\r", "\n").strip() for part in parts
+                ],
+                received_ids=[],
+                appraisal=appraisal,
+                queued_at=queued_at,
+            )
+            .on_conflict_do_nothing()
+        )
+
+    async def confirm(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        agent_id: str,
+        conversation_id: str,
+        message_id: str,
+        occurred_at: datetime,
+        content: Mapping[str, Any],
+    ) -> None:
+        await self._session.flush()
+        body = _text(content)
+        if not body:
+            return
+        message = await self._session.get(MessageRow, message_id)
+        conversation = await self._session.get(ConversationRow, conversation_id)
+        if (
+            message is None
+            or conversation is None
+            or message.sender_channel_user_id != agent_id
+            or message.conversation_id != conversation_id
+            or message.occurred_at != occurred_at
+            or _text(message.content) != body
+            or (conversation.tenant_id, conversation.channel_type, conversation.channel_instance_id)
+            != (tenant_id, channel_type, channel_instance_id)
+        ):
+            raise InvalidValueError("送达确认必须来自同渠道实例的Agent自身消息回采")
+        if await self._session.scalar(
+            select(exists().where(SocialDeliveryRow.received_ids.contains([message_id])))
+        ):
+            return
+        pending = (
+            await self._session.scalars(
+                select(SocialDeliveryRow)
+                .where(
+                    SocialDeliveryRow.tenant_id == tenant_id,
+                    SocialDeliveryRow.channel_type == channel_type,
+                    SocialDeliveryRow.channel_instance_id == channel_instance_id,
+                    SocialDeliveryRow.agent_id == agent_id,
+                    SocialDeliveryRow.conversation_id == conversation_id,
+                    SocialDeliveryRow.delivered_at.is_(None),
+                    SocialDeliveryRow.status == "pending",
+                    SocialDeliveryRow.queued_at >= occurred_at - timedelta(hours=24),
+                    SocialDeliveryRow.queued_at <= occurred_at + timedelta(seconds=1),
+                )
+                .order_by(SocialDeliveryRow.queued_at, SocialDeliveryRow.response_id)
+                .limit(100)
+                .with_for_update()
+            )
+        ).all()
+        for row in pending:
+            if message_id in row.received_ids:
+                return
+            index = len(row.received_ids)
+            if index >= len(row.expected_parts) or body != row.expected_parts[index].strip():
+                continue
+            row.received_ids = [*row.received_ids, message_id]
+            if len(row.received_ids) == len(row.expected_parts):
+                scope = SocialScope(
+                    tenant_id=tenant_id,
+                    channel_type=channel_type,
+                    channel_instance_id=channel_instance_id,
+                    agent_id=agent_id,
+                    user_id=row.user_id,
+                    conversation_id=conversation_id,
+                    direct=False,
+                )
+                state = await self._state(scope)
+                source = await self._session.get(MessageRow, row.source_message_id)
+                after = confirmed_relationship(
+                    _relationship(state),
+                    appraisal=parse_appraisal(row.appraisal),
+                    at=occurred_at,
+                    hostile=source is not None and count_hostility(_text(source.content)) >= 2,
+                )
+                for field in (
+                    "familiarity",
+                    "warmth",
+                    "attitude",
+                    "interaction_count",
+                    "last_interaction_at",
+                    "stonewalled_until",
+                ):
+                    setattr(state, field, getattr(after, field))
+                row.delivered_at = occurred_at
+                row.status = "delivered"
+                row.expected_parts = []
+            return
+
+
+class SqlSocialForgetter:
+    def __init__(
+        self,
+        factory: async_sessionmaker[AsyncSession],
+        lookup: Callable[[str, str], Awaitable[tuple[str, str, str] | None]],
+    ) -> None:
+        self._factory = factory
+        self._lookup = lookup
+
+    async def forget(
+        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+    ) -> int:
+        if predicates and not set(predicates) & {"nickname", "social", "relationship"}:
+            return 0
+        identity = await self._lookup(tenant_id, subject_identity_id)
+        if identity is None:
+            raise InvalidValueError("遗忘主体身份不存在")
+        async with self._factory() as session:
+            count = 0
+            scope_conversations = select(ConversationRow.conversation_id).where(
+                ConversationRow.tenant_id == tenant_id,
+                ConversationRow.channel_type == identity[0],
+                ConversationRow.channel_instance_id == identity[1],
+            )
+            if not predicates or set(predicates) & {"social", "relationship"}:
+                legacy_agents = (
+                    await session.scalars(
+                        select(SocialRelationshipRow.agent_id).where(
+                            SocialRelationshipRow.tenant_id == tenant_id,
+                            SocialRelationshipRow.channel_type == identity[0],
+                            SocialRelationshipRow.channel_instance_id == identity[1],
+                            SocialRelationshipRow.user_id == identity[2],
+                        )
+                    )
+                ).all()
+                if await _observed_scopes(session, identity[2]) == [
+                    (tenant_id, identity[0], identity[1])
+                ]:
+                    removed = await session.execute(
+                        delete(RelationshipStateRow)
+                        .where(
+                            RelationshipStateRow.channel_user_id == identity[2],
+                            RelationshipStateRow.agent_id.in_(legacy_agents),
+                        )
+                        .returning(RelationshipStateRow.agent_id)
+                    )
+                    count += len(removed.all())
+                if not predicates:
+                    await session.execute(
+                        pg_insert(EpisodeSourceBlockRow)
+                        .from_select(
+                            ["message_id", "tenant_id", "reason_code"],
+                            select(
+                                MessageRow.message_id, literal(tenant_id), literal("forgotten")
+                            ).where(
+                                MessageRow.conversation_id.in_(scope_conversations),
+                                MessageRow.sender_channel_user_id == identity[2],
+                            ),
+                        )
+                        .on_conflict_do_update(
+                            index_elements=[EpisodeSourceBlockRow.message_id],
+                            set_={"reason_code": "forgotten"},
+                        )
+                    )
+                    await session.execute(
+                        text(
+                            "DELETE FROM embeddings e USING messages m, conversations c "
+                            "WHERE e.tenant_id=:t AND e.object_type='message' "
+                            "AND e.object_id=m.message_id "
+                            "AND m.conversation_id=c.conversation_id AND c.tenant_id=:t "
+                            "AND c.channel_type=:ct AND c.channel_instance_id=:ci "
+                            "AND m.sender_channel_user_id=:u"
+                        ),
+                        {"t": tenant_id, "ct": identity[0], "ci": identity[1], "u": identity[2]},
+                    )
+            names = (
+                await session.scalars(
+                    select(SocialNameRow.name).where(
+                        SocialNameRow.tenant_id == tenant_id,
+                        SocialNameRow.channel_type == identity[0],
+                        SocialNameRow.channel_instance_id == identity[1],
+                        SocialNameRow.user_id == identity[2],
+                        SocialNameRow.name != "",
+                    )
+                )
+            ).all()
+            if names:
+                agents = select(SocialNameRow.agent_id).where(
+                    SocialNameRow.tenant_id == tenant_id,
+                    SocialNameRow.user_id == identity[2],
+                    SocialNameRow.channel_instance_id == identity[1],
+                    SocialNameRow.channel_type == identity[0],
+                )
+                old_sources = (
+                    await session.scalars(
+                        select(MessageRow.message_id).where(
+                            MessageRow.conversation_id.in_(scope_conversations),
+                            or_(
+                                MessageRow.sender_channel_user_id == identity[2],
+                                MessageRow.sender_channel_user_id.in_(agents),
+                            ),
+                            or_(
+                                *(
+                                    cast(MessageRow.content, Text).contains(name, autoescape=True)
+                                    for name in names
+                                )
+                            ),
+                        )
+                    )
+                ).all()
+                for source_id in old_sources:
+                    await session.execute(
+                        pg_insert(EpisodeSourceBlockRow)
+                        .values(
+                            message_id=source_id,
+                            tenant_id=tenant_id,
+                            reason_code="forgotten",
+                        )
+                        .on_conflict_do_update(
+                            index_elements=[EpisodeSourceBlockRow.message_id],
+                            set_={"reason_code": "forgotten"},
+                        )
+                    )
+                if old_sources:
+                    await session.execute(
+                        text(
+                            "DELETE FROM embeddings WHERE tenant_id=:t AND object_type='message' "
+                            "AND object_id IN :ids"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"t": tenant_id, "ids": old_sources},
+                    )
+                    episode_ids = (
+                        await session.scalars(
+                            select(EpisodeRow.episode_id).where(
+                                EpisodeRow.tenant_id == tenant_id,
+                                EpisodeRow.channel_type == identity[0],
+                                EpisodeRow.channel_instance_id == identity[1],
+                                EpisodeRow.subject_channel_user_id == identity[2],
+                                or_(
+                                    EpisodeRow.source_message_id.in_(old_sources),
+                                    EpisodeRow.episode_id.in_(
+                                        select(EpisodeSourceRow.episode_id).where(
+                                            EpisodeSourceRow.message_id.in_(old_sources)
+                                        )
+                                    ),
+                                ),
+                            )
+                        )
+                    ).all()
+                    if episode_ids:
+                        await session.execute(
+                            text(
+                                "DELETE FROM embeddings WHERE tenant_id=:t "
+                                "AND object_type='episode' "
+                                "AND object_id IN :ids"
+                            ).bindparams(bindparam("ids", expanding=True)),
+                            {"t": tenant_id, "ids": episode_ids},
+                        )
+                        await session.execute(
+                            delete(EpisodeRow).where(
+                                EpisodeRow.tenant_id == tenant_id,
+                                EpisodeRow.episode_id.in_(episode_ids),
+                            )
+                        )
+                        count += len(episode_ids)
+            for model in (SocialNameRow, SocialDeliveryRow, SocialRelationshipRow):
+                if predicates and set(predicates) == {"nickname"} and model is not SocialNameRow:
+                    continue
+                conditions = (
+                    model.tenant_id == tenant_id,
+                    model.channel_type == identity[0],
+                    model.channel_instance_id == identity[1],
+                    model.user_id == identity[2],
+                )
+                if model in (SocialNameRow, SocialDeliveryRow):
+                    ids = (
+                        await session.scalars(select(model.source_message_id).where(*conditions))
+                    ).all()
+                    for source_id in ids:
+                        await session.execute(
+                            pg_insert(EpisodeSourceBlockRow)
+                            .values(
+                                message_id=source_id, tenant_id=tenant_id, reason_code="forgotten"
+                            )
+                            .on_conflict_do_update(
+                                index_elements=[EpisodeSourceBlockRow.message_id],
+                                set_={"reason_code": "forgotten"},
+                            )
+                        )
+                result = await session.execute(
+                    delete(model).where(*conditions).returning(model.tenant_id)
+                )
+                count += len(result.all())
+            if not predicates or set(predicates) & {"social", "relationship"}:
+                result = await session.execute(
+                    delete(AgentReflectionRow)
+                    .where(
+                        AgentReflectionRow.subject_id == identity[2],
+                        AgentReflectionRow.conversation_id.in_(scope_conversations),
+                    )
+                    .returning(AgentReflectionRow.reflection_id)
+                )
+                count += len(result.all())
+            await session.commit()
+            return count

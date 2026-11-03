@@ -97,6 +97,7 @@ _NEIGHBOURS_SQL = text(
     "WHERE e.tenant_id = :t AND e.object_type = :o "
     "AND e.model_id = :mi AND e.model_revision = :mr "
     "AND m.conversation_id = :c "
+    "AND NOT EXISTS (SELECT 1 FROM episode_source_blocks b WHERE b.message_id=m.message_id) "
     "AND NOT (m.message_id = ANY(CAST(:exclude AS text[]))) "
     "AND (:no_sender_filter OR m.sender_channel_user_id = ANY(CAST(:senders AS text[]))) "
     "ORDER BY e.embedding <=> CAST(:q AS vector) "
@@ -156,6 +157,19 @@ class SqlEpisodicRecall:
             async with self._session_factory() as session:
                 # 先查已有，避免为已索引过的消息再花一次嵌入调用。
                 # 唯一约束能兜住正确性，但兜不住成本。
+                blocked = set(
+                    (
+                        await session.execute(
+                            text(
+                                "SELECT message_id FROM episode_source_blocks WHERE tenant_id=:t "
+                                "AND message_id=ANY(CAST(:ids AS text[]))"
+                            ),
+                            {"t": tenant_id, "ids": [message_id for message_id, _ in candidates]},
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
                 existing = set(
                     (
                         await session.execute(
@@ -172,7 +186,7 @@ class SqlEpisodicRecall:
                     .scalars()
                     .all()
                 )
-                pending = [item for item in candidates if item[0] not in existing]
+                pending = [item for item in candidates if item[0] not in existing | blocked]
                 if not pending:
                     return 0
 

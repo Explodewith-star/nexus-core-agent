@@ -11,12 +11,15 @@ G1（拒绝自我繁殖）是整套机制的命门，所以它在这里有多条
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from social_fake import FakeSocial
 
+from nexus.modules.conversation.application.ports import PreferenceMatcher
 from nexus.modules.conversation.application.preference import (
     PreferenceConfig,
     PreferenceService,
@@ -28,6 +31,7 @@ from nexus.modules.conversation.domain.preference import (
     PreferenceState,
     candidate_in_source,
 )
+from nexus.shared.infra.clock import SystemClock
 
 NOW = datetime(2026, 11, 10, 4, 0, tzinfo=UTC)
 AGENT = "wxid_agent"
@@ -57,12 +61,14 @@ def learned(topic: str, *, endorsers: tuple[str, ...], state: str = "like") -> L
 @dataclass
 class FakePreferenceRepo:
     rows: list[Any] = field(default_factory=list)
+    active_calls: int = 0
     recorded: list[tuple[str, str, str]] = field(default_factory=list)
     promoted: list[tuple[str, str, float]] = field(default_factory=list)
     #: ``{topic_key: (endorsers, seen_count)}``——模拟已有候选
     pending: dict[str, tuple[tuple[str, ...], int]] = field(default_factory=dict)
 
     async def active(self, agent_id: str) -> list[Any]:
+        self.active_calls += 1
         return list(self.rows)
 
     async def candidates(
@@ -91,14 +97,40 @@ class FakePreferenceRepo:
 @dataclass
 class FakeUow:
     preferences: FakePreferenceRepo
+    social: FakeSocial = field(default_factory=FakeSocial)
     committed: int = 0
 
     async def commit(self) -> None:
         self.committed += 1
 
 
+@dataclass
+class FakeMatcher:
+    results: tuple[dict[str, float], ...]
+    calls: list[tuple[tuple[str | None, ...], dict[str, tuple[str, ...]]]] = field(
+        default_factory=list
+    )
+
+    async def score_groups(
+        self, *, text: str | None, groups: Mapping[str, Sequence[str]]
+    ) -> dict[str, float]:
+        return (await self.score_groups_batch(texts=(text,), groups=groups))[0]
+
+    async def score_groups_batch(
+        self,
+        *,
+        texts: Sequence[str | None],
+        groups: Mapping[str, Sequence[str]],
+    ) -> tuple[dict[str, float], ...]:
+        self.calls.append((tuple(texts), {key: tuple(value) for key, value in groups.items()}))
+        return self.results
+
+
 def build(
-    *, config: PreferenceConfig | None = None, rows: list[Any] | None = None
+    *,
+    config: PreferenceConfig | None = None,
+    rows: list[Any] | None = None,
+    matcher: PreferenceMatcher | None = None,
 ) -> tuple[PreferenceService, FakeUow]:
     repo = FakePreferenceRepo(rows=rows or [])
     uow = FakeUow(preferences=repo)
@@ -108,7 +140,7 @@ def build(
             return _Ctx(uow)
 
     return (
-        PreferenceService(_Factory(), (HOTPOT,), None, None, config),  # type: ignore[arg-type]
+        PreferenceService(_Factory(), (HOTPOT,), matcher, SystemClock(), config),
         uow,
     )
 
@@ -293,6 +325,18 @@ class TestLoad:
         snapshot = await service.load(agent_id=AGENT, text=None)
 
         assert snapshot.learned == ()
+
+    async def test_batch_load_scores_messages_individually_and_keeps_strongest_hit(self) -> None:
+        matcher = FakeMatcher(results=({"hotpot": 0.53}, {"hotpot": 0.78}))
+        service, uow = build(matcher=matcher)
+        texts = ("今晚吃点清淡的", "天气冷想吃火锅")
+
+        snapshot = await service.load_batch(agent_id=AGENT, texts=texts)
+
+        assert matcher.calls == [(texts, {"hotpot": ("火锅",)})]
+        assert uow.preferences.active_calls == 1
+        assert snapshot.hit is not None
+        assert snapshot.hit.score == 0.78
 
     async def test_archived_rows_are_not_loaded(self) -> None:
         service, _ = build(rows=[learned("露营", endorsers=("u1", "u2"), state="archived")])

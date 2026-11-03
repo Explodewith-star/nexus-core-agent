@@ -216,7 +216,15 @@ class UiaSender:
 
         try:
             self._type_delay(len(text))
-            resp = self._gui.send_msg(text, display, verify=self._config.send_verify)
+            if self._config.verify_target_chat:
+                ok_target, detail = self._ensure_target_chat(display)
+                if not ok_target:
+                    self.failed += 1
+                    LOGGER.error("打字等待后目标会话校验失败 → %s：%s", display, detail)
+                    return SendResult(
+                        ok=False, detail=f"目标会话校验失败：{detail}", retryable=True
+                    )
+            resp = self._gui.send_msg(text, display, verify=self._config.send_verify, uia_only=True)
         except Exception as exc:
             LOGGER.error("发送异常 → %s：%s", display, exc)
             self.failed += 1
@@ -256,10 +264,11 @@ class UiaSender:
         if not name and chat_id in _FILE_HELPER_IDS:
             name = "文件传输助手"
         if not name:
-            # 兜底：直接用 id 搜索。群 id 通常搜不到，但好过静默不发
+            # 联系人库偶发读失败时可暂用 id 搜索，但不能缓存这个临时兜底值；
+            # 否则后续重试会一直用 wxid 搜索，永远不会重新解析出昵称。
             name = chat_id
-
-        self._name_cache[chat_id] = name
+        if name != chat_id:
+            self._name_cache[chat_id] = name
         return name
 
     def _ensure_target_chat(self, display_name: str) -> tuple[bool, str]:
@@ -362,7 +371,16 @@ class UiaSender:
             # 按"不确定"处理，绝不重试
             return False, f"返回格式异常（status={status!r}）", False
 
-        if any(key in message for key in ("数据库未确认", "已操作发送")):
+        data = resp.get("data")
+        if isinstance(data, dict) and data.get("send_attempted") is True:
+            return False, message or "已尝试发送，结果不确定", False
+        if (
+            isinstance(data, dict)
+            and data.get("send_attempted") is False
+            and message.startswith("安全发送已中止")
+        ):
+            return False, message, True
+        if any(key in message for key in ("数据库未确认", "已操作发送", "安全发送已中止")):
             return False, message, False
 
         # 窗口不可见 / 会话没打开 / 输入框没定位：确定没发出去，可安全重试

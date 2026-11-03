@@ -9,24 +9,29 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from nexus.modules.knowledge.application.commitment_memory import CommitmentMemory
 from nexus.modules.knowledge.application.conversation_memory import ConversationMemory
 from nexus.modules.knowledge.application.extract_memory import (
     ExtractionOutcome,
     MemoryExtractor,
 )
 from nexus.modules.knowledge.application.forget import (
+    EpisodeForgetter,
     ForgetExecutor,
     ForgetOutcome,
     VectorPurger,
 )
 from nexus.modules.knowledge.application.forget_intent import ForgetIntentGate
 from nexus.modules.knowledge.application.ports import (
+    CommitmentRepository,
     FactRepository,
     ForgetRequestLog,
     ForgetStore,
     IdentityResolver,
 )
+from nexus.modules.knowledge.domain.taxonomy import redact as redact_memory_text
 from nexus.modules.knowledge.infrastructure.repositories import (
+    SqlCommitmentRepository,
     SqlFactRepository,
     SqlForgetRequestLog,
     SqlForgetStore,
@@ -37,15 +42,34 @@ from nexus.shared.application.clock import Clock
 from nexus.shared.application.llm import LlmProvider
 
 __all__ = [
+    "CommitmentMemory",
     "ConversationMemory",
     "ExtractionOutcome",
     "ForgetExecutor",
     "ForgetIntentGate",
     "ForgetOutcome",
+    "build_commitment_memory",
     "build_conversation_memory",
     "build_forget_executor",
     "build_forget_gate",
+    "redact_memory_text",
 ]
+
+
+def build_commitment_memory(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    identity: IdentityResolver,
+    agent_channel_user_id: str,
+    confirmation_ttl_seconds: int = 600,
+) -> CommitmentMemory:
+    repository: CommitmentRepository = SqlCommitmentRepository(session_factory)
+    return CommitmentMemory(
+        repository=repository,
+        identity=identity,
+        agent_channel_user_id=agent_channel_user_id,
+        confirmation_ttl_seconds=confirmation_ttl_seconds,
+    )
 
 
 def build_forget_gate(
@@ -81,6 +105,8 @@ def build_forget_executor(
     vectors: VectorPurger | None,
     audit: AuditTrail,
     clock: Clock,
+    episodes: EpisodeForgetter | None = None,
+    social: EpisodeForgetter | None = None,
 ) -> ForgetExecutor:
     """装配遗忘执行器。
 
@@ -95,6 +121,8 @@ def build_forget_executor(
         requests=requests,
         audit=audit,
         clock=clock,
+        episodes=episodes,
+        social=social,
     )
 
 
@@ -105,6 +133,7 @@ def build_conversation_memory(
     llm: LlmProvider | None,
     model: str = "deepseek-flash",
     extractor_enabled: bool = True,
+    scoped_names: bool = False,
 ) -> ConversationMemory:
     """装配记忆门面。
 
@@ -121,5 +150,8 @@ def build_conversation_memory(
             facts=facts,
             candidates=SqlMemoryCandidateRepository(session_factory),
             model=model,
+            scoped_names=scoped_names,
         )
-    return ConversationMemory(identity=identity, facts=facts, extractor=extractor)
+    return ConversationMemory(
+        identity=identity, facts=facts, extractor=extractor, scoped_names=scoped_names
+    )

@@ -12,12 +12,83 @@
 |---|---|
 | 只读微信本地库（增量游标） | ✅ |
 | RawMessage → CanonicalEvent 映射 | ✅ |
+| 原始群@名单（含zstd元数据）→ 全部目标映射 | ✅；不再只上报@自己，同名昵称以原始名单为准 |
 | dry 发送（只记录不操作界面） | ✅ |
 | HTTP 投递到平台 `/internal/events` | ✅ |
 | 出站消费（Redis → sender） | ✅ |
 | 启动自检 `preflight` | ✅ |
 | **UIA 真实发送** | ✅ **已实测**（2026-10-31，文件传输助手，2.6s，落库确认通过） |
-| 媒体下载（图片/语音） | ⬜ P3-R2 |
+| 静态图片只读获取＋视觉理解＋文字接话 | ✅ P3-R2 图片子项，默认关闭，未微信实机验收 |
+| 动图／微信原生表情／语音／真实发图 | ⬜ P3-R2 后续范围 |
+
+### 发送失败语义
+
+确定未尝试发送（例如发送前水位不可用）不 ACK，按 15 秒起退避，最多等待五分钟；
+已尝试发送但数据库未确认、回车异常等不确定结果 ERROR 并 ACK，不能自动补发。
+熔断及实际发送速率上限仍优先丢弃。已送达的分条靠逐段幂等键避免重发；
+到期放弃必须 WARNING 并记录实际失败原因。
+
+解密读取采用每读取器独立的不可变版本快照，不覆盖 Windows 活跃 SQLite 读句柄；
+最后一个读者关闭后回收旧版本，密钥缓存位置不变。
+设计和事故记录见[W1–W4 发送约束](../../docs/20-会话能力/全渠道智能会话Agent平台_微信聊天功能开发清单_W1-W4.md)。
+本轮通道208项离线测试通过，不代表已做补丁后的真微信发送验收。
+
+媒体阶段0新增独立诊断模块 `nexus_channel_wechat.media_probe`，不接入启动、不自动取钥。
+它只为另行授权的指定PID只读验证准备；配置账号核对之前不读取seed，不读取数据库主密钥，
+不支持全内存回退或密钥落盘。累计36项合成／模拟API回归后，全通道249项离线通过。
+另行授权实机验证已打通2普通图片＋2表情缓存的解密与像素读取；
+普通图片也可能解出wxgf，不能直接交Pillow。这是此前的探针验证记录；
+后续A1/A2离线接线见下节，原生收藏发送仍未实现。此前实测没有保存密钥或明文图片，
+完整边界见[图片方案§11.7](../../docs/20-会话能力/全渠道智能会话Agent平台_图片理解与文字接话_P3-R2.md#117-单独授权实机验证媒体像素读取首次打通)。
+
+11-02群聊控制修复后通道基线为213项离线通过；本轮只修改原始@元数据读取与映射，
+不修改发送驱动或节奏，未操作微信。元数据解压／解析上限64KiB，
+损坏或超限记录不含原文的WARNING；没有可用名单时保留既有自身昵称检测。
+
+### 静态图片理解（P3-R2）
+
+平台与通道共用 `NEXUS_VISION_ENABLED`，默认false。开启后只读取新消息对应的本机图片，
+必须保留精确shard。按该消息的媒体标识、会话和北京时间月份定位非缩略图副本，
+只读取当前用户DPAPI文件中的派生密钥；不再调用vendor下载器、密钥缓存回退或首帧转换。
+解密及PNG规范化经内存管道，不落明文图片；不存在的文件最多检查3次、共等待0.5秒。
+不会操作UI下载原图、遍历历史或自动扫描图片密钥。图片经Bearer鉴权和准入校验上传平台，
+规范化后临时存Redis；事件只带结构化ImagePart，不包含本机路径或图片字节。
+读取／上传失败保留消息并映射明确的系统提示；微信原生表情明确反馈暂不支持。
+开关启用意味着授权范围图片可能传给模型服务，开发阶段没有修改真实配置或启动服务。
+完整设计与验收见[图片理解 P3-R2](../../docs/20-会话能力/全渠道智能会话Agent平台_图片理解与文字接话_P3-R2.md)。
+
+#### A1/A2密钥与解码器
+
+- `NEXUS_CHANNEL_MEDIA_KEY_FILE` 指向本机加密文件的绝对路径，不是密钥内容。
+  DPAPI绑定当前Windows用户，并额外绑定微信账号、通道实例、实际客户端版本与进程会话。
+  文件以仅当前用户ACL原子替换；每次加载确认权限，不保存seed或数据库主密钥。
+  DPAPI不防同用户恶意程序。
+- 平台／通道重启可以复用同一微信进程的文件；**微信客户端重启即拒绝旧文件**，
+  必须在平台与通道停止时另行批准并执行受控初始化，不会收图时自动重取密钥。
+- 通道启动只检查已授权文件与解码器。缺失、损坏、错账号／实例／版本／会话均WARNING，
+  普通文字仍可处理，图片收到明确失败说明。初始化成功后重启通道恢复媒体能力。
+- `imageio-ffmpeg==0.6.0` 已锁定；本机Windows包内FFmpeg实测为7.1 essentials。
+  解码通过独立进程、仅pipe协议，8MiB输入／输出、2000万像素、4096长边；
+  HEVC转换限8秒，外层解码限12秒；FFmpeg线程与单次分配受限。
+  完整读取单帧才接入，多帧明确拒绝，不取首帧冒充静态；PNG输出去元数据。
+  超限／超时杀掉本次解码进程及其子进程。并非完整OS安全沙箱。
+- 包装器BSD-2-Clause不等于二进制也是BSD；本机FFmpeg是GPL构建，
+  分发注意事项见[第三方说明](vendor/wechatauto/THIRD_PARTY.md)。
+
+**以下每次执行都需另行授权，不是启动流程；本轮单独授权的实测结果见本节末。**
+平台与通道保持停止，操作者手动登录微信、确认主进程PID与一张获准本地V2样本后，
+从本通道目录执行（占位符必须替换；命令不会请求CDN或发送微信消息）：
+
+```powershell
+uv run python -m nexus_channel_wechat.media_setup --pid <主进程PID> --account <当前wxid> --instance <通道实例> --sample <获准样本绝对路径> --output <加密文件绝对路径> --authorize-runtime-read-and-save
+```
+
+仅准入已验证的4.1.15.56版本；版本读取来自进程可执行文件，不接受手填版本冒充验证。
+外层30秒超时；唯一已知配置布局、账号校验、关闭读取句柄、完整解码样本之后才写DPAPI文件。
+失败保留旧文件且只输出机器码。随后单独授权的一次真实DPAPI初始化及2/2本地静态图复验已通过，
+包含元数据伪起始码的VPS定位修复；全通道290项通过。
+真实环境配置未改、服务未启动；真实重登录及微信→视觉接话仍待单独验收；
+原生type47输入／多帧语义／收藏发送不在A1/A2交付范围。
 
 ### 真实微信测试前的检查清单
 
@@ -67,6 +138,14 @@ uv run python -m nexus_channel_wechat.preflight
 | 目标会话硬校验 | `NEXUS_CHANNEL_VERIFY_TARGET_CHAT=true` | 会话切错就放弃发送 |
 | 前台体检 | `NEXUS_CHANNEL_SKIP_WHEN_FULLSCREEN=true` | 全屏时不抢焦点 |
 | 白名单 | `NEXUS_CHANNEL_WHITELIST=<chat_id>` | 只对指定会话说话 |
+
+**2026-11-01 搜索框误输入修复**：会话名正确不代表键盘焦点正确。真实通道固定使用
+`send_msg(..., uia_only=True)`，禁用坐标/OCR 输入兜底及内部发送重试。聊天输入框必须有
+已知 `chat_input_field` 锚点、可见且尺寸有效；粘贴前及回车前都必须拥有真实键盘焦点，
+内容必须通过 Value / Legacy / TextPattern 回读并严格匹配。读不到内容不再当作校验成功。
+发送前数据库水位不可用时拒绝开始 UI 输入，不拿旧消息充当本次成功；焦点/内容安全中止
+返回不可重试结果，日志明确提示人工确认，不自动补发。打字等待之后再次校验目标会话。
+这次只做 fake 控件回归，未真实微信发送验证；不改变节奏、打字速度或窗口几何。
 
 > **白名单填的是会话 `chat_id`，不是发送者 wxid。** 私聊的 `chat_id` 就是对方 wxid
 > （`wxid_xxx`），群聊是 `xxx@chatroom`。填错不会报错，只是什么都采集不到——
@@ -174,15 +253,22 @@ uv run python -m nexus_channel_wechat
 | `NEXUS_CHANNEL_TENANT_ID` | `t1` | 租户 |
 | `NEXUS_CHANNEL_WORKSPACE_ID` | `w1` | 工作区，留空则不下发 |
 | `NEXUS_CHANNEL_INSTANCE_ID` | `wx-1` | 渠道实例，参与幂等键 |
-| `NEXUS_CHANNEL_SEND_BACKEND` | `dry` | `dry` / `uia`（未实现） |
+| `NEXUS_CHANNEL_SEND_BACKEND` | `dry` | `dry` / `uia`（UIA 真实发送） |
 | `NEXUS_CHANNEL_SOURCE` | `wechat` | `wechat` / `fixture` |
 | `NEXUS_CHANNEL_SINK` | `http` | `http` / `stdout` |
 | `NEXUS_CHANNEL_WECHATAUTO_PATH` | 空 | wechatauto 所在目录 |
 | `NEXUS_CHANNEL_SELF_WXID` | 空 | 机器人自身 wxid，用于识别 @ |
 | `NEXUS_CHANNEL_WHITELIST` | 空 | 逗号分隔的会话 ID，留空表示全部 |
+| `NEXUS_INTERNAL_API_TOKEN` | 空 | 与平台共享；设置创造者后必填，用于认证内部事件与策略请求 |
+| `NEXUS_OWNER_CHANNEL_USER_ID` | 空 | 创造者 wxid；初始化策略和策略缓存过期时允许其私聊 |
+| `NEXUS_CHANNEL_ACCESS_POLICY_REFRESH_SECONDS` | `30` | 动态准入策略刷新间隔 |
+| `NEXUS_CHANNEL_ACCESS_POLICY_MAX_STALE_SECONDS` | `300` | 最大沿用旧策略时间，过期后除创造者私聊外 fail-closed |
 | `NEXUS_CHANNEL_POLL_INTERVAL_SECONDS` | `2.0` | 轮询间隔 |
 | `NEXUS_CHANNEL_STARTUP_BACKLOG_SECONDS` | `120` | 启动时回看多久，避免补回历史消息 |
 | `NEXUS_CHANNEL_TIMEZONE` | `Asia/Shanghai` | 事件时间戳所用时区 |
+
+配置了创造者与共享 token 后，通道会在 `127.0.0.1:8001` 启动联系人精确查询端点，
+仅按管理命令提供的昵称/微信号做等值查询；不做模糊搜索或全量通讯录同步。
 
 ## 幂等约定
 

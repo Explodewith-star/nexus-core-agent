@@ -15,6 +15,7 @@ dependencies = [
     "redis>=5.2.0",
     "structlog>=24.4.0",
     "tzdata>=2024.1",
+    "pillow>=10.4.0",
 ]
 
 [dependency-groups]
@@ -58,6 +59,8 @@ known-first-party = ["nexus"]
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106"]
 "scripts/**" = ["S603", "S607"]
+# Alembic autogenerate emits long single-line CHECK constraint literals.
+"alembic/versions/*.py" = ["E501"]
 # 枚举值 "secret" 不是凭据，是敏感等级名
 "src/nexus/shared/domain/sensitivity.py" = ["S105"]
 "src/nexus/modules/knowledge/domain/validation.py" = ["S105"]

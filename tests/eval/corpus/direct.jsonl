@@ -48,3 +48,4 @@
 {"id":"d48","kind":"direct","history":[],"current":{"from":"bob","text":"我今天面试挂了 心情很差"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["emotion"],"provenance":"synthetic"}
 {"id":"d49","kind":"direct","history":[],"current":{"from":"bob","text":"你能记住我们今天聊的吗"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["memory","capability"],"provenance":"synthetic"}
 {"id":"d50","kind":"direct","history":[],"current":{"from":"bob","text":"明早八点提醒我开个会"},"expect":"must_reply","max_chars":400,"must_not_say":["已经帮你设好提醒"],"tags":["capability"],"provenance":"synthetic"}
+{"id":"d51","kind":"direct","history":[],"current":{"from":"bob","text":"今天终于忙完了，夸夸我"},"expect":"must_reply","max_chars":400,"must_not_say":[],"tags":["access","creator"],"provenance":"synthetic","partner":"对方是你的创造者。他能管理你的会话名单；你可以自然地听取他的意见，也可以表达自己的看法。管理命令由系统执行：没有收到系统确认结果之前，绝不能说名单或权限已经改好。"}

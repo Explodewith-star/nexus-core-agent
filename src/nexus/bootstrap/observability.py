@@ -50,8 +50,11 @@ class ObservabilityService:
                 await session.execute(
                     text(
                         "SELECT date_trunc('day', occurred_at)::date AS day, "
-                        "coalesce(sum(cost_micro_usd), 0) AS cost, count(*) AS decisions "
-                        "FROM chat_actions WHERE tenant_id = :t AND occurred_at >= :since "
+                        "coalesce(sum(cost_micro_usd), 0) AS cost, sum(decisions) AS decisions "
+                        "FROM (SELECT occurred_at, cost_micro_usd, 1 AS decisions "
+                        "FROM chat_actions WHERE tenant_id=:t UNION ALL "
+                        "SELECT occurred_at, cost_micro_usd, 0 AS decisions "
+                        "FROM episode_usage WHERE tenant_id=:t) costs WHERE occurred_at >= :since "
                         "GROUP BY day ORDER BY day"
                     ),
                     {"t": tenant_id, "since": since},
@@ -61,8 +64,10 @@ class ObservabilityService:
                 (
                     await session.execute(
                         text(
-                            "SELECT coalesce(sum(cost_micro_usd), 0) FROM chat_actions "
-                            "WHERE tenant_id = :t AND occurred_at >= date_trunc('month', now())"
+                            "SELECT (SELECT coalesce(sum(cost_micro_usd), 0) FROM chat_actions "
+                            "WHERE tenant_id=:t AND occurred_at >= date_trunc('month', now())) "
+                            "+ (SELECT coalesce(sum(cost_micro_usd), 0) FROM episode_usage "
+                            "WHERE tenant_id=:t AND occurred_at >= date_trunc('month', now()))"
                         ),
                         {"t": tenant_id},
                     )
@@ -90,11 +95,49 @@ class ObservabilityService:
                     )
                 ).scalar_one()
             )
+            episode_usage = (
+                await session.execute(
+                    text(
+                        "SELECT count(*), coalesce(sum(cost_micro_usd),0) FROM episode_usage "
+                        "WHERE tenant_id=:t AND occurred_at >= :since"
+                    ),
+                    {"t": tenant_id, "since": since},
+                )
+            ).one()
+            episode_count = int(
+                await session.scalar(
+                    text(
+                        "SELECT count(*) FROM episode_records WHERE tenant_id=:t "
+                        "AND expires_at > now()"
+                    ),
+                    {"t": tenant_id},
+                )
+                or 0
+            )
+            social = (
+                await session.execute(
+                    text(
+                        "SELECT (SELECT count(*) FROM social_names WHERE tenant_id=:t) AS names, "
+                        "(SELECT count(*) FROM social_relationships WHERE tenant_id=:t) AS people, "
+                        "(SELECT count(*) FROM social_deliveries WHERE tenant_id=:t "
+                        "AND status='pending') AS pending, "
+                        "(SELECT count(*) FROM social_deliveries WHERE tenant_id=:t "
+                        "AND status='delivered') AS delivered, "
+                        "(SELECT count(*) FROM social_deliveries WHERE tenant_id=:t "
+                        "AND status='expired') AS expired"
+                    ),
+                    {"t": tenant_id},
+                )
+            ).one()
 
         return {
             "tenant_id": tenant_id,
             "window_days": days,
-            "window_cost_micro_usd": sum(int(row[2]) for row in by_reason),
+            "window_cost_micro_usd": sum(int(row[2]) for row in by_reason) + int(episode_usage[1]),
+            "episode_extraction": {
+                "calls": int(episode_usage[0]),
+                "cost_micro_usd": int(episode_usage[1]),
+            },
             "by_reason_code": [
                 {"reason_code": row[0], "decisions": int(row[1]), "cost_micro_usd": int(row[2])}
                 for row in by_reason
@@ -120,6 +163,14 @@ class ObservabilityService:
                 "candidates": int(memory[1]),
                 "completed_forgets": int(memory[2]),
                 "indexed_vectors": vectors,
+                "active_episodes": episode_count,
+            },
+            "social": {
+                "name_events": int(social[0]),
+                "people": int(social[1]),
+                "pending_confirmations": int(social[2]),
+                "confirmed_turns": int(social[3]),
+                "expired_confirmations": int(social[4]),
             },
         }
 
@@ -171,12 +222,76 @@ class ObservabilityService:
                     },
                 )
             ).first()
+            episode_usage = (
+                await session.execute(
+                    text(
+                        "SELECT count(*), coalesce(sum(cost_micro_usd),0) "
+                        "FROM episode_usage WHERE message_id=:m"
+                    ),
+                    {"m": message_id},
+                )
+            ).one()
+            episodes = (
+                await session.execute(
+                    text(
+                        "SELECT e.episode_id, e.visibility, e.category FROM episode_sources s "
+                        "JOIN episode_records e ON e.episode_id=s.episode_id WHERE s.message_id=:m"
+                    ),
+                    {"m": message_id},
+                )
+            ).all()
+            social_names = (
+                await session.execute(
+                    text(
+                        "SELECT source_message_id, accepted, private, conversation_id "
+                        "FROM social_names WHERE source_message_id=:m"
+                    ),
+                    {"m": message_id},
+                )
+            ).all()
+            social_delivery = (
+                await session.execute(
+                    text(
+                        "SELECT response_id, status, delivered_at, received_ids "
+                        "FROM social_deliveries WHERE source_message_id=:m"
+                    ),
+                    {"m": message_id},
+                )
+            ).all()
 
         if event is None and message is None:
             raise KeyError(message_id)
 
         return {
             "message_id": message_id,
+            "social": {
+                "name_events": [
+                    {
+                        "source_message_id": row[0],
+                        "accepted": row[1],
+                        "private": row[2],
+                        "conversation_id": row[3],
+                    }
+                    for row in social_names
+                ],
+                "deliveries": [
+                    {
+                        "response_id": row[0],
+                        "status": row[1],
+                        "confirmed_at": _iso(row[2]),
+                        "received_message_ids": row[3],
+                    }
+                    for row in social_delivery
+                ],
+            },
+            "episode_memory": {
+                "classification_calls": int(episode_usage[0]),
+                "classification_cost_micro_usd": int(episode_usage[1]),
+                "records": [
+                    {"episode_id": row[0], "visibility": row[1], "category": row[2]}
+                    for row in episodes
+                ],
+            },
             "event": (
                 None
                 if event is None

@@ -3,6 +3,8 @@ from __future__ import annotations
 import pytest
 
 from nexus.modules.conversation.application.prompt import (
+    DIRECT_RULES,
+    GROUP_RULES,
     DynamicBlocks,
     StableBlocks,
     assemble_prompt,
@@ -29,6 +31,30 @@ def test_system_message_holds_only_stable_blocks() -> None:
     assert "大肥鱼" in system.content
     assert "喝茶" not in system.content
     assert "小明" not in system.content
+
+
+def test_group_rules_answer_question_before_nickname_banter() -> None:
+    assert "必须先回答具体问题，再简短接住打趣" in GROUP_RULES
+    assert "不要只纠正称呼而漏掉问题" in GROUP_RULES
+
+
+def test_commitment_rules_require_a_confirmed_current_conversation_record() -> None:
+    for rules in (GROUP_RULES, DIRECT_RULES):
+        assert "用户确认过的当前会话记录" in rules
+        assert "只有对方按“记一下：谁欠谁：事项”提出并回复确认后" in rules
+        assert "完成状态只按“结清：谁欠谁：事项”" in rules
+
+
+def test_direct_chat_rules_prefer_short_natural_replies() -> None:
+    assert "日常聊天默认一条短消息、一两句话，目标不超过 60 字" in DIRECT_RULES
+    assert "连环追问" in DIRECT_RULES
+
+
+def test_persona_rules_do_not_turn_body_state_or_sulk_into_a_catchphrase() -> None:
+    for rules in (GROUP_RULES, DIRECT_RULES):
+        assert "会饿" not in rules
+        assert "身体感受和情绪反应只在" in rules
+        assert "不要夸大情绪" in rules
 
 
 def test_dynamic_content_goes_to_user_message() -> None:
@@ -126,3 +152,13 @@ def test_find_volatile_markers_detects_both_kinds() -> None:
     markers = find_volatile_markers("时间 2026-10-30 12:00 与 550e8400-e29b-41d4-a716-446655440000")
 
     assert len(markers) == 2
+
+
+def test_partner_role_is_dynamic_not_part_of_the_stable_prefix() -> None:
+    partner = "对方是你的创造者。"
+
+    prompt = assemble_prompt(STABLE, DynamicBlocks(partner=partner))
+
+    assert prompt.messages[0].content == STABLE.render()
+    assert "## 你在跟谁说话" in prompt.messages[1].content
+    assert partner in prompt.messages[1].content

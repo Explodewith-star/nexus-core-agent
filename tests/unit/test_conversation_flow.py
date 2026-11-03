@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
+from social_fake import FakeSocial
 
 from nexus.modules.conversation.application.claim_extraction import exemption_reason
 from nexus.modules.conversation.application.nudge import (
@@ -223,6 +224,7 @@ class FakeMindRepo:
 
 @dataclass
 class FakeUow:
+    social: FakeSocial = field(default_factory=FakeSocial)
     nudges: FakeNudges = field(default_factory=FakeNudges)
     mind: FakeMindRepo = field(default_factory=FakeMindRepo)
 
@@ -492,7 +494,7 @@ class TestMentionsOther:
             turn=TurnContext(last_agent_reply_at=NOW - timedelta(minutes=1), partner_id="u1"),
         )
         assert decision.should_reply is False
-        assert decision.reason is ParticipationReason.NO_SIGNAL
+        assert decision.reason is ParticipationReason.ADDRESSED_TO_OTHER
 
     def test_mentioning_her_still_wins(self) -> None:
         """同时 @ 了她和别人 → 仍然算在叫她。"""

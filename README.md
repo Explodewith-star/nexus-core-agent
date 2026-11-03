@@ -2,7 +2,7 @@
 
 全渠道智能会话 Agent 平台。
 
-> 设计文档见 `docs/`，跨语言契约见 `contracts/`。
+> 设计文档见 [`docs/README.md`](docs/README.md)（文档地图，按"我要做什么"索引），跨语言契约见 `contracts/`。
 > **进度与欠账清单见 [`docs/全渠道智能会话Agent平台_开发进度追踪.md`](docs/全渠道智能会话Agent平台_开发进度追踪.md)**。
 
 ---
@@ -118,7 +118,8 @@ src/nexus/
 ├─ shared/           跨模块内核（domain 基类 / application Port / infra 实现）
 ├─ modules/          限界上下文，每个模块四层 + api.py 作为唯一出口
 │  ├─ conversation/
-│  └─ identity/
+│  ├─ identity/
+│  └─ access/          角色、名单、准入判定与管理命令
 ├─ bootstrap/        组合根（api / worker 入口与依赖装配）
 └─ contracts/        由 contracts/*.schema.json 生成的类型，禁止手改
 
@@ -132,6 +133,31 @@ tests/
 ---
 
 ## 契约
+
+### 跨会话情节记忆
+
+先 `uv run alembic upgrade head`，再配置 `NEXUS_EPISODE_MEMORY_ENABLED=true` 并重启平台。
+稳定画像与一次性的生活经历分开；普通低风险经历可在相关话题中公开，
+敏感/保密/未知内容只在本人的私聊召回。新能力不修改白名单或微信发送节奏。
+具体来源、淡忘、遗忘及验收边界见[情节记忆 P5-R7](docs/20-会话能力/全渠道智能会话Agent平台_情节记忆与情境披露_P5-R7.md)。
+
+### 静态图片理解
+
+`NEXUS_VISION_ENABLED=true` 可启用普通图片／截图／静态梗图理解和文字回复，
+默认关闭，平台与通道共用该开关。要求 `deepseek-flash`、内部token、创造者与Agent渠道身份、
+陈述核验已启用，以及本机图片与缓存密钥可用。启用意味着授权范围图片可传给模型服务。
+图片临时存Redis，默认一小时失效，单次最多三张；不会自动拉原图、扫描密钥或真实发图。
+本次仅离线和合成图片验证，不自动修改真实配置或启动微信服务。
+范围、限制和验收步骤见[图片理解 P3-R2](docs/20-会话能力/全渠道智能会话Agent平台_图片理解与文字接话_P3-R2.md)。
+
+### 可信身份与微信社交学习
+
+迁移到最新版本后，`NEXUS_SOCIAL_MEMORY_ENABLED=true` 启用来源称呼与送达确认关系。
+私聊称呼默认不进入群聊，群内称呼只用于原群；本人可明确要求使用或停止。
+`NEXUS_DEVELOPER_PUBLIC=true` 允许相关群聊承认已核验的应用开发者身份，不公开私聊或管理权限。
+开发者身份不等于基础模型训练者，也不自动产生亲密关系或新增权限。
+按原方式启动平台和通道即可，不需额外模式；未来跨平台身份绑定/B站未实现。
+详见[微信社交学习 W6-R1](docs/20-会话能力/全渠道智能会话Agent平台_可信身份与微信社交学习_W6-R1.md)。
 
 | 文件 | 方向 |
 |---|---|
@@ -161,6 +187,11 @@ uv run python scripts/gen_contracts.py
 | `NEXUS_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 可指向其他 OpenAI 兼容服务 |
 | `NEXUS_LLM_MODEL` | `deepseek-flash` | 需要图片理解时必须用 `deepseek-flash` |
 | `NEXUS_AGENT_CHANNEL_USER_ID` | 空 | Agent 在渠道侧的身份（微信填 `self_wxid`）。**留空则不启动自动回复**——没有它无法排除自己发的消息，会自问自答 |
+| `NEXUS_OWNER_CHANNEL_USER_ID` | 空 | 创造者 wxid；仅从环境变量绑定，不能通过聊天命令变更 |
+| `NEXUS_INTERNAL_API_TOKEN` | 空 | 平台与通道共享的 32+ 字符 Bearer token；设置创造者后必填，保护 `/internal/*` |
+| `NEXUS_ADMIN_NL_ENABLED` | `true` | 是否启用授权私聊中的自然语言管理命令；精确命令不受此开关影响 |
+| `NEXUS_ADMIN_CONFIRMATION_TTL_SECONDS` | `600` | 名单/角色写操作的确认有效期 |
+| `NEXUS_CHANNEL_WHITELIST` | 空 | 逗号分隔 chat_id；首次启用 access 时仅导入一次，之后数据库是权威来源 |
 | `NEXUS_AUTO_REPLY_ENABLED` | `true` | 入站消息是否自动触发回复生成（仍受参与策略与预算约束） |
 | `NEXUS_AUTO_REPLY_INTERVAL_SECONDS` | `3.0` | 两次回复生成的最小间隔，兼作通道限流的粗闸 |
 | `NEXUS_AUTO_REPLY_LOOKBACK_SECONDS` | `300` | 只处理这么久以内到达的消息，作用是启动时不补历史积压 |
@@ -175,6 +206,27 @@ uv run python scripts/gen_contracts.py
 > ⚠️ `NEXUS_AGENT_CHANNEL_USER_ID` 为空时 `/health` 会报 `auto_reply_ready: false`，
 > 此时只能手工 `POST /internal/replies` 触发生成。把它配上，通道推上来的消息才会自动走
 > 「决策 → 生成 → 门禁 → outbox → 通道发送」。
+
+> ⚠️ 启用微信管理命令时，同时配置 `NEXUS_OWNER_CHANNEL_USER_ID` 与 `NEXUS_INTERNAL_API_TOKEN`；
+> 两个进程从同一份 `.env` 读取 token。启动时需先运行 `uv run alembic upgrade head`。
+> 内部服务目前应保持绑定 `127.0.0.1`；改为远程部署前还必须启用 HTTPS。
+
+## 访问策略管理
+
+创造者私聊可发送 `/allow <wxid或名称>`、`/deny <wxid或群ID>`、
+`/allow-remove <wxid或名称>`、`/deny-remove <wxid或群ID>` 和 `/scope`。
+所有写命令都会先展示目标与影响，回复“确认”后才在同一事务中修改数据库；
+通道策略会定期同步。昵称和微信号只做本机联系人库精确匹配（loopback 8001、Bearer 认证），
+不做模糊搜索或全量通讯录同步；未找到或重名时不会猜，会要求补充信息。
+
+本机 break-glass 工具：
+
+```powershell
+uv run python scripts/access_admin.py scope
+uv run python scripts/access_admin.py export .\access-policy.json
+uv run python scripts/access_admin.py import .\access-policy.json          # 仅校验
+uv run python scripts/access_admin.py import .\access-policy.json --apply  # 确认后写库
+```
 
 > ⚠️ Windows 需要 `tzdata` 依赖才能使用 `ZoneInfo("Asia/Shanghai")`（已加入依赖）。
 > 精简 Linux 镜像同样要确保 tzdata 存在，否则时间戳转换直接抛异常。

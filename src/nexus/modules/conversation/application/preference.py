@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 
 import structlog
 
-from nexus.modules.conversation.application.ports import ConversationUnitOfWork
+from nexus.modules.conversation.application.ports import ConversationUnitOfWork, PreferenceMatcher
 from nexus.modules.conversation.domain.preference import (
     LEARNED_ARCHIVE_DAYS,
     LEARNED_HALF_LIFE_DAYS,
@@ -148,7 +148,7 @@ class PreferenceService:
         self,
         uow_factory: Callable[[], ConversationUnitOfWork],
         seeds: Sequence[Preference],
-        matcher: object | None,
+        matcher: PreferenceMatcher | None,
         clock: Clock,
         config: PreferenceConfig | None = None,
     ) -> None:
@@ -163,7 +163,11 @@ class PreferenceService:
         return self._config
 
     async def load(self, *, agent_id: str, text: str | None) -> PreferenceSnapshot:
-        """读长出来的偏好 → 合并 → 打分 → 挑命中。
+        """加载并匹配一条消息。"""
+        return await self.load_batch(agent_id=agent_id, texts=(text,))
+
+    async def load_batch(self, *, agent_id: str, texts: Sequence[str | None]) -> PreferenceSnapshot:
+        """一次加载偏好，并逐条匹配一批消息后取最强命中。
 
         任何一步失败都退回"她什么都不在乎"，**不抛异常**：偏好是增强项，
         坏了最多是"她变得没主见"，不该拖垮回复。
@@ -185,11 +189,20 @@ class PreferenceService:
         )
         preferences = (*self._seeds, *learned_only)
         snapshot = PreferenceSnapshot(seeds=self._seeds, learned=learned_only)
-        scores = snapshot.literal_scores(text)
+        scores: dict[str, float] = {}
+        for text in texts:
+            for pref_id, score in snapshot.literal_scores(text).items():
+                scores[pref_id] = max(scores.get(pref_id, 0.0), score)
+
         groups = snapshot.groups()
-        if self._matcher is not None and text and groups:
+        if self._matcher is not None and groups and any(text and text.strip() for text in texts):
             try:
-                scores |= await self._matcher.score_groups(text=text, groups=groups)  # type: ignore[attr-defined]
+                matched = await self._matcher.score_groups_batch(texts=texts, groups=groups)
+                if len(matched) != len(texts):
+                    raise ValueError("偏好批量打分结果数与输入消息数不一致")
+                for message_scores in matched:
+                    for pref_id, score in message_scores.items():
+                        scores[pref_id] = max(scores.get(pref_id, 0.0), score)
             except Exception as exc:  # pragma: no cover
                 LOGGER.warning("preference.score_failed", error=str(exc))
         hit = pick_hit(scores, preferences) if scores else None

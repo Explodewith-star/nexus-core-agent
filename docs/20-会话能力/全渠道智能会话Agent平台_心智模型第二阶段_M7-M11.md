@@ -224,7 +224,7 @@ mood               ← mood + α_effective · (target − mood)
 class CopingStyle(StrEnum):
     WARM = "warm"            # 正常
     TEASE_BACK = "tease_back"  # 阴阳回怼
-    SULK = "sulk"            # 装委屈 / 卖萌假哭
+    PLAYFUL_COMPLAINT = "playful_complaint"  # 轻松表达不满，不卖惨
     BRIEF_RETORT = "brief_retort"  # 短回怼
     STONEWALL = "stonewall"  # 一段时间不理（极端）
 ```
@@ -235,8 +235,8 @@ class CopingStyle(StrEnum):
 |---|---|---|
 | 极端（辱骂/威胁/性骚扰）或 `attitude ≤ −0.85` | `STONEWALL` | "你不想再理他。不要回复。" |
 | `patience ≤ 0.25` 或 `attitude ≤ −0.5` | `BRIEF_RETORT` | "一句话顶回去就行，别说多。" |
-| `patience ≤ 0.45` 且 `valence ≤ −0.2` | `SULK` | "装委屈、撒娇式抱怨，别真的生气。" |
-| `valence ≤ −0.1` 且 `arousal ≥ 0.5` | `TEASE_BACK` | "阴阳一句过去，带点调侃，不冷场。" |
+| `severity ≥ 0.26` 且 `patience ≤ 0.5` | `PLAYFUL_COMPLAINT` | "用一句轻松调侃表达不满，不夸大情绪、不求关注。" |
+| `valence ≤ −0.1` 且 `arousal ≥ 0.5` | `TEASE_BACK` | "轻轻点出自己的不满；对方难过或道歉时先接住，不拿处境开玩笑。" |
 | 其余 | `WARM` | 正常 |
 
 **注入形式变了**：不再只写状态形容词，而是**状态 + 策略 + 语气示例**：

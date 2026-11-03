@@ -1980,13 +1980,14 @@ class WeChatGUI:
         return False
 
     def send_msg(self, text: str, who: Optional[str] = None,
-                 verify: bool = False) -> WxResponse:
+                 verify: bool = False, *, uia_only: bool = False) -> WxResponse:
         """发送一条文本消息。
 
         Args:
             text: 消息内容
             who: 目标会话名称（默认发送到当前打开的会话）
             verify: 是否用数据库读取器回读确认发送成功
+            uia_only: 禁止 OCR/坐标输入与内部重试；安全通道必须启用
 
         Returns:
             WxResponse
@@ -1996,7 +1997,7 @@ class WeChatGUI:
         """
         # 快速路径：连续发送同一会话（如分段回复）时，复用已探测的输入框，
         # 跳过 ensure_visible / 会话重检 / 重复探测与截图确认，失败自动回退完整流程。
-        if (not verify and who
+        if (not uia_only and not verify and who
                 and who == getattr(self, '_current_chat', None)
                 and getattr(self, '_last_input_box', None) is not None
                 and self.input_text(text, box=self._last_input_box, fast=True)
@@ -2004,13 +2005,19 @@ class WeChatGUI:
             return WxResponse.success(f'消息已发送：{text}', data={'content': text})
         # 水位必须在任何 UI 动作之前拍：一旦发出去，DB 顶部就已经包含新行了。
         mark = self._send_watermark(who) if verify else None
+        if uia_only and verify and mark is None:
+            return WxResponse.failure(
+                '安全发送已中止：发送前数据库水位不可用，未操作发送',
+                data={'send_attempted': False})
         # UIA 路径：热激活后可直接输入+回车发送，无 OCR 抖动，最快。
         uia = self._get_uia()
+        send_attempted = False
         if uia is not None:
             already = (not who) or uia.current_chat() == who
             if already or uia.open_chat(who):
-                sent = uia.send_text(text)
-                if not sent and already:
+                sent = uia.send_text(text, expected_chat=who)
+                send_attempted = sent or getattr(uia, '_last_send_attempted', None) is not False
+                if not sent and already and not uia_only:
                     # current_chat 读的是常驻控件：主窗切到朋友圈页以后，它照样
                     # 返回同一个会话名，于是 open_chat（内含 back_to_chat_tab）被
                     # 整个跳过，send_text 在没有输入框的页面上直接失败——表现就是
@@ -2025,7 +2032,12 @@ class WeChatGUI:
                         return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
                     return WxResponse.failure(
                         '消息已操作发送，但数据库未确认（等了 %gs）'
-                        % WxParam.DB_VERIFY_TIMEOUT, data={'content': text})
+                        % WxParam.DB_VERIFY_TIMEOUT,
+                        data={'content': text, 'send_attempted': True})
+        if uia_only:
+            return WxResponse.failure(
+                '安全发送已中止：UIA 输入框、焦点或内容无法确认；未走 OCR 或内部重试',
+                data={'send_attempted': send_attempted})
         if not self.ensure_visible():
             return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
         self._last_input_box = None
@@ -2140,8 +2152,8 @@ class WeChatGUI:
         发过、今天这次其实没发出去，校验照样返回成功。取顶部若干行的
         ``(sort_seq, local_id)`` 身份集合 + 最大 sort_seq：真实 sort_seq 大量
         并列（同会话实测最多 8 行同值），只比 ``>`` 会把刚发出去那条判成旧消息，
-        所以并列时再按身份排除。拍不到（新会话、DB 不可用）返回 None，
-        校验退回不带水位的旧行为——宁可不加门槛，不能因为门槛误判成失败。
+        所以并列时再按身份排除。        拍不到（新会话、DB 不可用）返回 None；安全通道在操作输入前中止，
+        不退回无水位校验，也不能把这个确定未发的结果当成送达不确定。
         """
         try:
             db = self._get_db()

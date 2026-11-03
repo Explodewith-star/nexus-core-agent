@@ -19,6 +19,7 @@ from nexus.modules.conversation.application.preference import PreferenceService
 from nexus.modules.conversation.domain.preference import PreferenceState
 from nexus.modules.conversation.infrastructure.repositories import SqlPreferenceRepository
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
+from nexus.shared.infra.clock import SystemClock
 from nexus.shared.infra.config import get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
 
@@ -181,7 +182,7 @@ async def test_service_end_to_end_through_real_uow(
     def factory() -> SqlAlchemyUnitOfWork:
         return SqlAlchemyUnitOfWork(session_factory)
 
-    service = PreferenceService(factory, seeds, None, None)  # type: ignore[arg-type]
+    service = PreferenceService(factory, seeds, None, SystemClock())
 
     await service.observe(
         agent_id=AGENT,

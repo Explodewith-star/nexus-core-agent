@@ -57,7 +57,11 @@ class FakeLlm:
 
 
 def command(
-    *, memory: str = "", max_chars: int = 200, reason: ParticipationReason | None = None
+    *,
+    memory: str = "",
+    max_chars: int = 200,
+    reason: ParticipationReason | None = None,
+    batch_size: int = 1,
 ) -> GenerateReplyCommand:
     return GenerateReplyCommand(
         conversation_id="c1",
@@ -77,6 +81,8 @@ def command(
         stable=STABLE,
         memory=memory,
         recent_messages="小明：在吗",
+        message_text="第一条\n第二条" if batch_size > 1 else None,
+        batch_size=batch_size,
     )
 
 
@@ -338,6 +344,53 @@ async def test_instruction_carries_budget_and_reason() -> None:
     assert "50 字" in user_content
     assert "direct_mention" in user_content
     assert "should_send" in user_content
+    assert "超过两句话就必须分条" in user_content
+
+
+async def test_feeling_instruction_requires_a_sincere_apology_to_deescalate() -> None:
+    llm = FakeLlm(
+        json.dumps(
+            {
+                "should_send": True,
+                "thought": "知道他不是故意的",
+                "feeling": "warmed",
+                "noticed": "",
+                "reply": "好吧，先不跟你计较了",
+                "reason": "x",
+            }
+        )
+    )
+
+    await generator(llm).generate(command())
+
+    user_content = llm.requests[0].messages[1].content
+    assert "必须评价当前这条消息" in user_content
+    assert "明确道歉并停止攻击时，必须选 warmed 或 neutral" in user_content
+
+
+async def test_direct_chat_prefers_one_short_message_without_forced_parts() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+
+    await generator(llm).generate(command(reason=ParticipationReason.DIRECT_MESSAGE))
+
+    user_content = llm.requests[0].messages[1].content
+    assert "私聊日常优先用 reply 发一条一两句、目标不超过 60 字的短消息" in user_content
+    assert "技术问题先给最关键的一两步和风险" in user_content
+    assert "超过两句话或有多个互不相关的问题时，必须用 parts" in user_content
+    assert "不要把长回复塞进一个大段" in user_content
+
+
+async def test_batch_instruction_requires_coverage_of_every_question() -> None:
+    """W5：合并成一轮不能变成"只答最后一句"。"""
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "分别看磁盘和日志。"}))
+
+    await generator(llm).generate(command(batch_size=3))
+
+    user_content = llm.requests[0].messages[1].content
+    assert "把这 3 条当成一次请求，只回一条" in user_content
+    assert "逐项作答" in user_content
+    assert "每个独立问题和明确要求" in user_content
+    assert "不能只答最后一条或漏掉前文" in user_content
 
 
 async def test_directed_message_must_be_answered() -> None:
@@ -353,6 +406,8 @@ async def test_directed_message_must_be_answered() -> None:
     user_content = llm.requests[0].messages[1].content
     assert "必须给出回复" in user_content
     assert "不值得回复" not in user_content
+    assert "不知道答案也必须如实说明不知道或请求澄清" in user_content
+    assert "只有内容确实无从回应时才设 false" not in user_content
 
 
 async def test_undirected_message_allows_declining() -> None:

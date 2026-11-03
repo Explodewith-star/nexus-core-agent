@@ -9,6 +9,7 @@ rem  用法：
 rem    start-nexus.bat            启动平台 + 微信通道（最常用）
 rem    start-nexus.bat platform   只启平台（调试 /health、跑调试入口时用）
 rem    start-nexus.bat channel    只启微信通道（平台已经在跑时用）
+rem    start-nexus.bat channel-dry 只启微信通道，进程级强制 dry，不改 .env
 rem    start-nexus.bat check      只做环境体检，不启动任何东西
 rem
 rem  为什么是两个进程：
@@ -21,6 +22,8 @@ set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=both"
+set "CHANNEL_DRY=0"
+if /I "%MODE%"=="channel-dry" set "CHANNEL_DRY=1"
 
 set "FAILED=0"
 
@@ -82,6 +85,17 @@ if not errorlevel 1 (
     echo [OK] 8000 端口空闲
 )
 
+rem ------------------------------------------------------- 4b. 通道是否已在运行
+powershell -NoProfile -Command "$p=Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*nexus_channel_wechat*' }; if($p){exit 0}else{exit 1}" >nul 2>&1
+if not errorlevel 1 (
+    set "CHANNEL_BUSY=1"
+    echo [!] 微信通道进程已在运行
+    if "%CHANNEL_DRY%"=="1" echo     当前进程不会被切换到 dry；请先运行 stop-nexus.bat 再启动 channel-dry。
+) else (
+    set "CHANNEL_BUSY=0"
+    echo [OK] 微信通道未运行
+)
+
 rem ------------------------------------------------------- 5. 微信（通道要用）
 tasklist /FI "IMAGENAME eq Weixin.exe" 2>nul | findstr /I "Weixin.exe" >nul
 if errorlevel 1 (
@@ -115,7 +129,7 @@ if "%FAILED%"=="1" (
 )
 
 rem =============================================================== 启动
-if /I not "%MODE%"=="channel" (
+if /I not "%MODE%"=="channel" if /I not "%MODE%"=="channel-dry" (
     if "%PORT_BUSY%"=="1" (
         echo [跳] 平台已在运行，不重复启动
     ) else (
@@ -127,19 +141,27 @@ if /I not "%MODE%"=="channel" (
 if /I not "%MODE%"=="platform" (
     rem 只启通道时平台可能没跑：通道采到消息后会推给后端，后端不在就白采了。
     rem 这个症状特别难查——通道日志一切正常，只是没人回复。
-    if /I "%MODE%"=="channel" (
-        if "%PORT_BUSY%"=="0" (
-            echo [!] 平台没在跑，通道连不上 http://127.0.0.1:8000
-            echo     消息会被采集但没有决策，你发消息不会有人回。
-            echo     先把 start-nexus.bat platform 起起来，或者直接用 start-nexus.bat。
-        )
+    if "%PORT_BUSY%"=="0" (
+        if /I "%MODE%"=="channel" echo [!] 平台没在跑，通道采到消息也没有决策。
+        if /I "%MODE%"=="channel-dry" echo [!] 平台没在跑，通道采到消息也没有决策。
+        if /I "%MODE%"=="channel" echo     先把 start-nexus.bat platform 起起来，或者直接用 start-nexus.bat。
+        if /I "%MODE%"=="channel-dry" echo     先把 start-nexus.bat platform 起起来。
     )
-    echo [起] 微信通道 --^>  channels\wechat_desktop
-    start "Nexus-WeChat" /D "%ROOT%\channels\wechat_desktop" cmd /k "uv run python -m nexus_channel_wechat"
+    if "%CHANNEL_BUSY%"=="1" (
+        echo [跳] 不重复启动微信通道
+    ) else (
+        if "%CHANNEL_DRY%"=="1" (
+            set "NEXUS_CHANNEL_SEND_BACKEND=dry"
+            echo [安全模式] 本次通道进程强制 dry；不会修改 .env
+        )
+        echo [起] 微信通道 --^>  channels\wechat_desktop
+        start "Nexus-WeChat" /D "%ROOT%\channels\wechat_desktop" cmd /k "uv run python -m nexus_channel_wechat"
+    )
 )
 
 rem =========================================================== 健康检查
 if /I "%MODE%"=="channel" goto :end
+if /I "%MODE%"=="channel-dry" goto :end
 
 echo.
 echo 等待平台就绪（最多 40 秒）...

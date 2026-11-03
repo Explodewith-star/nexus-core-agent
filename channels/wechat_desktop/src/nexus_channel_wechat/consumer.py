@@ -72,6 +72,7 @@ class _Deferral:
 
     first_at: float
     next_at: float
+    reason: str
     attempts: int = 1
 
 
@@ -217,7 +218,8 @@ class ResponseConsumer:
             return ConsumeStats(read=1, skipped=1)
 
         if _is_expired(payload):
-            LOGGER.info("响应已过期，跳过：conversation=%s", conversation_id)
+            LOGGER.warning("响应已过期，放弃已生成回复：conversation=%s", conversation_id)
+            self._deferred.pop(entry_id, None)
             self._ack(entry_id)
             return ConsumeStats(read=1, skipped=1)
 
@@ -227,11 +229,6 @@ class ResponseConsumer:
             self._deferred.pop(entry_id, None)
             self._ack(entry_id)
             return ConsumeStats(read=1, skipped=1)
-
-        # 上轮因"现在不方便发"被推后的条目：没到重试时间就直接返回、不 ACK。
-        gate = self._deferral_gate(entry_id, conversation_id)
-        if gate is not None:
-            return gate
 
         if not self._breaker.allow():
             # 熔断中：**ACK 掉并丢弃**，故意不做"留着冷却后补发"。
@@ -245,12 +242,18 @@ class ResponseConsumer:
                 conversation_id,
                 entry_id,
             )
+            self._deferred.pop(entry_id, None)
             self._ack(entry_id)
             return ConsumeStats(read=1, skipped=1)
+
+        gate = self._deferral_gate(entry_id, conversation_id)
+        if gate is not None:
+            return gate
 
         previous = self._breaker.state
         sent_parts = 0
         skipped_parts = 0
+        defer_reason = ""
         for index, text in enumerate(texts):
             part_key = f"{response_id}#{index}" if response_id else ""
             if part_key and self._was_sent(part_key):
@@ -279,6 +282,7 @@ class ResponseConsumer:
                 # 之前这里 break 后走到 sent_parts == 0 分支直接 ACK，
                 # 结果是用户开着全屏时问的话永远得不到回复，日志里只有一行 INFO。
                 skipped_parts += 1
+                defer_reason = result.detail
                 break
             if result.ok:
                 self._breaker.record_success()
@@ -309,8 +313,10 @@ class ResponseConsumer:
                     len(texts),
                     result.detail,
                 )
-                self._deferred.pop(entry_id, None)
-                return ConsumeStats(read=1, failed=1)
+                self._note_skip(
+                    entry_id, conversation_id, len(texts), sent_parts, reason=result.detail
+                )
+                return ConsumeStats(read=1, failed=1, deferred=1)
 
             if part_key:
                 self._remember_sent(part_key)
@@ -328,7 +334,7 @@ class ResponseConsumer:
         if skipped_parts:
             # 有段被跳过：不 ACK、进重试表。已发出的段靠 part_key 幂等，
             # 重试时只会补齐缺的那几段，不会重复。
-            self._note_skip(entry_id, conversation_id, len(texts), sent_parts)
+            self._note_skip(entry_id, conversation_id, len(texts), sent_parts, reason=defer_reason)
             return ConsumeStats(read=1, skipped=1, deferred=1)
 
         if sent_parts == 0:
@@ -362,10 +368,11 @@ class ResponseConsumer:
             # 放弃必须留痕：静默丢弃正是这条路径原来的毛病。
             LOGGER.warning(
                 "持续 %.0fs 无法发送，放弃这条已生成的回复：conversation=%s entry=%s "
-                "（原因多半是前台长期是全屏应用；如需它现在发，先切回桌面）",
+                "最后失败原因=%s",
                 waited,
                 conversation_id,
                 entry_id,
+                state.reason,
             )
             self._deferred.pop(entry_id, None)
             self._ack(entry_id)
@@ -374,12 +381,14 @@ class ResponseConsumer:
             return ConsumeStats(read=1, skipped=1, deferred=1)
         return None
 
-    def _note_skip(self, entry_id: str, conversation_id: Any, parts: int, sent: int) -> None:
+    def _note_skip(
+        self, entry_id: str, conversation_id: Any, parts: int, sent: int, *, reason: str
+    ) -> None:
         now = time.monotonic()
         state = self._deferred.get(entry_id)
         if state is None:
             self._deferred[entry_id] = _Deferral(
-                first_at=now, next_at=now + self._defer_retry, attempts=1
+                first_at=now, next_at=now + self._defer_retry, reason=reason, attempts=1
             )
             LOGGER.info(
                 "本轮不发，稍后重试：conversation=%s 共 %d 段、已发 %d 段，%.0fs 后再试",
@@ -390,6 +399,7 @@ class ResponseConsumer:
             )
             return
         state.attempts += 1
+        state.reason = reason
         # 退避：越挡越久，避免一直全屏时把日志刷满
         backoff = min(self._defer_retry * state.attempts, self._defer_max / 4)
         state.next_at = now + backoff

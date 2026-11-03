@@ -16,14 +16,23 @@ from redis.asyncio import Redis
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from nexus.bootstrap.access import (
+    AccessTargetResolver,
+    ChannelContactTargetResolver,
+    SqlChatTargetResolver,
+)
 from nexus.bootstrap.persona import load_persona
 from nexus.bootstrap.preferences import load_preferences
+from nexus.modules.access.api import AccessAdminGate
+from nexus.modules.access.application.service import AccessService
+from nexus.modules.access.infrastructure.uow import SqlAccessUnitOfWork
 from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     AutoReplyWorker,
     MonthlyBudgetExceeded,
 )
 from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
+from nexus.modules.conversation.application.episode_memory import EpisodeMemory
 from nexus.modules.conversation.application.mind import (
     MindConfig,
     MindService,
@@ -50,6 +59,7 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
 from nexus.modules.conversation.domain.send_quota import SendQuotaConfig
+from nexus.modules.conversation.infrastructure.episode_memory import SqlEpisodeStore
 from nexus.modules.conversation.infrastructure.models import ConversationRow
 from nexus.modules.conversation.infrastructure.preference import EmbeddingPreferenceMatcher
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
@@ -59,6 +69,7 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlPersonMessageQuery,
     SqlSendLedgerQuery,
 )
+from nexus.modules.conversation.infrastructure.social import SqlSocialForgetter
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
 from nexus.modules.conversation.interface.http import EnsureConversation
 from nexus.modules.identity.api import build_resolve_identity
@@ -66,6 +77,7 @@ from nexus.modules.knowledge.api import (
     ConversationMemory,
     ForgetExecutor,
     ForgetIntentGate,
+    build_commitment_memory,
     build_conversation_memory,
     build_forget_executor,
     build_forget_gate,
@@ -73,6 +85,7 @@ from nexus.modules.knowledge.api import (
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.embedding_cache import CachingEmbeddingProvider
 from nexus.shared.application.llm import LlmCallError, LlmProvider, LlmRequest, LlmResponse
+from nexus.shared.application.media import ImageStore
 from nexus.shared.infra.audit import SqlAuditTrail
 from nexus.shared.infra.clock import SystemClock
 from nexus.shared.infra.config import Settings, get_settings
@@ -82,6 +95,7 @@ from nexus.shared.infra.embedding_siliconflow import (
     SiliconFlowRerankerProvider,
 )
 from nexus.shared.infra.llm_deepseek import DeepSeekProvider
+from nexus.shared.infra.media import RedisImageStore
 from nexus.shared.infra.outbox import OutboxRelay
 
 
@@ -117,6 +131,8 @@ class Container:
     forget_executor: ForgetExecutor
     forget_gate: ForgetIntentGate | None
     """``None`` 表示未配置模型或显式关闭；此时只能走 ``POST /internal/forget``。"""
+    access_service: AccessService | None = None
+    image_store: ImageStore | None = None
 
     async def aclose(self) -> None:
         """释放连接。重复调用安全。"""
@@ -172,8 +188,10 @@ async def _month_cost(session_factory: async_sessionmaker[AsyncSession]) -> int:
             (
                 await session.execute(
                     text(
-                        "SELECT coalesce(sum(cost_micro_usd), 0) FROM chat_actions "
-                        "WHERE occurred_at >= date_trunc('month', now())"
+                        "SELECT (SELECT coalesce(sum(cost_micro_usd), 0) FROM chat_actions "
+                        "WHERE occurred_at >= date_trunc('month', now())) "
+                        "+ (SELECT coalesce(sum(cost_micro_usd), 0) FROM episode_usage "
+                        "WHERE occurred_at >= date_trunc('month', now()))"
                     )
                 )
             ).scalar_one()
@@ -188,11 +206,27 @@ def build_container(
 ) -> Container:
     """``clock`` 与 ``llm`` 可注入，供集成测试固定时间与替换模型实现。"""
     settings = settings or get_settings()
+    if settings.vision_enabled and (
+        not settings.internal_api_token
+        or not settings.owner_channel_user_id
+        or not settings.agent_channel_user_id
+        or settings.llm_model != "deepseek-flash"
+        or not settings.claim_check_enabled
+        or (llm is None and not settings.deepseek_api_key)
+    ):
+        raise ValueError(
+            "图片理解要求内部 token、创造者和 Agent 渠道身份，并使用 deepseek-flash 和陈述核验"
+        )
 
     engine = create_engine(settings.database_url)
     session_factory = create_session_factory(engine)
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     resolved_clock: Clock = clock or SystemClock()
+    image_store = (
+        RedisImageStore(redis, ttl_seconds=settings.vision_media_ttl_seconds)
+        if settings.vision_enabled
+        else None
+    )
 
     configured = settings.deepseek_api_key
     resolved_llm: LlmProvider = (
@@ -226,6 +260,18 @@ def build_container(
     def uow_factory() -> Any:
         return SqlAlchemyUnitOfWork(session_factory)
 
+    def access_uow_factory() -> SqlAccessUnitOfWork:
+        return SqlAccessUnitOfWork(session_factory)
+
+    access_service = AccessService(
+        access_uow_factory,
+        clock=resolved_clock,
+        owner_channel_user_id=settings.owner_channel_user_id,
+        agent_channel_user_id=settings.agent_channel_user_id,
+        legacy_whitelist=settings.legacy_channel_whitelist,
+        enabled=bool(settings.internal_api_token),
+    )
+
     # 记忆门面：身份解析来自 identity 模块（只经它的 api），事实存储在本模块。
     # 传入 llm=None 时不建抽取器，只保留读取能力。
     conversation_memory = build_conversation_memory(
@@ -234,6 +280,12 @@ def build_container(
         llm=resolved_llm if (bool(configured) or llm is not None) else None,
         model=settings.llm_model,
         extractor_enabled=settings.memory_enabled,
+        scoped_names=settings.social_memory_enabled,
+    )
+    commitment_memory = build_commitment_memory(
+        session_factory,
+        identity=build_resolve_identity(session_factory),
+        agent_channel_user_id=settings.agent_channel_user_id,
     )
 
     # 她自己的口味：种子（文件）+ 长出来的（库）。**与用户画像分家**——
@@ -276,15 +328,43 @@ def build_container(
     episodic_recall = SqlEpisodicRecall(
         session_factory, embedding=embedding_provider, reranker=reranker_provider
     )
+    episode_memory = EpisodeMemory(
+        store=SqlEpisodeStore(
+            session_factory,
+            embedding=embedding_provider,
+            agent_channel_user_id=settings.agent_channel_user_id,
+        ),
+        identity=build_resolve_identity(session_factory),
+        llm=resolved_llm if (bool(configured) or llm is not None) else None,
+        model=settings.llm_model,
+        agent_channel_user_id=settings.agent_channel_user_id,
+    )
 
     # 遗忘执行器：向量清理复用情节召回仓储（它拥有 embeddings 的写路径）。
     # 知识模块只按结构调用，不 import 会话模块——
     # 所以这里能注入，而它俩互不相识。
+    async def social_identity_lookup(
+        tenant_id: str, identity_id: str
+    ) -> tuple[str, str, str] | None:
+        async with session_factory() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT channel_type, channel_instance_id, channel_user_id "
+                        "FROM channel_identities WHERE identity_id=:i AND tenant_id=:t"
+                    ),
+                    {"i": identity_id, "t": tenant_id},
+                )
+            ).first()
+            return (row[0], row[1], row[2]) if row is not None else None
+
     forget_executor = build_forget_executor(
         session_factory,
         vectors=episodic_recall,
         audit=SqlAuditTrail(session_factory),
         clock=resolved_clock,
+        episodes=episode_memory,
+        social=SqlSocialForgetter(session_factory, social_identity_lookup),
     )
 
     # 会话内遗忘门：先问、后删。模型误判一次就永久丢数据，所以不自动执行。
@@ -350,6 +430,10 @@ def build_container(
             else None
         ),
         preferences=preference_service,
+        access=access_service if settings.internal_api_token else None,
+        social_enabled=settings.social_memory_enabled,
+        developer_public=settings.developer_public,
+        agent_channel_user_id=settings.agent_channel_user_id,
     )
 
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
@@ -379,6 +463,9 @@ def build_container(
             produce=produce_handler,
             clock=resolved_clock,
             memory=conversation_memory,
+            image_store=image_store,
+            commitments=commitment_memory,
+            episodes=episode_memory if settings.episode_memory_enabled else None,
             recall=episodic_recall,
             forget_gate=forget_gate,
             budget=budget,
@@ -387,6 +474,22 @@ def build_container(
             # agent_preferences 表。**这不是用户画像**——画像回答"他是谁"，
             # 口味回答"我是谁"。
             preferences=preference_service,
+            admin_gate=(
+                AccessAdminGate(
+                    access=access_service,
+                    targets=AccessTargetResolver(
+                        SqlChatTargetResolver(session_factory),
+                        ChannelContactTargetResolver(token=settings.internal_api_token),
+                    ),
+                    agent_channel_user_id=settings.agent_channel_user_id,
+                    confirmation_ttl_seconds=settings.admin_confirmation_ttl_seconds,
+                    llm=(resolved_llm if bool(configured) or llm is not None else None),
+                    model=settings.llm_model,
+                    natural_language_enabled=settings.admin_nl_enabled,
+                )
+                if settings.owner_channel_user_id
+                else None
+            ),
             reflection=reflection_runner,
             # 拍一拍：独立分支，模板短回应，不调模型。见 application/nudge.py。
             nudge=(
@@ -400,6 +503,8 @@ def build_container(
             ),
             config=AutoReplyConfig(
                 agent_channel_user_id=settings.agent_channel_user_id,
+                vision_enabled=settings.vision_enabled,
+                vision_max_images=settings.vision_max_images,
                 persona=load_persona(settings.agent_persona_file),
                 lookback_seconds=settings.auto_reply_lookback_seconds,
                 history_limit=settings.auto_reply_history_limit,
@@ -407,6 +512,7 @@ def build_container(
                 max_chars=settings.auto_reply_max_chars,
                 group_max_chars=settings.auto_reply_group_max_chars,
                 interest_open=settings.interest_open,
+                group_controls_enabled=settings.group_controls_enabled,
                 interest_shadow=settings.interest_shadow,
                 interest_alive_window=timedelta(minutes=settings.interest_alive_minutes),
                 interest_alive_min_messages=settings.interest_alive_min_messages,
@@ -449,7 +555,12 @@ def build_container(
         clock=resolved_clock,
         llm=resolved_llm,
         llm_ready=bool(configured) or llm is not None,
-        receive_event_handler=ReceiveEventHandler(uow_factory=uow_factory, clock=resolved_clock),
+        receive_event_handler=ReceiveEventHandler(
+            uow_factory=uow_factory,
+            clock=resolved_clock,
+            social_enabled=settings.social_memory_enabled,
+            agent_channel_user_id=settings.agent_channel_user_id,
+        ),
         produce_response_handler=produce_handler,
         ensure_conversation=_make_ensure_conversation(session_factory),
         outbox_relay=OutboxRelay(
@@ -462,4 +573,6 @@ def build_container(
         episodic_recall=episodic_recall,
         forget_executor=forget_executor,
         forget_gate=forget_gate,
+        access_service=access_service,
+        image_store=image_store,
     )

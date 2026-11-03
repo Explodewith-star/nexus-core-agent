@@ -9,16 +9,26 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import re
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
+from xml.etree.ElementTree import ParseError
 
+import zstandard
+from defusedxml.common import DefusedXmlException
+from defusedxml.ElementTree import fromstring
+
+from nexus_channel_wechat.contact_lookup import ContactMatch, exact_contact_matches
+from nexus_channel_wechat.media_keys import MediaKeyError
 from nexus_channel_wechat.messages import RawMessage
+from nexus_channel_wechat.policy import PolicyRefresher
 
 LOGGER = logging.getLogger("nexus.channel.wechat.source")
 
@@ -33,6 +43,28 @@ _GROUP_SENDER_PREFIX = re.compile(r"\A(?P<sender>[A-Za-z0-9_\-@.]+):\r?\n")
 #: 系统事件（撤回通知、群公告变更等）。它们没有真实发言人，正文是
 #: ``<sysmsg>`` XML，当成用户消息上报会在历史里插进一个 ``unknown`` 发言人。
 _SYSTEM_TYPES = frozenset({"系统消息"})
+_SOURCE_LIMIT = 64 * 1024
+
+
+def _mentioned_users(source: object) -> tuple[str, ...]:
+    if not source:
+        return ()
+    try:
+        if isinstance(source, bytes):
+            if len(source) > _SOURCE_LIMIT:
+                raise ValueError("mention_source_too_large")
+            if source.startswith(b"\x28\xb5\x2f\xfd"):
+                with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(source)) as stream:
+                    source = stream.read(_SOURCE_LIMIT + 1)
+            source = source.decode("utf-8")
+        if not isinstance(source, str) or len(source.encode("utf-8")) > _SOURCE_LIMIT:
+            raise ValueError("mention_source_invalid")
+        root = fromstring(source)
+        users = root.findtext(".//atuserlist") or ""
+        return tuple(dict.fromkeys(user.strip() for user in users.split(",") if user.strip()))
+    except (ValueError, UnicodeError, ParseError, DefusedXmlException, zstandard.ZstdError) as exc:
+        LOGGER.warning("mention_source_invalid: %s", type(exc).__name__)
+        return ()
 
 
 #: 包内自带的 vendor 副本。默认用它，与任何外部项目无关。
@@ -116,18 +148,22 @@ class WechatDbSource:
         *,
         self_wxid: str = "",
         whitelist: tuple[str, ...] = (),
+        policy_refresher: PolicyRefresher | None = None,
         startup_backlog_seconds: int = 120,
         session_limit: int = 60,
         message_limit: int = 25,
+        image_reader: Callable[[Any, RawMessage], bytes] | None = None,
     ) -> None:
         self._db = db
         self._self_wxid = self_wxid
         self._whitelist = whitelist
+        self._policy_refresher = policy_refresher
         self._backlog_seconds = startup_backlog_seconds
         self._session_limit = session_limit
         self._message_limit = message_limit
         self._cursors: dict[str, int] = {}
         self._self_names: tuple[str, ...] | None = None
+        self._image_reader = image_reader
 
     @classmethod
     def open(cls, vendor_path: str = "", **kwargs: Any) -> WechatDbSource:
@@ -138,10 +174,26 @@ class WechatDbSource:
         account = getattr(self._db, "wxid", "")
         return f"wechat-db:{account or 'unknown'}"
 
+    def resolve_contacts_exact(self, query: str) -> tuple[ContactMatch, ...]:
+        """Resolve only exact nick/remark/WeChat-ID matches from the local contact DB."""
+        return exact_contact_matches(self._db, query)
+
+    def read_local_image(self, raw: RawMessage) -> bytes:
+        if not raw.source_shard:
+            raise ValueError("image_shard_missing")
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]+", raw.chat_id):
+            raise ValueError("image_chat_invalid")
+        if self._image_reader is None:
+            raise MediaKeyError("media_keys_unconfigured")
+        return self._image_reader(self._db, raw)
+
     # ------------------------------------------------------------------ 轮询
     def poll(self) -> list[RawMessage]:
         cutoff = time.time() - max(0, self._backlog_seconds)
         out: list[RawMessage] = []
+        access_policy = (
+            self._policy_refresher.current_policy() if self._policy_refresher is not None else None
+        )
 
         try:
             sessions = self._db.get_sessions(limit=self._session_limit)
@@ -153,7 +205,9 @@ class WechatDbSource:
             chat_id = str(session.get("username") or "")
             if not chat_id or chat_id.startswith(_IGNORED_PREFIXES):
                 continue
-            if self._whitelist and chat_id not in self._whitelist:
+            if access_policy is not None and not access_policy.allows(chat_id):
+                continue
+            if access_policy is None and self._whitelist and chat_id not in self._whitelist:
                 continue
 
             cursor = self._cursors.get(chat_id)
@@ -187,6 +241,10 @@ class WechatDbSource:
 
         return sorted(out, key=lambda message: (message.create_time, message.local_id))
 
+    def close(self) -> None:
+        if self._policy_refresher is not None:
+            self._policy_refresher.close()
+
     # ------------------------------------------------------------------ 内部
     def _read_messages(self, chat_id: str) -> list[dict[str, Any]]:
         try:
@@ -201,6 +259,7 @@ class WechatDbSource:
     ) -> RawMessage:
         sender_id = str(row.get("sender_username") or "")
         content = _strip_group_sender_prefix(str(row.get("content") or ""), sender_id)
+        mentions = _mentioned_users(row.get("source")) if is_group else ()
         return RawMessage(
             chat_id=chat_id,
             chat_name=chat_name,
@@ -211,9 +270,15 @@ class WechatDbSource:
             create_time=int(row.get("create_time") or 0),
             text=content,
             msg_type=str(row.get("type") or "text"),
-            mentions_me=self._mentions_self(content, sender_id),
+            mentions_me=(
+                sender_id != self._self_wxid and self._self_wxid in mentions
+                if mentions
+                else self._mentions_self(content, sender_id)
+            ),
+            mentioned_user_ids=mentions,
             quotes_me=bool(self._self_wxid) and self._self_wxid in content,
             raw_content=content,
+            source_shard=str(row.get("shard") or ""),
         )
 
     def _self_display_names(self) -> tuple[str, ...]:

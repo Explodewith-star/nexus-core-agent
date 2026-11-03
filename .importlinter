@@ -10,6 +10,7 @@ source_modules =
     nexus.shared.domain
     nexus.modules.conversation.domain
     nexus.modules.identity.domain
+    nexus.modules.access.domain
 forbidden_modules =
     fastapi
     sqlalchemy
@@ -39,6 +40,14 @@ layers =
     nexus.modules.identity.application
     nexus.modules.identity.domain
 
+[importlinter:contract:access-layers]
+name = access layers
+type = layers
+layers =
+    nexus.modules.access.interface
+    nexus.modules.access.application
+    nexus.modules.access.domain
+
 # 3) infrastructure may only be imported by bootstrap
 [importlinter:contract:conversation-infra-independent]
 name = conversation infra bootstrap only
@@ -59,6 +68,16 @@ source_modules =
     nexus.modules.identity.interface
 forbidden_modules =
     nexus.modules.identity.infrastructure
+
+[importlinter:contract:access-infra-independent]
+name = access infra bootstrap only
+type = forbidden
+source_modules =
+    nexus.modules.access.domain
+    nexus.modules.access.application
+    nexus.modules.access.interface
+forbidden_modules =
+    nexus.modules.access.infrastructure
 
 # 4) Modules talk through api.py only
 [importlinter:contract:conversation-hides-identity]
@@ -81,6 +100,50 @@ forbidden_modules =
     nexus.modules.conversation.domain
     nexus.modules.conversation.application
     nexus.modules.conversation.infrastructure
+allow_indirect_imports = True
+
+[importlinter:contract:conversation-hides-access]
+name = conversation hides access internals
+type = forbidden
+source_modules =
+    nexus.modules.conversation
+forbidden_modules =
+    nexus.modules.access.domain
+    nexus.modules.access.application
+    nexus.modules.access.infrastructure
+allow_indirect_imports = True
+
+[importlinter:contract:access-hides-conversation]
+name = access hides conversation internals
+type = forbidden
+source_modules =
+    nexus.modules.access
+forbidden_modules =
+    nexus.modules.conversation.domain
+    nexus.modules.conversation.application
+    nexus.modules.conversation.infrastructure
+allow_indirect_imports = True
+
+[importlinter:contract:access-hides-identity]
+name = access hides identity internals
+type = forbidden
+source_modules =
+    nexus.modules.access
+forbidden_modules =
+    nexus.modules.identity.domain
+    nexus.modules.identity.application
+    nexus.modules.identity.infrastructure
+allow_indirect_imports = True
+
+[importlinter:contract:identity-hides-access]
+name = identity hides access internals
+type = forbidden
+source_modules =
+    nexus.modules.identity
+forbidden_modules =
+    nexus.modules.access.domain
+    nexus.modules.access.application
+    nexus.modules.access.infrastructure
 allow_indirect_imports = True
 
 # 5) shared must not depend on any business module
