@@ -205,6 +205,23 @@ class CommitmentMemory:
         )
         return "\n".join(lines)
 
+    async def source_references(self, *, tenant_id: str, conversation_id: str) -> tuple[str, ...]:
+        records = await self._repository.list_open(
+            tenant_id=tenant_id, conversation_id=conversation_id
+        )
+        return tuple(
+            sorted(
+                {
+                    ref
+                    for item in records
+                    for ref in (
+                        f"commitment:{item.commitment_id}",
+                        f"msg:{item.source_message_id}",
+                    )
+                }
+            )
+        )
+
     async def _resolve_pending(
         self, pending: Commitment, normalized: str, at: datetime
     ) -> CommitmentIntercept | None:

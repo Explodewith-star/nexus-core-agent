@@ -86,7 +86,16 @@ def create_app(
             log.info("app.relay_started")
 
         worker = app_container.auto_reply_worker
-        if enable_auto_reply and worker is not None:
+        scheduler = app_container.task_scheduler
+        if enable_auto_reply and scheduler is not None:
+            tasks.append(
+                asyncio.create_task(
+                    scheduler.run_forever(stop=stop),
+                    name="conversation-task-scheduler",
+                )
+            )
+            log.info("app.conversation_task_scheduler_started")
+        elif enable_auto_reply and worker is not None:
             tasks.append(
                 asyncio.create_task(
                     worker.run_forever(
@@ -119,6 +128,16 @@ def create_app(
         request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         token = app_container.settings.internal_api_token
+        if request.url.path.startswith("/internal/tasks/") and not token:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "code": "internal_token_missing",
+                        "message": "任务恢复接口需要配置内部 API token",
+                    }
+                },
+            )
         if request.url.path == "/internal/access/policy" and not token:
             return JSONResponse(
                 status_code=503,
@@ -126,6 +145,16 @@ def create_app(
                     "detail": {
                         "code": "internal_token_missing",
                         "message": "策略接口未启用",
+                    }
+                },
+            )
+        if request.url.path == "/internal/responses/preflight" and not token:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "code": "internal_token_missing",
+                        "message": "响应来源校验需要配置内部 API token",
                     }
                 },
             )
@@ -151,6 +180,9 @@ def create_app(
                 produce_response=app_container.produce_response_handler,
                 ensure_conversation=app_container.ensure_conversation,
                 clock=app_container.clock,
+                task_queue=app_container.task_queue,
+                response_source_is_valid=app_container.response_source_is_valid,
+                response_source_fence_required=app_container.settings.memory_corrections_enabled,
             )
         ),
         prefix="/internal",
@@ -176,6 +208,7 @@ def create_app(
             ObservabilityService(
                 session_factory=app_container.session_factory,
                 monthly_budget_micro_usd=app_container.settings.monthly_budget_micro_usd,
+                llm_call_ledger_enabled=app_container.settings.llm_call_ledger_enabled,
             )
         ),
         prefix="/internal",
@@ -211,7 +244,12 @@ def create_app(
                 "vision_model_compatible": vision_model_ready,
             },
             "relay_enabled": enable_relay,
-            "auto_reply_ready": enable_auto_reply and app_container.auto_reply_worker is not None,
+            "auto_reply_ready": enable_auto_reply
+            and (
+                app_container.task_scheduler is not None
+                or app_container.auto_reply_worker is not None
+            ),
+            "conversation_task_scheduler_enabled": app_container.task_scheduler is not None,
             "recall_ready": app_container.episodic_recall.enabled,
             "forget_gate_ready": app_container.forget_gate is not None,
             "monthly_budget_micro_usd": app_container.settings.monthly_budget_micro_usd,

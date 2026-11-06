@@ -26,6 +26,7 @@ from nexus.shared.application.llm import (
     LlmRole,
     LlmUsage,
 )
+from nexus.shared.application.tracing import Tracer, observe_span
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-flash"
@@ -49,6 +50,7 @@ class DeepSeekProvider:
         base_backoff_seconds: float = 0.5,
         client: httpx.AsyncClient | None = None,
         sleep: Sleeper | None = None,
+        tracer: Tracer | None = None,
     ) -> None:
         if not api_key:
             raise ValueError("缺少 API Key")
@@ -59,6 +61,7 @@ class DeepSeekProvider:
         self._base_backoff = base_backoff_seconds
         self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
         self._sleep: Sleeper = sleep or asyncio.sleep
+        self._tracer = tracer
 
     async def complete(self, request: LlmRequest) -> LlmResponse:
         payload = self._build_payload(request)
@@ -68,17 +71,60 @@ class DeepSeekProvider:
         while attempt <= self._max_retries:
             attempt += 1
             started = time.perf_counter()
-            try:
-                response = await self._client.post(
-                    f"{self._base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self._api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
+            response: httpx.Response | None = None
+            with observe_span(
+                self._tracer,
+                "llm.provider_attempt",
+                {"llm.provider": "deepseek", "llm.model": request.model, "llm.attempt": attempt},
+            ) as span:
+                network_error: httpx.HTTPError | None = None
+                try:
+                    response = await self._client.post(
+                        f"{self._base_url}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {self._api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
+                except httpx.HTTPError as exc:
+                    network_error = exc
+                    if span is not None:
+                        span.set_attributes(
+                            {
+                                "llm.attempt.outcome": "network_error",
+                                "llm.attempt.retryable": True,
+                                "llm.attempt.error_type": type(exc).__name__,
+                                "llm.attempt.latency_ms": int(
+                                    (time.perf_counter() - started) * 1000
+                                ),
+                            }
+                        )
+                else:
+                    retryable = response.status_code in _RETRYABLE_STATUS
+                    if span is not None:
+                        span.set_attributes(
+                            {
+                                "llm.attempt.status_code": response.status_code,
+                                "llm.attempt.retryable": retryable,
+                                "llm.attempt.outcome": (
+                                    "retryable_failure"
+                                    if retryable
+                                    else "rejected"
+                                    if response.status_code >= 400
+                                    else "response_received"
+                                ),
+                                "llm.attempt.latency_ms": int(
+                                    (time.perf_counter() - started) * 1000
+                                ),
+                            }
+                        )
+            if response is None:
+                if network_error is None:
+                    raise RuntimeError("HTTP attempt ended without a response or network error")
+                last_error = LlmCallError(
+                    f"网络异常：{network_error}", retryable=True, attempt_count=attempt
                 )
-            except httpx.HTTPError as exc:
-                last_error = LlmCallError(f"网络异常：{exc}", retryable=True)
                 await self._backoff(attempt)
                 continue
 
@@ -87,6 +133,7 @@ class DeepSeekProvider:
                     f"服务端可重试错误：{response.status_code}",
                     retryable=True,
                     status=response.status_code,
+                    attempt_count=attempt,
                 )
                 await self._backoff(attempt)
                 continue
@@ -96,9 +143,14 @@ class DeepSeekProvider:
                     f"请求被拒绝：{response.status_code} {response.text[:300]}",
                     retryable=False,
                     status=response.status_code,
+                    attempt_count=attempt,
                 )
 
-            return self._parse(response, latency_ms=int((time.perf_counter() - started) * 1000))
+            return self._parse(
+                response,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                attempt_count=attempt,
+            )
 
         raise last_error or LlmCallError("调用失败且无详细错误", retryable=True)
 
@@ -109,13 +161,17 @@ class DeepSeekProvider:
             content: str | list[dict[str, Any]] = message.content
             if message.images:
                 if message.role is not LlmRole.USER:
-                    raise LlmCallError("图片只能出现在 user 消息中", retryable=False)
+                    raise LlmCallError(
+                        "图片只能出现在 user 消息中", retryable=False, attempt_count=0
+                    )
                 if (request.model or self._default_model) != "deepseek-flash":
-                    raise LlmCallError("当前模型未启用原生图片能力", retryable=False)
+                    raise LlmCallError(
+                        "当前模型未启用原生图片能力", retryable=False, attempt_count=0
+                    )
                 content = [{"type": "text", "text": message.content}]
                 for image in message.images:
                     if image.mime_type not in {"image/png", "image/jpeg"} or not image.data:
-                        raise LlmCallError("图片输入格式无效", retryable=False)
+                        raise LlmCallError("图片输入格式无效", retryable=False, attempt_count=0)
                     content.extend(
                         [
                             {
@@ -145,7 +201,9 @@ class DeepSeekProvider:
             payload["response_format"] = {"type": "json_object"}
         return payload
 
-    def _parse(self, response: httpx.Response, *, latency_ms: int) -> LlmResponse:
+    def _parse(
+        self, response: httpx.Response, *, latency_ms: int, attempt_count: int
+    ) -> LlmResponse:
         try:
             body: Any = response.json()
             choice = body["choices"][0]
@@ -153,7 +211,9 @@ class DeepSeekProvider:
             finish_reason = choice.get("finish_reason")
             usage_raw: Any = body.get("usage") or {}
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise LlmCallError(f"响应格式异常：{exc}", retryable=False) from exc
+            raise LlmCallError(
+                f"响应格式异常：{exc}", retryable=False, attempt_count=attempt_count
+            ) from exc
 
         usage = LlmUsage(
             input_tokens=int(usage_raw.get("prompt_tokens") or 0),
@@ -166,6 +226,7 @@ class DeepSeekProvider:
             usage=usage,
             finish_reason=None if finish_reason is None else str(finish_reason),
             latency_ms=latency_ms,
+            attempt_count=attempt_count,
         )
 
     async def _backoff(self, attempt: int) -> None:

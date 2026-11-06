@@ -73,6 +73,15 @@ def test_group_pause_blocks_interest_and_continuation_but_not_explicit_calls() -
     ).should_reply
 
 
+def test_group_pause_does_not_block_an_explicitly_addressed_question() -> None:
+    state = ConversationState(group_paused_until=T0 + timedelta(minutes=30))
+
+    decision = ParticipationPolicy().decide(signal(addressed_to_agent=True), state, RICH, T0)
+
+    assert decision.should_reply
+    assert decision.reason is ParticipationReason.DIRECT_QUESTION
+
+
 def test_third_dialogue_turn_cannot_restart_as_interest() -> None:
     turn = TurnContext(last_agent_reply_at=T0, partner_id="u1", consecutive_agent_replies=3)
     policy = ParticipationPolicy()

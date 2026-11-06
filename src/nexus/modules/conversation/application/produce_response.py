@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from uuid import uuid4
 
 import structlog
 
@@ -64,6 +65,7 @@ from nexus.modules.conversation.domain.output_policy import (
     DisclosureScope,
 )
 from nexus.modules.conversation.domain.participation import (
+    CONTINUATION_WINDOW,
     GroupControl,
     ParticipationDecision,
     ParticipationReason,
@@ -74,16 +76,19 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.social import SocialScope, developer_context
+from nexus.modules.conversation.domain.tasks import TaskLease, TaskSpec, TaskState
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import (
     AgentActed,
     ConversationState,
+    active_pending_questions,
     reduce,
 )
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.llm import LlmImage, LlmUsage
 from nexus.shared.application.result import Err, Ok, Result
-from nexus.shared.domain.errors import DomainError
+from nexus.shared.application.tracing import Tracer, observe_span
+from nexus.shared.domain.errors import DomainError, InvalidValueError
 from nexus.shared.domain.sensitivity import Sensitivity
 
 LOGGER = structlog.get_logger(__name__)
@@ -125,6 +130,7 @@ class ProduceResponseCommand:
     """
 
     tenant_id: str
+    task_leases: tuple[TaskLease, ...] = ()
     images: tuple[LlmImage, ...] = ()
     image_error: str = ""
     conversation_id: str
@@ -147,11 +153,19 @@ class ProduceResponseCommand:
     """
     system_action_code: str = ""
     """Closed audit code for a deterministic system reply."""
+    conversation_segments_enabled: bool = False
+    """Allow a recent unanswered explicit group question to authorize one follow-up."""
+    memory_source_fence_required: bool = False
+    """Require the channel to preflight the reply target before sending."""
     evidence: tuple[EvidenceItem, ...] = ()
     """本轮真的喂给过模型的材料（当前消息 / 最近对话 / 召回片段 / 画像事实）。
 
     陈述核验的证据池只从这里取：模型引用了池外的 id 就说明它在编。
     """
+    memory_source_refs: tuple[str, ...] = ()
+    """Source IDs for structured memory inserted into this response prompt."""
+    preference_source_messages: tuple[tuple[str, str], ...] = ()
+    """Transient original-message text used to attach learned preferences to exact sources."""
     quota: SendQuotaDecision | None = None
     """发送配额结论。``None`` 表示这一轮没配配额（不检查）。
 
@@ -241,6 +255,7 @@ class ProduceResponseHandler:
         social_enabled: bool = False,
         developer_public: bool = False,
         agent_channel_user_id: str = "",
+        tracer: Tracer | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -254,14 +269,49 @@ class ProduceResponseHandler:
         self._social_enabled = social_enabled
         self._developer_public = developer_public
         self._agent_channel_user_id = agent_channel_user_id
+        self._tracer = tracer
 
     async def handle(
+        self, command: ProduceResponseCommand
+    ) -> Result[ProduceResponseResult, DomainError]:
+        with observe_span(
+            self._tracer,
+            "conversation.produce",
+            {
+                "tenant_id": command.tenant_id,
+                "conversation_id": command.conversation_id,
+                "message_id": command.message.message_id,
+                "batch_size": command.batch_size,
+            },
+        ) as span:
+            result = await self._handle(command)
+            if span is not None:
+                if isinstance(result, Err):
+                    span.record_error(result.error)
+                    span.set_attribute("error_code", result.error.code)
+                else:
+                    span.set_attributes(
+                        {
+                            "sendable": result.value.sendable,
+                            "reason_code": reason_code(result.value.outcome),
+                        }
+                    )
+                    response_id = result.value.response.get("response_id")
+                    if isinstance(response_id, str):
+                        span.set_attribute("response_id", response_id)
+            return result
+
+    async def _handle(
         self, command: ProduceResponseCommand
     ) -> Result[ProduceResponseResult, DomainError]:
         now = self._clock.now()
         downgrades: tuple[Downgrade, ...] = ()
         partner_context = ""
         try:
+            if command.task_leases:
+                # Short preflight only: do not hold task locks during model IO.
+                async with self._uow_factory() as preflight:
+                    await _fence_tasks(preflight, command, self._clock.now())
             if self._access is not None:
                 access_decision = await self._access.decide_message(
                     tenant_id=command.tenant_id,
@@ -308,6 +358,7 @@ class ProduceResponseHandler:
                     )
                     response = _assemble(command, reply, now)
                     async with self._uow_factory() as uow:
+                        await _fence_tasks(uow, command, self._clock.now())
                         await uow.actions.record(
                             tenant_id=command.tenant_id,
                             conversation_id=command.conversation_id,
@@ -317,7 +368,9 @@ class ProduceResponseHandler:
                             reason_code=ParticipationReason.ACCESS_DENIED.value,
                         )
                         await _record_merged(uow, command, now)
-                        await uow.commit()
+                        await _finish_tasks(uow, command, self._clock.now())
+                        with observe_span(self._tracer, "conversation.commit"):
+                            await uow.commit()
                     return Ok(
                         ProduceResponseResult(
                             outcome=reply,
@@ -356,6 +409,7 @@ class ProduceResponseHandler:
                     else None
                 )
                 if control is not None:
+                    await _fence_tasks(uow, command, self._clock.now())
                     await uow.states.set_group_pause(
                         command.conversation_id,
                         command.message.occurred_at + timedelta(minutes=30)
@@ -385,7 +439,9 @@ class ProduceResponseHandler:
                         reason_code=control_reason.value,
                     )
                     await _record_merged(uow, command, now)
-                    await uow.commit()
+                    await _finish_tasks(uow, command, self._clock.now())
+                    with observe_span(self._tracer, "conversation.commit"):
+                        await uow.commit()
                     return Ok(
                         ProduceResponseResult(
                             outcome=reply,
@@ -393,8 +449,6 @@ class ProduceResponseHandler:
                             sendable=False,
                         )
                     )
-                if not command.group_controls_enabled:
-                    state = replace(state, group_paused_until=None)
                 social_scope = SocialScope(
                     tenant_id=command.tenant_id,
                     channel_type=command.channel_type,
@@ -404,12 +458,40 @@ class ProduceResponseHandler:
                     conversation_id=command.conversation_id,
                     direct=command.signal.is_direct_message,
                 )
+                if not command.group_controls_enabled:
+                    state = replace(state, group_paused_until=None)
+                pending_questions = active_pending_questions(
+                    state,
+                    channel_user_id=command.message.sender_channel_user_id,
+                    now=now,
+                    window=CONTINUATION_WINDOW,
+                )
+                if (
+                    command.conversation_segments_enabled
+                    and pending_questions
+                    and not command.signal.is_directed
+                    and not command.signal.mentions_other
+                    and not command.signal.proactive
+                    and not command.signal.nudged
+                    and not (
+                        command.group_controls_enabled
+                        and state.group_paused_until is not None
+                        and state.group_paused_until > now
+                    )
+                    and group_control(command.signal.text) is None
+                    and not command.forced_reply
+                ):
+                    command = replace(
+                        command,
+                        signal=replace(command.signal, addressed_to_agent=True),
+                    )
                 social = None
                 if self._social_enabled and self._agent_channel_user_id:
                     social = await uow.social.context(
                         social_scope,
                         message_ids=(*command.merged_message_ids, command.message.message_id),
                         at=now,
+                        require_reflection_sources=command.memory_source_fence_required,
                     )
                     partner_context = "\n".join(
                         part for part in (partner_context, social.text) if part
@@ -431,6 +513,9 @@ class ProduceResponseHandler:
                         uow,
                         channel_user_id=command.channel_user_id,
                         now=now,
+                        tenant_id=command.tenant_id,
+                        channel_type=command.channel_type,
+                        channel_instance_id=command.channel_instance_id,
                         text=command.signal.text,
                         # 私聊才注入反思：见 ``MindService.load`` 的说明。
                         include_reflections=command.signal.is_direct_message,
@@ -440,6 +525,18 @@ class ProduceResponseHandler:
                     if self._mind is not None
                     else None
                 )
+                if snapshot is not None and command.memory_source_fence_required:
+                    command = replace(
+                        command,
+                        memory_source_refs=tuple(
+                            dict.fromkeys(
+                                (
+                                    *command.memory_source_refs,
+                                    *(f"msg:{item}" for item in snapshot.source_message_ids),
+                                )
+                            )
+                        ),
+                    )
 
                 verified = await verify_claims(
                     command.claims,
@@ -483,24 +580,30 @@ class ProduceResponseHandler:
                     stonewalled=snapshot.stonewalled if snapshot is not None else False,
                     hostility=count_hostility(command.signal.text),
                 )
-                outcome = await self._pipeline.run(pipeline_command)
+                with observe_span(self._tracer, "conversation.generate") as generation_span:
+                    outcome = await self._pipeline.run(pipeline_command)
+                    if generation_span is not None and isinstance(outcome, Err):
+                        generation_span.record_error(outcome.error)
                 if not isinstance(outcome, Ok):
                     return outcome
 
                 reply = outcome.value
-                reply, extra_downgrades = await self._verify_extracted_claims(
-                    command, reply, repository=uow.evidence
-                )
+                with observe_span(self._tracer, "conversation.verify"):
+                    reply, extra_downgrades = await self._verify_extracted_claims(
+                        command, reply, repository=uow.evidence
+                    )
                 downgrades = (*downgrades, *extra_downgrades)
-                reply, recovery_downgrades = await self._recover_evidence_reply(
-                    command, pipeline_command, reply, repository=uow.evidence
-                )
+                with observe_span(self._tracer, "conversation.recover"):
+                    reply, recovery_downgrades = await self._recover_evidence_reply(
+                        command, pipeline_command, reply, repository=uow.evidence
+                    )
                 downgrades = (*downgrades, *recovery_downgrades)
                 response = _assemble(command, reply, now)
                 # 影子模式只拦"本来会真的发出去"的那一档：被规则或门禁
                 # 拦下的回复本来就不发，加影子标记只会把审计搞乱。
                 shadowed = command.shadow and reply.sendable
                 sendable = reply.sendable and not shadowed
+                await _fence_tasks(uow, command, self._clock.now())
 
                 if sendable:
                     await _advance(uow, command, state, budget, reply, now)
@@ -521,13 +624,28 @@ class ProduceResponseHandler:
                 if (
                     sendable
                     and response.action.value == "reply"
-                    and social is not None
                     and reply.draft is not None
+                    and (social is not None or command.memory_source_fence_required)
                 ):
+                    source_message_ids = {
+                        command.message.message_id,
+                        *command.merged_message_ids,
+                    }
+                    source_message_ids.update(
+                        ref.partition(":")[2]
+                        for ref in command.memory_source_refs
+                        if ref.startswith("msg:")
+                    )
+                    source_message_ids.update(
+                        item.ref.partition(":")[2]
+                        for item in command.evidence
+                        if item.ref.startswith("msg:")
+                    )
                     await uow.social.queue(
                         social_scope,
                         response_id=response.response_id,
                         source_message_id=command.message.message_id,
+                        source_message_ids=tuple(sorted(source_message_ids)),
                         parts=tuple(
                             part.root.text
                             for part in response.content_parts
@@ -537,6 +655,8 @@ class ProduceResponseHandler:
                         else (reply.draft.text,),
                         appraisal=reply.draft.feeling,
                         queued_at=now,
+                        track_relationship=social is not None,
+                        track_question_obligation=command.conversation_segments_enabled,
                     )
                 await _record_merged(uow, command, now)
 
@@ -565,8 +685,10 @@ class ProduceResponseHandler:
                         text=command.signal.text,
                     )
                 await self._learn_preference(command, reply, now)
+                await _finish_tasks(uow, command, self._clock.now())
 
-                await uow.commit()
+                with observe_span(self._tracer, "conversation.commit"):
+                    await uow.commit()
         except DomainError as error:
             return Err(error)
 
@@ -607,6 +729,11 @@ class ProduceResponseHandler:
                 candidate=candidate,
                 endorser=command.message.sender_channel_user_id,
                 now=now,
+                source_messages=command.preference_source_messages,
+                source_message_id=command.message.message_id,
+                tenant_id=command.tenant_id,
+                channel_type=command.channel_type,
+                channel_instance_id=command.channel_instance_id,
                 source_text=command.signal.text,
                 feeling=reply.draft.feeling,
             )
@@ -859,6 +986,7 @@ class ProduceResponseHandler:
         """
         try:
             async with self._uow_factory() as uow:
+                await _fence_tasks(uow, command, self._clock.now())
                 await uow.actions.record(
                     tenant_id=command.tenant_id,
                     conversation_id=command.conversation_id,
@@ -868,11 +996,103 @@ class ProduceResponseHandler:
                     reason_code=reason_code,
                 )
                 await _record_merged(uow, command, self._clock.now())
-                await uow.commit()
-        except DomainError:
+                await _finish_tasks(
+                    uow,
+                    command,
+                    self._clock.now(),
+                    failed=reason_code.startswith(
+                        (
+                            "generation_failed",
+                            "forget_failed",
+                            "commitment_failed",
+                            "nudge_failed",
+                            "admin_failed",
+                        )
+                    ),
+                )
+                with observe_span(
+                    self._tracer,
+                    "conversation.abandon_commit",
+                    {
+                        "message_id": command.message.message_id,
+                        "conversation_id": command.conversation_id,
+                        "reason_code": reason_code,
+                    },
+                ):
+                    await uow.commit()
+        except DomainError as error:
             # 连审计都写不进去只能交给上层日志，绝不能因此抛出去
             # ——否则调用方会以为"放弃"也失败了，可能触发另一轮重试。
+            LOGGER.warning(
+                "response.abandon_failed",
+                message_id=command.message.message_id,
+                error_code=error.code,
+            )
             return
+
+
+async def _fence_tasks(
+    uow: ConversationUnitOfWork, command: ProduceResponseCommand, now: datetime
+) -> None:
+    if not command.task_leases:
+        return
+    covered = {
+        command.message.message_id,
+        *command.merged_message_ids,
+        *command.overflow_message_ids,
+    }
+    if covered != {lease.task.source_message_id for lease in command.task_leases}:
+        raise InvalidValueError("Task leases must cover exactly the decision batch")
+    if len(command.task_leases) != len(covered) or any(
+        lease.task.tenant_id != command.tenant_id
+        or lease.task.conversation_id != command.conversation_id
+        or lease.task.pool != "chat"
+        for lease in command.task_leases
+    ):
+        raise InvalidValueError("Task lease scope does not match the decision")
+    for lease in command.task_leases:
+        await uow.tasks.fence(lease, now=now)
+
+
+async def _finish_tasks(
+    uow: ConversationUnitOfWork,
+    command: ProduceResponseCommand,
+    now: datetime,
+    *,
+    failed: bool = False,
+) -> None:
+    for lease in command.task_leases:
+        if not failed:
+            available_at = now
+            await uow.tasks.register(
+                TaskSpec(
+                    task_id=str(uuid4()),
+                    tenant_id=lease.task.tenant_id,
+                    conversation_id=lease.task.conversation_id,
+                    source_message_id=lease.task.source_message_id,
+                    task_kind=(
+                        "observe_turn"
+                        if lease.task.source_message_id == command.message.message_id
+                        else "observe_message"
+                    ),
+                    pool="enhancement",
+                    input_version=1,
+                    occurred_at=lease.task.occurred_at,
+                    channel_sequence=lease.task.channel_sequence,
+                    available_at=available_at,
+                    deadline_at=max(
+                        lease.task.deadline_at,
+                        available_at + timedelta(days=1),
+                    ),
+                    max_attempts=lease.task.max_attempts,
+                )
+            )
+        await uow.tasks.finish(
+            lease,
+            now=now,
+            state=TaskState.FAILED if failed else TaskState.COMPLETED,
+            reason="generation_failed" if failed else "completed",
+        )
 
 
 async def _record_thought(
@@ -931,17 +1151,32 @@ async def _advance(
         command.tenant_id,
         budget.spend(reply.decision.estimated_cost, now=now),
     )
-    await uow.states.save(
-        command.conversation_id,
-        reduce(
-            state,
-            AgentActed(
-                kind="reply",
-                occurred_at=now,
-                target_message_id=reply.decision.message_id,
-            ),
+    answered_message_ids = set(command.merged_message_ids)
+    if (
+        command.conversation_segments_enabled
+        and not command.signal.nudged
+        and not command.forced_reply
+    ):
+        answered_message_ids.update(
+            question.message_id
+            for question in active_pending_questions(
+                state,
+                channel_user_id=command.message.sender_channel_user_id,
+                now=now,
+                window=CONTINUATION_WINDOW,
+            )
+            if question.asked_at <= command.message.occurred_at
+        )
+    updated = reduce(
+        state,
+        AgentActed(
+            kind="reply",
+            occurred_at=now,
+            target_message_id=reply.decision.message_id,
+            answered_message_ids=tuple(sorted(answered_message_ids)),
         ),
     )
+    await uow.states.save(command.conversation_id, updated)
 
 
 def _merge_usage(base: LlmUsage, extra: LlmUsage) -> LlmUsage:
@@ -979,6 +1214,19 @@ def _assemble(
             channel_type=command.channel_type,
             channel_instance_id=command.channel_instance_id,
             max_chars=command.max_chars,
+            memory_source_fence_required=command.memory_source_fence_required,
+            memory_source_refs=tuple(
+                dict.fromkeys(
+                    (
+                        *command.memory_source_refs,
+                        *(
+                            item.ref
+                            for item in command.evidence
+                            if item.ref.startswith(("msg:", "fact:", "episode:"))
+                        ),
+                    )
+                )
+            ),
         ),
         usage=None if draft is None else draft.usage,
         latency_ms=0 if draft is None else draft.latency_ms,

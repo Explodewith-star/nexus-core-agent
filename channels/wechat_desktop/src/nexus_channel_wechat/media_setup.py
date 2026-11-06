@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ from nexus_channel_wechat.media_codec import (
 from nexus_channel_wechat.media_keys import KeyScope, MediaKeyError, MediaKeys, MediaKeyStore
 from nexus_channel_wechat.media_probe import ProbeError, Win32MemoryReader, probe_media_seed
 
-SUPPORTED_VERSION = "4.1.15.56"
+SUPPORTED_VERSIONS = frozenset({"4.1.15.56", "4.2.0.13"})
 
 
 def client_version(pid: int) -> str:
@@ -61,9 +62,83 @@ def running_client_identity() -> tuple[str, str]:
     return versions.pop(), client_session(main_pid)
 
 
+def _run_supervised(arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(  # noqa: S603 -- Same module, fixed executable and argument list.
+            [
+                sys.executable,
+                "-m",
+                "nexus_channel_wechat.media_setup",
+                *arguments,
+                "--worker",
+            ],
+            timeout=30,
+            check=False,
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+    except subprocess.TimeoutExpired:
+        raise MediaKeyError("media_setup_timeout") from None
+    except OSError:
+        raise MediaKeyError("media_setup_failed") from None
+
+
+def initialize_current_client(
+    *, account: str, instance: str, sample: str, output: str
+) -> tuple[KeyScope, int]:
+    version, session = running_client_identity()
+    pid_text, separator, _ = session.partition(":")
+    if not separator or not pid_text.isdecimal():
+        raise MediaKeyError("media_client_session_invalid")
+
+    scope = KeyScope(account, instance, version, session)
+    scope.binding()
+    sample_path = Path(sample)
+    if not sample_path.is_absolute():
+        raise MediaKeyError("media_sample_path_not_absolute")
+    if any(
+        candidate.is_symlink() or candidate.is_junction()
+        for candidate in (sample_path, *sample_path.parents)
+    ):
+        raise MediaKeyError("media_sample_link_rejected")
+    if not sample_path.is_file():
+        raise MediaKeyError("media_sample_unavailable")
+
+    result = _run_supervised(
+        [
+            "--pid",
+            pid_text,
+            "--account",
+            account,
+            "--instance",
+            instance,
+            "--sample",
+            str(sample_path),
+            "--output",
+            output,
+            "--authorize-runtime-read-and-save",
+        ]
+    )
+    if result.returncode:
+        code = result.stderr.decode("ascii", "replace").strip()
+        if not re.fullmatch(r"[a-z0-9_]+", code):
+            code = "media_setup_failed"
+        raise MediaKeyError(code)
+
+    saved = re.fullmatch(
+        r"media_keys_saved verified_samples=([1-2])",
+        result.stdout.decode("ascii", "replace").strip(),
+    )
+    if saved is None:
+        raise MediaKeyError("media_setup_result_invalid")
+    if running_client_identity() != (version, session):
+        raise MediaKeyError("media_client_changed")
+    return scope, int(saved.group(1))
+
+
 def initialize(args: argparse.Namespace) -> int:
     version = client_version(args.pid)
-    if version != SUPPORTED_VERSION:
+    if version not in SUPPORTED_VERSIONS:
         raise MediaKeyError("media_client_version_unsupported")
     session = client_session(args.pid)
     if running_client_identity() != (version, session):
@@ -122,21 +197,9 @@ def main() -> int:
     args = parser.parse_args()
     if not args.worker:
         try:
-            result = subprocess.run(  # noqa: S603 -- Same module, explicit operator arguments.
-                [
-                    sys.executable,
-                    "-m",
-                    "nexus_channel_wechat.media_setup",
-                    *sys.argv[1:],
-                    "--worker",
-                ],
-                timeout=30,
-                check=False,
-                capture_output=True,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
-        except subprocess.TimeoutExpired:
-            print("media_setup_timeout", file=sys.stderr)
+            result = _run_supervised(sys.argv[1:])
+        except MediaKeyError as error:
+            print(str(error), file=sys.stderr)
             return 2
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)

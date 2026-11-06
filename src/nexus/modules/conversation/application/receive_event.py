@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
+from uuid import uuid4
 
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
@@ -15,13 +17,23 @@ from nexus.modules.conversation.application.ports import (
     OutboxMessage,
 )
 from nexus.modules.conversation.domain.conversation import Conversation, ReceiveOutcome
+from nexus.modules.conversation.domain.participation import group_control
+from nexus.modules.conversation.domain.tasks import TaskSpec
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
     IncomingMessage,
 )
+from nexus.modules.conversation.domain.world_state import (
+    ConversationState,
+    MessageObserved,
+)
+from nexus.modules.conversation.domain.world_state import (
+    reduce as reduce_state,
+)
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.result import Err, Ok, Result
+from nexus.shared.application.tracing import Tracer, observe_span
 from nexus.shared.domain.errors import DomainError
 
 
@@ -56,13 +68,46 @@ class ReceiveEventHandler:
         *,
         social_enabled: bool = False,
         agent_channel_user_id: str = "",
+        tracer: Tracer | None = None,
+        conversation_segments_enabled: bool = False,
+        tasks_enabled: bool = False,
+        task_quiet_seconds: float = 6,
+        task_deadline: timedelta = timedelta(minutes=30),
+        task_max_attempts: int = 3,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._social_enabled = social_enabled
         self._agent_channel_user_id = agent_channel_user_id
+        self._conversation_segments_enabled = conversation_segments_enabled
+        self._tracer = tracer
+        self._tasks_enabled = tasks_enabled
+        self._task_quiet_seconds = task_quiet_seconds
+        self._task_deadline = task_deadline
+        self._task_max_attempts = task_max_attempts
 
     async def handle(self, command: ReceiveEventCommand) -> Result[ReceiveEventResult, DomainError]:
+        with observe_span(
+            self._tracer,
+            "conversation.receive",
+            {
+                "tenant_id": command.record.tenant_id,
+                "conversation_id": command.record.conversation_id,
+                "message_id": command.record.message_id or "",
+            },
+        ) as span:
+            result = await self._handle(command)
+            if span is not None:
+                if isinstance(result, Err):
+                    span.record_error(result.error)
+                    span.set_attribute("error_code", result.error.code)
+                else:
+                    span.set_attribute("duplicate", result.value.duplicate)
+            return result
+
+    async def _handle(
+        self, command: ReceiveEventCommand
+    ) -> Result[ReceiveEventResult, DomainError]:
         conversation_id = command.record.conversation_id
         outcome: ReceiveOutcome | None = None
 
@@ -92,9 +137,43 @@ class ReceiveEventHandler:
 
                 if command.message is not None:
                     await uow.messages.add(conversation_id, command.message, command.content)
+                    if self._is_pending_question(command):
+                        state = await uow.states.load(conversation_id) or ConversationState()
+                        await uow.states.save(
+                            conversation_id,
+                            reduce_state(
+                                state,
+                                MessageObserved(
+                                    message_id=command.message.message_id,
+                                    channel_user_id=command.message.sender_channel_user_id,
+                                    occurred_at=command.message.occurred_at,
+                                    addressed_to_agent=True,
+                                ),
+                            ),
+                        )
                     if (
-                        self._social_enabled
+                        self._tasks_enabled
                         and self._agent_channel_user_id
+                        and command.message.sender_channel_user_id != self._agent_channel_user_id
+                    ):
+                        received_at = self._clock.now()
+                        await uow.tasks.register(
+                            TaskSpec(
+                                task_id=str(uuid4()),
+                                tenant_id=command.record.tenant_id,
+                                conversation_id=conversation_id,
+                                source_message_id=command.message.message_id,
+                                task_kind="reply",
+                                occurred_at=command.message.occurred_at,
+                                channel_sequence=command.message.channel_sequence,
+                                available_at=received_at
+                                + timedelta(seconds=self._task_quiet_seconds),
+                                deadline_at=received_at + self._task_deadline,
+                                max_attempts=self._task_max_attempts,
+                            )
+                        )
+                    if (
+                        self._agent_channel_user_id
                         and command.message.sender_channel_user_id == self._agent_channel_user_id
                     ):
                         await uow.social.confirm(
@@ -118,7 +197,8 @@ class ReceiveEventHandler:
                         )
                     )
 
-                await uow.commit()
+                with observe_span(self._tracer, "conversation.receive_commit"):
+                    await uow.commit()
         except DomainError as error:
             return Err(error)
 
@@ -129,3 +209,55 @@ class ReceiveEventHandler:
                 outcome=outcome,
             )
         )
+
+    def _is_pending_question(self, command: ReceiveEventCommand) -> bool:
+        message = command.message
+        if (
+            command.conversation_kind is not ConversationKind.GROUP
+            or message is None
+            or not self._conversation_segments_enabled
+            or not self._agent_channel_user_id
+            or message.sender_channel_user_id == self._agent_channel_user_id
+        ):
+            return False
+        if group_control(_event_text(command.content)) is not None or _is_nudge_event(
+            command.content
+        ):
+            return False
+        mentions = command.content.get("mentions")
+        mentioned = isinstance(mentions, list) and any(
+            isinstance(item, dict) and item.get("channel_user_id") == self._agent_channel_user_id
+            for item in mentions
+        )
+        parts = command.content.get("parts")
+        quoted = isinstance(parts, list) and any(
+            isinstance(part, dict)
+            and part.get("type") == "quote"
+            and part.get("quoted_sender_id") == self._agent_channel_user_id
+            for part in parts
+        )
+        return mentioned or quoted
+
+
+def _event_text(content: Mapping[str, Any]) -> str:
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    return " ".join(
+        part["text"].strip()
+        for part in parts
+        if isinstance(part, dict)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+        and part["text"].strip()
+    )
+
+
+def _is_nudge_event(content: Mapping[str, Any]) -> bool:
+    parts = content.get("parts")
+    return isinstance(parts, list) and any(
+        isinstance(part, dict)
+        and part.get("type") == "system"
+        and part.get("event") == "message.patted"
+        for part in parts
+    )

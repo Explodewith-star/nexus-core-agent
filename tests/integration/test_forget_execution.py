@@ -73,6 +73,12 @@ class FixedClock:
         return NOW
 
 
+async def _identity_lookup(tenant_id: str, identity_id: str) -> tuple[str, str, str] | None:
+    if tenant_id != TENANT or identity_id != IDENTITY:
+        return None
+    return ("wechat_desktop", "wx-forget", "wxid_x")
+
+
 @pytest.fixture
 async def factory():  # type: ignore[no-untyped-def]
     engine = create_engine(get_settings().database_url)
@@ -226,7 +232,7 @@ def _executor(
     factory: async_sessionmaker[AsyncSession], recall: SqlEpisodicRecall
 ) -> ForgetExecutor:
     return ForgetExecutor(
-        store=SqlForgetStore(factory),
+        store=SqlForgetStore(factory, source_fence=SqlEpisodicRecall.fence_forgotten_sources),
         vectors=recall,
         requests=SqlForgetRequestLog(factory),
         audit=SqlAuditTrail(factory),
@@ -237,7 +243,12 @@ def _executor(
 async def test_forget_removes_facts_candidates_and_vectors(factory) -> None:  # type: ignore[no-untyped-def]
     await _seed(factory)
     embedding = StubEmbedding()
-    recall = SqlEpisodicRecall(factory, embedding=embedding)
+    recall = SqlEpisodicRecall(
+        factory,
+        embedding=embedding,
+        identity_lookup=_identity_lookup,
+        agent_channel_user_id="agent",
+    )
     messages = _history("我搬到杭州了，之前一直住成都", "今天天气不错", "周末在学摄影")
     await recall.index(tenant_id=TENANT, conversation_id=CONVERSATION, messages=messages)
     assert (
@@ -283,7 +294,12 @@ async def test_forget_removes_facts_candidates_and_vectors(factory) -> None:  # 
 
 async def test_forget_records_request_and_audit_without_content(factory) -> None:  # type: ignore[no-untyped-def]
     await _seed(factory)
-    recall = SqlEpisodicRecall(factory, embedding=StubEmbedding())
+    recall = SqlEpisodicRecall(
+        factory,
+        embedding=StubEmbedding(),
+        identity_lookup=_identity_lookup,
+        agent_channel_user_id="agent",
+    )
 
     await _executor(factory, recall).execute(
         ForgetRequest(subject_identity_id=IDENTITY), tenant_id=TENANT, requested_by="wxid_user"
@@ -326,7 +342,12 @@ async def test_forget_is_idempotent(factory) -> None:  # type: ignore[no-untyped
     多存储之间没有分布式事务，崩溃后重跑是常态，不是异常。
     """
     await _seed(factory)
-    recall = SqlEpisodicRecall(factory, embedding=StubEmbedding())
+    recall = SqlEpisodicRecall(
+        factory,
+        embedding=StubEmbedding(),
+        identity_lookup=_identity_lookup,
+        agent_channel_user_id="agent",
+    )
     executor = _executor(factory, recall)
     request = ForgetRequest(subject_identity_id=IDENTITY)
 
@@ -347,7 +368,9 @@ async def test_purging_vectors_requires_no_embedding_provider(factory) -> None: 
         conversation_id=CONVERSATION,
         messages=_history("我搬到杭州了，之前一直住成都", "今天天气不错"),
     )
-    reader = SqlEpisodicRecall(factory, embedding=None)
+    reader = SqlEpisodicRecall(
+        factory, embedding=None, identity_lookup=_identity_lookup, agent_channel_user_id="agent"
+    )
 
     outcome = await _executor(factory, reader).execute(
         ForgetRequest(subject_identity_id=IDENTITY, predicates=("city",)), tenant_id=TENANT

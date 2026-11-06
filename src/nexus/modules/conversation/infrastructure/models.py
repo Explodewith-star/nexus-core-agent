@@ -18,6 +18,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     Text,
@@ -173,7 +174,7 @@ class EpisodeSourceRow(Base):
 
 
 class EpisodeSourceBlockRow(Base):
-    """Content-free tombstones prevent raw recall from reviving forgotten events."""
+    """Content-free tombstones prevent raw recall from reviving withdrawn sources."""
 
     __tablename__ = "episode_source_blocks"
 
@@ -392,14 +393,32 @@ class SocialDeliveryRow(Base):
     received_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
     appraisal: Mapped[str] = mapped_column(Text, nullable=False)
     queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    track_question_obligation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'pending'"))
+    track_relationship: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
     __table_args__ = (
         CheckConstraint(
             "status IN ('pending', 'delivered', 'expired')", name="ck_social_delivery_status"
         ),
         Index("ix_social_delivery_pending", "conversation_id", "delivered_at", "queued_at"),
     )
+
+
+class SocialDeliverySourceRow(Base):
+    __tablename__ = "social_delivery_sources"
+
+    response_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("social_deliveries.response_id", ondelete="CASCADE"), primary_key=True
+    )
+    message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), primary_key=True
+    )
+    __table_args__ = (Index("ix_social_delivery_sources_message", "message_id"),)
 
 
 class RelationshipStateRow(Base):
@@ -490,6 +509,20 @@ class AgentReflectionRow(Base):
     )
 
 
+class AgentReflectionSourceRow(Base):
+    __tablename__ = "agent_reflection_sources"
+
+    reflection_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("agent_reflections.reflection_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), primary_key=True
+    )
+    __table_args__ = (Index("ix_agent_reflection_sources_message", "message_id"),)
+
+
 class NudgeLogRow(Base):
     """拍一拍的流水。**必须落库，不能放内存。**
 
@@ -546,4 +579,25 @@ class AgentPreferenceRow(Base):
         CheckConstraint("seen_count >= 1", name="ck_pref_seen_positive"),
         CheckConstraint("state IN ('curious', 'like', 'archived')", name="ck_pref_state"),
         Index("ix_agent_preferences_state", "agent_id", "state", "last_seen_at"),
+    )
+
+
+class AgentPreferenceSourceRow(Base):
+    __tablename__ = "agent_preference_sources"
+
+    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    topic_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("messages.message_id", ondelete="CASCADE"), primary_key=True
+    )
+    endorser: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["agent_id", "topic_key"],
+            ["agent_preferences.agent_id", "agent_preferences.topic_key"],
+            ondelete="CASCADE",
+        ),
+        Index("ix_agent_preference_sources_topic", "agent_id", "topic_key"),
     )

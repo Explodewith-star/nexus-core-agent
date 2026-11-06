@@ -15,9 +15,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
+import pytest
 from social_fake import FakeSocial
 
 from nexus.modules.conversation.application.ports import (
@@ -33,6 +34,7 @@ from nexus.modules.conversation.application.receive_event import (
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation, ReceiveOutcome
 from nexus.modules.conversation.domain.mind import Mood, Relationship
+from nexus.modules.conversation.domain.tasks import TaskSpec
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
@@ -41,6 +43,7 @@ from nexus.modules.conversation.domain.value_objects import (
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.result import Err, Ok
 from nexus.shared.domain.errors import ScopeMismatchError
+from nexus.shared.infra.tracing import InMemoryTracer
 
 NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
 
@@ -109,6 +112,22 @@ class FakeOutbox:
 
 
 @dataclass
+class FakeTasks:
+    rows: list[TaskSpec] = field(default_factory=list)
+
+    async def register(self, task: TaskSpec) -> bool:
+        if any(
+            row.tenant_id == task.tenant_id
+            and row.source_message_id == task.source_message_id
+            and row.task_kind == task.task_kind
+            for row in self.rows
+        ):
+            return False
+        self.rows.append(task)
+        return True
+
+
+@dataclass
 class FakeMind:
     """本测试不校验心智状态语义，只需满足 Port。"""
 
@@ -147,7 +166,17 @@ class FakeThoughts:
 class FakeReflections:
     rows: list[Any] = field(default_factory=list)
 
-    async def recent(self, *, agent_id: str, subject_id: str, limit: int) -> list[Any]:
+    async def recent(
+        self,
+        *,
+        agent_id: str,
+        subject_id: str,
+        limit: int,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> list[Any]:
         return self.rows[:limit]
 
     async def add(
@@ -240,6 +269,7 @@ class FakeUnitOfWork:
         self.budgets = FakeBudgets()
         self.actions = FakeActions()
         self.outbox = FakeOutbox()
+        self.tasks = FakeTasks()
         # 心智状态三件套：这条链路（收事件）根本不用它们，但**必须存在**。
         # 用 ``cast(ConversationUnitOfWork, fake)`` 绕过了类型检查，
         # 将来任何一处顺手访问到都会在运行时 ``AttributeError``——
@@ -264,25 +294,24 @@ class FakeUnitOfWork:
             list(self.actions.rows),
             list(self.outbox.rows),
             list(self.social.confirmed),
+            list(self.tasks.rows),
         )
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         if self.committed:
             return
-        inbound, conversations, messages, states, budgets, actions, outbox, social_confirmed = (
-            self._snapshot
-            or (
-                {},
-                {},
-                [],
-                [],
-                {},
-                {},
-                [],
-                [],
-            )
-        )
+        (
+            inbound,
+            conversations,
+            messages,
+            states,
+            budgets,
+            actions,
+            outbox,
+            social_confirmed,
+            tasks,
+        ) = self._snapshot or ({}, {}, [], {}, {}, [], [], [], [])
         self.inbound_events.rows.clear()
         self.inbound_events.rows.update(inbound)
         self.conversations.rows.clear()
@@ -295,6 +324,7 @@ class FakeUnitOfWork:
         self.actions.rows = list(actions)
         self.outbox.rows = list(outbox)
         self.social.confirmed = list(social_confirmed)
+        self.tasks.rows = list(tasks)
         self.rolled_back = True
 
     async def commit(self) -> None:
@@ -347,11 +377,125 @@ def make_command(
     )
 
 
-def make_handler(uow: FakeUnitOfWork) -> ReceiveEventHandler:
+def make_handler(
+    uow: FakeUnitOfWork,
+    *,
+    agent_channel_user_id: str = "",
+    conversation_segments_enabled: bool = False,
+) -> ReceiveEventHandler:
     return ReceiveEventHandler(
         uow_factory=lambda: cast(ConversationUnitOfWork, uow),
         clock=FakeClock(),
+        agent_channel_user_id=agent_channel_user_id,
+        conversation_segments_enabled=conversation_segments_enabled,
     )
+
+
+@pytest.mark.parametrize(
+    ("kind", "content", "expected"),
+    (
+        (
+            ConversationKind.GROUP,
+            {
+                "mentions": [{"kind": "user", "channel_user_id": "agent"}],
+                "parts": [{"type": "text", "text": "你看下这个问题"}],
+            },
+            True,
+        ),
+        (
+            ConversationKind.GROUP,
+            {
+                "mentions": [],
+                "parts": [
+                    {"type": "quote", "quoted_sender_id": "agent", "quoted_text": "刚才的问题"},
+                    {"type": "text", "text": "这个怎么处理"},
+                ],
+            },
+            True,
+        ),
+        (
+            ConversationKind.GROUP,
+            {
+                "mentions": [{"kind": "user", "channel_user_id": "other"}],
+                "parts": [{"type": "text", "text": "帮忙看一下"}],
+            },
+            False,
+        ),
+        (
+            ConversationKind.GROUP,
+            {
+                "mentions": [{"kind": "user", "channel_user_id": "agent"}],
+                "parts": [{"type": "system", "event": "message.patted", "text": "有人拍了拍你"}],
+            },
+            False,
+        ),
+        (
+            ConversationKind.GROUP,
+            {
+                "mentions": [{"kind": "user", "channel_user_id": "agent"}],
+                "parts": [{"type": "text", "text": "你先潜水吧"}],
+            },
+            False,
+        ),
+        (
+            ConversationKind.DIRECT,
+            {
+                "mentions": [],
+                "parts": [{"type": "text", "text": "这个怎么处理"}],
+            },
+            False,
+        ),
+    ),
+)
+async def test_receive_tracks_only_explicit_group_question_obligations(
+    kind: ConversationKind,
+    content: Mapping[str, Any],
+    expected: bool,
+) -> None:
+    uow = FakeUnitOfWork()
+    handler = make_handler(uow, agent_channel_user_id="agent", conversation_segments_enabled=True)
+    result = await handler.handle(replace(make_command(), conversation_kind=kind, content=content))
+
+    assert isinstance(result, Ok)
+    state = uow.states.rows.get("conv-1", ConversationState())
+    if expected:
+        assert [question.message_id for question in state.pending_questions] == ["m1"]
+        assert state.pending_questions[0].text is None
+    else:
+        assert state.pending_questions == ()
+
+
+async def test_conversation_segments_leave_question_tracking_off_by_default() -> None:
+    uow = FakeUnitOfWork()
+    handler = make_handler(uow, agent_channel_user_id="agent")
+    command = replace(
+        make_command(),
+        content={
+            "mentions": [{"kind": "user", "channel_user_id": "agent"}],
+            "parts": [{"type": "text", "text": "你看下这个问题"}],
+        },
+    )
+
+    assert isinstance(await handler.handle(command), Ok)
+    assert uow.states.rows == {}
+
+
+async def test_receipt_trace_distinguishes_committed_receive_from_duplicate() -> None:
+    uow = FakeUnitOfWork()
+    tracer = InMemoryTracer()
+    subject = ReceiveEventHandler(
+        uow_factory=lambda: cast(ConversationUnitOfWork, uow),
+        clock=FakeClock(),
+        tracer=tracer,
+    )
+    first = await subject.handle(make_command())
+    second = await subject.handle(make_command())
+    assert isinstance(first, Ok) and isinstance(second, Ok)
+    assert len(tracer.named("conversation.receive_commit")) == 1
+    assert [span.attributes["duplicate"] for span in tracer.named("conversation.receive")] == [
+        False,
+        True,
+    ]
 
 
 async def test_only_agent_recapture_confirms_social_delivery_once() -> None:
@@ -393,6 +537,40 @@ async def test_first_event_creates_conversation_and_outbox() -> None:
     conversation = uow.conversations.rows["conv-1"]
     assert conversation.message_count == 1
     assert conversation.last_sequence == 10
+
+
+async def test_task_registration_is_transactional_and_excludes_agent_messages() -> None:
+    uow = FakeUnitOfWork()
+    handler = ReceiveEventHandler(
+        uow_factory=lambda: cast(ConversationUnitOfWork, uow),
+        clock=FakeClock(),
+        tasks_enabled=True,
+        task_quiet_seconds=6,
+        task_deadline=timedelta(minutes=20),
+        task_max_attempts=4,
+        agent_channel_user_id="agent",
+    )
+    command = make_command()
+
+    first = await handler.handle(command)
+    duplicate = await handler.handle(command)
+
+    assert isinstance(first, Ok) and isinstance(duplicate, Ok)
+    assert duplicate.value.duplicate
+    assert len(uow.tasks.rows) == 1
+    task = uow.tasks.rows[0]
+    assert command.message is not None
+    assert task.source_message_id == command.message.message_id
+    assert task.available_at == NOW + timedelta(seconds=6)
+    assert task.deadline_at == NOW + timedelta(minutes=20)
+    assert task.max_attempts == 4
+
+    own = make_command(idempotency_key="own", event_id="own", message_id="own-message")
+    assert own.message is not None
+    own = replace(own, message=replace(own.message, sender_channel_user_id="agent"))
+    await handler.handle(own)
+    await handler.handle(make_command(idempotency_key="event-only", with_message=False))
+    assert len(uow.tasks.rows) == 1
 
 
 async def test_duplicate_event_has_no_side_effects() -> None:

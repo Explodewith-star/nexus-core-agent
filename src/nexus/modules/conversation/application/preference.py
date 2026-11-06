@@ -69,6 +69,8 @@ class PreferenceConfig(ValueObject):
     interest_threshold: float = 0.64
     weight_threshold: float = 0.30
     learn_enabled: bool = True
+    #: Learned preferences currently lack message-level provenance.
+    allow_untracked_learned: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -85,6 +87,7 @@ class PreferenceSnapshot(ValueObject):
     seeds: tuple[Preference, ...] = ()
     learned: tuple[Preference, ...] = ()
     hit: PreferenceHit | None = None
+    source_message_ids: tuple[str, ...] = ()
 
     @property
     def preferences(self) -> tuple[Preference, ...]:
@@ -162,11 +165,33 @@ class PreferenceService:
     def config(self) -> PreferenceConfig:
         return self._config
 
-    async def load(self, *, agent_id: str, text: str | None) -> PreferenceSnapshot:
+    async def load(
+        self,
+        *,
+        agent_id: str,
+        text: str | None,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> PreferenceSnapshot:
         """加载并匹配一条消息。"""
-        return await self.load_batch(agent_id=agent_id, texts=(text,))
+        return await self.load_batch(
+            agent_id=agent_id,
+            texts=(text,),
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
+        )
 
-    async def load_batch(self, *, agent_id: str, texts: Sequence[str | None]) -> PreferenceSnapshot:
+    async def load_batch(
+        self,
+        *,
+        agent_id: str,
+        texts: Sequence[str | None],
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> PreferenceSnapshot:
         """一次加载偏好，并逐条匹配一批消息后取最强命中。
 
         任何一步失败都退回"她什么都不在乎"，**不抛异常**：偏好是增强项，
@@ -178,7 +203,15 @@ class PreferenceService:
         learned: tuple[LearnedPreference, ...] = ()
         try:
             async with self._uow_factory() as uow:
-                learned = tuple(await uow.preferences.active(agent_id))
+                learned = tuple(
+                    await uow.preferences.active(
+                        agent_id,
+                        require_sources=not self._config.allow_untracked_learned,
+                        tenant_id=tenant_id,
+                        channel_type=channel_type,
+                        channel_instance_id=channel_instance_id,
+                    )
+                )
         except Exception as exc:  # pragma: no cover - 仓储约定不抛，兜底
             LOGGER.warning("preference.load_failed", error=str(exc))
 
@@ -206,7 +239,23 @@ class PreferenceService:
             except Exception as exc:  # pragma: no cover
                 LOGGER.warning("preference.score_failed", error=str(exc))
         hit = pick_hit(scores, preferences) if scores else None
-        return PreferenceSnapshot(seeds=self._seeds, learned=learned_only, hit=hit)
+        learned_ids = {item.pref_id for item in learned_only}
+        source_message_ids = tuple(
+            sorted(
+                {
+                    message_id
+                    for item in learned
+                    if item.pref_id in learned_ids
+                    for message_id in item.source_message_ids
+                }
+            )
+        )
+        return PreferenceSnapshot(
+            seeds=self._seeds,
+            learned=learned_only,
+            hit=hit,
+            source_message_ids=source_message_ids,
+        )
 
     def should_chime_in(self, hit: PreferenceHit | None) -> bool:
         """这条消息值不值得让她开口（A3/A4）。"""
@@ -223,6 +272,11 @@ class PreferenceService:
         candidate: str | None,
         endorser: str,
         now: datetime,
+        source_message_id: str | None = None,
+        source_messages: Sequence[tuple[str, str]] = (),
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
         source_text: str | None = None,
         feeling: str = "",
     ) -> None:
@@ -249,6 +303,19 @@ class PreferenceService:
         if source_text is not None and topic and not candidate_in_source(topic, source_text):
             LOGGER.info("preference.candidate_not_grounded", topic=topic)
             return
+        source_ids = tuple(
+            sorted(
+                {
+                    message_id
+                    for message_id, text in source_messages
+                    if candidate_in_source(topic, text)
+                }
+            )
+        )
+        if not source_messages and source_message_id is not None:
+            source_ids = (source_message_id,)
+        if not self._config.allow_untracked_learned and not source_ids:
+            return
         if not (MIN_CANDIDATE_CHARS <= len(topic) <= MAX_CANDIDATE_CHARS):
             return
         topic_key = normalize_topic(topic)
@@ -257,7 +324,18 @@ class PreferenceService:
 
         try:
             async with self._uow_factory() as uow:
-                await self._observe_in(uow, agent_id, topic_key, topic, endorser, now)
+                await self._observe_in(
+                    uow,
+                    agent_id,
+                    topic_key,
+                    topic,
+                    endorser,
+                    now,
+                    source_message_ids=source_ids,
+                    tenant_id=tenant_id,
+                    channel_type=channel_type,
+                    channel_instance_id=channel_instance_id,
+                )
         except Exception as exc:  # pragma: no cover - 学习是增强项
             LOGGER.warning("preference.observe_failed", error=str(exc))
 
@@ -269,15 +347,33 @@ class PreferenceService:
         topic: str,
         endorser: str,
         now: datetime,
+        *,
+        source_message_ids: Sequence[str],
+        tenant_id: str | None,
+        channel_type: str | None,
+        channel_instance_id: str | None,
     ) -> None:
-        await uow.preferences.record_candidate(
-            agent_id=agent_id,
-            topic_key=topic_key,
-            topic=topic,
-            endorser=endorser,
-            occurred_at=now,
+        sources: Sequence[str | None] = source_message_ids or (None,)
+        for source_message_id in sources:
+            await uow.preferences.record_candidate(
+                agent_id=agent_id,
+                topic_key=topic_key,
+                topic=topic,
+                endorser=endorser,
+                occurred_at=now,
+                source_message_id=source_message_id,
+                tenant_id=tenant_id,
+                channel_type=channel_type,
+                channel_instance_id=channel_instance_id,
+            )
+        pending = await uow.preferences.candidates(
+            agent_id,
+            since=now - CANDIDATE_WINDOW,
+            require_sources=not self._config.allow_untracked_learned,
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
         )
-        pending = await uow.preferences.candidates(agent_id, since=now - CANDIDATE_WINDOW)
         current = next((item for item in pending if item[0] == topic_key), None)
         if current is None:
             return

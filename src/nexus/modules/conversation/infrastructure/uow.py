@@ -27,6 +27,7 @@ from nexus.modules.conversation.application.ports import (
     PreferenceRepository,
 )
 from nexus.modules.conversation.application.social import SocialRepository
+from nexus.modules.conversation.application.tasks import TaskRepository
 from nexus.modules.conversation.infrastructure.repositories import (
     SqlAgentMindRepository,
     SqlAgentReflectionRepository,
@@ -43,6 +44,7 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlPreferenceRepository,
 )
 from nexus.modules.conversation.infrastructure.social import SqlSocialRepository
+from nexus.modules.conversation.infrastructure.task_queue import SqlTaskRepository
 
 
 class SqlAlchemyUnitOfWork:
@@ -62,6 +64,7 @@ class SqlAlchemyUnitOfWork:
     nudges: NudgeLedger
     preferences: PreferenceRepository
     social: SocialRepository
+    tasks: TaskRepository
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
@@ -86,6 +89,7 @@ class SqlAlchemyUnitOfWork:
         self.nudges = SqlNudgeLedger(session)
         self.preferences = SqlPreferenceRepository(session)
         self.social = SqlSocialRepository(session)
+        self.tasks = SqlTaskRepository(session)
         return self
 
     async def __aexit__(

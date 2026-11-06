@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -51,6 +52,8 @@ class ChannelConfig:
     wechatauto_path: str = ""
     vision_enabled: bool = False
     media_key_file: str = ""
+    media_key_auto_refresh: bool = False
+    media_key_sample_file: str = ""
 
     #: 模拟打字速度（字/秒）。vendor 用「剪贴板 + Ctrl+V」一次性粘贴，
     #: 从客户端看是"输入框突然出现一整段文字"，与真人逐字输入差异极大。
@@ -85,6 +88,13 @@ class ChannelConfig:
             )
         if self.vision_enabled and not self.internal_api_token:
             raise ValueError("图片理解必须配置 NEXUS_INTERNAL_API_TOKEN")
+        if self.media_key_auto_refresh:
+            if not self.vision_enabled:
+                raise ValueError("自动刷新媒体密钥要求启用图片理解")
+            if not self.media_key_file or not self.media_key_sample_file:
+                raise ValueError("自动刷新媒体密钥必须配置密钥文件和固定V2样本")
+            if not Path(self.media_key_sample_file).is_absolute():
+                raise ValueError("NEXUS_CHANNEL_MEDIA_KEY_SAMPLE_FILE 必须是绝对路径")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> ChannelConfig:
@@ -137,6 +147,9 @@ class ChannelConfig:
             vision_enabled=source.get("NEXUS_VISION_ENABLED", "false").lower()
             in {"1", "true", "yes"},
             media_key_file=get("MEDIA_KEY_FILE"),
+            media_key_auto_refresh=get("MEDIA_KEY_AUTO_REFRESH", "false").lower()
+            in {"1", "true", "yes"},
+            media_key_sample_file=get("MEDIA_KEY_SAMPLE_FILE").strip(),
             typing_speed_cps=float(get_or("TYPING_SPEED_CPS", "4.0")),
             typing_max_seconds=float(get_or("TYPING_MAX_SECONDS", "90")),
             breaker_failures=int(get_or("BREAKER_FAILURES", "3")),

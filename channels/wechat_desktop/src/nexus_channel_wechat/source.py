@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import re
@@ -21,12 +20,12 @@ from types import ModuleType
 from typing import Any, cast
 from xml.etree.ElementTree import ParseError
 
-import zstandard
 from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring
 
 from nexus_channel_wechat.contact_lookup import ContactMatch, exact_contact_matches
 from nexus_channel_wechat.media_keys import MediaKeyError
+from nexus_channel_wechat.message_payload import decode_bounded_text, strip_group_sender_prefix
 from nexus_channel_wechat.messages import RawMessage
 from nexus_channel_wechat.policy import PolicyRefresher
 
@@ -34,11 +33,6 @@ LOGGER = logging.getLogger("nexus.channel.wechat.source")
 
 #: 公众号/系统账号前缀，通道层直接忽略
 _IGNORED_PREFIXES = ("gh_", "weixin", "fmessage", "medianote", "floatbottle")
-
-#: 群消息正文的发送者前缀，形如 ``wxid_abc:\n`` 或 ``12345@chatroom:\n``。
-#: 微信只在**别人**发的群消息上加这个前缀（自己发的没有），直接透传会让模型
-#: 看到"wxid_zmc0nknlz49h22:\n我们能做到吗"，也会污染记忆抽取的原文。
-_GROUP_SENDER_PREFIX = re.compile(r"\A(?P<sender>[A-Za-z0-9_\-@.]+):\r?\n")
 
 #: 系统事件（撤回通知、群公告变更等）。它们没有真实发言人，正文是
 #: ``<sysmsg>`` XML，当成用户消息上报会在历史里插进一个 ``unknown`` 发言人。
@@ -50,19 +44,11 @@ def _mentioned_users(source: object) -> tuple[str, ...]:
     if not source:
         return ()
     try:
-        if isinstance(source, bytes):
-            if len(source) > _SOURCE_LIMIT:
-                raise ValueError("mention_source_too_large")
-            if source.startswith(b"\x28\xb5\x2f\xfd"):
-                with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(source)) as stream:
-                    source = stream.read(_SOURCE_LIMIT + 1)
-            source = source.decode("utf-8")
-        if not isinstance(source, str) or len(source.encode("utf-8")) > _SOURCE_LIMIT:
-            raise ValueError("mention_source_invalid")
+        source = decode_bounded_text(source, max_bytes=_SOURCE_LIMIT)
         root = fromstring(source)
         users = root.findtext(".//atuserlist") or ""
         return tuple(dict.fromkeys(user.strip() for user in users.split(",") if user.strip()))
-    except (ValueError, UnicodeError, ParseError, DefusedXmlException, zstandard.ZstdError) as exc:
+    except (ValueError, UnicodeError, ParseError, DefusedXmlException) as exc:
         LOGGER.warning("mention_source_invalid: %s", type(exc).__name__)
         return ()
 
@@ -102,20 +88,6 @@ def load_wechatauto(vendor_path: str = "") -> ModuleType:
     return cast(ModuleType, wechatauto)
 
 
-def _strip_group_sender_prefix(content: str, sender_id: str) -> str:
-    """去掉群消息正文开头的 ``发送者:\\n`` 前缀。
-
-    只在前缀**确实是本条发送者**时才剥，避免误伤正文本身以
-    ``something:\\n`` 开头的情况（例如人自己打的「注意:\\n」）。
-    """
-    if not sender_id:
-        return content
-    match = _GROUP_SENDER_PREFIX.match(content)
-    if match is None or match.group("sender") != sender_id:
-        return content
-    return content[match.end() :]
-
-
 class FixtureSource:
     """按顺序吐出 fixture 中的消息，第二次 ``poll`` 返回空。"""
 
@@ -153,6 +125,7 @@ class WechatDbSource:
         session_limit: int = 60,
         message_limit: int = 25,
         image_reader: Callable[[Any, RawMessage], bytes] | None = None,
+        sticker_reader: Callable[[Any, RawMessage], bytes] | None = None,
         test_chat_id: str = "",
     ) -> None:
         self._db = db
@@ -166,6 +139,7 @@ class WechatDbSource:
         self._cursors: dict[str, int] = {}
         self._self_names: tuple[str, ...] | None = None
         self._image_reader = image_reader
+        self._sticker_reader = sticker_reader
         self._test_chat_id = test_chat_id
         self._test_chat_session_found: bool | None = None
         self._test_chat_poll_count = 0
@@ -191,6 +165,15 @@ class WechatDbSource:
         if self._image_reader is None:
             raise MediaKeyError("media_keys_unconfigured")
         return self._image_reader(self._db, raw)
+
+    def read_local_sticker(self, raw: RawMessage) -> bytes:
+        if not raw.source_shard:
+            raise ValueError("sticker_shard_missing")
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]+", raw.chat_id):
+            raise ValueError("sticker_chat_invalid")
+        if self._sticker_reader is None:
+            raise MediaKeyError("sticker_reader_unconfigured")
+        return self._sticker_reader(self._db, raw)
 
     # ------------------------------------------------------------------ 轮询
     def poll(self) -> list[RawMessage]:
@@ -299,7 +282,7 @@ class WechatDbSource:
         self, row: dict[str, Any], *, chat_id: str, chat_name: str, is_group: bool
     ) -> RawMessage:
         sender_id = str(row.get("sender_username") or "")
-        content = _strip_group_sender_prefix(str(row.get("content") or ""), sender_id)
+        content = strip_group_sender_prefix(str(row.get("content") or ""), sender_id)
         mentions = _mentioned_users(row.get("source")) if is_group else ()
         return RawMessage(
             chat_id=chat_id,

@@ -14,13 +14,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 from nexus.modules.knowledge.application.forget import (
     ForgetExecutor,
     VectorPurger,
     _fragments_of,
 )
-from nexus.modules.knowledge.application.ports import ForgotFacts, PendingForget
+from nexus.modules.knowledge.application.ports import ForgetRun, ForgotFacts, PendingForget
 from nexus.modules.knowledge.domain.forget import DEFAULT_TARGETS, ForgetRequest, ForgetTarget
 from nexus.shared.application.audit import AuditEntry
 
@@ -77,8 +78,10 @@ class FakeStore:
 class FakeVectors:
     objects: int = 2
     containing: int = 1
+    sources: int = 0
     object_calls: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
     containing_calls: list[tuple[str, ...]] = field(default_factory=list)
+    source_calls: list[tuple[str, ...]] = field(default_factory=list)
     error: Exception | None = None
 
     async def purge_objects(
@@ -89,7 +92,15 @@ class FakeVectors:
             raise self.error
         return self.objects
 
-    async def purge_containing_text(self, *, tenant_id: str, fragments: Sequence[str]) -> int:
+    async def purge_sources(self, *, tenant_id: str, source_message_ids: Sequence[str]) -> int:
+        self.source_calls.append(tuple(source_message_ids))
+        if self.error is not None:
+            raise self.error
+        return self.sources
+
+    async def purge_containing_text(
+        self, *, tenant_id: str, subject_identity_id: str, fragments: Sequence[str]
+    ) -> int:
         self.containing_calls.append(tuple(fragments))
         if self.error is not None:
             raise self.error
@@ -102,6 +113,9 @@ class FakeRequestLog:
     marks: list[tuple[str, ...]] = field(default_factory=list)
     closed: list[tuple[str, datetime]] = field(default_factory=list)
     stored: dict[int, ForgetRequest] = field(default_factory=dict)
+    tenants: dict[int, str] = field(default_factory=dict)
+    current_status: dict[int, str] = field(default_factory=dict)
+    current_marks: dict[int, tuple[str, ...]] = field(default_factory=dict)
     statuses: list[str] = field(default_factory=list)
     _next_id: int = 1
 
@@ -121,21 +135,46 @@ class FakeRequestLog:
         self._next_id += 1
         self.statuses.append(status)
         self.stored[request_id] = request
+        self.tenants[request_id] = tenant_id
+        self.current_status[request_id] = status
         return request_id
 
-    async def load(self, *, request_id: int) -> ForgetRequest | None:
-        return self.stored.get(request_id)
+    async def begin(self, *, request_id: int, tenant_id: str) -> ForgetRun | None:
+        status = self.current_status.get(request_id)
+        if self.tenants.get(request_id) != tenant_id or status not in {"pending", "partial"}:
+            return None
+        self.current_status[request_id] = "executing"
+        return ForgetRun(
+            request=self.stored[request_id],
+            previous_status=status,
+            completed_targets=self.current_marks.get(request_id, ()),
+        )
 
     async def find_pending(
         self, *, tenant_id: str, subject_identity_id: str
     ) -> PendingForget | None:
         return None
 
-    async def mark_targets(self, *, request_id: int, completed: Sequence[str]) -> None:
-        self.marks.append(tuple(sorted(completed)))
+    async def transition_confirmation(
+        self, *, request_id: int, tenant_id: str, status: str, at: datetime
+    ) -> bool:
+        if (
+            self.tenants.get(request_id) != tenant_id
+            or self.current_status.get(request_id) != "awaiting_confirmation"
+        ):
+            return False
+        self.current_status[request_id] = status
+        return True
 
-    async def close(self, *, request_id: int, status: str, at: datetime) -> None:
+    async def mark_targets(
+        self, *, request_id: int, tenant_id: str, completed: Sequence[str]
+    ) -> None:
+        self.marks.append(tuple(sorted(completed)))
+        self.current_marks[request_id] = tuple(sorted(completed))
+
+    async def close(self, *, request_id: int, tenant_id: str, status: str, at: datetime) -> None:
         self.closed.append((status, at))
+        self.current_status[request_id] = status
 
 
 @dataclass
@@ -146,11 +185,27 @@ class FakeAudit:
         self.entries.append(entry)
 
 
+@dataclass
 class FakeEpisodes:
+    related_count: int = 0
+    related_calls: list[tuple[tuple[str, ...], tuple[str, ...]]] = field(default_factory=list)
+
     async def forget(
         self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
     ) -> int:
         return 4 if not predicates or "episode" in predicates else 0
+
+    async def forget_with_counts(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        source_message_ids: Sequence[str],
+        fragments: Sequence[str],
+    ) -> tuple[int, int]:
+        self.related_calls.append((tuple(source_message_ids), tuple(fragments)))
+        return (4 if not predicates or "episode" in predicates else self.related_count, 0)
 
 
 async def test_implemented_social_target_is_counted_and_audited() -> None:
@@ -301,6 +356,86 @@ async def test_vector_purge_failure_makes_status_partial() -> None:
     assert audit.entries[0].outcome == "partial"
 
 
+async def test_failed_forgetting_does_not_log_deleted_content() -> None:
+    secret = "private-forgotten-content"
+    ex, _, _, _, _ = executor(vectors=FakeVectors(error=RuntimeError(secret)))
+
+    with patch("nexus.modules.knowledge.application.forget.LOGGER.warning") as warning:
+        outcome = await ex.execute(request(), tenant_id=TENANT)
+
+    assert outcome.status == "partial"
+    assert secret not in repr(warning.call_args_list)
+    assert warning.call_args.kwargs["error_type"] == "RuntimeError"
+
+
+async def test_forgotten_sources_are_used_for_episodes_and_vectors_after_restart() -> None:
+    store = FakeStore(facts=ForgotFacts(source_message_ids=("message-a",)))
+    vectors = FakeVectors(sources=2)
+    episodes = FakeEpisodes(related_count=1)
+    audit = FakeAudit()
+    ex = ForgetExecutor(
+        store=store,
+        vectors=vectors,
+        requests=FakeRequestLog(),
+        audit=audit,
+        clock=FixedClock(),
+        episodes=episodes,
+    )
+
+    outcome = await ex.execute(request(predicates=("city",)), tenant_id=TENANT)
+
+    assert outcome.succeeded
+    assert episodes.related_calls == [(("message-a",), ())]
+    assert vectors.source_calls == [("message-a",)]
+    assert outcome.deleted_episodes == 1
+    assert outcome.deleted_vectors == 2
+    assert "message-a" not in repr(audit.entries[0].detail)
+
+
+async def test_partial_resume_never_claims_unrecoverable_vector_cleanup_completed() -> None:
+    store = FakeStore()
+    vectors = FakeVectors(error=RuntimeError("index unavailable"))
+    ex, _, _, _, _ = executor(store=store, vectors=vectors)
+    first = await ex.execute(request(predicates=("city",)), tenant_id=TENANT)
+    assert first.status == "partial"
+    assert ForgetTarget.VECTOR_INDEX.value in first.failed_targets
+
+    store.facts = ForgotFacts(source_message_ids=("message-a",))
+    vectors.error = None
+    resumed = await ex.resume(request_id=first.request_id, tenant_id=TENANT)
+
+    assert resumed is not None
+    assert vectors.source_calls == [("message-a",)]
+    assert resumed.status == "partial"
+    assert ForgetTarget.VECTOR_INDEX.value in resumed.failed_targets
+    assert ForgetTarget.VECTOR_INDEX.value not in resumed.completed_targets
+
+
+async def test_unmatchable_value_cannot_be_reported_as_fully_forgotten() -> None:
+    store = FakeStore(facts=ForgotFacts(fact_ids=("f1",), values=("猫",)))
+    ex, _, vectors, _, _ = executor(store=store)
+
+    outcome = await ex.execute(request(predicates=("interest",)), tenant_id=TENANT)
+
+    assert vectors.object_calls == [("fact", ("f1",))]
+    assert outcome.status == "partial"
+    assert ForgetTarget.EPISODE.value in outcome.failed_targets
+    assert ForgetTarget.VECTOR_INDEX.value in outcome.failed_targets
+
+
+async def test_resume_requires_matching_tenant_and_unclaimed_request() -> None:
+    ex, store, _, requests, _ = executor()
+    request_id = await requests.open(
+        tenant_id=TENANT, request=request(), requested_by="", status="pending"
+    )
+
+    assert await ex.resume(request_id=request_id, tenant_id="other-tenant") is None
+    assert store.fact_calls == []
+    assert await requests.begin(request_id=request_id, tenant_id=TENANT) is not None
+    assert await ex.resume(request_id=request_id, tenant_id=TENANT) is None
+    assert store.fact_calls == []
+
+
 async def test_missing_purger_is_a_failure_not_a_silent_success() -> None:
     ex = ForgetExecutor(
         store=FakeStore(),
@@ -371,9 +506,10 @@ async def test_single_target_failure_does_not_skip_the_rest() -> None:
         ForgetTarget.STRUCTURED_FACT.value,
         ForgetTarget.FACT_HISTORY.value,
         ForgetTarget.PENDING_CANDIDATE.value,
+        ForgetTarget.VECTOR_INDEX.value,
     }
-    # 向量目标与前面几个无关，必须仍然跑到
-    assert ForgetTarget.VECTOR_INDEX.value in outcome.completed_targets
+    # 全部情节删除不依赖事实值；向量无法确认来源，不能冒报完成。
+    assert ForgetTarget.EPISODE.value in outcome.completed_targets
 
 
 def test_protocol_is_satisfied_by_both_fakes() -> None:

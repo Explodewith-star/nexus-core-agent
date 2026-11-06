@@ -78,6 +78,18 @@ def decrypt_image(data: bytes, keys: MediaKeys) -> bytes:
     return head + data[boundary:tail] + bytes(value ^ keys.xor for value in data[tail:])
 
 
+def decrypt_sticker(data: bytes, keys: MediaKeys) -> bytes:
+    if not data or len(data) > MAX_BYTES or len(data) % 16:
+        raise ImageDecodeError("sticker_container_invalid")
+    decoder = Cipher(algorithms.AES(keys.sticker), modes.CBC(keys.sticker)).decryptor()
+    padded = decoder.update(data) + decoder.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    try:
+        return unpadder.update(padded) + unpadder.finalize()
+    except ValueError:
+        raise ImageDecodeError("sticker_padding_invalid") from None
+
+
 def run_bounded(command: list[str], data: bytes, *, timeout: float = 10.0) -> bytes:
     """Bound stdout/stderr while feeding stdin; kill/reap children on every failure."""
     with subprocess.Popen(  # noqa: S603 -- Internal fixed executable and arguments.

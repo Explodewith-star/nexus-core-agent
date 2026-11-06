@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from nexus.shared.domain.base import ValueObject
@@ -24,6 +24,7 @@ from nexus.shared.domain.errors import InvalidValueError
 
 MAX_PENDING_QUESTIONS = 20
 MAX_SEEN_MESSAGE_IDS = 64
+TURN_OBLIGATION_WINDOW = timedelta(minutes=10)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -164,6 +165,24 @@ class ConversationState(ValueObject):
         )
 
 
+def active_pending_questions(
+    state: ConversationState,
+    *,
+    channel_user_id: str,
+    now: datetime,
+    window: timedelta = TURN_OBLIGATION_WINDOW,
+) -> tuple[PendingQuestion, ...]:
+    """Return only this speaker's unanswered questions inside the bounded turn window."""
+    if window < timedelta(0):
+        raise InvalidValueError("pending question window 不能为负")
+    return tuple(
+        question
+        for question in state.pending_questions
+        if question.channel_user_id == channel_user_id
+        and timedelta(0) <= now - question.asked_at <= window
+    )
+
+
 # ---------------------------------------------------------------------- 变更输入
 
 
@@ -180,15 +199,25 @@ class MessageObserved(ValueObject):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AgentQuestionAsked(ValueObject):
+    """A delivered Agent question that may authorize one bounded same-speaker reply."""
+
+    message_id: str
+    channel_user_id: str
+    asked_at: datetime
+
+
+@dataclass(frozen=True, kw_only=True)
 class AgentActed(ValueObject):
     """Agent 执行了一次对外行为。"""
 
     kind: str
     occurred_at: datetime
     target_message_id: str | None = None
+    answered_message_ids: tuple[str, ...] = ()
 
 
-type StateChange = MessageObserved | AgentActed
+type StateChange = MessageObserved | AgentQuestionAsked | AgentActed
 
 
 # ---------------------------------------------------------------------- reducer
@@ -198,6 +227,8 @@ def reduce(state: ConversationState, change: StateChange) -> ConversationState:
     """把一次变更折叠进状态。纯函数，可重复调用。"""
     if isinstance(change, MessageObserved):
         return _on_message(state, change)
+    if isinstance(change, AgentQuestionAsked):
+        return _on_agent_question(state, change)
     return _on_agent_acted(state, change)
 
 
@@ -217,7 +248,12 @@ def _on_message(state: ConversationState, change: MessageObserved) -> Conversati
             message_count=thread.message_count + 1 if same_thread and thread else 1,
         )
 
-    pending = state.pending_questions
+    pending = tuple(
+        question
+        for question in state.pending_questions
+        if change.occurred_at < question.asked_at
+        or change.occurred_at - question.asked_at <= TURN_OBLIGATION_WINDOW
+    )
     if change.addressed_to_agent:
         pending = _with_question(
             pending,
@@ -237,12 +273,28 @@ def _on_message(state: ConversationState, change: MessageObserved) -> Conversati
     )
 
 
+def _on_agent_question(state: ConversationState, change: AgentQuestionAsked) -> ConversationState:
+    if change.message_id in state.seen_message_ids:
+        return state
+    seen = (*state.seen_message_ids, change.message_id)[-MAX_SEEN_MESSAGE_IDS:]
+    pending = _with_question(
+        state.pending_questions,
+        PendingQuestion(
+            message_id=change.message_id,
+            channel_user_id=change.channel_user_id,
+            asked_at=change.asked_at,
+        ),
+    )
+    return replace(state, pending_questions=pending, seen_message_ids=seen)
+
+
 def _on_agent_acted(state: ConversationState, change: AgentActed) -> ConversationState:
-    pending = state.pending_questions
+    answered = set(change.answered_message_ids)
     if change.target_message_id is not None:
-        pending = tuple(
-            question for question in pending if question.message_id != change.target_message_id
-        )
+        answered.add(change.target_message_id)
+    pending = state.pending_questions
+    if answered:
+        pending = tuple(question for question in pending if question.message_id not in answered)
 
     action = state.last_agent_action
     if action is not None and change.occurred_at < action.occurred_at:

@@ -264,27 +264,43 @@ class ForgetIntentGate:
         normalized = _normalize(body)
 
         if normalized in _CANCEL_WORDS:
-            await self._requests.close(request_id=pending.request_id, status="cancelled", at=at)
+            changed = await self._requests.transition_confirmation(
+                request_id=pending.request_id, tenant_id=tenant_id, status="cancelled", at=at
+            )
+            if not changed:
+                return _unavailable_status()
             return ForgetIntercept(reply="好的，没有删除任何记忆。", action="forget_cancelled")
 
         if normalized not in _CONFIRM_WORDS:
             return None
 
         if at - pending.requested_at > self._ttl:
-            await self._requests.close(request_id=pending.request_id, status="cancelled", at=at)
+            changed = await self._requests.transition_confirmation(
+                request_id=pending.request_id, tenant_id=tenant_id, status="cancelled", at=at
+            )
+            if not changed:
+                return _unavailable_status()
             return ForgetIntercept(
                 reply="那次请求已经过期了。如果还要删，请重新告诉我。",
                 action="confirmation_expired",
             )
 
         # 确认即执行：用同一行，不再新开一条。
-        await self._requests.close(request_id=pending.request_id, status="pending", at=at)
+        changed = await self._requests.transition_confirmation(
+            request_id=pending.request_id, tenant_id=tenant_id, status="pending", at=at
+        )
+        if not changed:
+            return _unavailable_status()
         outcome = await self._executor.resume(request_id=pending.request_id, tenant_id=tenant_id)
         if outcome is None:
-            return ForgetIntercept(reply="这次没删成功，稍后再试一次。", action="forget_cancelled")
+            return _unavailable_status()
         return ForgetIntercept(
             reply=_result_text(outcome, pending.request.predicates), action="forget_executed"
         )
+
+
+def _unavailable_status() -> ForgetIntercept:
+    return ForgetIntercept(reply="这次无法确认删除状态，需要人工检查。", action="forget_cancelled")
 
 
 def _confirmation_text(predicates: Sequence[str]) -> str:
@@ -299,7 +315,7 @@ def _confirmation_text(predicates: Sequence[str]) -> str:
 
 def _result_text(outcome: ForgetOutcome, predicates: Sequence[str]) -> str:
     if not outcome.succeeded:
-        return "删除没有完全成功，稍后我再试一次。"
+        return "删除没有完全成功，需要人工检查；暂时不能确认已经删除干净。"
     labels = "、".join(f"「{label_of(item)}」" for item in predicates) if predicates else "全部"
     deleted = (
         outcome.deleted_facts

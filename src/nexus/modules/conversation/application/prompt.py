@@ -41,6 +41,12 @@ _PRIVACY_RULE = (
     "「我记住了」——这类内容你不保存。"
 )
 
+_CHAT_ENDING_RULE = (
+    "微信日常聊天的短句和普通陈述句不要以句号（。或.）收尾，直接停在最后一个字。"
+    "只有语气确实需要时，才用问号、感叹号或省略号收尾；"
+    "不要删除这些语气标点，也不要改动句中标点和句意。"
+)
+
 #: 身份约束。**这是"自相矛盾"的直接原因**：2026-10-31 真机实测，对方问
 #: 「你喜欢吃什么」，模型回了「我不吃东西，没法陪你涮」，同一条回复的后半段
 #: 又说「番茄锅我完全能吃」——先说没有身体、再说自己能吃，前后打架。
@@ -106,7 +112,7 @@ GROUP_RULES = (
     "是否插话由系统参与决策决定，不因角色性格擅自增加或抑制发言。"
     "称呼打趣按人设自然回应，不强制固定纠正句；同一梗不要反复抗议。"
     "普通昵称打趣不是恶意辱骂，也不是拒绝回答正经问题的理由。"
-    f"{_PRIVACY_RULE}{_IDENTITY_RULE}{_CONSISTENCY_RULE}{_ACCESS_AUTHORITY_RULE}"
+    f"{_PRIVACY_RULE}{_CHAT_ENDING_RULE}{_IDENTITY_RULE}{_CONSISTENCY_RULE}{_ACCESS_AUTHORITY_RULE}"
     f"{_COMMITMENT_RULE}"
 )
 
@@ -119,7 +125,7 @@ DIRECT_RULES = (
     "日常聊天默认一条短消息、一两句话，目标不超过 60 字，先答核心，不重复铺垫或连环追问；"
     "只有问题复杂或对方明确要求详解时才展开。"
     "技术问题给出可执行的具体建议。不知道就说不知道，不要编造事实。"
-    f"{_PRIVACY_RULE}{_IDENTITY_RULE}{_CONSISTENCY_RULE}{_ACCESS_AUTHORITY_RULE}"
+    f"{_PRIVACY_RULE}{_CHAT_ENDING_RULE}{_IDENTITY_RULE}{_CONSISTENCY_RULE}{_ACCESS_AUTHORITY_RULE}"
     f"{_COMMITMENT_RULE}"
 )
 

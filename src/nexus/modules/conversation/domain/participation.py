@@ -27,7 +27,7 @@ from enum import StrEnum
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
-from nexus.modules.conversation.domain.world_state import ConversationState
+from nexus.modules.conversation.domain.world_state import TURN_OBLIGATION_WINDOW, ConversationState
 from nexus.shared.domain.base import ValueObject
 from nexus.shared.domain.errors import InvalidValueError
 
@@ -144,7 +144,7 @@ _DIRECTED_REASONS = frozenset(
 #:
 #: 10 分钟来自实测的群聊节奏（对方追问间隔通常在 1~3 分钟）。太短接不上，
 #: 太长会在别人已经换了话题之后突然插一句。
-CONTINUATION_WINDOW = timedelta(minutes=10)
+CONTINUATION_WINDOW = TURN_OBLIGATION_WINDOW
 #: 她最多连续说几轮。**防刷屏的硬上限**，也是防"她把这当成私聊"。
 CONTINUATION_MAX_TURNS = 3
 
@@ -338,9 +338,7 @@ class ParticipationPolicy:
         if (
             state.group_paused_until is not None
             and now < state.group_paused_until
-            and not signal.is_direct_message
-            and not signal.mentioned
-            and not signal.replies_to_agent
+            and not signal.is_hard_directed
         ):
             return self._deny(signal, ParticipationReason.GROUP_PAUSED, cost)
         if signal.mentions_other and not signal.is_hard_directed:

@@ -7,7 +7,9 @@ infrastructure，是唯一能同时看见它们的地方。
 
 **为什么不需要加 trace_id 列**：一条消息在系统里的每个环节都有稳定的联接键——
 ``inbound_events.message_id`` → ``messages.message_id`` →
-``chat_actions.target_message_id`` → ``outbox.aggregate_id``/payload。
+``chat_actions.target_message_id`` → ``outbox.payload.reply_to.message_id``。
+合并成员沿 ``merged_into:`` 找批尾；``aggregate_id`` 只用于校验会话，
+不能仅凭同一会话就认为是这条消息的回复。
 ``message_id`` 在会话内唯一，join 起来就能还原端到端，比额外维护一列
 更容易保证一致（不会出现"某一步忘了写 trace_id"）。``audit_log.trace_id``
 留给将来接 OTel 时用。
@@ -19,11 +21,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+class _ProviderPurposeStats(TypedDict):
+    purpose: str
+    logical_calls: int
+    in_flight_calls: int
+    failed_calls: int
+    known_cost_calls: int
+    unknown_cost_calls: int
+    unknown_attempt_calls: int
+    attempts: int
+    cost_nano_usd: int
 
 
 @dataclass(frozen=True)
@@ -31,6 +45,7 @@ class ObservabilityService:
     session_factory: async_sessionmaker[AsyncSession]
     monthly_budget_micro_usd: int = 0
     """0 表示不限制。单位是微美元，与 ``chat_actions.cost_micro_usd`` 一致。"""
+    llm_call_ledger_enabled: bool = False
 
     async def stats(self, *, tenant_id: str, days: int) -> dict[str, Any]:
         since = datetime.now(UTC) - timedelta(days=max(1, days))
@@ -134,6 +149,7 @@ class ObservabilityService:
             "tenant_id": tenant_id,
             "window_days": days,
             "window_cost_micro_usd": sum(int(row[2]) for row in by_reason) + int(episode_usage[1]),
+            "provider_calls": await self.provider_call_stats(tenant_id=tenant_id, days=days),
             "episode_extraction": {
                 "calls": int(episode_usage[0]),
                 "cost_micro_usd": int(episode_usage[1]),
@@ -174,6 +190,198 @@ class ObservabilityService:
             },
         }
 
+    async def provider_call_stats(self, *, tenant_id: str, days: int) -> dict[str, Any]:
+        """Report content-free provider usage separately from legacy decision totals."""
+        if not self.llm_call_ledger_enabled:
+            return {
+                "enabled": False,
+                "included_in_legacy_totals": False,
+                "logical_calls": 0,
+                "attempts": 0,
+                "unknown_attempt_calls": 0,
+                "known_cost_calls": 0,
+                "unknown_cost_calls": 0,
+                "in_flight_calls": 0,
+                "failed_calls": 0,
+                "cost_nano_usd": 0,
+                "cost_micro_usd": 0,
+                "by_purpose": [],
+            }
+
+        since = datetime.now(UTC) - timedelta(days=max(1, days))
+        async with self.session_factory() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT purpose, count(*) AS logical_calls, "
+                        "count(*) FILTER (WHERE status='started') AS in_flight_calls, "
+                        "count(*) FILTER (WHERE status='failed') AS failed_calls, "
+                        "count(*) FILTER (WHERE cost_nano_usd IS NOT NULL) AS known_cost_calls, "
+                        "count(*) FILTER (WHERE status<>'started' AND cost_nano_usd IS NULL) "
+                        "AS unknown_cost_calls, "
+                        "count(*) FILTER (WHERE status<>'started' AND attempt_count IS NULL) "
+                        "AS unknown_attempt_calls, "
+                        "coalesce(sum(attempt_count),0) AS attempts, "
+                        "coalesce(sum(cost_nano_usd),0) AS cost_nano_usd "
+                        "FROM llm_calls WHERE tenant_id=:tenant_id AND started_at>=:since "
+                        "GROUP BY purpose ORDER BY purpose"
+                    ),
+                    {"tenant_id": tenant_id, "since": since},
+                )
+            ).all()
+
+        purpose_rows: list[_ProviderPurposeStats] = [
+            {
+                "purpose": str(row[0]),
+                "logical_calls": int(row[1]),
+                "in_flight_calls": int(row[2]),
+                "failed_calls": int(row[3]),
+                "known_cost_calls": int(row[4]),
+                "unknown_cost_calls": int(row[5]),
+                "unknown_attempt_calls": int(row[6]),
+                "attempts": int(row[7]),
+                "cost_nano_usd": int(row[8]),
+            }
+            for row in rows
+        ]
+        totals = {
+            "logical_calls": sum(row["logical_calls"] for row in purpose_rows),
+            "in_flight_calls": sum(row["in_flight_calls"] for row in purpose_rows),
+            "failed_calls": sum(row["failed_calls"] for row in purpose_rows),
+            "known_cost_calls": sum(row["known_cost_calls"] for row in purpose_rows),
+            "unknown_cost_calls": sum(row["unknown_cost_calls"] for row in purpose_rows),
+            "unknown_attempt_calls": sum(row["unknown_attempt_calls"] for row in purpose_rows),
+            "attempts": sum(row["attempts"] for row in purpose_rows),
+            "cost_nano_usd": sum(row["cost_nano_usd"] for row in purpose_rows),
+        }
+        return {
+            "enabled": True,
+            "included_in_legacy_totals": False,
+            **totals,
+            "cost_micro_usd": (totals["cost_nano_usd"] + 500) // 1_000,
+            "by_purpose": [
+                {**row, "cost_micro_usd": (row["cost_nano_usd"] + 500) // 1_000}
+                for row in purpose_rows
+            ],
+        }
+
+    async def task_backlog(self, *, tenant_id: str) -> dict[str, Any]:
+        async with self.session_factory() as session:
+            rows = (
+                await session.execute(
+                    text("""
+                    WITH pools(pool) AS (
+                        VALUES ('chat'), ('enhancement')
+                    ), counts AS (
+                        SELECT pool,
+                               count(*) FILTER (WHERE state = 'pending') AS pending,
+                               count(*) FILTER (WHERE state = 'retry_wait') AS retry_wait,
+                               count(*) FILTER (WHERE state = 'leased') AS leased,
+                               count(*) FILTER (WHERE state = 'completed') AS completed,
+                               count(*) FILTER (WHERE state = 'failed') AS failed,
+                               count(*) FILTER (WHERE state = 'cancelled') AS cancelled,
+                               count(*) FILTER (WHERE state = 'expired') AS expired,
+                               GREATEST(
+                                   0,
+                                   COALESCE(
+                                       max(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP - occurred_at))
+                                           FILTER (WHERE state IN ('pending', 'retry_wait')),
+                                       0
+                                   )
+                               ) AS oldest_queued_age_seconds,
+                               GREATEST(
+                                   0,
+                                   COALESCE(
+                                       max(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP - occurred_at))
+                                           FILTER (
+                                               WHERE state IN ('pending', 'retry_wait', 'leased')
+                                           ),
+                                       0
+                                   )
+                               ) AS oldest_active_age_seconds,
+                               count(*) FILTER (
+                                   WHERE pool = 'enhancement'
+                                     AND task_kind IN (
+                                         'observe_message', 'observe_turn', 'sync_observation'
+                                     )
+                                     AND state IN (
+                                         'pending', 'retry_wait', 'leased', 'failed', 'expired'
+                                     )
+                               ) AS watermark_blocking,
+                               GREATEST(
+                                   0,
+                                   COALESCE(
+                                       max(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP - occurred_at))
+                                           FILTER (
+                                               WHERE pool = 'enhancement'
+                                                 AND task_kind IN (
+                                                     'observe_message',
+                                                     'observe_turn',
+                                                     'sync_observation'
+                                                 )
+                                                 AND state IN (
+                                                     'pending',
+                                                     'retry_wait',
+                                                     'leased',
+                                                     'failed',
+                                                     'expired'
+                                                 )
+                                           ),
+                                       0
+                                   )
+                               ) AS oldest_watermark_age_seconds
+                        FROM conversation_tasks
+                        WHERE tenant_id = :tenant_id
+                        GROUP BY pool
+                    )
+                    SELECT pools.pool,
+                           COALESCE(counts.pending, 0) AS pending,
+                           COALESCE(counts.retry_wait, 0) AS retry_wait,
+                           COALESCE(counts.leased, 0) AS leased,
+                           COALESCE(counts.completed, 0) AS completed,
+                           COALESCE(counts.failed, 0) AS failed,
+                           COALESCE(counts.cancelled, 0) AS cancelled,
+                           COALESCE(counts.expired, 0) AS expired,
+                           COALESCE(counts.oldest_queued_age_seconds, 0)
+                               AS oldest_queued_age_seconds,
+                           COALESCE(counts.oldest_active_age_seconds, 0)
+                               AS oldest_active_age_seconds,
+                           COALESCE(counts.watermark_blocking, 0) AS watermark_blocking,
+                           COALESCE(counts.oldest_watermark_age_seconds, 0)
+                               AS oldest_watermark_age_seconds
+                    FROM pools
+                    LEFT JOIN counts USING (pool)
+                    ORDER BY pools.pool
+                    """),
+                    {"tenant_id": tenant_id},
+                )
+            ).all()
+
+        pools: dict[str, dict[str, int | float]] = {}
+        for row in rows:
+            values = row._mapping
+            pool = str(values["pool"])
+            counts: dict[str, int | float] = {
+                state: int(values[state])
+                for state in (
+                    "pending",
+                    "retry_wait",
+                    "leased",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "expired",
+                    "watermark_blocking",
+                )
+            }
+            counts["active"] = counts["pending"] + counts["retry_wait"] + counts["leased"]
+            counts["oldest_queued_age_seconds"] = float(values["oldest_queued_age_seconds"])
+            counts["oldest_active_age_seconds"] = float(values["oldest_active_age_seconds"])
+            counts["oldest_watermark_age_seconds"] = float(values["oldest_watermark_age_seconds"])
+            pools[pool] = counts
+
+        return {"tenant_id": tenant_id, "pools": pools}
+
     async def trace(self, *, message_id: str) -> dict[str, Any]:
         """按消息 ID 还原端到端：事件 → 消息 → 决策 → 投递。
 
@@ -209,19 +417,32 @@ class ObservabilityService:
                     {"m": message_id},
                 )
             ).first()
-            outbox = (
+            response_target = message_id
+            if (
+                action is not None
+                and action[1] == "merged"
+                and action[2].startswith("merged_into:")
+            ):
+                response_target = action[2].removeprefix("merged_into:")
+            outboxes = (
                 await session.execute(
                     text(
-                        "SELECT id, event_type, attempts, created_at, published_at "
-                        "FROM outbox WHERE payload->>'message_id' = :m "
-                        "OR payload->>'conversation_id' = :c ORDER BY id DESC LIMIT 1"
+                        "SELECT id, event_type, attempts, created_at, published_at, "
+                        "payload->>'response_id' AS response_id "
+                        "FROM outbox WHERE event_type = 'response.ready' "
+                        "AND aggregate_type = 'conversation' AND aggregate_id = :c "
+                        "AND payload->>'conversation_id' = :c "
+                        "AND (payload->'reply_to'->>'message_id' = :m "
+                        "OR (payload->'reply_to'->>'message_id' IS NULL "
+                        "AND payload->>'message_id' = :m)) ORDER BY id LIMIT 2"
                     ),
                     {
-                        "m": message_id,
+                        "m": response_target,
                         "c": message[0] if message is not None else "",
                     },
                 )
-            ).first()
+            ).all()
+            outbox = outboxes[0] if len(outboxes) == 1 else None
             episode_usage = (
                 await session.execute(
                     text(
@@ -255,7 +476,7 @@ class ObservabilityService:
                         "SELECT response_id, status, delivered_at, received_ids "
                         "FROM social_deliveries WHERE source_message_id=:m"
                     ),
-                    {"m": message_id},
+                    {"m": response_target},
                 )
             ).all()
 
@@ -264,6 +485,10 @@ class ObservabilityService:
 
         return {
             "message_id": message_id,
+            "response_target_message_id": response_target,
+            "outbox_link_status": (
+                "matched" if len(outboxes) == 1 else "ambiguous" if outboxes else "missing"
+            ),
             "social": {
                 "name_events": [
                     {
@@ -279,6 +504,8 @@ class ObservabilityService:
                         "response_id": row[0],
                         "status": row[1],
                         "confirmed_at": _iso(row[2]),
+                        "source_delivered_at": _iso(row[2]),
+                        "confirmation_received_at": None,
                         "received_message_ids": row[3],
                     }
                     for row in social_delivery
@@ -319,7 +546,7 @@ class ObservabilityService:
                     "kind": action[1],
                     "reason_code": action[2],
                     "model_reason": action[3],
-                    "cost_micro_usd": int(action[4] or 0),
+                    "cost_micro_usd": None if action[4] is None else int(action[4]),
                     "occurred_at": _iso(action[5]),
                 }
             ),
@@ -329,7 +556,9 @@ class ObservabilityService:
                 else {
                     "id": int(outbox[0]),
                     "event_type": outbox[1],
+                    "response_id": outbox[5],
                     "attempts": int(outbox[2]),
+                    "created_at": _iso(outbox[3]),
                     "published": outbox[4] is not None,
                     "published_at": _iso(outbox[4]),
                 }
@@ -350,6 +579,10 @@ def build_router(service: ObservabilityService) -> APIRouter:
         days: int = Query(default=7, ge=1, le=90),
     ) -> dict[str, Any]:
         return await service.stats(tenant_id=tenant_id, days=days)
+
+    @router.get("/tasks/backlog")
+    async def task_backlog(tenant_id: str = Query(min_length=1)) -> dict[str, Any]:
+        return await service.task_backlog(tenant_id=tenant_id)
 
     @router.get("/trace/{message_id}")
     async def trace(message_id: str) -> dict[str, Any]:

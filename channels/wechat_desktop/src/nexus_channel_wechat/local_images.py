@@ -46,9 +46,19 @@ class LocalImageReader:
         if self._identity() != (self._scope.version, self._scope.session):
             raise MediaKeyError("media_key_client_session_mismatch")
         keys = self._store.load(self._scope)
-        row = db.get_message_row(raw.chat_id, raw.local_id, local_type=3, shard=raw.source_shard)
-        if not row or row.get("local_type") != 3:
+        rows = db.get_message_rows_for_media(raw.chat_id, raw.local_id)
+        candidates = [
+            row
+            for row in rows
+            if row.get("local_id") == raw.local_id
+            and row.get("local_type") == 3
+            and row.get("create_time") == raw.create_time
+        ]
+        if not candidates:
             raise ImageDecodeError("image_source_missing")
+        if len(candidates) != 1:
+            raise ImageDecodeError("image_source_ambiguous")
+        row = candidates[0]
         matches: set[str] = set()
         for field in ("packed_info", "content"):
             blob = row.get(field)

@@ -50,6 +50,13 @@ def test_direct_chat_rules_prefer_short_natural_replies() -> None:
     assert "连环追问" in DIRECT_RULES
 
 
+def test_chat_rules_avoid_routine_terminal_periods_but_keep_tone_marks() -> None:
+    for rules in (GROUP_RULES, DIRECT_RULES):
+        assert "短句和普通陈述句不要以句号" in rules
+        assert "只有语气确实需要时" in rules
+        assert "不要改动句中标点和句意" in rules
+
+
 def test_persona_rules_do_not_turn_body_state_or_sulk_into_a_catchphrase() -> None:
     for rules in (GROUP_RULES, DIRECT_RULES):
         assert "会饿" not in rules

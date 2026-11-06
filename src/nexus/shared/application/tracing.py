@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from typing import Protocol, runtime_checkable
 
 AttributeValue = str | int | float | bool
@@ -46,3 +46,11 @@ class Tracer(Protocol):
     def trace_id(self) -> str | None:
         """当前活动 trace 的标识；无活动 trace 时返回 None。"""
         ...
+
+
+def observe_span(
+    tracer: Tracer | None,
+    name: str,
+    attributes: Mapping[str, AttributeValue] | None = None,
+) -> AbstractContextManager[Span | None]:
+    return nullcontext() if tracer is None else tracer.span(name, attributes)

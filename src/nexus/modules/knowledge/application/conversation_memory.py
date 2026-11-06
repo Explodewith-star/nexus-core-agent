@@ -159,12 +159,13 @@ def render_facts(facts: tuple[FactRecord, ...], *, group_visible_only: bool = Fa
 class ConversationMemory:
     """会话模块看到的唯一记忆接口。
 
-    两个方法对应两个时机：
+    两个核心方法对应两个时机：
 
     * ``describe`` 在**决定要不要回之前**调用，把对方画像拼进 Prompt；
     * ``observe`` 在**回复落库之后**调用，仅允许当前 source message 支持画像事实。
 
-    两者都不抛异常：记忆是增强项，坏了最多"答得笨一点"，不该拖垮回复。
+    来源防复活与版本快照接口单独暴露给发送安全门；普通画像读取仍可降级，
+    但启用来源校验时快照查询失败会由调用方 fail-closed。
     """
 
     def __init__(
@@ -179,6 +180,70 @@ class ConversationMemory:
         self._facts = facts
         self._extractor = extractor
         self._scoped_names = scoped_names
+
+    async def source_invalidated(self, *, tenant_id: str, source_message_id: str) -> bool:
+        """Check the replay fence even when extraction itself is disabled."""
+        return await self._facts.source_invalidated(
+            tenant_id=tenant_id, source_message_id=source_message_id
+        )
+
+    async def source_message_ids(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        include_sensitive: bool,
+    ) -> tuple[str, ...]:
+        identity_id = await self._identity.resolve(
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
+            channel_user_id=channel_user_id,
+            seen_at=seen_at,
+        )
+        ledger = await self._facts.load_ledger(tenant_id=tenant_id, subject_identity_id=identity_id)
+        return tuple(
+            sorted(
+                {
+                    fact.source_message_id
+                    for fact in ledger.facts
+                    if fact.status is FactStatus.ACTIVE
+                    and fact.source_message_id is not None
+                    and (not self._scoped_names or fact.predicate != Predicate.NICKNAME)
+                    and (include_sensitive or is_group_visible(fact.predicate))
+                }
+            )
+        )
+
+    async def invalidate_source(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        source_message_id: str,
+        correction_message_id: str,
+        at: datetime,
+    ) -> int:
+        identity_id = await self._identity.resolve(
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
+            channel_user_id=channel_user_id,
+            seen_at=at,
+        )
+        return await self._facts.invalidate_source(
+            tenant_id=tenant_id,
+            subject_identity_id=identity_id,
+            source_message_id=source_message_id,
+            correction_message_id=correction_message_id,
+            reason_code="corrected",
+            at=at,
+        )
 
     async def describe(
         self,

@@ -40,11 +40,13 @@ async def test_internal_routes_require_the_shared_bearer_token() -> None:
                 json={},
                 headers={"Authorization": f"Bearer {token}"},
             )
+            backlog_without_token = await client.get("/internal/tasks/backlog?tenant_id=tenant")
             policy_without_token = await client.get("/internal/access/policy")
 
         assert missing.status_code == 401
         assert invalid.status_code == 401
         assert accepted.status_code == 422
+        assert backlog_without_token.status_code == 401
         assert policy_without_token.status_code == 401
     finally:
         await container.aclose()
@@ -60,6 +62,47 @@ async def test_policy_endpoint_is_disabled_without_internal_token() -> None:
             response = await client.get("/internal/access/policy")
 
         assert response.status_code == 503
+    finally:
+        await container.aclose()
+
+
+async def test_task_recovery_is_disabled_without_internal_token() -> None:
+    container = build_container(Settings(_env_file=None))
+    app = create_app(container, enable_relay=False, enable_auto_reply=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.post("/internal/tasks/task-id/retry")
+            backlog = await client.get("/internal/tasks/backlog?tenant_id=tenant")
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "internal_token_missing"
+        assert backlog.status_code == 503
+    finally:
+        await container.aclose()
+
+
+async def test_response_preflight_is_disabled_without_internal_token() -> None:
+    container = build_container(Settings(_env_file=None))
+    app = create_app(container, enable_relay=False, enable_auto_reply=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.post(
+                "/internal/responses/preflight",
+                json={
+                    "tenant_id": "tenant-a",
+                    "conversation_id": "conversation-a",
+                    "channel_instance_id": "instance-a",
+                    "source_message_id": "source-a",
+                    "response_id": "response-123",
+                },
+            )
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "internal_token_missing"
     finally:
         await container.aclose()
 

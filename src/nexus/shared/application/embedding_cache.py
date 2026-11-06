@@ -108,6 +108,7 @@ class CachingEmbeddingProvider:
                 model_id=model,
                 model_revision=self._inner.model_revision,
                 dimension=self._inner.dimension,
+                attempt_count=0,
             )
 
         fresh = await self._inner.embed(
@@ -125,6 +126,7 @@ class CachingEmbeddingProvider:
             dimension=fresh.dimension,
             usage=fresh.usage,
             latency_ms=fresh.latency_ms,
+            attempt_count=fresh.attempt_count,
         )
 
     def _remember(self, key: tuple[str, str], vector: tuple[float, ...]) -> None:

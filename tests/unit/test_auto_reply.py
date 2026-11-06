@@ -14,6 +14,7 @@ import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -32,6 +33,7 @@ from nexus.modules.conversation.application.auto_reply import (
 )
 from nexus.modules.conversation.application.episode_memory import EpisodeRecall
 from nexus.modules.conversation.application.nudge import NudgeDecision, NudgeResponder, NudgeVerdict
+from nexus.modules.conversation.application.nudge_expression import NudgeExpression
 from nexus.modules.conversation.application.ports import (
     EvidenceItem,
     HistoryCursor,
@@ -71,6 +73,7 @@ from nexus.shared.application.llm import LlmImage
 from nexus.shared.application.media import ImageScope
 from nexus.shared.application.result import Err, Ok
 from nexus.shared.domain.errors import InvalidValueError, LlmUnavailableError
+from nexus.shared.infra.tracing import InMemoryTracer
 
 NOW = datetime(2026, 10, 31, 0, 30, tzinfo=UTC)
 AGENT = "wxid_self"
@@ -82,6 +85,19 @@ CONFIG = AutoReplyConfig(
     # 需要验证聚合的用例显式传一个正数并配 SteppingClock。
     merge_quiet_seconds=0.0,
 )
+
+
+def test_auto_reply_marks_responses_for_source_preflight_only_when_enabled() -> None:
+    message = pending(conversation_kind=ConversationKind.DIRECT)
+
+    assert not to_produce_command(message, config=CONFIG).memory_source_fence_required
+    fenced_command = to_produce_command(
+        message,
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        memory_source_refs=("msg:memory-source",),
+    )
+    assert fenced_command.memory_source_fence_required
+    assert fenced_command.memory_source_refs == ("msg:memory-source", f"msg:{message.message_id}")
 
 
 async def test_vision_image_waits_for_following_text_and_keeps_batch_head_cursor() -> None:
@@ -285,6 +301,32 @@ async def test_episode_recall_and_evidence_are_both_wired_with_privacy_first() -
     assert episodes.events == ["protect", "recall", "observe"]
 
 
+async def test_worker_traces_delays_reads_and_post_commit_enhancements_separately() -> None:
+    tracer = InMemoryTracer()
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        episodes=FakeEpisodes(),
+        tracer=tracer,
+    )
+    tick = await subject.run_once()
+    assert tick.replied
+    root = tracer.named("conversation.turn")[0]
+    assert root.attributes["message_id"] == pending().message_id
+    assert root.attributes["replied"] is True
+    names = [span.name for span in tracer.spans]
+    assert names.index("conversation.think_delay") < names.index("conversation.aggregate")
+    assert names.index("conversation.history") < names.index("conversation.episode_observe")
+    assert names.index("conversation.memory_read") < names.index("conversation.memory_observe")
+    assert tracer.named("conversation.message_recall")
+    assert tracer.named("conversation.message_index")
+    assert tracer.named("conversation.reflect")
+
+
 def pending(**overrides: object) -> PendingMessage:
     base: dict[str, object] = {
         "message_id": "conv-1:1",
@@ -376,6 +418,10 @@ def worker(
     recall: Any = None,
     forget_gate: Any = None,
     commitments: Any = None,
+    memory: Any = None,
+    memory_corrector: Any = None,
+    reflection: Any = None,
+    episodes: Any = None,
 ) -> AutoReplyWorker:
     return AutoReplyWorker(
         source=source,
@@ -386,7 +432,295 @@ def worker(
         recall=recall,
         forget_gate=forget_gate,
         commitments=commitments,
+        memory=memory,
+        memory_corrector=memory_corrector,
+        reflection=reflection,
+        episodes=episodes,
     )
+
+
+@dataclass
+class FakeMemoryCorrector:
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    error: Exception | None = None
+    source_snapshot_error: Exception | None = None
+    source_snapshots: list[tuple[str, ...]] = field(default_factory=list)
+
+    async def source_message_ids(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        include_sensitive: bool,
+    ) -> tuple[str, ...]:
+        if self.source_snapshot_error is not None:
+            raise self.source_snapshot_error
+        if self.source_snapshots:
+            return self.source_snapshots.pop(0)
+        return ()
+
+    async def invalidate_source(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        source_message_id: str,
+        correction_message_id: str,
+        at: datetime,
+    ) -> int:
+        self.calls.append(
+            {
+                "tenant_id": tenant_id,
+                "channel_type": channel_type,
+                "channel_instance_id": channel_instance_id,
+                "channel_user_id": channel_user_id,
+                "source_message_id": source_message_id,
+                "correction_message_id": correction_message_id,
+                "at": at,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        return 1
+
+
+async def test_explicit_self_quoted_correction_fences_source_before_prompting() -> None:
+    old_source = HistoryMessage(
+        message_id="conv-1:old",
+        sender_channel_user_id="u1",
+        occurred_at=NOW - timedelta(minutes=1),
+        content={"parts": [{"type": "text", "text": "我住在北京"}]},
+    )
+    correction = pending(
+        conversation_kind=ConversationKind.DIRECT,
+        content={
+            "parts": [
+                {
+                    "type": "quote",
+                    "quoted_message_id": old_source.message_id,
+                    "quoted_sender_id": "u1",
+                    "quoted_text": "我住在北京",
+                },
+                {"type": "text", "text": "我更正一下，我现在住上海"},
+            ]
+        },
+    )
+    source = FakeSource(rows=[correction])
+    producer = FakeProduce(result=sendable())
+    corrector = FakeMemoryCorrector()
+    history = FakeHistory(rows=[old_source])
+
+    tick = await worker(
+        source,
+        producer,
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        history=history,
+        memory_corrector=corrector,
+    ).run_once()
+
+    assert tick.error is None
+    assert corrector.calls[0]["source_message_id"] == old_source.message_id
+    assert corrector.calls[0]["correction_message_id"] == correction.message_id
+    assert "我住在北京" not in producer.commands[0].recent_messages
+
+
+async def test_memory_sources_changing_during_prompt_build_fail_closed() -> None:
+    corrector = FakeMemoryCorrector(source_snapshots=[("source-old",), ("source-new",)])
+    producer = FakeProduce(result=sendable())
+
+    tick = await worker(
+        FakeSource(rows=[pending(conversation_kind=ConversationKind.DIRECT)]),
+        producer,
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        memory_corrector=corrector,
+    ).run_once()
+
+    assert tick.error == "memory_sources_changed"
+    assert producer.commands == []
+
+
+async def test_missing_memory_source_snapshot_fails_closed_before_generation() -> None:
+    producer = FakeProduce(result=sendable())
+    corrector = FakeMemoryCorrector(source_snapshot_error=RuntimeError("snapshot unavailable"))
+
+    tick = await worker(
+        FakeSource(rows=[pending(conversation_kind=ConversationKind.DIRECT)]),
+        producer,
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        memory_corrector=corrector,
+    ).run_once()
+
+    assert tick.error == "memory_source_snapshot_failed"
+    assert producer.commands == []
+
+
+async def test_fenced_response_carries_the_memory_source_snapshot() -> None:
+    corrector = FakeMemoryCorrector(source_snapshots=[("fact-source",), ("fact-source",)])
+    producer = FakeProduce(result=sendable())
+    commitments = FakeCommitmentGate(
+        description="已确认的承诺",
+        source_refs=("commitment:commitment-a", "msg:commitment-source"),
+    )
+
+    tick = await worker(
+        FakeSource(rows=[pending(conversation_kind=ConversationKind.DIRECT)]),
+        producer,
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        memory_corrector=corrector,
+        commitments=commitments,
+    ).run_once()
+
+    assert tick.error is None
+    assert producer.commands[0].memory_source_fence_required
+    assert set(producer.commands[0].memory_source_refs) == {
+        "msg:fact-source",
+        "commitment:commitment-a",
+        "msg:commitment-source",
+        "msg:conv-1:1",
+    }
+
+
+async def test_memory_correction_is_disabled_by_default() -> None:
+    old_source = HistoryMessage(
+        message_id="conv-1:old",
+        sender_channel_user_id="u1",
+        occurred_at=NOW - timedelta(minutes=1),
+        content={"parts": [{"type": "text", "text": "我住在北京"}]},
+    )
+    correction = pending(
+        conversation_kind=ConversationKind.DIRECT,
+        content={
+            "parts": [
+                {
+                    "type": "quote",
+                    "quoted_message_id": old_source.message_id,
+                    "quoted_sender_id": "u1",
+                    "quoted_text": "我住在北京",
+                },
+                {"type": "text", "text": "我更正一下，我现在住上海"},
+            ]
+        },
+    )
+    producer = FakeProduce(result=sendable())
+    corrector = FakeMemoryCorrector()
+
+    await worker(
+        FakeSource(rows=[correction]),
+        producer,
+        history=FakeHistory(rows=[old_source]),
+        memory_corrector=corrector,
+    ).run_once()
+
+    assert corrector.calls == []
+    assert "我住在北京" in producer.commands[0].recent_messages
+
+
+async def test_unique_self_quote_without_message_id_can_identify_correction_source() -> None:
+    old_source = HistoryMessage(
+        message_id="conv-1:old",
+        sender_channel_user_id="u1",
+        occurred_at=NOW - timedelta(minutes=1),
+        content={"parts": [{"type": "text", "text": "我住在北京"}]},
+    )
+    correction = pending(
+        conversation_kind=ConversationKind.DIRECT,
+        content={
+            "parts": [
+                {"type": "quote", "quoted_sender_id": "u1", "quoted_text": "我住在北京"},
+                {"type": "text", "text": "我更正一下，我现在住上海"},
+            ]
+        },
+    )
+    corrector = FakeMemoryCorrector()
+
+    await worker(
+        FakeSource(rows=[correction]),
+        FakeProduce(result=sendable()),
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        history=FakeHistory(rows=[old_source]),
+        memory_corrector=corrector,
+    ).run_once()
+
+    assert corrector.calls[0]["source_message_id"] == old_source.message_id
+
+
+async def test_ambiguous_text_quote_and_failed_fence_fail_closed() -> None:
+    old_source = HistoryMessage(
+        message_id="conv-1:old",
+        sender_channel_user_id="u1",
+        occurred_at=NOW - timedelta(minutes=1),
+        content={"parts": [{"type": "text", "text": "我住在北京"}]},
+    )
+    duplicate_source = replace(old_source, message_id="conv-1:older")
+    correction = pending(
+        conversation_kind=ConversationKind.DIRECT,
+        content={
+            "parts": [
+                {"type": "quote", "quoted_sender_id": "u1", "quoted_text": "我住在北京"},
+                {"type": "text", "text": "我更正一下，我现在住上海"},
+            ]
+        },
+    )
+    ambiguous = FakeMemoryCorrector()
+    await worker(
+        FakeSource(rows=[correction]),
+        FakeProduce(result=sendable()),
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        history=FakeHistory(rows=[old_source, duplicate_source]),
+        memory_corrector=ambiguous,
+    ).run_once()
+    assert ambiguous.calls == []
+
+    broken = FakeMemoryCorrector(error=RuntimeError("fence unavailable"))
+    producer = FakeProduce(result=sendable())
+    tick = await worker(
+        FakeSource(rows=[correction]),
+        producer,
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        history=FakeHistory(rows=[old_source]),
+        memory_corrector=broken,
+    ).run_once()
+    assert tick.error == "memory_correction_failed"
+    assert producer.commands == []
+
+
+async def test_ambiguous_or_foreign_quote_cannot_invalidate_memory_source() -> None:
+    old_source = HistoryMessage(
+        message_id="conv-1:old",
+        sender_channel_user_id="u2",
+        occurred_at=NOW - timedelta(minutes=1),
+        content={"parts": [{"type": "text", "text": "我住在北京"}]},
+    )
+    correction = pending(
+        conversation_kind=ConversationKind.DIRECT,
+        content={
+            "parts": [
+                {
+                    "type": "quote",
+                    "quoted_message_id": old_source.message_id,
+                    "quoted_sender_id": "u2",
+                    "quoted_text": "我住在北京",
+                },
+                {"type": "text", "text": "我更正一下，我现在住上海"},
+            ]
+        },
+    )
+    corrector = FakeMemoryCorrector()
+
+    await worker(
+        FakeSource(rows=[correction]),
+        FakeProduce(result=sendable()),
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        history=FakeHistory(rows=[old_source]),
+        memory_corrector=corrector,
+    ).run_once()
+
+    assert corrector.calls == []
 
 
 def worker_with_sleep(
@@ -657,11 +991,27 @@ class FakePreferenceService:
     texts: list[str | None] = field(default_factory=list)
     batch_texts: list[tuple[str | None, ...]] = field(default_factory=list)
 
-    async def load(self, *, agent_id: str, text: str | None) -> PreferenceSnapshot:
+    async def load(
+        self,
+        *,
+        agent_id: str,
+        text: str | None,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> PreferenceSnapshot:
         self.texts.append(text)
         return PreferenceSnapshot(seeds=HOTPOT, hit=self.hit)
 
-    async def load_batch(self, *, agent_id: str, texts: Sequence[str | None]) -> PreferenceSnapshot:
+    async def load_batch(
+        self,
+        *,
+        agent_id: str,
+        texts: Sequence[str | None],
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> PreferenceSnapshot:
         batch = tuple(texts)
         self.batch_texts.append(batch)
         self.texts.extend(batch)
@@ -1144,6 +1494,262 @@ async def test_pat_uses_forced_reply_and_nudge_audit_code() -> None:
     assert producer.commands[0].system_action_code == "nudge_reply"
 
 
+async def test_pat_merges_into_nearby_text_when_contextual_nudge_enabled() -> None:
+    class FixedNudge:
+        async def decide(
+            self, *, agent_id: str, channel_user_id: str, conversation_id: str
+        ) -> NudgeDecision:
+            return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
+
+    class Expression:
+        async def express(self, *, history: str, persona: str) -> NudgeExpression:
+            assert "你看下这个报错" in history
+            return NudgeExpression(text="我看到了，接着说", status="generated")
+
+    pat = pending(
+        message_id="conv-1:9",
+        occurred_at=NOW - timedelta(seconds=8),
+        content={
+            "parts": [{"type": "system", "event": "message.patted", "text": "有人拍了拍你"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    nearby = pending(
+        message_id="conv-1:10",
+        occurred_at=NOW - timedelta(seconds=7),
+        content={"parts": [{"type": "text", "text": "你看下这个报错"}]},
+    )
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pat, nearby]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, contextual_nudge_enabled=True, merge_quiet_seconds=6.0),
+        nudge=cast(NudgeResponder, FixedNudge()),
+        nudge_expression=cast(Any, Expression()),
+    )
+
+    tick = await subject.run_once()
+
+    assert tick.replied
+    assert tick.reason_code == "nudge_reply"
+    assert tick.covered == (pat.message_id, nearby.message_id)
+    assert len(producer.commands) == 1
+    assert producer.commands[0].forced_reply == "我看到了，接着说"
+    assert producer.commands[0].merged_message_ids == (nearby.message_id,)
+    assert producer.abandoned == []
+
+
+async def test_pat_does_not_merge_text_across_another_speaker() -> None:
+    class FixedNudge:
+        async def decide(
+            self, *, agent_id: str, channel_user_id: str, conversation_id: str
+        ) -> NudgeDecision:
+            return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
+
+    class Expression:
+        async def express(self, *, history: str, persona: str) -> NudgeExpression:
+            assert "你看下这个报错" not in history
+            return NudgeExpression(text="嗯，我在听", status="generated")
+
+    pat = pending(
+        message_id="conv-1:9",
+        occurred_at=NOW - timedelta(seconds=9),
+        content={
+            "parts": [{"type": "system", "event": "message.patted", "text": "有人拍了拍你"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    intervening = pending(
+        message_id="conv-1:10",
+        sender_channel_user_id="u2",
+        occurred_at=NOW - timedelta(seconds=8),
+        content={"parts": [{"type": "text", "text": "我先补充一句"}]},
+    )
+    unrelated = pending(
+        message_id="conv-1:11",
+        occurred_at=NOW - timedelta(seconds=7),
+        content={"parts": [{"type": "text", "text": "你看下这个报错"}]},
+    )
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pat, intervening, unrelated]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, contextual_nudge_enabled=True, merge_quiet_seconds=6.0),
+        nudge=cast(NudgeResponder, FixedNudge()),
+        nudge_expression=cast(Any, Expression()),
+    )
+
+    tick = await subject.run_once()
+
+    assert tick.covered == (pat.message_id,)
+    assert producer.commands[0].merged_message_ids == ()
+
+
+_NUDGE_POSITIVE_CONTEXTS = (
+    "你看下这个报错",
+    "那你觉得呢",
+    "我刚才想问一下服务器",
+    "我今天有点烦",
+    "晚点一起吃饭吗",
+)
+_NUDGE_BOUNDARIES = (
+    "other_speaker",
+    "other_conversation",
+    "outside_quiet_window",
+    "mentions_other",
+    "quotes_other",
+    "group_pause",
+    "second_nudge",
+)
+_NUDGE_TURN_CASES = tuple(
+    (f"same_speaker_{index}", "same_speaker", text)
+    for index, text in enumerate(_NUDGE_POSITIVE_CONTEXTS)
+) + tuple(
+    (f"{boundary}_{index}", boundary, "你看下这个报错")
+    for boundary in _NUDGE_BOUNDARIES
+    for index in range(5)
+)
+
+
+@pytest.mark.parametrize(("case_id", "boundary", "text"), _NUDGE_TURN_CASES)
+async def test_contextual_nudge_only_covers_its_eligible_contiguous_turn(
+    case_id: str,
+    boundary: str,
+    text: str,
+) -> None:
+    class FixedNudge:
+        async def decide(
+            self, *, agent_id: str, channel_user_id: str, conversation_id: str
+        ) -> NudgeDecision:
+            return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
+
+    class Expression:
+        async def express(self, *, history: str, persona: str) -> NudgeExpression:
+            return NudgeExpression(text="我听到了，接着说", status="generated")
+
+    pat_at = NOW - timedelta(seconds=10)
+    text_at = NOW - timedelta(seconds=9)
+    sender = "u1"
+    conversation_id = "conv-1"
+    parts = [{"type": "text", "text": text}]
+    mentions: list[dict[str, str]] = []
+    if boundary == "other_speaker":
+        sender = "u2"
+    elif boundary == "other_conversation":
+        conversation_id = "conv-2"
+    elif boundary == "outside_quiet_window":
+        pat_at = NOW - timedelta(seconds=180)
+        text_at = NOW - timedelta(seconds=150)
+    elif boundary == "mentions_other":
+        mentions = [{"kind": "user", "channel_user_id": "u2"}]
+    elif boundary == "quotes_other":
+        parts = [
+            {"type": "quote", "quoted_sender_id": "u2", "quoted_text": "先这样"},
+            {"type": "text", "text": text},
+        ]
+    elif boundary == "group_pause":
+        parts = [{"type": "text", "text": "你先潜水吧"}]
+        mentions = [{"kind": "user", "channel_user_id": AGENT}]
+    elif boundary == "second_nudge":
+        parts = [{"type": "system", "event": "message.patted", "text": "有人拍了拍你"}]
+        mentions = [{"kind": "user", "channel_user_id": AGENT}]
+
+    pat = pending(
+        message_id=f"pat-{case_id}",
+        occurred_at=pat_at,
+        content={
+            "parts": [{"type": "system", "event": "message.patted", "text": "有人拍了拍你"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    adjacent = pending(
+        message_id=f"text-{case_id}",
+        conversation_id=conversation_id,
+        sender_channel_user_id=sender,
+        occurred_at=text_at,
+        content={"parts": parts, "mentions": mentions},
+    )
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pat, adjacent]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, contextual_nudge_enabled=True, merge_quiet_seconds=6.0),
+        nudge=cast(NudgeResponder, FixedNudge()),
+        nudge_expression=cast(Any, Expression()),
+    )
+
+    tick = await subject.run_once()
+
+    should_merge = boundary == "same_speaker"
+    assert tick.covered == (
+        (pat.message_id, adjacent.message_id) if should_merge else (pat.message_id,)
+    )
+    assert producer.commands[0].merged_message_ids == (
+        (adjacent.message_id,) if should_merge else ()
+    )
+
+
+async def test_pat_uses_contextual_expression_when_enabled() -> None:
+    class FixedNudge:
+        async def decide(
+            self, *, agent_id: str, channel_user_id: str, conversation_id: str
+        ) -> NudgeDecision:
+            return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
+
+    class Expression:
+        async def express(self, *, history: str, persona: str) -> NudgeExpression:
+            assert "上一句" in history
+            assert persona
+            return NudgeExpression(text="看到了，我接着你刚才那句", status="generated")
+
+    producer = FakeProduce(result=sendable())
+    history = FakeHistory(
+        rows=[
+            HistoryMessage(
+                message_id="conv-1:1",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(seconds=5),
+                content={"parts": [{"type": "text", "text": "上一句"}]},
+            )
+        ]
+    )
+    subject = AutoReplyWorker(
+        source=FakeSource(
+            rows=[
+                pending(
+                    content={
+                        "parts": [
+                            {
+                                "type": "system",
+                                "event": "message.patted",
+                                "text": "有人拍了拍你",
+                            }
+                        ],
+                        "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                    }
+                )
+            ]
+        ),
+        history=history,
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, contextual_nudge_enabled=True),
+        nudge=cast(NudgeResponder, FixedNudge()),
+        nudge_expression=cast(Any, Expression()),
+    )
+
+    await subject.run_once()
+
+    assert len(producer.commands) == 1
+    assert producer.commands[0].forced_reply == "看到了，我接着你刚才那句"
+
+
 def test_text_is_none_when_only_media_parts() -> None:
     command = to_produce_command(
         pending(content={"parts": [{"type": "image", "media_ref": "m/1.jpg"}], "mentions": []}),
@@ -1232,6 +1838,13 @@ def test_direct_conversation_marks_direct_message() -> None:
 
     assert direct.signal.is_direct_message is True
     assert group.signal.is_direct_message is False
+
+
+def test_conversation_segment_flag_is_carried_to_production_command() -> None:
+    enabled = replace(CONFIG, conversation_segments_enabled=True)
+
+    assert to_produce_command(pending(), config=CONFIG).conversation_segments_enabled is False
+    assert to_produce_command(pending(), config=enabled).conversation_segments_enabled is True
 
 
 def test_conversation_scope_is_carried_over() -> None:
@@ -1507,6 +2120,7 @@ class FakeRecall:
         tenant_id: str,
         conversation_id: str,
         messages: Sequence[HistoryMessage],
+        raise_on_failure: bool = False,
     ) -> int:
         self.indexed.append(tuple(item.message_id for item in messages))
         return len(messages)
@@ -1583,6 +2197,221 @@ async def test_index_failure_does_not_block_reply() -> None:
 
     assert tick.error is None
     assert tick.replied is True
+
+
+async def test_durable_observation_retries_memory_and_index_failures() -> None:
+    class FailedMemory:
+        async def source_invalidated(self, **kwargs: Any) -> bool:
+            return False
+
+        async def observe(self, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(error="unexpected", source_blocked=False)
+
+    memory_worker = worker(
+        FakeSource(rows=[]),
+        FakeProduce(),
+        memory=FailedMemory(),
+    )
+    with pytest.raises(RuntimeError, match="memory_observation_failed"):
+        await memory_worker.observe_persisted_message(
+            pending(),
+            raise_on_failure=True,
+        )
+
+    class BrokenIndex(FakeRecall):
+        async def index(self, **kwargs: Any) -> int:
+            raise RuntimeError("pgvector down")
+
+    index_worker = worker(
+        FakeSource(rows=[]),
+        FakeProduce(),
+        recall=BrokenIndex(),
+    )
+    with pytest.raises(RuntimeError, match="pgvector down"):
+        await index_worker.observe_persisted_message(
+            pending(),
+            raise_on_failure=True,
+        )
+
+    class FailedReflection:
+        async def run(self, **kwargs: Any) -> int:
+            raise RuntimeError("reflection unavailable")
+
+    reflection_worker = worker(
+        FakeSource(rows=[]),
+        FakeProduce(),
+        reflection=FailedReflection(),
+    )
+    with pytest.raises(RuntimeError, match="reflection unavailable"):
+        await reflection_worker.observe_persisted_message(
+            pending(),
+            include_reflection=True,
+            raise_on_failure=True,
+        )
+
+
+@pytest.mark.parametrize("blocked_before_extraction", [True, False])
+async def test_invalidated_source_is_skipped_without_retry_or_other_observers(
+    blocked_before_extraction: bool,
+) -> None:
+    class BlockedMemory:
+        def __init__(self) -> None:
+            self.observed = False
+
+        async def source_invalidated(self, **kwargs: Any) -> bool:
+            return blocked_before_extraction
+
+        async def observe(self, **kwargs: Any) -> SimpleNamespace:
+            self.observed = True
+            return SimpleNamespace(error=None, source_blocked=True)
+
+    class Reflection:
+        def __init__(self) -> None:
+            self.called = False
+
+        async def run(self, **kwargs: Any) -> int:
+            self.called = True
+            return 0
+
+    memory = BlockedMemory()
+    episodes = FakeEpisodes()
+    recall = FakeRecall()
+    reflection = Reflection()
+    subject = worker(
+        FakeSource(rows=[]),
+        FakeProduce(),
+        memory=memory,
+        episodes=episodes,
+        recall=recall,
+        reflection=reflection,
+    )
+
+    await subject.observe_persisted_message(
+        pending(),
+        include_reflection=True,
+        raise_on_failure=True,
+    )
+    assert memory.observed is not blocked_before_extraction
+    assert not episodes.events
+    assert not recall.indexed
+    assert not reflection.called
+
+
+async def test_source_fence_skips_writing_untracked_reflections() -> None:
+    class Reflection:
+        def __init__(self) -> None:
+            self.called = False
+
+        async def run(self, **kwargs: Any) -> int:
+            self.called = True
+            return 0
+
+    reflection = Reflection()
+    subject = worker(
+        FakeSource(rows=[]),
+        FakeProduce(),
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        reflection=reflection,
+    )
+
+    await subject.observe_persisted_message(
+        pending(),
+        include_reflection=True,
+    )
+
+    assert not reflection.called
+
+
+async def test_history_echo_causes_are_carried_to_response_preflight() -> None:
+    class Memory:
+        async def describe(self, **kwargs: Any) -> str:
+            return ""
+
+        async def source_invalidated(self, **kwargs: Any) -> bool:
+            return False
+
+        async def observe(self, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(error=None, source_blocked=False)
+
+    history = FakeHistory(
+        rows=[
+            HistoryMessage(
+                message_id="agent-echo",
+                sender_channel_user_id="wxid_self",
+                occurred_at=NOW - timedelta(seconds=2),
+                content={"parts": [{"type": "text", "text": "你之前说喜欢露营"}]},
+                source_message_ids=("original-source",),
+            )
+        ]
+    )
+    producer = FakeProduce(result=silent())
+    subject = worker(
+        FakeSource(rows=[pending()]),
+        producer,
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        history=history,
+        memory=Memory(),
+        memory_corrector=FakeMemoryCorrector(),
+    )
+
+    await subject.run_once()
+
+    assert producer.commands
+    assert "msg:original-source" in producer.commands[0].memory_source_refs
+
+
+async def test_source_guard_drops_unlinked_legacy_agent_echoes_from_history() -> None:
+    class Memory:
+        async def describe(self, **kwargs: Any) -> str:
+            return ""
+
+        async def source_invalidated(self, **kwargs: Any) -> bool:
+            return False
+
+        async def observe(self, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(error=None, source_blocked=False)
+
+    history = FakeHistory(
+        rows=[
+            HistoryMessage(
+                message_id="legacy-agent-echo",
+                sender_channel_user_id="wxid_self",
+                occurred_at=NOW - timedelta(seconds=2),
+                content={"parts": [{"type": "text", "text": "unsupported old statement"}]},
+            ),
+            HistoryMessage(
+                message_id="user-history",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(seconds=1),
+                content={"parts": [{"type": "text", "text": "user asks"}]},
+            ),
+        ]
+    )
+    producer = FakeProduce(result=silent())
+    subject = worker(
+        FakeSource(rows=[pending()]),
+        producer,
+        config=replace(CONFIG, memory_corrections_enabled=True),
+        history=history,
+        memory=Memory(),
+        memory_corrector=FakeMemoryCorrector(),
+    )
+
+    await subject.run_once()
+
+    assert producer.commands
+    assert "unsupported old statement" not in producer.commands[0].recent_messages
+    assert "user asks" in producer.commands[0].recent_messages
+
+
+async def test_source_fence_lookup_failure_retries_a_durable_observation() -> None:
+    class BrokenFence:
+        async def source_invalidated(self, **kwargs: Any) -> bool:
+            raise RuntimeError("source fence unavailable")
+
+    subject = worker(FakeSource(rows=[]), FakeProduce(), memory=BrokenFence())
+    with pytest.raises(RuntimeError, match="source fence unavailable"):
+        await subject.observe_persisted_message(pending(), raise_on_failure=True)
 
 
 async def test_recall_failure_does_not_block_reply() -> None:
@@ -1674,6 +2503,7 @@ class FakeForgetGate:
 class FakeCommitmentGate:
     result: Any = None
     description: str = ""
+    source_refs: tuple[str, ...] = ()
     calls: list[dict[str, Any]] = field(default_factory=list)
 
     async def intercept(self, **kwargs: Any) -> Any:
@@ -1682,6 +2512,9 @@ class FakeCommitmentGate:
 
     async def describe(self, **kwargs: Any) -> str:
         return self.description
+
+    async def source_references(self, **kwargs: Any) -> tuple[str, ...]:
+        return self.source_refs
 
 
 @dataclass

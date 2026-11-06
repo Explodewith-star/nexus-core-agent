@@ -48,13 +48,20 @@ HOTPOT = Preference(
 )
 
 
-def learned(topic: str, *, endorsers: tuple[str, ...], state: str = "like") -> LearnedPreference:
+def learned(
+    topic: str,
+    *,
+    endorsers: tuple[str, ...],
+    state: str = "like",
+    source_message_ids: tuple[str, ...] = (),
+) -> LearnedPreference:
     return LearnedPreference(
         pref_id=topic,
         topic=topic,
         state=PreferenceState(state),
         strength=0.55,
         endorsers=endorsers,
+        source_message_ids=source_message_ids,
     )
 
 
@@ -62,17 +69,35 @@ def learned(topic: str, *, endorsers: tuple[str, ...], state: str = "like") -> L
 class FakePreferenceRepo:
     rows: list[Any] = field(default_factory=list)
     active_calls: int = 0
+    require_sources_calls: list[bool] = field(default_factory=list)
     recorded: list[tuple[str, str, str]] = field(default_factory=list)
+    recorded_sources: list[str | None] = field(default_factory=list)
     promoted: list[tuple[str, str, float]] = field(default_factory=list)
     #: ``{topic_key: (endorsers, seen_count)}``——模拟已有候选
     pending: dict[str, tuple[tuple[str, ...], int]] = field(default_factory=dict)
 
-    async def active(self, agent_id: str) -> list[Any]:
+    async def active(
+        self,
+        agent_id: str,
+        *,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> list[Any]:
         self.active_calls += 1
-        return list(self.rows)
+        self.require_sources_calls.append(require_sources)
+        return [row for row in self.rows if not require_sources or row.source_message_ids]
 
     async def candidates(
-        self, agent_id: str, *, since: datetime
+        self,
+        agent_id: str,
+        *,
+        since: datetime,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
     ) -> list[tuple[str, tuple[str, ...], int]]:
         return [(key, *value) for key, value in self.pending.items()]
 
@@ -84,8 +109,13 @@ class FakePreferenceRepo:
         topic: str,
         endorser: str,
         occurred_at: datetime,
+        source_message_id: str | None = None,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
     ) -> None:
         self.recorded.append((topic_key, topic, endorser))
+        self.recorded_sources.append(source_message_id)
         endorsers, seen = self.pending.get(topic_key, ((), 0))
         merged = (*endorsers, endorser) if endorser not in endorsers else endorsers
         self.pending[topic_key] = (merged, seen + 1)
@@ -252,6 +282,21 @@ class TestObserve:
 
         assert uow.preferences.recorded == [("火锅", "火锅", "u1")]
 
+    async def test_candidate_tracks_only_original_messages_that_support_the_topic(self) -> None:
+        service, uow = build(config=PreferenceConfig(allow_untracked_learned=False))
+
+        await service.observe(
+            agent_id=AGENT,
+            candidate="火锅",
+            endorser="u1",
+            now=NOW,
+            source_text="今晚想吃火锅",
+            source_messages=(("source-a", "今晚想吃火锅"), ("source-b", "那就周末见")),
+            feeling="pleased",
+        )
+
+        assert uow.preferences.recorded_sources == ["source-a"]
+
     async def test_single_endorser_only_reaches_curious(self) -> None:
         """一个人推荐不转正（G2）——那可能只是他自己的爱好。
 
@@ -317,6 +362,36 @@ class TestLoad:
 
         assert {item.pref_id for item in snapshot.seeds} == {"hotpot"}
         assert {item.pref_id for item in snapshot.learned} == {"露营"}
+
+    async def test_untracked_learned_rows_are_omitted_when_provenance_is_required(self) -> None:
+        service, uow = build(
+            rows=[learned("露营", endorsers=("u1", "u2"))],
+            config=PreferenceConfig(allow_untracked_learned=False),
+        )
+
+        snapshot = await service.load(agent_id=AGENT, text=None)
+
+        assert snapshot.learned == ()
+        assert {item.pref_id for item in snapshot.seeds} == {"hotpot"}
+        assert uow.preferences.active_calls == 1
+        assert uow.preferences.require_sources_calls == [True]
+
+    async def test_tracked_learned_rows_expose_source_message_ids(self) -> None:
+        service, uow = build(
+            rows=[
+                learned(
+                    "露营",
+                    endorsers=("u1", "u2"),
+                    source_message_ids=("source-a", "source-b"),
+                )
+            ],
+            config=PreferenceConfig(allow_untracked_learned=False),
+        )
+
+        snapshot = await service.load(agent_id=AGENT, text=None)
+
+        assert snapshot.source_message_ids == ("source-a", "source-b")
+        assert uow.preferences.require_sources_calls == [True]
 
     async def test_seed_wins_over_same_id(self) -> None:
         """文件是人改过的东西，不该被数据覆盖。"""

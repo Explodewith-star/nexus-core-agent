@@ -45,6 +45,7 @@ class EmbeddingResponse:
     dimension: int
     usage: EmbeddingUsage = EmbeddingUsage()
     latency_ms: int = 0
+    attempt_count: int = 1
 
     def __post_init__(self) -> None:
         for vector in self.vectors:
@@ -55,10 +56,18 @@ class EmbeddingResponse:
 class EmbeddingCallError(RuntimeError):
     """调用失败。``retryable`` 决定上层是否退避重试。"""
 
-    def __init__(self, message: str, *, retryable: bool, status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool,
+        status: int | None = None,
+        attempt_count: int = 1,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.attempt_count = attempt_count
 
 
 @runtime_checkable

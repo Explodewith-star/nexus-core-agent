@@ -11,7 +11,8 @@ import httpx
 import pytest
 
 from nexus_channel_wechat.config import ChannelConfig
-from nexus_channel_wechat.media import ImageEventMapper
+from nexus_channel_wechat.media import DeferredMediaError, ImageEventMapper
+from nexus_channel_wechat.media_codec import ImageDecodeError
 from nexus_channel_wechat.messages import RawMessage
 from nexus_channel_wechat.sink import HttpSink
 from nexus_channel_wechat.source import WechatDbSource
@@ -70,6 +71,27 @@ def test_failed_or_unsupported_image_preserves_message_and_explicit_failure(
     upload.assert_not_called()
 
 
+def test_missing_local_image_can_be_deferred_without_unavailable_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    read = Mock(side_effect=ImageDecodeError("image_not_available_locally"))
+    upload = Mock()
+    mapper = ImageEventMapper(
+        config=CONFIG,
+        read=read,
+        upload=upload,
+        defer_missing_local=True,
+    )
+
+    with pytest.raises(DeferredMediaError) as caught:
+        mapper(RAW)
+
+    assert caught.value.code == "image_not_available_locally"
+    assert caught.value.fallback_event["message"]["message_id"] == "wxid_peer:7"
+    assert "image.unavailable" not in caplog.text
+    upload.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "config,raw",
     [
@@ -121,6 +143,24 @@ def test_native_sticker_is_explicitly_not_visual_content(enabled: bool) -> None:
     assert "[表情]" not in str(event["content_parts"])
     read.assert_not_called()
     upload.assert_not_called()
+
+
+def test_native_sticker_upload_is_marked_for_visual_interpretation() -> None:
+    read, read_sticker = Mock(), Mock(return_value=b"synthetic-sticker")
+    upload = Mock(return_value=PART)
+    mapper = ImageEventMapper(
+        config=CONFIG,
+        read=read,
+        read_sticker=read_sticker,
+        upload=upload,
+    )
+
+    event = mapper(replace(RAW, msg_type="动画表情"))
+
+    assert event["content_parts"] == [{**PART, "is_sticker": True}]
+    read.assert_not_called()
+    read_sticker.assert_called_once()
+    assert upload.call_args.args[1] == b"synthetic-sticker"
 
 
 def test_image_from_non_allowlisted_chat_is_never_read_or_uploaded() -> None:

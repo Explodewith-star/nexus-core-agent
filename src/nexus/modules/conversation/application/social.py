@@ -22,7 +22,12 @@ class SocialContext:
 
 class SocialRepository(Protocol):
     async def context(
-        self, scope: SocialScope, *, message_ids: Sequence[str], at: datetime
+        self,
+        scope: SocialScope,
+        *,
+        message_ids: Sequence[str],
+        at: datetime,
+        require_reflection_sources: bool = False,
     ) -> SocialContext: ...
 
     async def queue(
@@ -31,9 +36,12 @@ class SocialRepository(Protocol):
         *,
         response_id: str,
         source_message_id: str,
+        source_message_ids: Sequence[str] = (),
         parts: Sequence[str],
         appraisal: str,
         queued_at: datetime,
+        track_relationship: bool = True,
+        track_question_obligation: bool = False,
     ) -> None: ...
 
     async def confirm(

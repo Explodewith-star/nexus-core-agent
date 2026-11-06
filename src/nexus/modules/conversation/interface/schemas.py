@@ -78,6 +78,17 @@ class ReplyRequestBody(BaseModel):
     max_chars: int = Field(default=200, gt=0)
 
 
+class ResponsePreflightRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    channel_instance_id: str = Field(min_length=1)
+    source_message_id: str = Field(min_length=1)
+    response_id: str = Field(min_length=8)
+    source_refs: list[str] = Field(default_factory=list, max_length=512)
+
+
 class DecisionView(BaseModel):
     should_reply: bool
     reason: str

@@ -7,9 +7,12 @@ import pytest
 from nexus.modules.conversation.domain.world_state import (
     MAX_PENDING_QUESTIONS,
     AgentActed,
+    AgentQuestionAsked,
     ConversationState,
     MessageObserved,
+    PendingQuestion,
     StateChange,
+    active_pending_questions,
     reduce,
 )
 from nexus.shared.domain.errors import InvalidValueError
@@ -106,6 +109,38 @@ def test_addressed_message_becomes_pending_question() -> None:
     assert state.pending_questions[0].text == "在吗"
 
 
+def test_confirmed_agent_question_authorizes_one_bounded_same_speaker_reply() -> None:
+    asked_at = T0 + timedelta(minutes=5)
+    state = reduce(
+        EMPTY,
+        AgentQuestionAsked(
+            message_id="agent-question",
+            channel_user_id="u1",
+            asked_at=asked_at,
+        ),
+    )
+
+    active = active_pending_questions(
+        state,
+        channel_user_id="u1",
+        now=asked_at + timedelta(seconds=1),
+        window=timedelta(minutes=10),
+    )
+    assert tuple(item.message_id for item in active) == ("agent-question",)
+    assert active[0].text is None
+
+    answered = reduce(
+        state,
+        AgentActed(
+            kind="reply",
+            occurred_at=asked_at + timedelta(seconds=2),
+            target_message_id="user-answer",
+            answered_message_ids=("agent-question",),
+        ),
+    )
+    assert answered.pending_questions == ()
+
+
 def test_agent_reply_removes_matching_question() -> None:
     state = fold(
         message("m1", addressed=True),
@@ -116,6 +151,27 @@ def test_agent_reply_removes_matching_question() -> None:
     assert state.pending_questions == ()
     assert state.last_agent_action is not None
     assert state.last_agent_action.kind == "reply"
+
+
+def test_agent_reply_resolves_batch_questions_without_losing_primary_target() -> None:
+    state = fold(
+        message("question-1", addressed=True),
+        message("question-2", at=T0 + timedelta(seconds=1), addressed=True),
+    )
+
+    state = reduce(
+        state,
+        AgentActed(
+            kind="reply",
+            occurred_at=T0 + timedelta(seconds=2),
+            target_message_id="reply-target",
+            answered_message_ids=("question-1", "question-2"),
+        ),
+    )
+
+    assert state.pending_questions == ()
+    assert state.last_agent_action is not None
+    assert state.last_agent_action.target_message_id == "reply-target"
 
 
 def test_agent_reply_without_target_keeps_questions() -> None:
@@ -163,6 +219,45 @@ def test_pending_questions_are_capped_and_oldest_dropped() -> None:
 
     assert len(state.pending_questions) == MAX_PENDING_QUESTIONS
     assert state.pending_questions[0].message_id == "m005"
+
+
+def test_active_pending_questions_are_bounded_by_speaker_and_age() -> None:
+    state = ConversationState(
+        pending_questions=(
+            PendingQuestion(
+                message_id="current",
+                channel_user_id="u1",
+                asked_at=T0,
+            ),
+            PendingQuestion(
+                message_id="other",
+                channel_user_id="u2",
+                asked_at=T0,
+            ),
+            PendingQuestion(
+                message_id="expired",
+                channel_user_id="u1",
+                asked_at=T0 - timedelta(minutes=11),
+            ),
+        )
+    )
+
+    active = active_pending_questions(
+        state,
+        channel_user_id="u1",
+        now=T0 + timedelta(minutes=10),
+    )
+
+    assert tuple(question.message_id for question in active) == ("current",)
+
+
+def test_outdated_questions_expire_on_the_next_observation() -> None:
+    state = fold(
+        message("old-question", addressed=True),
+        message("later-message", at=T0 + timedelta(minutes=11)),
+    )
+
+    assert state.pending_questions == ()
 
 
 def test_state_round_trips_through_dict() -> None:

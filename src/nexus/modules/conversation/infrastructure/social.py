@@ -40,8 +40,14 @@ from nexus.modules.conversation.domain.social import (
     name_directive,
     proposed_name,
 )
+from nexus.modules.conversation.domain.world_state import (
+    AgentQuestionAsked,
+    ConversationState,
+    reduce,
+)
 from nexus.modules.conversation.infrastructure.models import (
     AgentReflectionRow,
+    AgentReflectionSourceRow,
     ConversationRow,
     EpisodeRow,
     EpisodeSourceBlockRow,
@@ -49,6 +55,7 @@ from nexus.modules.conversation.infrastructure.models import (
     MessageRow,
     RelationshipStateRow,
     SocialDeliveryRow,
+    SocialDeliverySourceRow,
     SocialNameRow,
     SocialRelationshipRow,
 )
@@ -163,7 +170,12 @@ class SqlSocialRepository:
         return row
 
     async def context(
-        self, scope: SocialScope, *, message_ids: Sequence[str], at: datetime
+        self,
+        scope: SocialScope,
+        *,
+        message_ids: Sequence[str],
+        at: datetime,
+        require_reflection_sources: bool = False,
     ) -> SocialContext:
         await self._session.flush()
         conversation = await self._session.get(ConversationRow, scope.conversation_id)
@@ -254,36 +266,105 @@ class SqlSocialRepository:
                 text += "\n对方已撤回本场合的旧称呼，必须停用，不复用旧别名。"
         reflections: tuple[Reflection, ...] = ()
         if scope.direct:
-            rows = (
-                await self._session.scalars(
-                    select(AgentReflectionRow)
-                    .join(
-                        ConversationRow,
-                        ConversationRow.conversation_id == AgentReflectionRow.conversation_id,
-                    )
-                    .where(
-                        AgentReflectionRow.agent_id == scope.agent_id,
-                        AgentReflectionRow.subject_id == scope.user_id,
-                        AgentReflectionRow.scope == "person",
-                        ConversationRow.tenant_id == scope.tenant_id,
-                        ConversationRow.channel_type == scope.channel_type,
-                        ConversationRow.channel_instance_id == scope.channel_instance_id,
-                        ConversationRow.kind == "direct",
-                        AgentReflectionRow.created_at <= at,
-                        AgentReflectionRow.created_at >= at - timedelta(days=7),
-                    )
-                    .order_by(
-                        AgentReflectionRow.created_at.desc(),
-                        AgentReflectionRow.reflection_id.desc(),
-                    )
-                    .limit(REFLECTION_INJECT_LIMIT)
+            has_blocked_sources = (
+                select(AgentReflectionSourceRow.reflection_id)
+                .join(
+                    EpisodeSourceBlockRow,
+                    EpisodeSourceBlockRow.message_id == AgentReflectionSourceRow.message_id,
                 )
-            ).all()
+                .where(AgentReflectionSourceRow.reflection_id == AgentReflectionRow.reflection_id)
+                .exists()
+            )
+            has_sources = (
+                select(AgentReflectionSourceRow.reflection_id)
+                .where(AgentReflectionSourceRow.reflection_id == AgentReflectionRow.reflection_id)
+                .exists()
+            )
+            reflection_query = (
+                select(AgentReflectionRow)
+                .join(
+                    ConversationRow,
+                    ConversationRow.conversation_id == AgentReflectionRow.conversation_id,
+                )
+                .where(
+                    AgentReflectionRow.agent_id == scope.agent_id,
+                    AgentReflectionRow.subject_id == scope.user_id,
+                    AgentReflectionRow.scope == "person",
+                    ConversationRow.tenant_id == scope.tenant_id,
+                    ConversationRow.channel_type == scope.channel_type,
+                    ConversationRow.channel_instance_id == scope.channel_instance_id,
+                    ConversationRow.kind == "direct",
+                    AgentReflectionRow.created_at <= at,
+                    AgentReflectionRow.created_at >= at - timedelta(days=7),
+                    ~has_blocked_sources,
+                )
+                .order_by(
+                    AgentReflectionRow.created_at.desc(),
+                    AgentReflectionRow.reflection_id.desc(),
+                )
+                .limit(REFLECTION_INJECT_LIMIT * 4)
+            )
+            if require_reflection_sources:
+                reflection_query = reflection_query.where(has_sources)
+            rows = (await self._session.scalars(reflection_query)).all()
+            rows = rows[:REFLECTION_INJECT_LIMIT]
+            source_rows = (
+                (
+                    await self._session.execute(
+                        select(
+                            AgentReflectionSourceRow.reflection_id,
+                            AgentReflectionSourceRow.message_id,
+                            ConversationRow.tenant_id,
+                            ConversationRow.channel_type,
+                            ConversationRow.channel_instance_id,
+                        )
+                        .join(
+                            MessageRow,
+                            MessageRow.message_id == AgentReflectionSourceRow.message_id,
+                        )
+                        .join(
+                            ConversationRow,
+                            ConversationRow.conversation_id == MessageRow.conversation_id,
+                        )
+                        .where(
+                            AgentReflectionSourceRow.reflection_id.in_(
+                                [row.reflection_id for row in rows]
+                            )
+                        )
+                        .order_by(AgentReflectionSourceRow.message_id)
+                    )
+                ).all()
+                if rows
+                else ()
+            )
+            sources_by_reflection: dict[int, list[str]] = {}
+            scope_mismatch: set[int] = set()
+            for (
+                reflection_id,
+                message_id,
+                tenant_id,
+                channel_type,
+                channel_instance_id,
+            ) in source_rows:
+                sources_by_reflection.setdefault(reflection_id, []).append(message_id)
+                if (tenant_id, channel_type, channel_instance_id) != (
+                    scope.tenant_id,
+                    scope.channel_type,
+                    scope.channel_instance_id,
+                ):
+                    scope_mismatch.add(reflection_id)
+            rows = [
+                row
+                for row in rows
+                if row.reflection_id not in scope_mismatch
+                and (not require_reflection_sources or sources_by_reflection.get(row.reflection_id))
+            ]
             reflections = tuple(
                 Reflection(
                     insight=row.insight,
                     confidence=row.confidence,
                     created_at=row.created_at,
+                    source_message_ids=tuple(sources_by_reflection.get(row.reflection_id, ())),
                 )
                 for row in rows
             )
@@ -399,12 +480,35 @@ class SqlSocialRepository:
         *,
         response_id: str,
         source_message_id: str,
+        source_message_ids: Sequence[str] = (),
         parts: Sequence[str],
         appraisal: str,
         queued_at: datetime,
+        track_relationship: bool = True,
+        track_question_obligation: bool = False,
     ) -> None:
         if not parts or scope.user_id == scope.agent_id:
             raise InvalidValueError("有效互动必须有对端和发送正文")
+        source_ids = sorted({source_message_id, *source_message_ids})
+        valid_sources = set(
+            (
+                await self._session.scalars(
+                    select(MessageRow.message_id)
+                    .join(
+                        ConversationRow,
+                        ConversationRow.conversation_id == MessageRow.conversation_id,
+                    )
+                    .where(
+                        MessageRow.message_id.in_(source_ids),
+                        ConversationRow.tenant_id == scope.tenant_id,
+                        ConversationRow.channel_type == scope.channel_type,
+                        ConversationRow.channel_instance_id == scope.channel_instance_id,
+                    )
+                )
+            ).all()
+        )
+        if valid_sources != set(source_ids):
+            raise InvalidValueError("回复因果来源缺失或跨租户／渠道")
         expired = await self._session.execute(
             update(SocialDeliveryRow)
             .where(
@@ -430,6 +534,18 @@ class SqlSocialRepository:
                 received_ids=[],
                 appraisal=appraisal,
                 queued_at=queued_at,
+                track_relationship=track_relationship,
+                track_question_obligation=track_question_obligation,
+            )
+            .on_conflict_do_nothing()
+        )
+        await self._session.execute(
+            pg_insert(SocialDeliverySourceRow)
+            .values(
+                [
+                    {"response_id": response_id, "message_id": message_id}
+                    for message_id in source_ids
+                ]
             )
             .on_conflict_do_nothing()
         )
@@ -486,14 +602,29 @@ class SqlSocialRepository:
                 .with_for_update()
             )
         ).all()
-        for row in pending:
-            if message_id in row.received_ids:
-                return
-            index = len(row.received_ids)
-            if index >= len(row.expected_parts) or body != row.expected_parts[index].strip():
-                continue
-            row.received_ids = [*row.received_ids, message_id]
-            if len(row.received_ids) == len(row.expected_parts):
+        matching = [
+            row
+            for row in pending
+            if message_id not in row.received_ids
+            and len(row.received_ids) < len(row.expected_parts)
+            and body == row.expected_parts[len(row.received_ids)].strip()
+        ]
+        if len(matching) > 1:
+            LOGGER.warning(
+                "social.confirmation_ambiguous",
+                message_id=message_id,
+                candidate_count=len(matching),
+            )
+            return
+        if not matching:
+            return
+        row = matching[0]
+        row.received_ids = [*row.received_ids, message_id]
+        if len(row.received_ids) == len(row.expected_parts):
+            track_question = row.track_question_obligation and any(
+                "?" in part or "？" in part for part in row.expected_parts
+            )
+            if row.track_relationship:
                 scope = SocialScope(
                     tenant_id=tenant_id,
                     channel_type=channel_type,
@@ -520,10 +651,33 @@ class SqlSocialRepository:
                     "stonewalled_until",
                 ):
                     setattr(state, field, getattr(after, field))
-                row.delivered_at = occurred_at
-                row.status = "delivered"
-                row.expected_parts = []
-            return
+            row.delivered_at = occurred_at
+            row.status = "delivered"
+            row.expected_parts = []
+            if track_question:
+                current = await self._session.scalar(
+                    select(ConversationRow)
+                    .where(ConversationRow.conversation_id == conversation_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if current is None:
+                    raise InvalidValueError("确认Agent问题时会话不存在")
+                world_state = reduce(
+                    ConversationState.from_dict(current.state or {}),
+                    AgentQuestionAsked(
+                        message_id=message_id,
+                        channel_user_id=row.user_id,
+                        asked_at=occurred_at,
+                    ),
+                )
+                snapshot = world_state.to_dict()
+                snapshot.pop("group_paused_until")
+                await self._session.execute(
+                    update(ConversationRow)
+                    .where(ConversationRow.conversation_id == conversation_id)
+                    .values(state=ConversationRow.state.op("||")(snapshot))
+                )
 
 
 class SqlSocialForgetter:

@@ -11,12 +11,14 @@ from unittest.mock import MagicMock, Mock
 
 import imageio_ffmpeg
 import pytest
+import zstandard
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from PIL import Image
 
 from nexus_channel_wechat import media_setup
 from nexus_channel_wechat.local_images import LocalImageReader
+from nexus_channel_wechat.local_stickers import LocalStickerReader
 from nexus_channel_wechat.media_codec import (
     MAX_BYTES,
     ImageDecodeError,
@@ -32,6 +34,7 @@ from nexus_channel_wechat.media_keys import (
     MediaKeys,
     MediaKeyStore,
 )
+from nexus_channel_wechat.messages import RawMessage
 from nexus_channel_wechat.source import WechatDbSource
 from test_local_media_ingest import CONFIG, PART, RAW
 
@@ -80,6 +83,13 @@ def encrypted(data: bytes, *, plain_size: int = 17, xor_size: int = 7) -> bytes:
         + data[plain_size : len(data) - xor_size]
         + bytes(value ^ KEYS.xor for value in data[-xor_size:])
     )
+
+
+def encrypted_sticker(data: bytes, key: bytes = KEYS.sticker) -> bytes:
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(data) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(key)).encryptor()
+    return encryptor.update(padded) + encryptor.finalize()
 
 
 def store_at(tmp_path: Path) -> MediaKeyStore:
@@ -254,15 +264,154 @@ def local_db(tmp_path: Path) -> tuple[Mock, Path]:
     db = Mock(
         wxid=SCOPE.account,
         account_dir=str(tmp_path / "account"),
-        get_message_row=Mock(return_value={"local_type": 3, "packed_info": b"a" * 32}),
+        get_message_rows_for_media=Mock(
+            return_value=[
+                {
+                    "local_id": RAW.local_id,
+                    "local_type": 3,
+                    "create_time": RAW.create_time,
+                    "packed_info": b"a" * 32,
+                    "shard": "snapshot-current.db",
+                }
+            ]
+        ),
     )
     return db, path
+
+
+def local_sticker_db(tmp_path: Path, payload: bytes) -> tuple[Mock, RawMessage, Path]:
+    import hashlib
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    identifier = "c" * 32
+    month = datetime.fromtimestamp(RAW.create_time, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+    account = tmp_path / "account"
+    path = (
+        account
+        / "msg"
+        / "attach"
+        / hashlib.md5(RAW.chat_id.encode(), usedforsecurity=False).hexdigest()
+        / month
+        / "Emoticon"
+        / f"{identifier}.dat"
+    )
+    path.parent.mkdir(parents=True)
+    path.write_bytes(payload)
+    row = {
+        "local_id": RAW.local_id,
+        "local_type": 47,
+        "create_time": RAW.create_time,
+        "content": f'<msg><emoji md5="{identifier}" aeskey="not-used"/></msg>'.encode(),
+        "source": b"",
+        "shard": "snapshot-current.db",
+    }
+    db = Mock(
+        wxid=SCOPE.account,
+        account_dir=str(account),
+        get_message_rows_for_media=Mock(return_value=[row]),
+    )
+    return db, replace(RAW, msg_type="动画表情"), path
+
+
+def test_local_sticker_reader_uses_account_cache_key_and_exact_message(
+    tmp_path: Path,
+) -> None:
+    db, raw, path = local_sticker_db(tmp_path, encrypted_sticker(png()))
+    reader = LocalStickerReader(
+        store_at(tmp_path),
+        SCOPE,
+        decode=normalize_static,
+        identity=lambda: (SCOPE.version, SCOPE.session),
+    )
+
+    result = reader(db, raw)
+
+    with Image.open(io.BytesIO(result)) as image:
+        assert image.size == (64, 32)
+    db.get_message_rows_for_media.assert_called_once_with(raw.chat_id, raw.local_id)
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_local_sticker_reader_decompresses_group_metadata(tmp_path: Path) -> None:
+    db, raw, _ = local_sticker_db(tmp_path, encrypted_sticker(png()))
+    row = db.get_message_rows_for_media.return_value[0]
+    raw = replace(raw, is_group=True, sender_id="wxid_test_sender")
+    row["content"] = zstandard.ZstdCompressor().compress(b"wxid_test_sender:\n" + row["content"])
+    row["source"] = zstandard.ZstdCompressor().compress(b"<msgsource/>")
+    reader = LocalStickerReader(
+        store_at(tmp_path),
+        SCOPE,
+        decode=normalize_static,
+        identity=lambda: (SCOPE.version, SCOPE.session),
+    )
+
+    result = reader(db, raw)
+
+    with Image.open(io.BytesIO(result)) as image:
+        assert image.size == (64, 32)
+
+
+def test_local_sticker_reader_bounds_decompressed_group_metadata(tmp_path: Path) -> None:
+    db, raw, _ = local_sticker_db(tmp_path, encrypted_sticker(png()))
+    row = db.get_message_rows_for_media.return_value[0]
+    row["content"] = zstandard.ZstdCompressor().compress(b"<msg>" + b" " * (64 * 1024) + b"</msg>")
+    reader = LocalStickerReader(
+        store_at(tmp_path),
+        SCOPE,
+        decode=normalize_static,
+        identity=lambda: (SCOPE.version, SCOPE.session),
+    )
+
+    with pytest.raises(ImageDecodeError, match="sticker_metadata_too_large"):
+        reader(db, raw)
+
+
+def test_local_sticker_reader_rejects_animation_without_selecting_a_frame(
+    tmp_path: Path,
+) -> None:
+    db, raw, _ = local_sticker_db(tmp_path, encrypted_sticker(png(frames=2)))
+    reader = LocalStickerReader(
+        store_at(tmp_path),
+        SCOPE,
+        decode=normalize_static,
+        identity=lambda: (SCOPE.version, SCOPE.session),
+    )
+
+    with pytest.raises(ImageDecodeError, match="image_animation_unsupported"):
+        reader(db, raw)
+
+
+def test_local_sticker_reader_rejects_ambiguous_current_rows(tmp_path: Path) -> None:
+    db, raw, _ = local_sticker_db(tmp_path, encrypted_sticker(png()))
+    db.get_message_rows_for_media.return_value.append(
+        {**db.get_message_rows_for_media.return_value[0], "shard": "snapshot-other.db"}
+    )
+    reader = LocalStickerReader(
+        store_at(tmp_path),
+        SCOPE,
+        decode=normalize_static,
+        identity=lambda: (SCOPE.version, SCOPE.session),
+    )
+
+    with pytest.raises(ImageDecodeError, match="image_source_ambiguous"):
+        reader(db, raw)
 
 
 def test_exact_source_to_mapper_upload_without_vendor_or_plaintext_files(tmp_path: Path) -> None:
     from nexus_channel_wechat.media import ImageEventMapper
 
     db, path = local_db(tmp_path)
+    db.get_message_rows_for_media.return_value.insert(
+        0,
+        {
+            "local_id": RAW.local_id,
+            "local_type": 3,
+            "create_time": RAW.create_time - 1,
+            "packed_info": b"b" * 32,
+            "shard": "snapshot-other.db",
+        },
+    )
     store = store_at(tmp_path)
     reader = LocalImageReader(store, SCOPE, identity=lambda: (SCOPE.version, SCOPE.session))
     source = WechatDbSource(db, image_reader=reader)
@@ -271,11 +420,30 @@ def test_exact_source_to_mapper_upload_without_vendor_or_plaintext_files(tmp_pat
     assert event["content_parts"] == [PART]
     with Image.open(io.BytesIO(upload.call_args.args[1])) as image:
         assert image.size == (64, 32)
-    db.get_message_row.assert_called_once_with(
-        RAW.chat_id, RAW.local_id, local_type=3, shard=RAW.source_shard
-    )
+    assert db.get_message_rows_for_media.return_value[0]["shard"] != RAW.source_shard
+    db.get_message_rows_for_media.assert_called_once_with(RAW.chat_id, RAW.local_id)
+    db.get_message_row.assert_not_called()
     assert list(path.parent.iterdir()) == [path]
     db.cfg_dword.assert_not_called()
+
+
+def test_ambiguous_current_snapshot_rows_never_guess(tmp_path: Path) -> None:
+    db, _ = local_db(tmp_path)
+    db.get_message_rows_for_media.return_value.append(
+        {
+            **db.get_message_rows_for_media.return_value[0],
+            "shard": "snapshot-another.db",
+        }
+    )
+    decode = Mock()
+    reader = LocalImageReader(
+        store_at(tmp_path), SCOPE, identity=lambda: (SCOPE.version, SCOPE.session), decode=decode
+    )
+
+    with pytest.raises(ImageDecodeError, match="image_source_ambiguous"):
+        reader(db, RAW)
+
+    decode.assert_not_called()
 
 
 def test_missing_file_retries_only_twice(tmp_path: Path) -> None:
@@ -307,7 +475,7 @@ def test_key_failures_do_not_query_media_or_retry(tmp_path: Path, failure: str) 
     )
     with pytest.raises(MediaKeyError):
         reader(db, RAW)
-    db.get_message_row.assert_not_called()
+    db.get_message_rows_for_media.assert_not_called()
     sleep.assert_not_called()
 
 
@@ -322,9 +490,68 @@ def test_initializer_checks_client_version_before_memory_read(
     reader.assert_not_called()
 
 
+def test_current_client_refresh_uses_fixed_sample_and_supervised_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample = tmp_path / "approved.dat"
+    sample.write_bytes(b"\x07\x08V2\x08\x07" + bytes(64))
+    run = Mock(
+        return_value=subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=b"media_keys_saved verified_samples=1\n",
+            stderr=b"",
+        )
+    )
+    monkeypatch.setattr(media_setup, "running_client_identity", lambda: (SCOPE.version, "123:456"))
+    monkeypatch.setattr(media_setup.subprocess, "run", run)
+
+    scope, verified = media_setup.initialize_current_client(
+        account=SCOPE.account,
+        instance=SCOPE.instance,
+        sample=str(sample),
+        output=str(tmp_path / "protected.bin"),
+    )
+
+    assert scope == KeyScope(SCOPE.account, SCOPE.instance, SCOPE.version, "123:456")
+    assert verified == 1
+    arguments = run.call_args.args[0]
+    assert arguments[arguments.index("--pid") + 1] == "123"
+    assert arguments[arguments.index("--sample") + 1] == str(sample)
+    assert "--authorize-runtime-read-and-save" in arguments
+    assert "--worker" in arguments
+    assert run.call_args.kwargs["timeout"] == 30
+
+
+def test_current_client_refresh_preserves_machine_error_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample = tmp_path / "approved.dat"
+    sample.write_bytes(b"\x07\x08V2\x08\x07" + bytes(64))
+    monkeypatch.setattr(media_setup, "running_client_identity", lambda: (SCOPE.version, "123:456"))
+    monkeypatch.setattr(
+        media_setup.subprocess,
+        "run",
+        Mock(
+            return_value=subprocess.CompletedProcess(
+                args=[], returncode=2, stdout=b"", stderr=b"media_sample_v2_required\n"
+            )
+        ),
+    )
+
+    with pytest.raises(MediaKeyError, match="media_sample_v2_required"):
+        media_setup.initialize_current_client(
+            account=SCOPE.account,
+            instance=SCOPE.instance,
+            sample=str(sample),
+            output=str(tmp_path / "protected.bin"),
+        )
+
+
+@pytest.mark.parametrize("version", [SCOPE.version, "4.2.0.13"])
 @pytest.mark.parametrize("valid", [True, False])
 def test_initializer_only_saves_after_sample_validation_and_handle_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, valid: bool
 ) -> None:
     from nexus_channel_wechat.media_probe import MediaSeed
 
@@ -337,11 +564,9 @@ def test_initializer_only_saves_after_sample_validation_and_handle_close(
         sample=str(sample),
         output=str(tmp_path / "protected.bin"),
     )
-    monkeypatch.setattr(media_setup, "client_version", lambda pid: SCOPE.version)
+    monkeypatch.setattr(media_setup, "client_version", lambda pid: version)
     monkeypatch.setattr(media_setup, "client_session", lambda pid: SCOPE.session)
-    monkeypatch.setattr(
-        media_setup, "running_client_identity", lambda: (SCOPE.version, SCOPE.session)
-    )
+    monkeypatch.setattr(media_setup, "running_client_identity", lambda: (version, SCOPE.session))
     reader = MagicMock()
     reader.__enter__.return_value.weixin_module.return_value = (0x10000, 4096)
     monkeypatch.setattr(media_setup, "Win32MemoryReader", lambda pid: reader)
@@ -358,9 +583,10 @@ def test_initializer_only_saves_after_sample_validation_and_handle_close(
     monkeypatch.setattr(media_setup, "decode_isolated", decode)
     store = Mock()
     monkeypatch.setattr(media_setup, "MediaKeyStore", lambda path: store)
+    scope = KeyScope(SCOPE.account, SCOPE.instance, version, SCOPE.session)
     if valid:
         media_setup.initialize(args)
-        store.save.assert_called_once_with(SCOPE, KEYS)
+        store.save.assert_called_once_with(scope, KEYS)
     else:
         with pytest.raises(ImageDecodeError):
             media_setup.initialize(args)
@@ -428,6 +654,67 @@ def test_startup_media_failure_does_not_disable_text_or_probe_memory(
         assert "media_keys_unconfigured" in caplog.text
 
 
+def test_auto_refresh_runs_before_media_readers_are_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nexus_channel_wechat import __main__ as channel
+
+    monkeypatch.setenv("NEXUS_CHANNEL_SOURCE", "wechat")
+    config = replace(
+        CONFIG,
+        media_key_file=str(tmp_path / "keys.dpapi"),
+        media_key_auto_refresh=True,
+        media_key_sample_file=str(tmp_path / "approved.dat"),
+    )
+    refreshed = Mock(return_value=(SCOPE, 1))
+    store = Mock()
+    store.load.return_value = KEYS
+    opened = Mock()
+    monkeypatch.setattr(channel, "initialize_current_client", refreshed)
+    monkeypatch.setattr(channel, "MediaKeyStore", lambda _: store)
+    monkeypatch.setattr(channel, "check_decoder", Mock())
+    monkeypatch.setattr(WechatDbSource, "open", opened)
+
+    assert channel._build_source(config) is opened.return_value
+
+    refreshed.assert_called_once_with(
+        account=config.self_wxid,
+        instance=config.channel_instance_id,
+        sample=config.media_key_sample_file,
+        output=config.media_key_file,
+    )
+    store.load.assert_called_once_with(SCOPE)
+    assert opened.call_args.kwargs["image_reader"] is not None
+
+
+def test_auto_refresh_failure_refuses_to_start_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nexus_channel_wechat import __main__ as channel
+
+    monkeypatch.setenv("NEXUS_CHANNEL_SOURCE", "wechat")
+    config = replace(
+        CONFIG,
+        media_key_file=str(tmp_path / "keys.dpapi"),
+        media_key_auto_refresh=True,
+        media_key_sample_file=str(tmp_path / "approved.dat"),
+    )
+    opened = Mock()
+    monkeypatch.setattr(
+        channel,
+        "initialize_current_client",
+        Mock(side_effect=MediaKeyError("media_setup_timeout")),
+    )
+    monkeypatch.setattr(channel, "check_decoder", Mock())
+    monkeypatch.setattr(WechatDbSource, "open", opened)
+
+    with pytest.raises(SystemExit) as error:
+        channel._build_source(config)
+
+    assert error.value.code == 2
+    opened.assert_not_called()
+
+
 def test_new_client_session_rejected_before_decrypt(tmp_path: Path) -> None:
     db, _ = local_db(tmp_path)
     reader = LocalImageReader(
@@ -435,12 +722,12 @@ def test_new_client_session_rejected_before_decrypt(tmp_path: Path) -> None:
     )
     with pytest.raises(MediaKeyError, match="client_session_mismatch"):
         reader(db, RAW)
-    db.get_message_row.assert_not_called()
+    db.get_message_rows_for_media.assert_not_called()
 
 
 def test_ambiguous_identifier_never_guesses_or_scans_files(tmp_path: Path) -> None:
     db, _ = local_db(tmp_path)
-    db.get_message_row.return_value["packed_info"] = b"a" * 32 + b"\0" + b"b" * 32
+    db.get_message_rows_for_media.return_value[0]["packed_info"] = b"a" * 32 + b"\0" + b"b" * 32
     decode = Mock()
     reader = LocalImageReader(
         store_at(tmp_path), SCOPE, identity=lambda: (SCOPE.version, SCOPE.session), decode=decode

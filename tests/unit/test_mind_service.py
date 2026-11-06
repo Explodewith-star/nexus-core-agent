@@ -80,7 +80,17 @@ class FakeReflections:
     rows: list[Reflection] = field(default_factory=list)
     count_queries: list[datetime] = field(default_factory=list)
 
-    async def recent(self, *, agent_id: str, subject_id: str, limit: int) -> list[Reflection]:
+    async def recent(
+        self,
+        *,
+        agent_id: str,
+        subject_id: str,
+        limit: int,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> list[Reflection]:
         return self.rows[:limit]
 
     async def add(

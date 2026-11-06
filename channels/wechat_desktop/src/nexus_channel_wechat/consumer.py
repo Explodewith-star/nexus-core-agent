@@ -27,6 +27,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -36,6 +37,10 @@ from redis import Redis
 
 from nexus_channel_wechat.breaker import CircuitBreaker
 from nexus_channel_wechat.rate_guard import ConversationRateGuard
+from nexus_channel_wechat.response_preflight import (
+    SourcePreflightRejectedError,
+    SourcePreflightUnavailableError,
+)
 from nexus_channel_wechat.sender import OutboundSender
 
 LOGGER = logging.getLogger("nexus.channel.wechat.consumer")
@@ -91,6 +96,7 @@ class ResponseConsumer:
         sent_ttl_seconds: int = DEFAULT_SENT_TTL_SECONDS,
         breaker: CircuitBreaker | None = None,
         rate_guard: ConversationRateGuard | None = None,
+        source_preflight: Callable[[dict[str, Any]], bool] | None = None,
         defer_retry_seconds: float = 15.0,
         defer_max_seconds: float = 300.0,
     ) -> None:
@@ -107,6 +113,7 @@ class ResponseConsumer:
         self._rate_guard = rate_guard or ConversationRateGuard(
             redis_client, instance=channel_instance_id
         )
+        self._source_preflight = source_preflight
         self._defer_retry = defer_retry_seconds
         self._defer_max = defer_max_seconds
         self._deferred: dict[str, _Deferral] = {}
@@ -254,12 +261,49 @@ class ResponseConsumer:
         sent_parts = 0
         skipped_parts = 0
         defer_reason = ""
+        ext = payload.get("ext")
+        source_fence_required = (
+            isinstance(ext, dict) and ext.get("memory_source_fence_required") is True
+        )
         for index, text in enumerate(texts):
             part_key = f"{response_id}#{index}" if response_id else ""
             if part_key and self._was_sent(part_key):
                 # 崩溃/重投后重进：已经发出去的段绝不再发一遍
                 LOGGER.debug("该段已发送过，跳过：%s", part_key)
                 continue
+
+            if source_fence_required:
+                if self._source_preflight is None:
+                    LOGGER.error(
+                        "响应要求来源校验但通道未配置校验器，拒绝发送：response_id=%s",
+                        response_id,
+                    )
+                    self._ack(entry_id)
+                    return ConsumeStats(read=1, skipped=1)
+                try:
+                    source_is_valid = self._source_preflight(payload)
+                except SourcePreflightRejectedError as exc:
+                    LOGGER.error(
+                        "响应来源校验被拒绝，放弃发送：response_id=%s error_type=%s",
+                        response_id,
+                        type(exc).__name__,
+                    )
+                    self._ack(entry_id)
+                    return ConsumeStats(read=1, skipped=1)
+                except SourcePreflightUnavailableError as exc:
+                    self._note_skip(
+                        entry_id,
+                        conversation_id,
+                        len(texts),
+                        sent_parts,
+                        reason=f"source_preflight_unavailable:{type(exc).__name__}",
+                    )
+                    return ConsumeStats(read=1, skipped=1, deferred=1)
+                if not source_is_valid:
+                    LOGGER.warning("响应来源已失效，拒绝发送：response_id=%s", response_id)
+                    self._deferred.pop(entry_id, None)
+                    self._ack(entry_id)
+                    return ConsumeStats(read=1, skipped=1)
 
             # 最后一道闸：按**实际条数**限速。平台配额按"决策"计数，
             # 分条一次决策会发 3 条，等于给配额开了个后门。

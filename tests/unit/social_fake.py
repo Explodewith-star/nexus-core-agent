@@ -14,10 +14,16 @@ class FakeSocial:
         self.loaded: list[SocialScope] = []
         self.queued: list[tuple[str, tuple[str, ...]]] = []
         self.confirmed: list[str] = []
+        self.question_obligation_flags: list[bool] = []
         self.relationship = Relationship()
 
     async def context(
-        self, scope: SocialScope, *, message_ids: Sequence[str], at: datetime
+        self,
+        scope: SocialScope,
+        *,
+        message_ids: Sequence[str],
+        at: datetime,
+        require_reflection_sources: bool = False,
     ) -> SocialContext:
         self.loaded.append(scope)
         return SocialContext(relationship=self.relationship, text="社交资料：对方允许叫阿林。")
@@ -28,11 +34,15 @@ class FakeSocial:
         *,
         response_id: str,
         source_message_id: str,
+        source_message_ids: Sequence[str] = (),
         parts: Sequence[str],
         appraisal: str,
         queued_at: datetime,
+        track_relationship: bool = True,
+        track_question_obligation: bool = False,
     ) -> None:
         self.queued.append((response_id, tuple(parts)))
+        self.question_obligation_flags.append(track_question_obligation)
 
     async def confirm(
         self,

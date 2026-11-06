@@ -45,11 +45,16 @@ from nexus.modules.conversation.domain.value_objects import (
     IncomingMessage,
 )
 from nexus.modules.conversation.domain.world_state import ConversationState
-from nexus.modules.conversation.infrastructure.episode_memory import _episode
+from nexus.modules.conversation.infrastructure.episode_memory import (
+    _episode,
+    episode_sources_available,
+)
 from nexus.modules.conversation.infrastructure.models import (
     AgentMoodRow,
     AgentPreferenceRow,
+    AgentPreferenceSourceRow,
     AgentReflectionRow,
+    AgentReflectionSourceRow,
     AgentThoughtRow,
     AutonomyBudgetRow,
     ChatActionRow,
@@ -60,6 +65,8 @@ from nexus.modules.conversation.infrastructure.models import (
     MessageRow,
     NudgeLogRow,
     RelationshipStateRow,
+    SocialDeliveryRow,
+    SocialDeliverySourceRow,
 )
 from nexus.shared.domain.errors import ConcurrencyConflictError, NotFoundError
 from nexus.shared.infra.outbox import OutboxRow
@@ -271,6 +278,29 @@ class SqlConversationHistoryQuery:
         # 手写容易漏掉某一层，元组比较是数据库原生语义，没有歧义。
         seq = func.coalesce(MessageRow.channel_sequence, -1)
         cursor_seq = cursor.channel_sequence if cursor.channel_sequence is not None else -1
+        invalid_delivery_sources = or_(
+            select(EpisodeSourceBlockRow.message_id)
+            .where(EpisodeSourceBlockRow.message_id == SocialDeliveryRow.source_message_id)
+            .exists(),
+            select(SocialDeliverySourceRow.message_id)
+            .join(
+                EpisodeSourceBlockRow,
+                EpisodeSourceBlockRow.message_id == SocialDeliverySourceRow.message_id,
+            )
+            .where(SocialDeliverySourceRow.response_id == SocialDeliveryRow.response_id)
+            .exists(),
+        )
+        invalidated_agent_echo = (
+            select(SocialDeliveryRow.response_id)
+            .where(
+                SocialDeliveryRow.conversation_id == MessageRow.conversation_id,
+                SocialDeliveryRow.received_ids.op("@>")(
+                    func.jsonb_build_array(MessageRow.message_id)
+                ),
+                invalid_delivery_sources,
+            )
+            .exists()
+        )
         # 先按时间倒序取最近 N 条，再在 Python 里翻回正序：
         # 直接正序 LIMIT 拿到的是"最早的 N 条"，那是会话开头而不是最近。
         stmt = (
@@ -288,6 +318,7 @@ class SqlConversationHistoryQuery:
                 )
                 .exists()
             )
+            .where(~invalidated_agent_echo)
             .where(
                 tuple_(MessageRow.occurred_at, seq, MessageRow.message_id)
                 < tuple_(cursor.occurred_at, cursor_seq, cursor.message_id)
@@ -297,6 +328,49 @@ class SqlConversationHistoryQuery:
         )
         async with self._session_factory() as session:
             rows = (await session.execute(stmt)).all()
+            message_ids = {row.message_id for row in rows}
+            sources_by_message: dict[str, set[str]] = {}
+            response_messages: dict[str, set[str]] = {}
+            if message_ids:
+                delivery_rows = (
+                    await session.execute(
+                        select(
+                            SocialDeliveryRow.response_id,
+                            SocialDeliveryRow.source_message_id,
+                            SocialDeliveryRow.received_ids,
+                        ).where(
+                            SocialDeliveryRow.conversation_id == conversation_id,
+                            or_(
+                                *(
+                                    SocialDeliveryRow.received_ids.op("@>")(
+                                        func.jsonb_build_array(message_id)
+                                    )
+                                    for message_id in message_ids
+                                )
+                            ),
+                        )
+                    )
+                ).all()
+                response_ids = {row.response_id for row in delivery_rows}
+                for delivery in delivery_rows:
+                    echoed = message_ids.intersection(delivery.received_ids or ())
+                    response_messages[delivery.response_id] = echoed
+                    for message_id in echoed:
+                        sources_by_message.setdefault(message_id, set()).add(
+                            delivery.source_message_id
+                        )
+                if response_ids:
+                    source_rows = (
+                        await session.execute(
+                            select(
+                                SocialDeliverySourceRow.response_id,
+                                SocialDeliverySourceRow.message_id,
+                            ).where(SocialDeliverySourceRow.response_id.in_(response_ids))
+                        )
+                    ).all()
+                    for response_id, source_message_id in source_rows:
+                        for message_id in response_messages.get(response_id, ()):
+                            sources_by_message.setdefault(message_id, set()).add(source_message_id)
 
         return [
             HistoryMessage(
@@ -304,6 +378,7 @@ class SqlConversationHistoryQuery:
                 sender_channel_user_id=row.sender_channel_user_id,
                 occurred_at=row.occurred_at,
                 content=row.content or {},
+                source_message_ids=tuple(sorted(sources_by_message.get(row.message_id, ()))),
             )
             for row in reversed(rows)
         ]
@@ -678,6 +753,32 @@ class SqlEvidenceRepository:
                         EpisodeSourceBlockRow.message_id == MessageRow.message_id,
                     )
                     .exists(),
+                    ~select(SocialDeliveryRow.response_id)
+                    .where(
+                        or_(
+                            select(EpisodeSourceBlockRow.message_id)
+                            .where(
+                                EpisodeSourceBlockRow.message_id
+                                == SocialDeliveryRow.source_message_id
+                            )
+                            .exists(),
+                            select(SocialDeliverySourceRow.message_id)
+                            .join(
+                                EpisodeSourceBlockRow,
+                                EpisodeSourceBlockRow.message_id
+                                == SocialDeliverySourceRow.message_id,
+                            )
+                            .where(
+                                SocialDeliverySourceRow.response_id == SocialDeliveryRow.response_id
+                            )
+                            .exists(),
+                        ),
+                        SocialDeliveryRow.conversation_id == MessageRow.conversation_id,
+                        SocialDeliveryRow.received_ids.op("@>")(
+                            func.jsonb_build_array(MessageRow.message_id)
+                        ),
+                    )
+                    .exists(),
                 )
             )
             existing |= {f"msg:{row[0]}" for row in rows}
@@ -718,6 +819,7 @@ class SqlEvidenceRepository:
                         )
                         .exists(),
                         EpisodeRow.expires_at > at,
+                        episode_sources_available(),
                     )
                     .with_for_update()
                 )
@@ -890,25 +992,103 @@ class SqlAgentReflectionRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def recent(self, *, agent_id: str, subject_id: str, limit: int) -> Sequence[Reflection]:
+    async def recent(
+        self,
+        *,
+        agent_id: str,
+        subject_id: str,
+        limit: int,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> Sequence[Reflection]:
+        if require_sources and not all((tenant_id, channel_type, channel_instance_id)):
+            return ()
+        has_sources = (
+            select(AgentReflectionSourceRow.reflection_id)
+            .where(AgentReflectionSourceRow.reflection_id == AgentReflectionRow.reflection_id)
+            .exists()
+        )
+        has_blocked_sources = (
+            select(AgentReflectionSourceRow.reflection_id)
+            .join(
+                EpisodeSourceBlockRow,
+                EpisodeSourceBlockRow.message_id == AgentReflectionSourceRow.message_id,
+            )
+            .where(AgentReflectionSourceRow.reflection_id == AgentReflectionRow.reflection_id)
+            .exists()
+        )
         statement = (
             select(AgentReflectionRow)
             .where(
                 AgentReflectionRow.agent_id == agent_id,
                 AgentReflectionRow.subject_id == subject_id,
+                ~has_blocked_sources,
             )
             .order_by(AgentReflectionRow.created_at.desc())
-            .limit(limit)
+            .limit(max(limit * 4, limit))
         )
+        if require_sources:
+            statement = statement.where(has_sources)
         rows = (await self._session.execute(statement)).scalars().all()
+        if not rows:
+            return ()
+        source_rows = (
+            await self._session.execute(
+                select(
+                    AgentReflectionSourceRow.reflection_id,
+                    AgentReflectionSourceRow.message_id,
+                    ConversationRow.tenant_id,
+                    ConversationRow.channel_type,
+                    ConversationRow.channel_instance_id,
+                )
+                .join(MessageRow, MessageRow.message_id == AgentReflectionSourceRow.message_id)
+                .join(
+                    ConversationRow, ConversationRow.conversation_id == MessageRow.conversation_id
+                )
+                .where(
+                    AgentReflectionSourceRow.reflection_id.in_([row.reflection_id for row in rows])
+                )
+                .order_by(AgentReflectionSourceRow.message_id)
+            )
+        ).all()
+        sources_by_reflection: dict[int, list[tuple[str, str, str, str]]] = {}
+        for (
+            reflection_id,
+            message_id,
+            source_tenant,
+            source_channel,
+            source_instance,
+        ) in source_rows:
+            sources_by_reflection.setdefault(reflection_id, []).append(
+                (message_id, source_tenant, source_channel, source_instance)
+            )
+        valid_rows = []
+        for row in rows:
+            sources = sources_by_reflection.get(row.reflection_id, [])
+            if require_sources and not sources:
+                continue
+            if tenant_id is not None and any(source[1] != tenant_id for source in sources):
+                continue
+            if channel_type is not None and any(source[2] != channel_type for source in sources):
+                continue
+            if channel_instance_id is not None and any(
+                source[3] != channel_instance_id for source in sources
+            ):
+                continue
+            valid_rows.append(row)
         return [
             Reflection(
                 insight=row.insight,
                 confidence=row.confidence,
                 created_at=row.created_at,
                 scope=ReflectionScope(row.scope),
+                source_message_ids=tuple(
+                    source[0] for source in sources_by_reflection.get(row.reflection_id, ())
+                ),
             )
-            for row in rows
+            for row in valid_rows[:limit]
         ]
 
     async def add(
@@ -919,16 +1099,46 @@ class SqlAgentReflectionRepository:
         subject_id: str,
         conversation_id: str | None,
     ) -> None:
-        self._session.add(
-            AgentReflectionRow(
-                agent_id=agent_id,
-                scope=reflection.scope.value,
-                subject_id=subject_id,
-                conversation_id=conversation_id,
-                insight=reflection.insight,
-                confidence=reflection.confidence,
-                created_at=reflection.created_at,
+        source_message_ids = tuple(sorted(set(reflection.source_message_ids)))
+        if source_message_ids:
+            if conversation_id is None:
+                raise ValueError("Reflection sources require a conversation scope")
+            conversation = await self._session.get(ConversationRow, conversation_id)
+            if conversation is None:
+                raise ValueError("Reflection conversation is missing")
+            scoped_sources = set(
+                (
+                    await self._session.scalars(
+                        select(MessageRow.message_id)
+                        .join(
+                            ConversationRow,
+                            ConversationRow.conversation_id == MessageRow.conversation_id,
+                        )
+                        .where(
+                            MessageRow.message_id.in_(source_message_ids),
+                            ConversationRow.tenant_id == conversation.tenant_id,
+                            ConversationRow.channel_type == conversation.channel_type,
+                            ConversationRow.channel_instance_id == conversation.channel_instance_id,
+                        )
+                    )
+                ).all()
             )
+            if scoped_sources != set(source_message_ids):
+                raise ValueError("Reflection sources are missing or outside their channel scope")
+        row = AgentReflectionRow(
+            agent_id=agent_id,
+            scope=reflection.scope.value,
+            subject_id=subject_id,
+            conversation_id=conversation_id,
+            insight=reflection.insight,
+            confidence=reflection.confidence,
+            created_at=reflection.created_at,
+        )
+        self._session.add(row)
+        await self._session.flush()
+        self._session.add_all(
+            AgentReflectionSourceRow(reflection_id=row.reflection_id, message_id=message_id)
+            for message_id in source_message_ids
         )
         await self._session.flush()
 
@@ -1048,10 +1258,15 @@ class SqlPersonMessageQuery:
                 MessageRow.content,
             )
             .join(ConversationRow, ConversationRow.conversation_id == MessageRow.conversation_id)
+            .outerjoin(
+                EpisodeSourceBlockRow,
+                EpisodeSourceBlockRow.message_id == MessageRow.message_id,
+            )
             .where(
                 ConversationRow.tenant_id == tenant_id,
                 ConversationRow.channel_type == channel_type,
                 ConversationRow.channel_instance_id == channel_instance_id,
+                EpisodeSourceBlockRow.message_id.is_(None),
                 or_(
                     MessageRow.sender_channel_user_id == channel_user_id,
                     MessageRow.sender_channel_user_id == exclude_sender,
@@ -1085,7 +1300,17 @@ class SqlPreferenceRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def active(self, agent_id: str) -> Sequence[LearnedPreference]:
+    async def active(
+        self,
+        agent_id: str,
+        *,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> Sequence[LearnedPreference]:
+        if require_sources and not all((tenant_id, channel_type, channel_instance_id)):
+            return ()
         statement = (
             select(AgentPreferenceRow)
             .where(
@@ -1095,20 +1320,56 @@ class SqlPreferenceRepository:
             .order_by(AgentPreferenceRow.strength.desc())
         )
         rows = (await self._session.execute(statement)).scalars().all()
-        return [
-            LearnedPreference(
-                pref_id=row.topic_key,
-                topic=row.topic,
-                state=PreferenceState(row.state),
-                strength=row.strength,
-                endorsers=tuple(row.endorsers or ()),
+        source_rows = await self._sources(
+            agent_id=agent_id,
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
+        )
+        tracked_by_topic: dict[str, list[Any]] = {}
+        for source in source_rows:
+            tracked_by_topic.setdefault(source.topic_key, []).append(source)
+        preferences: list[LearnedPreference] = []
+        for row in rows:
+            tracked = tracked_by_topic.get(row.topic_key, [])
+            if tracked:
+                endorsers = tuple(sorted({source.endorser for source in tracked}))
+                state = PreferenceState.LIKE if len(endorsers) >= 2 else PreferenceState.CURIOUS
+                strength = min(row.strength, min(0.8, 0.3 + 0.25 * (len(endorsers) - 1)))
+                source_message_ids = tuple(sorted({source.message_id for source in tracked}))
+            else:
+                if require_sources or await self._has_sources(
+                    agent_id=agent_id, topic_key=row.topic_key
+                ):
+                    continue
+                endorsers = tuple(row.endorsers or ())
+                state = PreferenceState(row.state)
+                strength = row.strength
+                source_message_ids = ()
+            preferences.append(
+                LearnedPreference(
+                    pref_id=row.topic_key,
+                    topic=row.topic,
+                    state=state,
+                    strength=strength,
+                    endorsers=endorsers,
+                    source_message_ids=source_message_ids,
+                )
             )
-            for row in rows
-        ]
+        return preferences
 
     async def candidates(
-        self, agent_id: str, *, since: datetime
+        self,
+        agent_id: str,
+        *,
+        since: datetime,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
     ) -> Sequence[tuple[str, tuple[str, ...], int]]:
+        if require_sources and not all((tenant_id, channel_type, channel_instance_id)):
+            return ()
         statement = select(
             AgentPreferenceRow.topic_key,
             AgentPreferenceRow.endorsers,
@@ -1119,7 +1380,34 @@ class SqlPreferenceRepository:
             AgentPreferenceRow.last_seen_at >= since,
         )
         rows = (await self._session.execute(statement)).all()
-        return [(row[0], tuple(row[1] or ()), int(row[2])) for row in rows]
+        source_rows = await self._sources(
+            agent_id=agent_id,
+            since=since,
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
+        )
+        tracked_by_topic: dict[str, list[Any]] = {}
+        for source in source_rows:
+            tracked_by_topic.setdefault(source.topic_key, []).append(source)
+        candidates: list[tuple[str, tuple[str, ...], int]] = []
+        for row in rows:
+            tracked = tracked_by_topic.get(row.topic_key, [])
+            if tracked:
+                candidates.append(
+                    (
+                        row.topic_key,
+                        tuple(sorted({source.endorser for source in tracked})),
+                        len(tracked),
+                    )
+                )
+            elif require_sources or await self._has_sources(
+                agent_id=agent_id, topic_key=row.topic_key
+            ):
+                continue
+            else:
+                candidates.append((row.topic_key, tuple(row.endorsers or ()), int(row.seen_count)))
+        return candidates
 
     async def record_candidate(
         self,
@@ -1129,7 +1417,29 @@ class SqlPreferenceRepository:
         topic: str,
         endorser: str,
         occurred_at: datetime,
+        source_message_id: str | None = None,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
     ) -> None:
+        if source_message_id is not None:
+            if not all((tenant_id, channel_type, channel_instance_id)):
+                raise ValueError("Preference source provenance requires a complete channel scope")
+            source_exists = await self._session.scalar(
+                select(MessageRow.message_id)
+                .join(
+                    ConversationRow, ConversationRow.conversation_id == MessageRow.conversation_id
+                )
+                .where(
+                    MessageRow.message_id == source_message_id,
+                    ConversationRow.tenant_id == tenant_id,
+                    ConversationRow.channel_type == channel_type,
+                    ConversationRow.channel_instance_id == channel_instance_id,
+                )
+                .limit(1)
+            )
+            if source_exists is None:
+                raise ValueError("Preference source is missing or outside its channel scope")
         row = await self._session.get(AgentPreferenceRow, (agent_id, topic_key))
         if row is None:
             self._session.add(
@@ -1146,13 +1456,75 @@ class SqlPreferenceRepository:
                 )
             )
             await self._session.flush()
-            return
+        else:
+            # 同一话题再次被提到：累加推荐人（去重），更新次数与时间。
+            endorsers = list(dict.fromkeys([*(row.endorsers or []), endorser]))
+            row.endorsers = endorsers
+            row.seen_count = row.seen_count + 1
+            row.last_seen_at = occurred_at
+        if source_message_id is not None:
+            await self._session.execute(
+                pg_insert(AgentPreferenceSourceRow)
+                .values(
+                    agent_id=agent_id,
+                    topic_key=topic_key,
+                    message_id=source_message_id,
+                    endorser=endorser,
+                    occurred_at=occurred_at,
+                )
+                .on_conflict_do_nothing()
+            )
+            await self._session.flush()
 
-        # 同一话题再次被提到：累加推荐人（去重），更新次数与时间。
-        endorsers = list(dict.fromkeys([*(row.endorsers or []), endorser]))
-        row.endorsers = endorsers
-        row.seen_count = row.seen_count + 1
-        row.last_seen_at = occurred_at
+    async def _has_sources(self, *, agent_id: str, topic_key: str) -> bool:
+        return bool(
+            await self._session.scalar(
+                select(AgentPreferenceSourceRow.message_id)
+                .where(
+                    AgentPreferenceSourceRow.agent_id == agent_id,
+                    AgentPreferenceSourceRow.topic_key == topic_key,
+                )
+                .limit(1)
+            )
+        )
+
+    async def _sources(
+        self,
+        *,
+        agent_id: str,
+        since: datetime | None = None,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> Sequence[Any]:
+        statement = (
+            select(
+                AgentPreferenceSourceRow.topic_key,
+                AgentPreferenceSourceRow.message_id,
+                AgentPreferenceSourceRow.endorser,
+                AgentPreferenceSourceRow.occurred_at,
+            )
+            .join(MessageRow, MessageRow.message_id == AgentPreferenceSourceRow.message_id)
+            .join(ConversationRow, ConversationRow.conversation_id == MessageRow.conversation_id)
+            .outerjoin(
+                EpisodeSourceBlockRow,
+                EpisodeSourceBlockRow.message_id == AgentPreferenceSourceRow.message_id,
+            )
+            .where(
+                AgentPreferenceSourceRow.agent_id == agent_id,
+                EpisodeSourceBlockRow.message_id.is_(None),
+            )
+            .order_by(AgentPreferenceSourceRow.topic_key, AgentPreferenceSourceRow.message_id)
+        )
+        if tenant_id is not None:
+            statement = statement.where(ConversationRow.tenant_id == tenant_id)
+        if channel_type is not None:
+            statement = statement.where(ConversationRow.channel_type == channel_type)
+        if channel_instance_id is not None:
+            statement = statement.where(ConversationRow.channel_instance_id == channel_instance_id)
+        if since is not None:
+            statement = statement.where(AgentPreferenceSourceRow.occurred_at >= since)
+        return (await self._session.execute(statement)).all()
 
     async def promote(self, *, agent_id: str, topic_key: str, state: str, strength: float) -> None:
         row = await self._session.get(AgentPreferenceRow, (agent_id, topic_key))

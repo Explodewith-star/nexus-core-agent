@@ -60,7 +60,11 @@ conversation（会话）
 ├─ conversations          ✅ 已建
 ├─ messages               ✅ 已建
 ├─ autonomy_budgets       ⬜ 0002
-└─ chat_actions           ⬜ 0002   决策与行为的审计流
+├─ chat_actions           ⬜ 0002   决策与行为的审计流
+├─ social_deliveries      21c045e7ae9f / 092e4f70c0cd   回采确认与回复来源
+├─ social_delivery_sources 092e4f70c0cd   一条回复所用的消息来源集合
+├─ agent_preference_sources 97e45914627e  学习偏好的消息来源
+└─ agent_reflection_sources 97e45914627e  反思输入的消息来源
 
 conversation（情节记忆扩展，64bbce645b21）
 ├─ episode_records        有来源、时间、主体与披露等级的事件
@@ -99,6 +103,8 @@ platform（平台）
 shared（跨模块）
 └─ outbox                 ✅ 已建
 ```
+
+W6-R2 加入来源谱系与回采因果扩展，详见 §4「W6-R2 来源谱系补充」；它们不改变跨语言契约。
 
 ### 2.2 实施分批
 
@@ -511,13 +517,37 @@ access_policy_state(
   范围与计数由 CHECK 守卫；旧作用域不明确的状态不继承。
 - `social_deliveries`：response_id 主键，目标消息与原会话 FK，同作用域人物、
   实发 parts、已回采 ID、appraisal、入队/确认时钟及 pending/delivered/expired 闭集。
-  只有分条全量实际回采才更新关系，与入站消息同事务；确认/到期后清匹配正文。
+  `track_relationship=false` 时只记录回采因果，不推进关系；分条全量实际回采才标 delivered，
+  确认/到期后清匹配正文。
+- `social_delivery_sources`：response_id + message_id 主键/FK。回复入 Outbox 时记录目标、
+  批内消息、记忆／证据中实际使用的消息来源；只有回采确认后，来源与 Agent 回采消息才形成
+  可用的因果关联。任一来源被纠正／遗忘时，关联回采消息不再进入近期历史、语义召回或证据池。
+- `agent_preference_sources`：agent_id/topic_key/message_id 复合主键；记录推荐者和观察时间，
+  FK 关联学习偏好及原始消息。读偏好时按消息所属 tenant/channel scope 与
+  `episode_source_blocks`过滤，并从未失效的来源重算推荐者，不能让一个已纠正的旧推荐继续凑足交叉验证。
+- `agent_reflection_sources`：reflection_id/message_id 复合主键/FK。每条反思链接到生成反思时
+  实际使用的非Agent消息；读时若任一来源被阻断、或来源与当前租户／渠道范围不符，就不注入该反思。
+  旧无来源行在启用纠正保护时不注入；不得仅靠合并相似文本猜来源。
 - 删会话/消息级联删除相关命名与交付来源记录，不擅自把跨会话关系当会话所有物。
   主体遗忘则按身份完整作用域删除关系、命名、待确认与私密印象，
   并清理含被忘名称的消息/事件向量与来源事件，阻断旧消息召回复活。
   成本审计保留，原始消息不做无差别删除。
 
 详见[可信身份与微信社交学习](20-会话能力/全渠道智能会话Agent平台_可信身份与微信社交学习_W6-R1.md)。
+
+### W6-R2 来源谱系补充（97e45914627e / 092e4f70c0cd）
+
+- `agent_preference_sources`复合主键`(agent_id, topic_key, message_id)`；保存推荐者和观察时间，
+  FK关联学习偏好及原始消息。纠正／遗忘 fence写入后，查询通过消息所属会话范围与
+  `episode_source_blocks`过滤，并从未失效来源重算推荐者，避免已撤销的推荐继续凑足交叉验证。
+- `agent_reflection_sources`复合主键`(reflection_id, message_id)`；一条反思保留其输入消息来源。
+  读取按同租户／渠道实例过滤；任一来源被阻断时整条反思不再注入。历史无来源反思在纠正保护模式下不读取。
+- `social_deliveries.track_relationship`区分“记录回采因果”和“更新社交关系”；保护开启而关系记忆关闭时，
+  前者仍可使用、后者必须为false。`social_delivery_sources`以(response_id,message_id)关联Outbox回复实际使用的消息来源。
+  `track_question_obligation`（迁移`7164c1004bf7`）只在有界会话段开关开启时写入；完整分条回采后，
+  明显问句才用实际Agent消息ID生成不含正文的待答状态。模糊回采不猜来源、不推进delivered。
+- 来源关联只存ID，不复制正文。已确认Agent回采消息若其任一来源被纠正／遗忘，则近期历史、
+  向量召回与claim evidence都排除该回采；没有可靠delivery关联的遗留Agent消息仅在纠正保护模式下排除。
 
 ### 4.1 时间语义
 

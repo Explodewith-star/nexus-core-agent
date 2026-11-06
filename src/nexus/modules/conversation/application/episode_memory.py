@@ -29,6 +29,7 @@ from nexus.modules.conversation.domain.episode import (
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind
 from nexus.modules.knowledge.api import redact_memory_text
+from nexus.shared.application.content import semantic_text
 from nexus.shared.application.llm import LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmRole
 from nexus.shared.domain.errors import InvalidValueError
 
@@ -93,6 +94,16 @@ class EpisodeStore(Protocol):
         predicates: Sequence[str],
     ) -> int: ...
 
+    async def forget_with_counts(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        source_message_ids: Sequence[str],
+        fragments: Sequence[str],
+    ) -> tuple[int, int]: ...
+
 
 @dataclass(frozen=True)
 class EpisodeRecall:
@@ -116,13 +127,15 @@ def _text(message: PendingMessage | HistoryMessage) -> str:
     parts = message.content.get("parts")
     if not isinstance(parts, list):
         return ""
-    return redact_memory_text(
-        " ".join(
-            part["text"].strip()
-            for part in parts
-            if isinstance(part, dict)
-            and part.get("type") == "text"
-            and isinstance(part.get("text"), str)
+    return semantic_text(
+        redact_memory_text(
+            " ".join(
+                part["text"].strip()
+                for part in parts
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            )
         )
     )
 
@@ -163,6 +176,13 @@ class EpisodeMemory:
         if self._llm is None or item.sender_channel_user_id == self._agent:
             return
         body = _text(item)
+        if not body:
+            LOGGER.info(
+                "episode.source_rejected",
+                message_id=item.message_id,
+                reason_code="no_semantic_text",
+            )
+            return
         if (
             not body.strip()
             or item.occurred_at > now
@@ -403,4 +423,21 @@ class EpisodeMemory:
             tenant_id=tenant_id,
             subject_identity_id=subject_identity_id,
             predicates=predicates,
+        )
+
+    async def forget_with_counts(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        source_message_ids: Sequence[str],
+        fragments: Sequence[str],
+    ) -> tuple[int, int]:
+        return await self._store.forget_with_counts(
+            tenant_id=tenant_id,
+            subject_identity_id=subject_identity_id,
+            predicates=predicates,
+            source_message_ids=source_message_ids,
+            fragments=fragments,
         )

@@ -31,13 +31,15 @@ from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.consumer import ResponseConsumer
 from nexus_channel_wechat.contact_lookup import ContactLookupServer
 from nexus_channel_wechat.local_images import LocalImageReader
+from nexus_channel_wechat.local_stickers import LocalStickerReader
 from nexus_channel_wechat.media import ImageEventMapper
 from nexus_channel_wechat.media_codec import ImageDecodeError, check_decoder
 from nexus_channel_wechat.media_keys import KeyScope, MediaKeyError, MediaKeyStore
-from nexus_channel_wechat.media_setup import running_client_identity
+from nexus_channel_wechat.media_setup import initialize_current_client, running_client_identity
 from nexus_channel_wechat.messages import MessageSource
 from nexus_channel_wechat.policy import PolicyRefresher
 from nexus_channel_wechat.preflight import run_preflight
+from nexus_channel_wechat.response_preflight import HttpResponseSourcePreflight
 from nexus_channel_wechat.sender import OutboundSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource
@@ -80,6 +82,7 @@ def _build_source(config: ChannelConfig) -> MessageSource:
         return FixtureSource(Path(path))
 
     image_reader = None
+    sticker_reader = None
     if not config.vision_enabled:
         LOGGER.warning("media.readiness status=disabled reason=vision_disabled")
     else:
@@ -90,12 +93,27 @@ def _build_source(config: ChannelConfig) -> MessageSource:
                 raise MediaKeyError("media_vision_scope_unconfigured")
             if not config.media_key_file or not config.self_wxid:
                 raise MediaKeyError("media_keys_unconfigured")
-            version, session = running_client_identity()
-            scope = KeyScope(config.self_wxid, config.channel_instance_id, version, session)
+            if config.media_key_auto_refresh:
+                check_decoder()
+                scope, verified_samples = initialize_current_client(
+                    account=config.self_wxid,
+                    instance=config.channel_instance_id,
+                    sample=config.media_key_sample_file,
+                    output=config.media_key_file,
+                )
+                LOGGER.info(
+                    "media.key_auto_refresh_succeeded verified_samples=%d",
+                    verified_samples,
+                )
+            else:
+                version, session = running_client_identity()
+                scope = KeyScope(config.self_wxid, config.channel_instance_id, version, session)
             store = MediaKeyStore(Path(config.media_key_file))
             store.load(scope)
-            check_decoder()
+            if not config.media_key_auto_refresh:
+                check_decoder()
             image_reader = LocalImageReader(store, scope)
+            sticker_reader = LocalStickerReader(store, scope)
             LOGGER.info(
                 "media.readiness status=ready static_images=true scope_chats=%s",
                 len(config.whitelist),
@@ -107,6 +125,9 @@ def _build_source(config: ChannelConfig) -> MessageSource:
                 if isinstance(error, (MediaKeyError, ImageDecodeError))
                 else "media_decoder_unavailable",
             )
+            if config.media_key_auto_refresh:
+                LOGGER.error("media.key_auto_refresh_failed; refusing channel startup")
+                raise SystemExit(2) from error
     return WechatDbSource.open(
         config.wechatauto_path,
         self_wxid=config.self_wxid,
@@ -127,6 +148,7 @@ def _build_source(config: ChannelConfig) -> MessageSource:
         ),
         startup_backlog_seconds=config.startup_backlog_seconds,
         image_reader=image_reader,
+        sticker_reader=sticker_reader,
         test_chat_id=config.test_chat_id,
     )
 
@@ -158,6 +180,14 @@ def _build_consumer(config: ChannelConfig, sender: OutboundSender) -> ResponseCo
         breaker=CircuitBreaker(
             failure_threshold=config.breaker_failures,
             cooldown_seconds=config.breaker_cooldown_seconds,
+        ),
+        source_preflight=(
+            HttpResponseSourcePreflight(
+                config.platform_url,
+                token=config.internal_api_token,
+            )
+            if config.internal_api_token
+            else None
         ),
     )
 
@@ -195,13 +225,16 @@ def main() -> int:
         config.redis_url,
     )
 
+    mapper = ImageEventMapper(
+        config=config,
+        read=source.read_local_image if isinstance(source, WechatDbSource) else None,
+        read_sticker=source.read_local_sticker if isinstance(source, WechatDbSource) else None,
+        upload=sink.upload_image if isinstance(sink, HttpSink) else None,
+        defer_missing_local=True,
+    )
     agent = ChannelAgent(
         source=source,
-        mapper=ImageEventMapper(
-            config=config,
-            read=source.read_local_image if isinstance(source, WechatDbSource) else None,
-            upload=sink.upload_image if isinstance(sink, HttpSink) else None,
-        ),
+        mapper=mapper,
         sink=sink,
         poll_interval_seconds=config.poll_interval_seconds,
     )

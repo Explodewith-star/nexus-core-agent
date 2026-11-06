@@ -23,6 +23,8 @@ from nexus.modules.knowledge.application.ports import (
     FactRepository,
     IdentityResolver,
     MemoryCandidateRepository,
+    MemoryCandidateWrite,
+    ObservationCommitStatus,
 )
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord, FactStatus
 from nexus.modules.knowledge.domain.memory import MemoryCandidate
@@ -82,6 +84,8 @@ class FakeFacts:
     ledger: FactLedger = field(default_factory=FactLedger)
     saved: list[FactRecord] = field(default_factory=list)
     load_calls: int = 0
+    invalidated_sources: set[tuple[str, str]] = field(default_factory=set)
+    invalidation_calls: list[dict[str, object]] = field(default_factory=list)
 
     async def load_ledger(self, *, tenant_id: str, subject_identity_id: str) -> FactLedger:
         self.load_calls += 1
@@ -101,6 +105,40 @@ class FakeFacts:
             by_id[record.fact_id] = record
         self.ledger = FactLedger(facts=tuple(by_id.values()))
 
+    async def source_invalidated(self, *, tenant_id: str, source_message_id: str) -> bool:
+        return (tenant_id, source_message_id) in self.invalidated_sources
+
+    async def is_correction_message(self, *, tenant_id: str, message_id: str) -> bool:
+        return any(
+            call["tenant_id"] == tenant_id
+            and call["correction_message_id"] == message_id
+            and call["reason_code"] == "corrected"
+            for call in self.invalidation_calls
+        )
+
+    async def invalidate_source(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        source_message_id: str,
+        correction_message_id: str | None,
+        reason_code: str,
+        at: datetime,
+    ) -> int:
+        self.invalidation_calls.append(
+            {
+                "tenant_id": tenant_id,
+                "subject_identity_id": subject_identity_id,
+                "source_message_id": source_message_id,
+                "correction_message_id": correction_message_id,
+                "reason_code": reason_code,
+                "at": at,
+            }
+        )
+        self.invalidated_sources.add((tenant_id, source_message_id))
+        return 1
+
 
 @dataclass
 class RecordedCandidate:
@@ -112,24 +150,36 @@ class RecordedCandidate:
 @dataclass
 class FakeCandidates:
     rows: list[RecordedCandidate] = field(default_factory=list)
+    facts: FakeFacts | None = None
 
-    async def add(
+    async def commit_observation(
         self,
         *,
         tenant_id: str,
         workspace_id: str | None,
-        candidate: MemoryCandidate,
-        validation: ValidationResult,
+        subject_identity_id: str,
+        source_message_id: str,
+        expected_ledger: FactLedger,
+        records: Sequence[FactRecord],
+        candidates: Sequence[MemoryCandidateWrite],
         validated_at: datetime,
-        resulting_fact_id: str | None,
-    ) -> None:
-        self.rows.append(
+    ) -> ObservationCommitStatus:
+        if self.facts is None:
+            raise AssertionError("FakeCandidates must share the fake fact store")
+        if (tenant_id, source_message_id) in self.facts.invalidated_sources:
+            return ObservationCommitStatus.SOURCE_INVALIDATED
+        if self.facts.ledger != expected_ledger:
+            return ObservationCommitStatus.LEDGER_CHANGED
+        await self.facts.save(tenant_id=tenant_id, workspace_id=workspace_id, records=records)
+        self.rows.extend(
             RecordedCandidate(
-                candidate=candidate,
-                validation=validation,
-                resulting_fact_id=resulting_fact_id,
+                candidate=write.candidate,
+                validation=write.validation,
+                resulting_fact_id=write.resulting_fact_id,
             )
+            for write in candidates
         )
+        return ObservationCommitStatus.COMMITTED
 
 
 class FakeLlm(LlmProvider):
@@ -162,6 +212,7 @@ def observation(**overrides: object) -> ObservationRequest:
 def extractor(
     llm: LlmProvider, facts: FakeFacts, candidates: FakeCandidates, *, identity: Any = None
 ) -> MemoryExtractor:
+    candidates.facts = facts
     return MemoryExtractor(
         llm=llm,
         identity=identity or FakeIdentity(),
@@ -176,9 +227,142 @@ def llm_json(*items: dict[str, object]) -> str:
     return json.dumps({"candidates": list(items)}, ensure_ascii=False)
 
 
+@pytest.mark.parametrize("body", ["", "[图片]", "[表情] [链接]", "[图片读取失败]"])
+async def test_transport_placeholders_skip_identity_store_and_model(body: str) -> None:
+    identity, facts, candidates = FakeIdentity(), FakeFacts(), FakeCandidates()
+    llm = FakeLlm(llm_json())
+    outcome = await extractor(llm, facts, candidates, identity=identity).observe(
+        observation(text=body)
+    )
+    assert outcome.accepted == 0
+    assert not llm.requests and identity.calls == 0 and facts.load_calls == 0
+    assert not facts.saved and not candidates.rows
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "火锅说着玩",
+        "我之前说晚上吃火锅是开玩笑的",
+        "刚才说的周末露营计划取消了",
+        "之前提到的安排不算，取消了",
+        "那个计划是随口说的，不是真的",
+    ],
+)
+async def test_episode_correction_messages_do_not_become_profile_facts(body: str) -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "favorite_food",
+                "value": "火锅",
+                "snippet": "火锅",
+                "confidence": 0.99,
+            }
+        )
+    )
+    outcome = await extractor(llm, facts, candidates).observe(observation(text=body))
+    assert outcome.candidates == outcome.accepted == outcome.rejected == 0
+    assert not llm.requests and not facts.saved and not candidates.rows
+
+
+async def test_registered_source_correction_can_extract_the_new_statement() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    await facts.invalidate_source(
+        tenant_id="tenant-a",
+        subject_identity_id="person-a",
+        source_message_id="old-message",
+        correction_message_id="correction-message",
+        reason_code="corrected",
+        at=NOW,
+    )
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "city",
+                "value": "上海",
+                "snippet": "我现在住上海",
+                "confidence": 0.99,
+            }
+        )
+    )
+
+    outcome = await extractor(llm, facts, candidates).observe(
+        observation(
+            source_message_id="correction-message",
+            text="我之前说错了，我现在住上海",
+        )
+    )
+
+    assert len(llm.requests) == 1
+    assert outcome.candidates == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["之前说的周末露营取消了吗？", "如果火锅计划取消，我就吃面", "要不要把周末安排取消？"],
+)
+async def test_questions_and_hypotheticals_are_not_authoritative_corrections(body: str) -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(llm_json())
+    await extractor(llm, facts, candidates).observe(observation(text=body))
+    assert len(llm.requests) == 1
+
+
+async def test_invalidated_source_replay_never_reaches_model_or_fact_store() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    facts.invalidated_sources.add((TENANT, "wxid_friend:1"))
+    llm = FakeLlm(llm_json())
+    outcome = await extractor(llm, facts, candidates).observe(observation())
+    assert outcome.error is None and outcome.source_blocked
+    assert facts.load_calls == 0 and not llm.requests and not candidates.rows
+
+
+async def test_correction_invalidation_forwards_exact_source_and_clock() -> None:
+    facts = FakeFacts()
+    service = extractor(FakeLlm(llm_json()), facts, FakeCandidates())
+    changed = await service.invalidate_source(
+        tenant_id=TENANT,
+        subject_identity_id=IDENTITY,
+        source_message_id="old-event-message",
+        correction_message_id="new-correction-message",
+        reason_code="corrected",
+        at=CLOSED_AT,
+    )
+    assert changed == 1
+    assert facts.invalidation_calls == [
+        {
+            "tenant_id": TENANT,
+            "subject_identity_id": IDENTITY,
+            "source_message_id": "old-event-message",
+            "correction_message_id": "new-correction-message",
+            "reason_code": "corrected",
+            "at": CLOSED_AT,
+        }
+    ]
+
+
+async def test_mixed_placeholder_and_real_statement_preserves_extraction() -> None:
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "city",
+                "value": "成都",
+                "snippet": "我住成都",
+                "confidence": 0.95,
+            }
+        )
+    )
+    outcome = await extractor(llm, facts, candidates).observe(observation(text="[图片] 我住成都"))
+    assert outcome.accepted == 1
+    assert "[图片]" not in llm.requests[0].messages[-1].content
+    assert facts.saved[0].value == "成都"
+
+
 async def test_scoped_name_is_not_promoted_to_global_fact() -> None:
     facts = FakeFacts()
-    candidates = FakeCandidates()
+    candidates = FakeCandidates(facts=facts)
     service = MemoryExtractor(
         llm=FakeLlm(
             llm_json(

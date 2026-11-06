@@ -16,6 +16,7 @@ from nexus.shared.application.llm import (
     LlmRole,
 )
 from nexus.shared.infra.llm_deepseek import DeepSeekProvider
+from nexus.shared.infra.tracing import InMemoryTracer
 
 REQUEST = LlmRequest(
     model="deepseek-flash",
@@ -160,13 +161,22 @@ async def test_retries_on_429_then_succeeds() -> None:
             return httpx.Response(429, json={"error": "rate limited"})
         return httpx.Response(200, json=OK_BODY)
 
-    provider, sleeps, calls = provider_with(handler, max_retries=2)
+    tracer = InMemoryTracer()
+    provider, sleeps, calls = provider_with(handler, max_retries=2, tracer=tracer)
 
     response = await provider.complete(REQUEST)
 
     assert response.text == "在的，什么事"
     assert len(calls) == 2
     assert sleeps == [0.5]
+    attempts = tracer.named("llm.provider_attempt")
+    assert len(attempts) == 2
+    assert [attempt.attributes["llm.attempt"] for attempt in attempts] == [1, 2]
+    assert attempts[0].attributes["llm.attempt.status_code"] == 429
+    assert attempts[0].attributes["llm.attempt.retryable"] is True
+    assert attempts[0].attributes["llm.attempt.outcome"] == "retryable_failure"
+    assert attempts[1].attributes["llm.attempt.status_code"] == 200
+    assert attempts[1].attributes["llm.attempt.outcome"] == "response_received"
 
 
 async def test_retries_on_network_error() -> None:
@@ -193,6 +203,7 @@ async def test_gives_up_after_max_retries() -> None:
         await provider.complete(REQUEST)
 
     assert captured.value.retryable is True
+    assert captured.value.attempt_count == 2
     assert len(calls) == 2
     assert sleeps == [0.5]
 
@@ -207,6 +218,7 @@ async def test_client_error_is_not_retried() -> None:
 
     assert captured.value.retryable is False
     assert captured.value.status == 400
+    assert captured.value.attempt_count == 1
     assert len(calls) == 1
     assert sleeps == []
 

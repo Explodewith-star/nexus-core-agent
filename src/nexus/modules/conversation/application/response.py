@@ -67,6 +67,8 @@ class ResponseContext:
     max_chars: int = 200
     delivery: DeliveryPlan = field(default_factory=DeliveryPlan)
     capabilities: ChannelCapabilities | None = None
+    memory_source_fence_required: bool = False
+    memory_source_refs: tuple[str, ...] = ()
 
 
 def build_idempotency_key(*, conversation_id: str, reply_to_message_id: str, text: str) -> str:
@@ -107,6 +109,11 @@ def build_response(
 
     if outcome.policy is not None:
         payload["disclosure"] = _disclosure(outcome.policy, context.scope)
+    if context.memory_source_fence_required:
+        payload["ext"] = {
+            "memory_source_fence_required": True,
+            "memory_source_refs": list(context.memory_source_refs),
+        }
 
     if not outcome.sendable:
         payload["action"] = "no_reply"

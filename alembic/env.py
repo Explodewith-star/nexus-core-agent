@@ -13,10 +13,17 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from nexus.modules.access.infrastructure import models as access_models  # noqa: F401
 
 # 必须导入，否则 Base.metadata 里没有表
-from nexus.modules.conversation.infrastructure import models  # noqa: F401
+from nexus.modules.conversation.infrastructure import (
+    models,  # noqa: F401
+    task_models,  # noqa: F401
+)
 from nexus.modules.identity.infrastructure import models as identity_models  # noqa: F401
 from nexus.modules.knowledge.infrastructure import models as knowledge_models  # noqa: F401
-from nexus.shared.infra import audit, outbox  # noqa: F401
+from nexus.shared.infra import (  # noqa: F401
+    audit,
+    llm_call_ledger,
+    outbox,
+)
 from nexus.shared.infra.config import get_settings
 from nexus.shared.infra.db import Base
 

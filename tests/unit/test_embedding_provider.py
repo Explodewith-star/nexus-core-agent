@@ -25,6 +25,7 @@ from nexus.shared.infra.embedding_siliconflow import (
     SiliconFlowEmbeddingProvider,
     SiliconFlowRerankerProvider,
 )
+from nexus.shared.infra.tracing import InMemoryTracer
 
 DIM = 8
 
@@ -43,7 +44,9 @@ def embed_body(count: int, *, dimension: int = DIM) -> dict[str, object]:
     }
 
 
-def make_provider(client: httpx.AsyncClient, *, retries: int = 2):  # type: ignore[no-untyped-def]
+def make_provider(
+    client: httpx.AsyncClient, *, retries: int = 2, tracer: InMemoryTracer | None = None
+) -> SiliconFlowEmbeddingProvider:
     return SiliconFlowEmbeddingProvider(
         "sk-test",
         model="BAAI/bge-m3",
@@ -51,6 +54,7 @@ def make_provider(client: httpx.AsyncClient, *, retries: int = 2):  # type: igno
         client=client,
         max_retries=retries,
         sleep=_no_sleep,
+        tracer=tracer,
     )
 
 
@@ -116,11 +120,19 @@ async def test_rate_limit_is_retried_then_succeeds() -> None:
             return httpx.Response(429, json={"message": "rate limited"})
         return httpx.Response(200, json=embed_body(1))
 
-    provider = make_provider(embedding_client(handler))
+    tracer = InMemoryTracer()
+    provider = make_provider(embedding_client(handler), tracer=tracer)
     response = await provider.embed(EmbeddingRequest(inputs=("x",)))
 
     assert attempts == 2
     assert len(response.vectors) == 1
+    assert response.attempt_count == 2
+    attempt_spans = tracer.named("model.provider_attempt")
+    assert len(attempt_spans) == 2
+    assert attempt_spans[0].attributes["model.capability"] == "embedding"
+    assert attempt_spans[0].attributes["model.attempt.status_code"] == 429
+    assert attempt_spans[0].attributes["model.attempt.retryable"] is True
+    assert attempt_spans[1].attributes["model.attempt.status_code"] == 200
 
 
 async def test_server_error_exhausts_retries_and_reports_retryable() -> None:
@@ -136,7 +148,27 @@ async def test_server_error_exhausts_retries_and_reports_retryable() -> None:
         await provider.embed(EmbeddingRequest(inputs=("x",)))
 
     assert excinfo.value.retryable is True
+    assert excinfo.value.attempt_count == 3
     assert attempts == 3, "max_retries=2 表示首次 + 2 次重试"
+
+
+async def test_rerank_rate_limit_retry_count_is_returned() -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, json={"message": "rate limited"})
+        return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.8}]})
+
+    reranker = make_reranker(embedding_client(handler))
+    result = await reranker.rerank(
+        RerankRequest(query="q", documents=(RerankDocument(doc_id="m1", text="t"),))
+    )
+
+    assert result.hits[0].doc_id == "m1"
+    assert result.attempt_count == 2
 
 
 async def test_vector_count_mismatch_is_rejected() -> None:
@@ -177,6 +209,38 @@ def make_reranker(client: httpx.AsyncClient):  # type: ignore[no-untyped-def]
     )
 
 
+async def test_rerank_rate_limit_retry_returns_attempt_count() -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, json={"message": "rate limited"})
+        return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.8}]})
+
+    tracer = InMemoryTracer()
+    reranker = SiliconFlowRerankerProvider(
+        "sk-test",
+        model="BAAI/bge-reranker-v2-m3",
+        client=embedding_client(handler),
+        max_retries=1,
+        sleep=_no_sleep,
+        tracer=tracer,
+    )
+    result = await reranker.rerank(
+        RerankRequest(query="q", documents=(RerankDocument(doc_id="m1", text="t"),))
+    )
+
+    assert result.hits[0].doc_id == "m1"
+    assert result.attempt_count == 2
+    attempt_spans = tracer.named("model.provider_attempt")
+    assert len(attempt_spans) == 2
+    assert attempt_spans[0].attributes["model.capability"] == "rerank"
+    assert attempt_spans[0].attributes["model.attempt.status_code"] == 429
+    assert attempt_spans[1].attributes["model.attempt.status_code"] == 200
+
+
 async def test_rerank_maps_index_back_to_doc_id() -> None:
     """供应商返回的是下标，调用方要的是 doc_id。映射错了会把不相关的
     内容当成最相关，比不排序更糟。
@@ -206,7 +270,8 @@ async def test_rerank_maps_index_back_to_doc_id() -> None:
         )
     )
 
-    assert [(hit.doc_id, hit.score) for hit in hits] == [("m3", 0.9), ("m1", 0.4)]
+    assert [(hit.doc_id, hit.score) for hit in hits.hits] == [("m3", 0.9), ("m1", 0.4)]
+    assert hits.attempt_count == 1
 
 
 async def test_rerank_drops_out_of_range_index() -> None:
@@ -228,7 +293,8 @@ async def test_rerank_drops_out_of_range_index() -> None:
         RerankRequest(query="q", documents=(RerankDocument(doc_id="m1", text="t"),))
     )
 
-    assert [hit.doc_id for hit in hits] == ["m1"]
+    assert [hit.doc_id for hit in hits.hits] == ["m1"]
+    assert hits.attempt_count == 1
 
 
 async def test_rerank_quota_error_is_not_retryable() -> None:
@@ -242,6 +308,7 @@ async def test_rerank_quota_error_is_not_retryable() -> None:
         )
 
     assert excinfo.value.retryable is False
+    assert excinfo.value.attempt_count == 1
 
 
 async def test_rerank_empty_documents_makes_no_call() -> None:
@@ -249,4 +316,5 @@ async def test_rerank_empty_documents_makes_no_call() -> None:
         raise AssertionError("空候选不该发起请求")
 
     reranker = make_reranker(embedding_client(handler))
-    assert await reranker.rerank(RerankRequest(query="q", documents=())) == ()
+    empty = await reranker.rerank(RerankRequest(query="q", documents=()))
+    assert empty.hits == () and empty.attempt_count == 0

@@ -291,6 +291,7 @@ class LearnedPreference(ValueObject):
     state: PreferenceState
     strength: float
     endorsers: tuple[str, ...] = field(default=())
+    source_message_ids: tuple[str, ...] = field(default=())
 
     def to_preference(self) -> Preference:
         return Preference(

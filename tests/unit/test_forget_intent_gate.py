@@ -69,6 +69,7 @@ class FakeRequests:
     opened_at: list[datetime | None] = field(default_factory=list)
     closed: list[str] = field(default_factory=list)
     stored: dict[int, ForgetRequest] = field(default_factory=dict)
+    transition_ok: bool = True
     _next_id: int = 1
 
     async def open(
@@ -87,18 +88,27 @@ class FakeRequests:
         self.stored[request_id] = request
         return request_id
 
-    async def load(self, *, request_id: int) -> ForgetRequest | None:
-        return self.stored.get(request_id)
+    async def begin(self, *, request_id: int, tenant_id: str) -> None:
+        return None
 
     async def find_pending(
         self, *, tenant_id: str, subject_identity_id: str
     ) -> PendingForget | None:
         return self.pending
 
-    async def mark_targets(self, *, request_id: int, completed: Sequence[str]) -> None:
+    async def transition_confirmation(
+        self, *, request_id: int, tenant_id: str, status: str, at: datetime
+    ) -> bool:
+        if self.transition_ok:
+            self.closed.append(status)
+        return self.transition_ok
+
+    async def mark_targets(
+        self, *, request_id: int, tenant_id: str, completed: Sequence[str]
+    ) -> None:
         return None
 
-    async def close(self, *, request_id: int, status: str, at: datetime) -> None:
+    async def close(self, *, request_id: int, tenant_id: str, status: str, at: datetime) -> None:
         self.closed.append(status)
 
 
@@ -354,3 +364,28 @@ async def test_failed_execution_is_reported_as_failure_not_success() -> None:
     assert intercept is not None
     assert "没" in intercept.reply or "失败" in intercept.reply
     assert "已经删掉" not in intercept.reply
+    assert "人工检查" in intercept.reply
+    assert "稍后我再试" not in intercept.reply
+
+
+async def test_unavailable_execution_does_not_promise_automatic_retry() -> None:
+    requests = FakeRequests(pending=pending_request())
+    target, _, _, _ = gate(requests=requests, executor=FakeExecutor(outcome=None))
+
+    intercept = await ask(target, "确认")
+
+    assert intercept is not None
+    assert "无法确认" in intercept.reply
+    assert "人工检查" in intercept.reply
+
+
+async def test_competing_confirmation_does_not_restart_the_execution() -> None:
+    requests = FakeRequests(pending=pending_request(), transition_ok=False)
+    executor = FakeExecutor()
+    target, _, _, _ = gate(requests=requests, executor=executor)
+
+    intercept = await ask(target, "确认")
+
+    assert intercept is not None
+    assert "无法确认" in intercept.reply
+    assert executor.resumed == []

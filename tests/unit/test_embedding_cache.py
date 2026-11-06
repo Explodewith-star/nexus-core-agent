@@ -96,6 +96,7 @@ async def test_full_cache_hit_makes_no_call() -> None:
     assert len(inner.batches) == 1
     assert response.vectors[0] == inner._vector_for("乙")
     assert response.vectors[1] == inner._vector_for("甲")
+    assert response.attempt_count == 0
 
 
 async def test_different_models_do_not_share_vectors() -> None:

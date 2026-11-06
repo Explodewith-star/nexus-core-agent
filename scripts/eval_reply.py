@@ -60,6 +60,7 @@ from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.pricing import pricing_for
 from nexus.shared.application.result import Ok
 from nexus.shared.infra.config import get_settings
+from nexus.shared.infra.eval_budget import BudgetedEvaluationProvider, EvaluationBudget
 from nexus.shared.infra.llm_deepseek import DeepSeekProvider
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -461,6 +462,7 @@ async def _amain(argv: list[str]) -> int:
         help="加跑 W5 连发语料；每批额外调用一次 LLM 覆盖判定器并产生费用",
     )
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
+    parser.add_argument("--budget-micro-usd", type=int, default=250_000)
     args = parser.parse_args(argv)
 
     if args.compare:
@@ -481,7 +483,13 @@ async def _amain(argv: list[str]) -> int:
 
     config = AutoReplyConfig(agent_channel_user_id=AGENT_ID)
     policy = ParticipationPolicy()
-    provider = DeepSeekProvider(settings.deepseek_api_key, default_model=settings.llm_model)
+    budget = EvaluationBudget(micro_usd=args.budget_micro_usd, transport_attempts=1)
+    provider = BudgetedEvaluationProvider(
+        DeepSeekProvider(
+            settings.deepseek_api_key, default_model=settings.llm_model, max_retries=0
+        ),
+        budget,
+    )
     generator = ReplyGenerator(
         provider,
         _FixedClock(),
@@ -496,6 +504,7 @@ async def _amain(argv: list[str]) -> int:
         print(f"[{index}/{len(cases)}] {result.id} {mark} chars={result.chars} {result.error}")
 
     report = _summarize(results, by_id)
+    report["budget_reserved_micro_usd"] = budget.reserved
     if args.include_bursts:
         from eval_bursts import evaluate_bursts, load_bursts
 
@@ -509,6 +518,7 @@ async def _amain(argv: list[str]) -> int:
         )
         report["bursts"] = burst_report
         report["metrics"]["cost_micro_usd"] += burst_report["metrics"]["cost_micro_usd"]
+    report["budget_reserved_micro_usd"] = budget.reserved
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 

@@ -35,7 +35,9 @@ from nexus.shared.application.rerank import (
     RerankCallError,
     RerankHit,
     RerankRequest,
+    RerankResponse,
 )
+from nexus.shared.application.tracing import Tracer, observe_span
 
 DEFAULT_BASE_URL = "https://api.siliconflow.cn/v1"
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
@@ -65,6 +67,7 @@ class SiliconFlowEmbeddingProvider:
         base_backoff_seconds: float = 0.5,
         client: httpx.AsyncClient | None = None,
         sleep: Sleeper | None = None,
+        tracer: Tracer | None = None,
     ) -> None:
         if not api_key:
             raise ValueError("缺少硅基流动 API Key")
@@ -76,6 +79,7 @@ class SiliconFlowEmbeddingProvider:
         self._base_backoff = base_backoff_seconds
         self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
         self._sleep: Sleeper = sleep or asyncio.sleep
+        self._tracer = tracer
 
     @property
     def model_id(self) -> str:
@@ -96,6 +100,7 @@ class SiliconFlowEmbeddingProvider:
                 model_id=self.model_id,
                 model_revision=self.model_revision,
                 dimension=self._dimension,
+                attempt_count=0,
             )
 
         payload = {
@@ -109,14 +114,65 @@ class SiliconFlowEmbeddingProvider:
 
         while attempt <= self._max_retries:
             attempt += 1
-            try:
-                response = await self._client.post(
-                    f"{self._base_url}/embeddings",
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                    json=payload,
+            request_started = time.perf_counter()
+            response: httpx.Response | None = None
+            network_error: httpx.HTTPError | None = None
+            with observe_span(
+                self._tracer,
+                "model.provider_attempt",
+                {
+                    "model.provider": "siliconflow",
+                    "model.capability": "embedding",
+                    "model.name": request.model or self._model,
+                    "model.attempt": attempt,
+                },
+            ) as span:
+                try:
+                    response = await self._client.post(
+                        f"{self._base_url}/embeddings",
+                        headers={"Authorization": f"Bearer {self._api_key}"},
+                        json=payload,
+                    )
+                except httpx.HTTPError as exc:
+                    network_error = exc
+                    if span is not None:
+                        span.set_attributes(
+                            {
+                                "model.attempt.outcome": "network_error",
+                                "model.attempt.retryable": True,
+                                "model.attempt.error_type": type(exc).__name__,
+                                "model.attempt.latency_ms": int(
+                                    (time.perf_counter() - request_started) * 1000
+                                ),
+                            }
+                        )
+                else:
+                    retryable = _is_retryable(response.status_code)
+                    if span is not None:
+                        span.set_attributes(
+                            {
+                                "model.attempt.status_code": response.status_code,
+                                "model.attempt.retryable": retryable,
+                                "model.attempt.outcome": (
+                                    "retryable_failure"
+                                    if retryable
+                                    else "rejected"
+                                    if response.status_code >= 400
+                                    else "response_received"
+                                ),
+                                "model.attempt.latency_ms": int(
+                                    (time.perf_counter() - request_started) * 1000
+                                ),
+                            }
+                        )
+            if response is None:
+                if network_error is None:
+                    raise RuntimeError(
+                        "Embedding request ended without a response or network error"
+                    )
+                last_error = EmbeddingCallError(
+                    f"网络异常：{network_error}", retryable=True, attempt_count=attempt
                 )
-            except httpx.HTTPError as exc:
-                last_error = EmbeddingCallError(f"网络异常：{exc}", retryable=True)
                 await self._backoff(attempt)
                 continue
 
@@ -125,6 +181,7 @@ class SiliconFlowEmbeddingProvider:
                     f"服务端可重试错误：{response.status_code}",
                     retryable=True,
                     status=response.status_code,
+                    attempt_count=attempt,
                 )
                 await self._backoff(attempt)
                 continue
@@ -134,17 +191,26 @@ class SiliconFlowEmbeddingProvider:
                     _describe_failure(response),
                     retryable=False,
                     status=response.status_code,
+                    attempt_count=attempt,
                 )
 
             return self._parse(
-                response, request=request, latency_ms=int((time.perf_counter() - started) * 1000)
+                response,
+                request=request,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                attempt_count=attempt,
             )
 
         raise last_error or EmbeddingCallError("调用失败且无详细错误", retryable=True)
 
     # ------------------------------------------------------------------ 内部
     def _parse(
-        self, response: httpx.Response, *, request: EmbeddingRequest, latency_ms: int
+        self,
+        response: httpx.Response,
+        *,
+        request: EmbeddingRequest,
+        latency_ms: int,
+        attempt_count: int,
     ) -> EmbeddingResponse:
         try:
             body: Any = response.json()
@@ -155,12 +221,15 @@ class SiliconFlowEmbeddingProvider:
             vectors = tuple(tuple(float(value) for value in item["embedding"]) for item in ordered)
             usage_raw: Any = body.get("usage") or {}
         except (KeyError, TypeError, ValueError) as exc:
-            raise EmbeddingCallError(f"响应格式异常：{exc}", retryable=False) from exc
+            raise EmbeddingCallError(
+                f"响应格式异常：{exc}", retryable=False, attempt_count=attempt_count
+            ) from exc
 
         if len(vectors) != len(request.inputs):
             raise EmbeddingCallError(
                 f"向量条数与输入不符：{len(vectors)} != {len(request.inputs)}",
                 retryable=False,
+                attempt_count=attempt_count,
             )
 
         dimension = len(vectors[0]) if vectors else self._dimension
@@ -175,6 +244,7 @@ class SiliconFlowEmbeddingProvider:
                 )
             ),
             latency_ms=latency_ms,
+            attempt_count=attempt_count,
         )
 
     async def _backoff(self, attempt: int) -> None:
@@ -200,6 +270,7 @@ class SiliconFlowRerankerProvider:
         base_backoff_seconds: float = 0.5,
         client: httpx.AsyncClient | None = None,
         sleep: Sleeper | None = None,
+        tracer: Tracer | None = None,
     ) -> None:
         if not api_key:
             raise ValueError("缺少硅基流动 API Key")
@@ -210,14 +281,15 @@ class SiliconFlowRerankerProvider:
         self._base_backoff = base_backoff_seconds
         self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
         self._sleep: Sleeper = sleep or asyncio.sleep
+        self._tracer = tracer
 
     @property
     def model_id(self) -> str:
         return self._model
 
-    async def rerank(self, request: RerankRequest) -> tuple[RerankHit, ...]:
+    async def rerank(self, request: RerankRequest) -> RerankResponse:
         if not request.documents:
-            return ()
+            return RerankResponse(hits=(), attempt_count=0)
 
         payload: dict[str, Any] = {
             "model": request.model or self._model,
@@ -232,14 +304,63 @@ class SiliconFlowRerankerProvider:
 
         while attempt <= self._max_retries:
             attempt += 1
-            try:
-                response = await self._client.post(
-                    f"{self._base_url}/rerank",
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                    json=payload,
+            request_started = time.perf_counter()
+            response: httpx.Response | None = None
+            network_error: httpx.HTTPError | None = None
+            with observe_span(
+                self._tracer,
+                "model.provider_attempt",
+                {
+                    "model.provider": "siliconflow",
+                    "model.capability": "rerank",
+                    "model.name": request.model or self._model,
+                    "model.attempt": attempt,
+                },
+            ) as span:
+                try:
+                    response = await self._client.post(
+                        f"{self._base_url}/rerank",
+                        headers={"Authorization": f"Bearer {self._api_key}"},
+                        json=payload,
+                    )
+                except httpx.HTTPError as exc:
+                    network_error = exc
+                    if span is not None:
+                        span.set_attributes(
+                            {
+                                "model.attempt.outcome": "network_error",
+                                "model.attempt.retryable": True,
+                                "model.attempt.error_type": type(exc).__name__,
+                                "model.attempt.latency_ms": int(
+                                    (time.perf_counter() - request_started) * 1000
+                                ),
+                            }
+                        )
+                else:
+                    retryable = _is_retryable(response.status_code)
+                    if span is not None:
+                        span.set_attributes(
+                            {
+                                "model.attempt.status_code": response.status_code,
+                                "model.attempt.retryable": retryable,
+                                "model.attempt.outcome": (
+                                    "retryable_failure"
+                                    if retryable
+                                    else "rejected"
+                                    if response.status_code >= 400
+                                    else "response_received"
+                                ),
+                                "model.attempt.latency_ms": int(
+                                    (time.perf_counter() - request_started) * 1000
+                                ),
+                            }
+                        )
+            if response is None:
+                if network_error is None:
+                    raise RuntimeError("Rerank request ended without a response or network error")
+                last_error = RerankCallError(
+                    f"网络异常：{network_error}", retryable=True, attempt_count=attempt
                 )
-            except httpx.HTTPError as exc:
-                last_error = RerankCallError(f"网络异常：{exc}", retryable=True)
                 await self._backoff(attempt)
                 continue
 
@@ -248,6 +369,7 @@ class SiliconFlowRerankerProvider:
                     f"服务端可重试错误：{response.status_code}",
                     retryable=True,
                     status=response.status_code,
+                    attempt_count=attempt,
                 )
                 await self._backoff(attempt)
                 continue
@@ -257,18 +379,23 @@ class SiliconFlowRerankerProvider:
                     _describe_failure(response),
                     retryable=False,
                     status=response.status_code,
+                    attempt_count=attempt,
                 )
 
-            return self._parse(response, request=request)
+            return self._parse(response, request=request, attempt_count=attempt)
 
         raise last_error or RerankCallError("调用失败且无详细错误", retryable=True)
 
-    def _parse(self, response: httpx.Response, *, request: RerankRequest) -> tuple[RerankHit, ...]:
+    def _parse(
+        self, response: httpx.Response, *, request: RerankRequest, attempt_count: int
+    ) -> RerankResponse:
         try:
             body: Any = response.json()
             results = body["results"]
         except (KeyError, TypeError, ValueError) as exc:
-            raise RerankCallError(f"响应格式异常：{exc}", retryable=False) from exc
+            raise RerankCallError(
+                f"响应格式异常：{exc}", retryable=False, attempt_count=attempt_count
+            ) from exc
 
         # 供应商返回的是下标，不是 id。越界直接丢弃而不是抛错：
         # 一条脏结果不该让整次检索失败。
@@ -278,10 +405,12 @@ class SiliconFlowRerankerProvider:
                 index = int(item["index"])
                 score = float(item["relevance_score"])
             except (KeyError, TypeError, ValueError) as exc:
-                raise RerankCallError(f"响应格式异常：{exc}", retryable=False) from exc
+                raise RerankCallError(
+                    f"响应格式异常：{exc}", retryable=False, attempt_count=attempt_count
+                ) from exc
             if 0 <= index < len(request.documents):
                 hits.append(RerankHit(doc_id=request.documents[index].doc_id, score=score))
-        return tuple(hits)
+        return RerankResponse(hits=tuple(hits), attempt_count=attempt_count)
 
     async def _backoff(self, attempt: int) -> None:
         if attempt > self._max_retries:

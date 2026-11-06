@@ -322,3 +322,34 @@ async def test_commitment_query_does_not_cross_conversation_scope() -> None:
     assert result is not None
     assert result.action == "commitment_none_found"
     assert "小王" not in result.reply
+
+
+async def test_commitment_source_references_match_open_prompt_records() -> None:
+    repository = FakeCommitmentRepository(
+        rows=[
+            Commitment(
+                commitment_id="commitment-1",
+                tenant_id="t1",
+                workspace_id=None,
+                conversation_id="current-group",
+                created_by_identity_id="identity:wxid_author",
+                created_by_channel_user_id="wxid_author",
+                debtor_channel_user_id="wxid_other",
+                debtor_label="小王",
+                creditor_channel_user_id="wxid_author",
+                creditor_label="发起人",
+                obligation="一顿饭",
+                source_message_id="current-group:1",
+                source_quote="记一下：小王欠我：一顿饭",
+                status=CommitmentStatus.OPEN,
+                requested_at=NOW,
+                confirmed_at=NOW,
+            )
+        ]
+    )
+
+    refs = await memory(repository).source_references(
+        tenant_id="t1", conversation_id="current-group"
+    )
+
+    assert refs == ("commitment:commitment-1", "msg:current-group:1")

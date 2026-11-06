@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from typing import Any, cast
 
 import structlog
-from sqlalchemy import delete, exists, func, or_, select, text, tuple_, update
+from sqlalchemy import delete, exists, func, or_, select, text, true, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.elements import ColumnElement
 
 from nexus.modules.conversation.application.episode_memory import _text
 from nexus.modules.conversation.application.ports import HistoryMessage, PendingMessage
@@ -30,6 +33,41 @@ from nexus.shared.application.pricing import pricing_for
 from nexus.shared.domain.errors import InvalidValueError
 
 LOGGER = structlog.get_logger(__name__)
+
+
+async def _lock_subject(session: AsyncSession, *, tenant_id: str, subject_identity_id: str) -> None:
+    key = f"{len(tenant_id)}:{tenant_id}{subject_identity_id}"
+    await session.execute(
+        select(
+            func.pg_advisory_xact_lock(func.hashtext("nexus.episode.subject"), func.hashtext(key))
+        )
+    )
+
+
+def episode_sources_available() -> ColumnElement[bool]:
+    contributing_source = (
+        select(EpisodeSourceRow.message_id)
+        .where(
+            EpisodeSourceRow.episode_id == EpisodeRow.episode_id,
+            EpisodeSourceRow.message_id == EpisodeSourceBlockRow.message_id,
+        )
+        .correlate(EpisodeRow, EpisodeSourceBlockRow)
+        .exists()
+    )
+    return ~(
+        select(EpisodeSourceBlockRow.message_id)
+        .where(
+            EpisodeSourceBlockRow.tenant_id == EpisodeRow.tenant_id,
+            EpisodeSourceBlockRow.reason_code != "private",
+            or_(
+                EpisodeSourceBlockRow.message_id == EpisodeRow.source_message_id,
+                EpisodeSourceBlockRow.message_id == EpisodeRow.context_message_id,
+                contributing_source,
+            ),
+        )
+        .correlate(EpisodeRow)
+        .exists()
+    )
 
 
 def _episode(row: EpisodeRow) -> Episode:
@@ -86,6 +124,11 @@ class SqlEpisodeStore:
 
     async def save(self, episode: Episode, *, now: datetime) -> None:
         async with self._factory() as session:
+            await _lock_subject(
+                session,
+                tenant_id=episode.tenant_id,
+                subject_identity_id=episode.subject_identity_id,
+            )
             # Serialize per conversation with privacy changes; never race a secret declaration.
             conversation = await session.scalar(
                 select(ConversationRow)
@@ -142,6 +185,10 @@ class SqlEpisodeStore:
                     )
                 ):
                     raise InvalidValueError("Episode answer context is not earlier source evidence")
+                context_block = await session.get(EpisodeSourceBlockRow, context.message_id)
+                if context_block is not None and context_block.reason_code != "private":
+                    LOGGER.warning("episode.context_blocked", message_id=context.message_id)
+                    return
             private = episode.visibility is EpisodeVisibility.PRIVATE or await session.scalar(
                 select(
                     exists().where(
@@ -221,12 +268,23 @@ class SqlEpisodeStore:
                     vector="[" + ",".join(str(value) for value in response.vectors[0]) + "]",
                     hash=hashlib.sha256(episode.text.encode()).hexdigest()[:32],
                 )
-                # Recheck the live row under lock: a concurrent forget must not recreate its vector.
+                conversation = await session.scalar(
+                    select(ConversationRow.conversation_id)
+                    .where(
+                        ConversationRow.conversation_id == episode.conversation_id,
+                        ConversationRow.tenant_id == episode.tenant_id,
+                    )
+                    .with_for_update()
+                )
+                if conversation is None:
+                    raise InvalidValueError("Episode index conversation is outside tenant scope")
                 if (
                     await session.scalar(
                         select(EpisodeRow.episode_id)
                         .where(
                             EpisodeRow.episode_id == episode.episode_id,
+                            EpisodeRow.tenant_id == episode.tenant_id,
+                            episode_sources_available(),
                         )
                         .with_for_update()
                     )
@@ -278,6 +336,7 @@ class SqlEpisodeStore:
             )
             .exists(),
             EpisodeRow.expires_at > item.occurred_at,
+            episode_sources_available(),
             or_(
                 EpisodeRow.visibility == "public",
                 (EpisodeRow.subject_channel_user_id == item.sender_channel_user_id)
@@ -333,6 +392,12 @@ class SqlEpisodeStore:
                             "< (:at, :seq, :message_id) AND p.expires_at > :at "
                             "AND (p.visibility='public' OR "
                             "(:direct AND p.subject_channel_user_id=:requester)) "
+                            "AND NOT EXISTS (SELECT 1 FROM episode_source_blocks b "
+                            "WHERE b.tenant_id=p.tenant_id AND b.reason_code <> 'private' AND "
+                            "(b.message_id=p.source_message_id OR "
+                            "b.message_id=p.context_message_id "
+                            "OR EXISTS (SELECT 1 FROM episode_sources s "
+                            "WHERE s.episode_id=p.episode_id AND s.message_id=b.message_id))) "
                             "AND e.model_id=:model AND e.model_revision=:revision "
                             "ORDER BY e.embedding <=> CAST(:q AS vector) LIMIT 20"
                         ),
@@ -479,6 +544,22 @@ class SqlEpisodeStore:
 
     async def cleanup(self, *, tenant_id: str, channel_instance_id: str, now: datetime) -> int:
         async with self._factory() as session:
+            candidates = (
+                await session.execute(
+                    select(EpisodeRow.episode_id, EpisodeRow.subject_identity_id)
+                    .where(
+                        EpisodeRow.tenant_id == tenant_id,
+                        EpisodeRow.channel_instance_id == channel_instance_id,
+                        EpisodeRow.expires_at <= now,
+                    )
+                    .order_by(EpisodeRow.expires_at, EpisodeRow.episode_id)
+                    .limit(200)
+                )
+            ).all()
+            for subject_identity_id in sorted({row.subject_identity_id for row in candidates}):
+                await _lock_subject(
+                    session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
+                )
             rows = (
                 await session.scalars(
                     select(EpisodeRow)
@@ -486,13 +567,13 @@ class SqlEpisodeStore:
                         EpisodeRow.tenant_id == tenant_id,
                         EpisodeRow.channel_instance_id == channel_instance_id,
                         EpisodeRow.expires_at <= now,
+                        EpisodeRow.episode_id.in_([row.episode_id for row in candidates]),
                     )
-                    .order_by(EpisodeRow.expires_at)
-                    .limit(200)
+                    .order_by(EpisodeRow.expires_at, EpisodeRow.episode_id)
                     .with_for_update()
                 )
             ).all()
-            count = await self._remove(session, rows, tenant=tenant_id, reason="expired")
+            count, _ = await self._remove(session, rows, tenant=tenant_id, reason="expired")
             await session.commit()
         if count:
             LOGGER.info("episode.expired", count=count)
@@ -505,22 +586,85 @@ class SqlEpisodeStore:
         subject_identity_id: str,
         predicates: Sequence[str],
     ) -> int:
-        if predicates and "episode" not in predicates:
-            return 0
-        async with self._factory() as session:
-            rows = (
-                await session.scalars(
-                    select(EpisodeRow)
-                    .where(
-                        EpisodeRow.tenant_id == tenant_id,
-                        EpisodeRow.subject_identity_id == subject_identity_id,
-                    )
-                    .with_for_update()
-                )
-            ).all()
-            count = await self._remove(session, rows, tenant=tenant_id, reason="forgotten")
-            await session.commit()
+        count, _ = await self.forget_with_counts(
+            tenant_id=tenant_id,
+            subject_identity_id=subject_identity_id,
+            predicates=predicates,
+            source_message_ids=(),
+            fragments=(),
+        )
         return count
+
+    async def forget_with_counts(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        source_message_ids: Sequence[str],
+        fragments: Sequence[str],
+    ) -> tuple[int, int]:
+        cleaned = tuple(fragment.strip() for fragment in fragments if fragment.strip())
+        all_episodes = not predicates or "episode" in predicates
+        if not all_episodes and not source_message_ids and not cleaned:
+            return (0, 0)
+        async with self._factory() as session:
+            await _lock_subject(
+                session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
+            )
+            sources = list(
+                (
+                    await session.scalars(
+                        select(MessageRow.message_id)
+                        .join(
+                            ConversationRow,
+                            ConversationRow.conversation_id == MessageRow.conversation_id,
+                        )
+                        .where(
+                            ConversationRow.tenant_id == tenant_id,
+                            MessageRow.message_id.in_(source_message_ids),
+                        )
+                    )
+                ).all()
+            )
+            terms: list[ColumnElement[bool]] = [
+                EpisodeRow.quote.contains(fragment, autoescape=True)
+                | EpisodeRow.context_quote.contains(fragment, autoescape=True)
+                for fragment in cleaned
+            ]
+            if sources:
+                terms.extend(
+                    [
+                        EpisodeRow.source_message_id.in_(sources),
+                        EpisodeRow.context_message_id.in_(sources),
+                        select(EpisodeSourceRow.message_id)
+                        .where(
+                            EpisodeSourceRow.episode_id == EpisodeRow.episode_id,
+                            EpisodeSourceRow.message_id.in_(sources),
+                        )
+                        .exists(),
+                    ]
+                )
+            rows = (
+                (
+                    await session.scalars(
+                        select(EpisodeRow)
+                        .where(
+                            EpisodeRow.tenant_id == tenant_id,
+                            EpisodeRow.subject_identity_id == subject_identity_id,
+                            or_(*terms) if not all_episodes else true(),
+                        )
+                        .order_by(EpisodeRow.episode_id)
+                        .with_for_update()
+                    )
+                ).all()
+                if all_episodes or terms
+                else []
+            )
+            await self._block(session, sources, tenant=tenant_id, reason="forgotten")
+            counts = await self._remove(session, rows, tenant=tenant_id, reason="forgotten")
+            await session.commit()
+        return counts
 
     async def _remove(
         self,
@@ -529,10 +673,10 @@ class SqlEpisodeStore:
         *,
         tenant: str,
         reason: str,
-    ) -> int:
+    ) -> tuple[int, int]:
         ids = [row.episode_id for row in rows]
         if not ids:
-            return 0
+            return (0, 0)
         sources = (
             await session.scalars(
                 select(EpisodeSourceRow.message_id).where(
@@ -559,18 +703,21 @@ class SqlEpisodeStore:
         ).all()
         sources = [*sources, *derived]
         await self._block(session, sources, tenant=tenant, reason=reason)
-        await session.execute(
-            text(
-                "DELETE FROM embeddings WHERE tenant_id=:t AND "
-                "((object_type='episode' AND object_id=ANY(CAST(:ids AS text[]))) "
-                "OR (object_type='message' AND object_id=ANY(CAST(:sources AS text[]))))"
+        result = cast(
+            CursorResult[Any],
+            await session.execute(
+                text(
+                    "DELETE FROM embeddings WHERE tenant_id=:t AND "
+                    "((object_type='episode' AND object_id=ANY(CAST(:ids AS text[]))) "
+                    "OR (object_type='message' AND object_id=ANY(CAST(:sources AS text[]))))"
+                ),
+                {"t": tenant, "ids": ids, "sources": list(sources)},
             ),
-            {"t": tenant, "ids": ids, "sources": list(sources)},
         )
         await session.execute(
             delete(EpisodeRow).where(EpisodeRow.episode_id.in_(ids), EpisodeRow.tenant_id == tenant)
         )
-        return len(ids)
+        return (len(ids), int(result.rowcount or 0))
 
     @staticmethod
     async def _block(

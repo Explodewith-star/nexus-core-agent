@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from typing import Protocol
 
 from nexus.modules.knowledge.domain.commitment import Commitment
@@ -47,34 +48,58 @@ class FactRepository(Protocol):
         """只含 ACTIVE 与 RETRACTED；SUPERSEDED 属于历史，渲染时用不到。"""
         ...
 
-    async def save(
+    async def source_invalidated(self, *, tenant_id: str, source_message_id: str) -> bool:
+        """Return whether this source has a content-free correction/forget fence."""
+        ...
+
+    async def is_correction_message(self, *, tenant_id: str, message_id: str) -> bool:
+        """Return whether this message is the explicit correction source for any fence."""
+        ...
+
+    async def invalidate_source(
         self,
         *,
         tenant_id: str,
-        workspace_id: str | None,
-        records: Sequence[FactRecord],
-    ) -> None:
-        """按 ``fact_id`` UPSERT。
-
-        取代是把旧记录标 SUPERSEDED + 插一条新记录，所以这里要能同时写
-        两种状态的行，不能只 "insert new"。
-        """
+        subject_identity_id: str,
+        source_message_id: str,
+        correction_message_id: str | None,
+        reason_code: str,
+        at: datetime,
+    ) -> int:
+        """Invalidate facts sourced from exactly one message and prevent its replay."""
         ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class MemoryCandidateWrite:
+    candidate: MemoryCandidate
+    validation: ValidationResult
+    resulting_fact_id: str | None
+
+
+class ObservationCommitStatus(StrEnum):
+    COMMITTED = "committed"
+    SOURCE_INVALIDATED = "source_invalidated"
+    LEDGER_CHANGED = "ledger_changed"
 
 
 class MemoryCandidateRepository(Protocol):
     """候选审计流。**每条候选都要落库，含被拒的**。"""
 
-    async def add(
+    async def commit_observation(
         self,
         *,
         tenant_id: str,
         workspace_id: str | None,
-        candidate: MemoryCandidate,
-        validation: ValidationResult,
+        subject_identity_id: str,
+        source_message_id: str,
+        expected_ledger: FactLedger,
+        records: Sequence[FactRecord],
+        candidates: Sequence[MemoryCandidateWrite],
         validated_at: datetime,
-        resulting_fact_id: str | None,
-    ) -> None: ...
+    ) -> ObservationCommitStatus:
+        """Atomically validate the source and ledger, then write facts and candidates."""
+        ...
 
 
 class CommitmentRepository(Protocol):
@@ -140,10 +165,11 @@ class ForgetStore(Protocol):
 
 @dataclass(frozen=True, kw_only=True)
 class ForgotFacts:
-    """已删事实的坐标。删完之后仍需用它去清向量索引。"""
+    """已删事实和持久来源坐标，用于清理派生记忆和向量。"""
 
     fact_ids: tuple[str, ...] = ()
     values: tuple[str, ...] = ()
+    source_message_ids: tuple[str, ...] = ()
 
     @property
     def count(self) -> int:
@@ -163,14 +189,21 @@ class PendingForget:
     request: ForgetRequest
 
 
+@dataclass(frozen=True, kw_only=True)
+class ForgetRun:
+    request: ForgetRequest
+    previous_status: str
+    completed_targets: tuple[str, ...] = ()
+
+
 class ForgetRequestLog(Protocol):
     """``forget_requests`` 表。**永不删除**——它是"我们确实执行了"的唯一凭证。
-    分三步写而不是一次性写完成态：多存储系统之间没有分布式事务，
-    崩溃时留在 ``pending`` 才是诚实的信号。删除操作是幂等的，重跑安全。
+    分步写而不是一次性写完成态：跨目标没有分布式事务，中断可能留在
+    ``executing``；恢复时缺少完整清理清单的目标必须保留 ``partial``。
 
     状态机::
 
-        awaiting_confirmation → （用户确认）→ pending → completed / partial
+        awaiting_confirmation → （用户确认）→ pending → executing → completed / partial
                               → （取消或超时）→ cancelled
 
     确认态必须落库而不是放进程内存：进程重启后用户回"确认"仍然要能执行，
@@ -194,8 +227,8 @@ class ForgetRequestLog(Protocol):
         """
         ...
 
-    async def load(self, *, request_id: int) -> ForgetRequest | None:
-        """读回请求。确认后执行时用**同一行**，不另起一条。"""
+    async def begin(self, *, request_id: int, tenant_id: str) -> ForgetRun | None:
+        """以租户隔离、排他地开始待执行或部分失败的请求。"""
         ...
 
     async def find_pending(
@@ -204,6 +237,16 @@ class ForgetRequestLog(Protocol):
         """最近一条等待确认的请求（含 ``requested_at``，用于判断是否过期）。"""
         ...
 
-    async def mark_targets(self, *, request_id: int, completed: Sequence[str]) -> None: ...
+    async def transition_confirmation(
+        self, *, request_id: int, tenant_id: str, status: str, at: datetime
+    ) -> bool:
+        """只允许尚未处理的确认请求进入 pending 或 cancelled。"""
+        ...
 
-    async def close(self, *, request_id: int, status: str, at: datetime) -> None: ...
+    async def mark_targets(
+        self, *, request_id: int, tenant_id: str, completed: Sequence[str]
+    ) -> None: ...
+
+    async def close(
+        self, *, request_id: int, tenant_id: str, status: str, at: datetime
+    ) -> None: ...

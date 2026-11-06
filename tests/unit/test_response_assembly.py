@@ -100,6 +100,22 @@ def test_sendable_produces_reply_action() -> None:
     assert response.content_parts[0].root.text == "先清日志再扩容。"
 
 
+def test_fenced_sendable_response_marks_channel_preflight_required() -> None:
+    response = build_response(
+        outcome=sendable_outcome(),
+        context=context(
+            memory_source_fence_required=True,
+            memory_source_refs=("msg:m1", "fact:f1", "episode:e1"),
+        ),
+        usage=USAGE,
+    )
+
+    assert response.ext == {
+        "memory_source_fence_required": True,
+        "memory_source_refs": ["msg:m1", "fact:f1", "episode:e1"],
+    }
+
+
 def test_silenced_produces_no_reply_without_disclosure() -> None:
     response = build_response(outcome=silenced_outcome(), context=context())
 

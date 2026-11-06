@@ -103,6 +103,33 @@ class Store:
         self.items = []
         return count
 
+    async def forget_with_counts(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        source_message_ids: Sequence[str],
+        fragments: Sequence[str],
+    ) -> tuple[int, int]:
+        related = [
+            item
+            for item in self.items
+            if item.tenant_id == tenant_id
+            and item.subject_identity_id == subject_identity_id
+            and (
+                not predicates
+                or "episode" in predicates
+                or item.source_message_id in source_message_ids
+                or any(
+                    fragment in item.quote or fragment in item.context_quote
+                    for fragment in fragments
+                )
+            )
+        ]
+        self.items = [item for item in self.items if item not in related]
+        return (len(related), 0)
+
 
 class Classifier:
     def __init__(self, *, quote: str = "火锅", days: int = 0, raw: str | None = None) -> None:
@@ -128,6 +155,26 @@ def memory(store: Store, classifier: Classifier) -> EpisodeMemory:
         model="deepseek-flash",
         agent_channel_user_id="agent",
     )
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["[表情]", "[图片]", "[链接]", "[视频]", "[语音]", "[文件]", "[图片] [表情]"],
+)
+async def test_unreadable_placeholders_do_not_call_classifier(body: str) -> None:
+    store, classifier = Store(), Classifier()
+    await memory(store, classifier).observe(message(body), history=[QUESTION], now=NOW)
+    assert classifier.requests == []
+    assert store.usage_calls == 0
+    assert store.items == []
+
+
+async def test_placeholder_with_real_text_keeps_user_evidence() -> None:
+    store, classifier = Store(), Classifier(quote="今晚吃火锅")
+    await memory(store, classifier).observe(message("[图片] 今晚吃火锅"), history=[], now=NOW)
+    assert len(classifier.requests) == 1
+    assert "[图片]" not in classifier.requests[0].messages[-1].content
+    assert "今晚吃火锅" in store.items[0].quote
 
 
 async def test_short_answer_with_question_is_recalled_across_sessions() -> None:

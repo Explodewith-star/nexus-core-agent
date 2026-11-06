@@ -13,10 +13,13 @@ from sqlalchemy.sql.ddl import CreateIndex, CreateTable
 
 # 必须导入，否则 Base.metadata 为空（ORM 模型靠导入注册）
 from nexus.modules.access.infrastructure import models as access_models  # noqa: F401
-from nexus.modules.conversation.infrastructure import models  # noqa: F401
+from nexus.modules.conversation.infrastructure import (  # noqa: F401
+    models,
+    task_models,
+)
 from nexus.modules.identity.infrastructure import models as identity_models  # noqa: F401
 from nexus.modules.knowledge.infrastructure import models as knowledge_models  # noqa: F401
-from nexus.shared.infra import audit, outbox  # noqa: F401
+from nexus.shared.infra import audit, llm_call_ledger, outbox  # noqa: F401
 from nexus.shared.infra.db import Base
 
 EXPECTED_TABLES = {
@@ -34,12 +37,17 @@ EXPECTED_TABLES = {
     "social_names",
     "social_relationships",
     "social_deliveries",
+    "social_delivery_sources",
+    "conversation_task_lanes",
+    "conversation_tasks",
     # conversation · 心智状态（M1-M6）
     "agent_moods",
     "agent_preferences",
     "relationship_states",
     "agent_thoughts",
     "agent_reflections",
+    "agent_reflection_sources",
+    "agent_preference_sources",
     "nudge_log",
     # access
     "access_roles",
@@ -53,6 +61,7 @@ EXPECTED_TABLES = {
     # knowledge
     "fact_records",
     "memory_candidates",
+    "memory_source_invalidations",
     "commitment_records",
     "forget_requests",
     "embeddings",
@@ -60,6 +69,7 @@ EXPECTED_TABLES = {
     "audit_log",
     # shared
     "outbox",
+    "llm_calls",
 }
 
 

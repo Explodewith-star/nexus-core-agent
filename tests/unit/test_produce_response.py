@@ -22,7 +22,7 @@ from social_fake import FakeSocial
 
 from nexus.modules.access.api import AccessControl, AccessDecision, Role
 from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
-from nexus.modules.conversation.application.mind import MindService
+from nexus.modules.conversation.application.mind import MindConfig, MindService
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
     EvidenceItem,
@@ -41,6 +41,7 @@ from nexus.modules.conversation.application.reply import (
 from nexus.modules.conversation.application.reply_pipeline import ReplyPipeline
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.evidence import EvidenceKind, EvidenceRef
+from nexus.modules.conversation.domain.mind import Reflection, ReflectionScope
 from nexus.modules.conversation.domain.output_policy import (
     Claim,
     ClaimVerification,
@@ -50,12 +51,14 @@ from nexus.modules.conversation.domain.output_policy import (
 from nexus.modules.conversation.domain.participation import (
     ParticipationConfig,
     ParticipationPolicy,
+    ParticipationReason,
     ParticipationSignal,
 )
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import (
     AgentActed,
     ConversationState,
+    PendingQuestion,
     reduce,
 )
 from nexus.shared.application.llm import (
@@ -68,8 +71,11 @@ from nexus.shared.application.llm import (
 )
 from nexus.shared.application.pricing import pricing_for
 from nexus.shared.application.result import Err, Ok
+from nexus.shared.application.tracing import Tracer
 from nexus.shared.domain.errors import DomainError, NotFoundError
 from nexus.shared.domain.sensitivity import Sensitivity
+from nexus.shared.infra.llm_tracing import TracedLlmProvider
+from nexus.shared.infra.tracing import InMemoryTracer
 
 NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
 EARLIER = datetime(2026, 10, 30, 11, 0, tzinfo=UTC)
@@ -99,6 +105,225 @@ async def test_group_pause_is_persistent_audited_and_blocks_new_handler_without_
     result = value_of(await handler(uow, llm).handle(command(group_controls_enabled=True)))
     assert result.sendable and len(llm.requests) == 1
     assert uow.states.rows["conv-1"].group_paused_until == NOW + timedelta(minutes=30)
+
+
+async def test_unanswered_group_question_authorizes_one_bounded_followup_and_is_cleared() -> None:
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState(
+        pending_questions=(
+            PendingQuestion(
+                message_id="question-1",
+                channel_user_id="u1",
+                asked_at=NOW - timedelta(minutes=1),
+            ),
+        )
+    )
+    followup = command(
+        conversation_segments_enabled=True,
+        group_controls_enabled=True,
+        message=IncomingMessage(
+            message_id="followup-1",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+        ),
+        signal=ParticipationSignal(
+            message_id="followup-1",
+            occurred_at=NOW,
+            sender_id="u1",
+            text="接着刚才的问题说",
+        ),
+    )
+
+    result = value_of(await handler(uow, FakeLlm(ok_reply())).handle(followup))
+
+    assert result.sendable
+    assert result.outcome.decision.reason is ParticipationReason.DIRECT_QUESTION
+    assert uow.states.rows["conv-1"].pending_questions == ()
+
+
+async def test_delivered_agent_question_authorizes_same_speaker_group_reply() -> None:
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState(
+        pending_questions=(
+            PendingQuestion(
+                message_id="agent-question",
+                channel_user_id="u1",
+                asked_at=NOW - timedelta(minutes=1),
+            ),
+        )
+    )
+    base = command(
+        conversation_segments_enabled=True,
+        channel_user_id="u1",
+        message=IncomingMessage(
+            message_id="user-answer",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+        ),
+    )
+    direct = replace(
+        base,
+        signal=replace(
+            base.signal,
+            message_id="user-answer",
+            sender_id="u1",
+            mentioned=False,
+            addressed_to_agent=False,
+        ),
+    )
+
+    result = value_of(await handler(uow, FakeLlm(ok_reply())).handle(direct))
+
+    assert result.sendable
+    assert result.outcome.decision.reason is ParticipationReason.DIRECT_QUESTION
+    assert uow.states.rows["conv-1"].pending_questions == ()
+
+
+async def test_expired_or_other_speaker_question_does_not_authorize_a_followup() -> None:
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState(
+        pending_questions=(
+            PendingQuestion(
+                message_id="expired-question",
+                channel_user_id="u1",
+                asked_at=NOW - timedelta(minutes=11),
+            ),
+            PendingQuestion(
+                message_id="other-question",
+                channel_user_id="u2",
+                asked_at=NOW,
+            ),
+        )
+    )
+    followup = command(
+        conversation_segments_enabled=True,
+        message=IncomingMessage(
+            message_id="followup-1",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+        ),
+        signal=ParticipationSignal(
+            message_id="followup-1",
+            occurred_at=NOW,
+            sender_id="u1",
+            text="再问一句",
+        ),
+    )
+    llm = FakeLlm(ok_reply())
+
+    result = value_of(await handler(uow, llm).handle(followup))
+
+    assert not result.sendable
+    assert result.outcome.decision.reason is ParticipationReason.NO_SIGNAL
+    assert not llm.requests
+    assert {q.message_id for q in uow.states.rows["conv-1"].pending_questions} == {
+        "expired-question",
+        "other-question",
+    }
+
+
+async def test_conversation_segment_followup_is_off_by_default() -> None:
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState(
+        pending_questions=(
+            PendingQuestion(
+                message_id="question-1",
+                channel_user_id="u1",
+                asked_at=NOW - timedelta(minutes=1),
+            ),
+        )
+    )
+    followup = command(
+        message=IncomingMessage(
+            message_id="followup-1",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+        ),
+        signal=ParticipationSignal(
+            message_id="followup-1",
+            occurred_at=NOW,
+            sender_id="u1",
+            text="接着刚才的问题说",
+        ),
+    )
+    llm = FakeLlm(ok_reply())
+
+    result = value_of(await handler(uow, llm).handle(followup))
+
+    assert not result.sendable
+    assert result.outcome.decision.reason is ParticipationReason.NO_SIGNAL
+    assert not llm.requests
+
+
+async def test_group_pause_blocks_a_nonexplicit_pending_question_followup() -> None:
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState(
+        group_paused_until=NOW + timedelta(minutes=10),
+        pending_questions=(
+            PendingQuestion(
+                message_id="question-1",
+                channel_user_id="u1",
+                asked_at=NOW - timedelta(minutes=1),
+            ),
+        ),
+    )
+    followup = command(
+        conversation_segments_enabled=True,
+        message=IncomingMessage(
+            message_id="followup-1",
+            sender_channel_user_id="u1",
+            occurred_at=NOW,
+        ),
+        signal=ParticipationSignal(
+            message_id="followup-1",
+            occurred_at=NOW,
+            sender_id="u1",
+            text="接着刚才的问题说",
+        ),
+        group_controls_enabled=True,
+    )
+    llm = FakeLlm(ok_reply())
+
+    result = value_of(await handler(uow, llm).handle(followup))
+
+    assert not result.sendable
+    assert result.outcome.decision.reason is ParticipationReason.GROUP_PAUSED
+    assert not llm.requests
+
+
+@pytest.mark.parametrize(
+    ("forced_reply", "nudged"),
+    (("系统模板", False), ("嗯，我在听", True)),
+)
+async def test_template_and_nudge_replies_do_not_clear_question_obligations(
+    forced_reply: str,
+    nudged: bool,
+) -> None:
+    uow = FakeUnitOfWork()
+    unanswered = PendingQuestion(
+        message_id="question-1",
+        channel_user_id="u1",
+        asked_at=NOW - timedelta(minutes=1),
+    )
+    uow.states.rows["conv-1"] = ConversationState(pending_questions=(unanswered,))
+    signal = ParticipationSignal(
+        message_id="m1",
+        occurred_at=NOW,
+        sender_id="u1",
+        text=None,
+        nudged=nudged,
+    )
+    subject = command(
+        conversation_segments_enabled=True,
+        forced_reply=forced_reply,
+        signal=signal,
+        system_action_code="nudge_reply" if nudged else "admin_confirmation",
+    )
+
+    result = value_of(await handler(uow, FakeLlm(ok_reply())).handle(subject))
+
+    assert result.sendable
+    assert uow.states.rows["conv-1"].pending_questions == (unanswered,)
 
 
 async def test_explicit_resume_clears_only_current_group_without_llm() -> None:
@@ -234,6 +459,118 @@ async def test_picture_generation_and_verification_share_original_and_account_al
     assert uow.actions.rows[0].cost_micro_usd == pricing_for("deepseek-flash", NOW).cost_micro_usd(
         result.outcome.draft.usage
     )
+
+
+async def test_source_preflight_metadata_is_persisted_with_response() -> None:
+    uow = FakeUnitOfWork()
+    generator = SequenceLlm([ok_reply("这是基于当前来源生成的回复。")])
+
+    result = value_of(
+        await handler(uow, generator).handle(
+            command(
+                memory_source_fence_required=True,
+                memory_source_refs=("msg:source-a", "fact:fact-a", "episode:episode-a"),
+            )
+        )
+    )
+
+    assert result.sendable
+    assert uow.outbox.rows[0].payload["ext"] == {
+        "memory_source_fence_required": True,
+        "memory_source_refs": ["msg:source-a", "fact:fact-a", "episode:episode-a"],
+    }
+
+
+async def test_source_fence_suppresses_untracked_private_reflections() -> None:
+    uow = FakeUnitOfWork()
+    uow.reflections.rows.append(
+        Reflection(
+            insight="untracked private reflection",
+            confidence=0.5,
+            created_at=NOW,
+            scope=ReflectionScope.PERSON,
+        )
+    )
+    base = command(memory_source_fence_required=True, channel_user_id="u1")
+    direct = replace(base, signal=replace(base.signal, is_direct_message=True))
+
+    result = value_of(
+        await handler(
+            uow,
+            FakeLlm(ok_reply()),
+            mind=MindService(
+                MindConfig(
+                    enabled=True,
+                    agent_id="agent",
+                    allow_untracked_reflections=False,
+                )
+            ),
+        ).handle(direct)
+    )
+
+    assert result.sendable
+    assert uow.reflections.recent_calls == 1
+    assert uow.reflections.rows[0].source_message_ids == ()
+
+
+async def test_reflection_source_ids_are_carried_to_send_preflight() -> None:
+    uow = FakeUnitOfWork()
+    uow.reflections.rows.append(
+        Reflection(
+            insight="supported private reflection",
+            confidence=0.5,
+            created_at=NOW,
+            scope=ReflectionScope.PERSON,
+            source_message_ids=("reflection-source",),
+        )
+    )
+    base = command(
+        memory_source_fence_required=True,
+        channel_user_id="u1",
+    )
+    direct = replace(base, signal=replace(base.signal, is_direct_message=True))
+
+    result = value_of(
+        await handler(
+            uow,
+            FakeLlm(ok_reply()),
+            mind=MindService(
+                MindConfig(
+                    enabled=True,
+                    agent_id="agent",
+                    allow_untracked_reflections=False,
+                )
+            ),
+        ).handle(direct)
+    )
+
+    assert result.sendable
+    assert uow.outbox.rows[0].payload["ext"]["memory_source_refs"] == ["msg:reflection-source"]
+
+
+async def test_unfenced_direct_responses_keep_reflections() -> None:
+    uow = FakeUnitOfWork()
+    uow.reflections.rows.append(
+        Reflection(
+            insight="existing private reflection",
+            confidence=0.5,
+            created_at=NOW,
+            scope=ReflectionScope.PERSON,
+        )
+    )
+    base = command(channel_user_id="u1")
+    direct = replace(base, signal=replace(base.signal, is_direct_message=True))
+
+    result = value_of(
+        await handler(
+            uow,
+            FakeLlm(ok_reply()),
+            mind=MindService(MindConfig(enabled=True, agent_id="agent")),
+        ).handle(direct)
+    )
+
+    assert result.sendable
+    assert uow.reflections.recent_calls == 1
 
 
 async def test_picture_verification_failure_never_sends_unverified_draft() -> None:
@@ -471,9 +808,22 @@ class FakeThoughts:
 @dataclass
 class FakeReflections:
     rows: list[Any] = field(default_factory=list)
+    recent_calls: int = 0
 
-    async def recent(self, *, agent_id: str, subject_id: str, limit: int) -> list[Any]:
-        return self.rows[:limit]
+    async def recent(
+        self,
+        *,
+        agent_id: str,
+        subject_id: str,
+        limit: int,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> list[Any]:
+        self.recent_calls += 1
+        rows = [row for row in self.rows if not require_sources or row.source_message_ids]
+        return rows[:limit]
 
     async def add(
         self,
@@ -572,6 +922,7 @@ def handler(
     social_enabled: bool = False,
     developer_public: bool = False,
     mind: MindService | None = None,
+    tracer: Tracer | None = None,
 ) -> ProduceResponseHandler:
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(
@@ -590,7 +941,61 @@ def handler(
         developer_public=developer_public,
         agent_channel_user_id="agent",
         mind=mind,
+        tracer=tracer,
     )
+
+
+async def test_production_trace_separates_generation_verification_and_real_commit() -> None:
+    tracer = InMemoryTracer()
+    uow = FakeUnitOfWork()
+    generator = TracedLlmProvider(
+        FakeLlm(ok_reply()), tracer, FixedClock(), purpose="reply_generation"
+    )
+    verifier = TracedLlmProvider(
+        FakeLlm('{"claims": []}'), tracer, FixedClock(), purpose="claim_verification"
+    )
+    result = value_of(
+        await handler(
+            uow,
+            generator,
+            claim_extractor=ClaimExtractor(verifier, model="deepseek-flash"),
+            tracer=tracer,
+        ).handle(command())
+    )
+    assert result.sendable and uow.committed
+    names = [span.name for span in tracer.spans]
+    assert names.index("conversation.generate") < names.index("conversation.verify")
+    assert names.index("conversation.verify") < names.index("conversation.commit")
+    root = tracer.named("conversation.produce")[0]
+    assert root.attributes["message_id"] == "m1"
+    assert root.attributes["response_id"] == result.response["response_id"]
+    assert root.attributes["sendable"] is True
+    calls = tracer.named("llm.complete")
+    assert [span.attributes["llm.purpose"] for span in calls] == [
+        "reply_generation",
+        "claim_verification",
+    ]
+    pricing = pricing_for("deepseek-flash", NOW)
+    per_call_usage = LlmUsage(input_tokens=1200, cached_tokens=200, output_tokens=300)
+    assert sum(int(span.attributes["llm.cost_micro_usd"]) for span in calls) == (
+        2 * pricing.cost_micro_usd(per_call_usage)
+    )
+    # Existing action accounting rounds combined usage once, not once per call.
+    assert uow.actions.rows[0].cost_micro_usd == pricing.cost_micro_usd(
+        LlmUsage(input_tokens=2400, cached_tokens=400, output_tokens=600)
+    )
+
+
+async def test_returned_domain_error_is_not_logged_as_success() -> None:
+    tracer = InMemoryTracer()
+    uow = FakeUnitOfWork()
+    original = LlmCallError("synthetic outage", retryable=True)
+    result = await handler(uow, FakeLlm(original), tracer=tracer).handle(command())
+    assert isinstance(result, Err)
+    assert tracer.named("conversation.produce")[0].status == "error"
+    assert tracer.named("conversation.generate")[0].status == "error"
+    assert not tracer.named("conversation.commit")
+    assert not uow.committed
 
 
 def command(**overrides: object) -> ProduceResponseCommand:
@@ -672,6 +1077,31 @@ async def test_social_queue_uses_actual_parts_but_does_not_count_before_delivery
     assert uow.mind.saved_relationships == []
     assert "社交资料" in llm.requests[0].messages[1].content
     assert uow.social.loaded[0].user_id == "u1"
+
+
+async def test_conversation_segment_flag_is_attached_to_delivery_for_question_tracking() -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply("你平时喜欢露营吗？"))
+
+    result = value_of(
+        await handler(uow, llm, social_enabled=True, mind=MindService()).handle(
+            command(
+                channel_user_id="u1",
+                conversation_segments_enabled=True,
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    sender_id="u1",
+                    text="最近去哪里玩了",
+                    is_direct_message=True,
+                    mentioned=True,
+                ),
+            )
+        )
+    )
+
+    assert result.sendable
+    assert uow.social.question_obligation_flags == [True]
 
 
 async def test_social_shadow_does_not_queue_or_count_as_interaction() -> None:

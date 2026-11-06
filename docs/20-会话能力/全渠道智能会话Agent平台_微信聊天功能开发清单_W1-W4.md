@@ -51,6 +51,7 @@ W4 兴趣实现的最终口径见 P1–P5 §12–13。
 | 对谁说 | ✅ 群聊用「成员1/成员2」编号并标明当前发言人；不持久化真实群成员昵称 | W3 §6 |
 | 字数上限 | ✅ 群聊被动 200 / 私聊 400；群聊主动插话单独限 40 | W1-W4 §6、P1–P5 §13 |
 | 拟人节奏 | ✅ `rhythm=natural`、4 字/秒、带抖动、90s 上限 | `channels/.../sender.py` |
+| 句末标点 | ✅ 微信日常短句和普通陈述句不以句号收尾；问号、感叹号、必要省略号按语气保留 | `src/nexus/modules/conversation/application/prompt.py` |
 | 发前硬校验 | ✅ 会话名、聊天输入框身份/真实焦点、内容回读与数据库水位均须确认；失败不降级坐标/OCR 盲输 | `channels/.../sender.py`、vendor `uia_driver.py`（本次焦点修复仅 fake 验证，待安全真机验收） |
 | 评估集 | ✅ 100 条私聊/群聊语料与回归指标 | `scripts/eval_reply.py`、`tests/eval/` |
 

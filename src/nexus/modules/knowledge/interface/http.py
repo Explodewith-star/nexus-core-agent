@@ -84,7 +84,7 @@ def build_router(api: ForgetApi) -> APIRouter:
                 status_code=500,
                 detail={
                     "code": "forget_partial",
-                    "message": "部分目标清理失败，请重试（操作幂等）",
+                    "message": "部分目标清理失败，需人工核验；请勿重复提交新请求",
                     "request_id": body.request_id,
                     "failed_targets": body.failed_targets,
                     **{

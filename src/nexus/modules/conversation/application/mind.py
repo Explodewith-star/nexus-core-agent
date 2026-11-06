@@ -108,6 +108,7 @@ class MindConfig(ValueObject):
     enabled: bool = True
     agent_id: str = "self"
     utc_offset_hours: float = 8.0
+    allow_untracked_reflections: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -124,6 +125,14 @@ class MindSnapshot(ValueObject):
     stonewalled: bool = False
     #: 关系那句人话在 ``load`` 里算好（``explain`` 需要 ``now``）。
     relationship_note: str = ""
+
+    @property
+    def source_message_ids(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(
+                {source_id for item in self.reflections for source_id in item.source_message_ids}
+            )
+        )
 
     def render(self) -> str:
         """渲染成给模型看的一段话。空串表示"没什么好说的"，调用方据此省略整段。"""
@@ -196,6 +205,9 @@ class MindService:
         *,
         channel_user_id: str | None,
         now: datetime,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
         text: str | None = None,
         include_reflections: bool = True,
         relationship_override: Relationship | None = None,
@@ -239,6 +251,10 @@ class MindService:
                     agent_id=self._config.agent_id,
                     subject_id=channel_user_id,
                     limit=REFLECTION_INJECT_LIMIT,
+                    require_sources=not self._config.allow_untracked_reflections,
+                    tenant_id=tenant_id,
+                    channel_type=channel_type,
+                    channel_instance_id=channel_instance_id,
                 )
                 reflections = tuple(found)
 
@@ -411,12 +427,22 @@ class ReflectionWriter:
 
         insights = clean_insights(_parse_insights(response.text))
         for insight in insights:
+            source_message_ids = tuple(
+                sorted(
+                    {
+                        item.message_id
+                        for item in recent
+                        if item.sender_channel_user_id != self._agent_id
+                    }
+                )
+            )
             await uow.reflections.add(
                 Reflection(
                     insight=insight,
                     confidence=0.5,
                     created_at=now,
                     scope=ReflectionScope.PERSON,
+                    source_message_ids=source_message_ids,
                 ),
                 agent_id=self._agent_id,
                 subject_id=channel_user_id,
@@ -472,8 +498,9 @@ class ReflectionRunner:
         agent_id: str,
         recent: Sequence[HistoryMessage],
         transcript: str,
+        raise_on_failure: bool = False,
     ) -> int:
-        """返回新增的反思条数。**任何异常都吞掉**——它是后台动作。"""
+        """Return inserted insights; durable enhancement workers can request propagation."""
         now = self._clock.now()
         try:
             if self._person_messages is not None and channel_user_id:
@@ -497,12 +524,18 @@ class ReflectionRunner:
                     transcript=transcript,
                     now=now,
                 )
+                if isinstance(result, Err):
+                    if raise_on_failure:
+                        raise result.error
+                    return 0
                 if isinstance(result, Ok) and result.value:
                     await uow.commit()
                     return result.value
                 return 0
         except Exception:
             logger.warning("reflection_failed", conversation_id=conversation_id, exc_info=True)
+            if raise_on_failure:
+                raise
             return 0
 
 

@@ -2,27 +2,192 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import datetime
+import hashlib
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from nexus.modules.knowledge.application.ports import ForgotFacts, PendingForget
+from nexus.modules.knowledge.application.ports import (
+    ForgetRun,
+    ForgotFacts,
+    MemoryCandidateWrite,
+    ObservationCommitStatus,
+    PendingForget,
+)
 from nexus.modules.knowledge.domain.commitment import Commitment, CommitmentStatus
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord, FactStatus
 from nexus.modules.knowledge.domain.forget import DEFAULT_TARGETS, ForgetRequest, ForgetTarget
-from nexus.modules.knowledge.domain.memory import MemoryCandidate, SourceKind, TrustLevel
-from nexus.modules.knowledge.domain.validation import ValidationResult, ValidationStatus
+from nexus.modules.knowledge.domain.memory import SourceKind, TrustLevel
+from nexus.modules.knowledge.domain.taxonomy import Predicate, ValueKind, merge_values, value_kind
+from nexus.modules.knowledge.domain.validation import (
+    ValidationReason,
+    ValidationStatus,
+)
 from nexus.modules.knowledge.infrastructure.models import (
     CommitmentRow,
     FactRecordRow,
     ForgetRequestRow,
     MemoryCandidateRow,
+    MemorySourceInvalidationRow,
 )
+from nexus.shared.domain.errors import InvalidValueError
+
+ForgetSourceFence = Callable[[AsyncSession, str, Sequence[str]], Awaitable[None]]
+MemorySourceFence = Callable[[AsyncSession, str, Sequence[str], str], Awaitable[None]]
+
+
+async def _lock_memory_scope(
+    session: AsyncSession, *, namespace: str, tenant_id: str, identifier: str
+) -> None:
+    key = f"{len(tenant_id)}:{tenant_id}{identifier}"
+    await session.execute(
+        select(func.pg_advisory_xact_lock(func.hashtext(namespace), func.hashtext(key)))
+    )
+
+
+async def _lock_subject(session: AsyncSession, *, tenant_id: str, subject_identity_id: str) -> None:
+    await _lock_memory_scope(
+        session,
+        namespace="nexus.knowledge.subject",
+        tenant_id=tenant_id,
+        identifier=subject_identity_id,
+    )
+
+
+async def _lock_source(session: AsyncSession, *, tenant_id: str, source_message_id: str) -> None:
+    await _lock_memory_scope(
+        session,
+        namespace="nexus.knowledge.source",
+        tenant_id=tenant_id,
+        identifier=source_message_id,
+    )
+
+
+async def _source_invalidated(
+    session: AsyncSession, *, tenant_id: str, source_message_id: str
+) -> bool:
+    return bool(
+        await session.scalar(
+            select(
+                select(MemorySourceInvalidationRow.source_message_id)
+                .where(
+                    MemorySourceInvalidationRow.tenant_id == tenant_id,
+                    MemorySourceInvalidationRow.source_message_id == source_message_id,
+                )
+                .exists()
+            )
+        )
+    )
+
+
+async def _load_ledger(
+    session: AsyncSession, *, tenant_id: str, subject_identity_id: str
+) -> FactLedger:
+    blocked_source = (
+        select(MemorySourceInvalidationRow.source_message_id)
+        .where(
+            MemorySourceInvalidationRow.tenant_id == MemoryCandidateRow.tenant_id,
+            MemorySourceInvalidationRow.source_message_id == MemoryCandidateRow.source_message_id,
+        )
+        .correlate(MemoryCandidateRow)
+        .exists()
+    )
+    stmt = (
+        select(FactRecordRow, MemoryCandidateRow.source_message_id)
+        .outerjoin(
+            MemoryCandidateRow,
+            (FactRecordRow.tenant_id == MemoryCandidateRow.tenant_id)
+            & (FactRecordRow.source_candidate_id == MemoryCandidateRow.candidate_id)
+            & (FactRecordRow.subject_identity_id == MemoryCandidateRow.subject_identity_id)
+            & (MemoryCandidateRow.validation_status == ValidationStatus.ACCEPTED.value)
+            & (MemoryCandidateRow.source_message_id.is_not(None))
+            & (MemoryCandidateRow.source_kind == SourceKind.MESSAGE.value)
+            & (MemoryCandidateRow.trust_level == int(TrustLevel.L2_SELF_STATEMENT))
+            & (MemoryCandidateRow.stated_by_identity_id == FactRecordRow.subject_identity_id)
+            & ~blocked_source,
+        )
+        .where(
+            FactRecordRow.tenant_id == tenant_id,
+            FactRecordRow.subject_identity_id == subject_identity_id,
+            FactRecordRow.status.in_([FactStatus.ACTIVE.value, FactStatus.RETRACTED.value]),
+        )
+        .order_by(FactRecordRow.valid_from, FactRecordRow.fact_id)
+    )
+    rows = (await session.execute(stmt)).all()
+    return FactLedger(
+        facts=tuple(
+            _to_domain(row, source_message_id=source_message_id) for row, source_message_id in rows
+        )
+    )
+
+
+async def _save_facts(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    workspace_id: str | None,
+    records: Sequence[FactRecord],
+) -> None:
+    for record in records:
+        stmt = (
+            pg_insert(FactRecordRow)
+            .values(
+                fact_id=record.fact_id,
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                subject_identity_id=record.subject_identity_id,
+                predicate=record.predicate,
+                value=record.value,
+                status=record.status.value,
+                confidence=record.confidence,
+                sensitivity=record.sensitivity.value,
+                valid_from=record.valid_from,
+                valid_to=record.valid_to,
+                supersedes_id=record.supersedes_id,
+                superseded_by_id=record.superseded_by_id,
+                source_candidate_id=record.source_candidate_id,
+            )
+            .on_conflict_do_update(
+                index_elements=["fact_id"],
+                set_={
+                    "status": record.status.value,
+                    "valid_to": record.valid_to,
+                    "superseded_by_id": record.superseded_by_id,
+                },
+            )
+        )
+        await session.execute(stmt)
+
+
+async def _cancel_source_commitments(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    subject_identity_id: str,
+    source_message_id: str,
+    at: datetime | None,
+) -> None:
+    updated_at = at if at is not None else func.now()
+    await session.execute(
+        update(CommitmentRow)
+        .where(
+            CommitmentRow.tenant_id == tenant_id,
+            CommitmentRow.created_by_identity_id == subject_identity_id,
+            CommitmentRow.source_message_id == source_message_id,
+            CommitmentRow.status.in_(
+                (
+                    CommitmentStatus.AWAITING_CONFIRMATION.value,
+                    CommitmentStatus.OPEN.value,
+                )
+            ),
+        )
+        .values(status=CommitmentStatus.CANCELLED.value, updated_at=updated_at)
+    )
 
 
 class SqlFactRepository:
@@ -38,81 +203,244 @@ class SqlFactRepository:
       旧候选没有消息级来源时隔离，不注入 Prompt。
     """
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        source_fence: MemorySourceFence | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._source_fence = source_fence
 
     async def load_ledger(self, *, tenant_id: str, subject_identity_id: str) -> FactLedger:
-        stmt = (
-            select(FactRecordRow, MemoryCandidateRow.source_message_id)
-            .outerjoin(
-                MemoryCandidateRow,
-                (FactRecordRow.tenant_id == MemoryCandidateRow.tenant_id)
-                & (FactRecordRow.source_candidate_id == MemoryCandidateRow.candidate_id)
-                & (FactRecordRow.subject_identity_id == MemoryCandidateRow.subject_identity_id)
-                & (MemoryCandidateRow.validation_status == ValidationStatus.ACCEPTED.value)
-                & (MemoryCandidateRow.source_message_id.is_not(None))
-                & (MemoryCandidateRow.source_kind == SourceKind.MESSAGE.value)
-                & (MemoryCandidateRow.trust_level == int(TrustLevel.L2_SELF_STATEMENT))
-                & (MemoryCandidateRow.stated_by_identity_id == FactRecordRow.subject_identity_id),
-            )
-            .where(
-                FactRecordRow.tenant_id == tenant_id,
-                FactRecordRow.subject_identity_id == subject_identity_id,
-                # SUPERSEDED 是历史，账本只需要"当前有效"与"已撤回"两类：
-                # 前者用于渲染与冲突判断，后者用于避免把撤回过的值再写回来。
-                FactRecordRow.status.in_([FactStatus.ACTIVE.value, FactStatus.RETRACTED.value]),
-            )
-            .order_by(FactRecordRow.valid_from)
-        )
         async with self._session_factory() as session:
-            rows = (await session.execute(stmt)).all()
-        return FactLedger(
-            facts=tuple(
-                _to_domain(row, source_message_id=source_message_id)
-                for row, source_message_id in rows
+            return await _load_ledger(
+                session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
             )
-        )
 
-    async def save(
+    async def source_invalidated(self, *, tenant_id: str, source_message_id: str) -> bool:
+        async with self._session_factory() as session:
+            return await _source_invalidated(
+                session, tenant_id=tenant_id, source_message_id=source_message_id
+            )
+
+    async def is_correction_message(self, *, tenant_id: str, message_id: str) -> bool:
+        async with self._session_factory() as session:
+            return bool(
+                await session.scalar(
+                    select(
+                        select(MemorySourceInvalidationRow.source_message_id)
+                        .where(
+                            MemorySourceInvalidationRow.tenant_id == tenant_id,
+                            MemorySourceInvalidationRow.correction_message_id == message_id,
+                            MemorySourceInvalidationRow.reason_code == "corrected",
+                        )
+                        .exists()
+                    )
+                )
+            )
+
+    async def invalidate_source(
         self,
         *,
         tenant_id: str,
-        workspace_id: str | None,
-        records: Sequence[FactRecord],
-    ) -> None:
-        if not records:
-            return
+        subject_identity_id: str,
+        source_message_id: str,
+        correction_message_id: str | None,
+        reason_code: str,
+        at: datetime,
+    ) -> int:
+        if reason_code not in {"corrected", "forgotten"}:
+            raise ValueError("Unsupported memory source invalidation reason")
+        if self._source_fence is None:
+            raise RuntimeError("Transactional memory source fence is not configured")
+
         async with self._session_factory() as session:
-            for record in records:
-                stmt = (
-                    pg_insert(FactRecordRow)
-                    .values(
-                        fact_id=record.fact_id,
-                        tenant_id=tenant_id,
-                        workspace_id=workspace_id,
-                        subject_identity_id=record.subject_identity_id,
-                        predicate=record.predicate,
-                        value=record.value,
-                        status=record.status.value,
-                        confidence=record.confidence,
-                        sensitivity=record.sensitivity.value,
-                        valid_from=record.valid_from,
-                        valid_to=record.valid_to,
-                        supersedes_id=record.supersedes_id,
-                        superseded_by_id=record.superseded_by_id,
-                        source_candidate_id=record.source_candidate_id,
+            await _lock_subject(
+                session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
+            )
+            await _lock_source(session, tenant_id=tenant_id, source_message_id=source_message_id)
+            inserted = await session.scalar(
+                pg_insert(MemorySourceInvalidationRow)
+                .values(
+                    tenant_id=tenant_id,
+                    source_message_id=source_message_id,
+                    subject_identity_id=subject_identity_id,
+                    correction_message_id=correction_message_id,
+                    reason_code=reason_code,
+                    invalidated_at=at,
+                )
+                .on_conflict_do_nothing(index_elements=["tenant_id", "source_message_id"])
+                .returning(MemorySourceInvalidationRow.source_message_id)
+            )
+            if inserted is None:
+                existing = await session.get(
+                    MemorySourceInvalidationRow, (tenant_id, source_message_id)
+                )
+                if existing is None or existing.subject_identity_id != subject_identity_id:
+                    raise ValueError("Memory source is already invalidated by another subject")
+                await self._source_fence(
+                    session,
+                    tenant_id,
+                    (source_message_id,),
+                    existing.reason_code,
+                )
+                await _cancel_source_commitments(
+                    session,
+                    tenant_id=tenant_id,
+                    subject_identity_id=subject_identity_id,
+                    source_message_id=source_message_id,
+                    at=at,
+                )
+                await session.commit()
+                return 0
+
+            await _cancel_source_commitments(
+                session,
+                tenant_id=tenant_id,
+                subject_identity_id=subject_identity_id,
+                source_message_id=source_message_id,
+                at=at,
+            )
+            targets = (
+                await session.scalars(
+                    select(MemoryCandidateRow)
+                    .where(
+                        MemoryCandidateRow.tenant_id == tenant_id,
+                        MemoryCandidateRow.subject_identity_id == subject_identity_id,
+                        MemoryCandidateRow.source_message_id == source_message_id,
                     )
-                    .on_conflict_do_update(
-                        index_elements=["fact_id"],
-                        set_={
-                            "status": record.status.value,
-                            "valid_to": record.valid_to,
-                            "superseded_by_id": record.superseded_by_id,
-                        },
+                    .with_for_update()
+                )
+            ).all()
+            predicates = {row.predicate for row in targets}
+            target_candidate_ids = {row.candidate_id for row in targets}
+            target_fact_ids = {row.resulting_fact_id for row in targets}
+            if targets:
+                await session.execute(
+                    update(MemoryCandidateRow)
+                    .where(MemoryCandidateRow.candidate_id.in_(target_candidate_ids))
+                    .values(
+                        validation_status=ValidationStatus.INVALIDATED.value,
+                        validation_reasons=[ValidationReason.SOURCE_INVALIDATED.value],
+                        resulting_fact_id=None,
                     )
                 )
-                await session.execute(stmt)
+
+            changed = 0
+            for predicate in predicates:
+                active = await session.scalar(
+                    select(FactRecordRow)
+                    .where(
+                        FactRecordRow.tenant_id == tenant_id,
+                        FactRecordRow.subject_identity_id == subject_identity_id,
+                        FactRecordRow.predicate == predicate,
+                        FactRecordRow.status == FactStatus.ACTIVE.value,
+                    )
+                    .with_for_update()
+                )
+                if active is None:
+                    continue
+                history = (
+                    await session.scalars(
+                        select(FactRecordRow)
+                        .where(
+                            FactRecordRow.tenant_id == tenant_id,
+                            FactRecordRow.subject_identity_id == subject_identity_id,
+                            FactRecordRow.predicate == predicate,
+                        )
+                        .with_for_update()
+                    )
+                ).all()
+                by_id = {row.fact_id: row for row in history}
+                chain_ids: set[str] = set()
+                cursor: FactRecordRow | None = active
+                while cursor is not None and cursor.fact_id not in chain_ids:
+                    chain_ids.add(cursor.fact_id)
+                    cursor = by_id.get(cursor.supersedes_id) if cursor.supersedes_id else None
+                if not target_fact_ids.intersection(chain_ids):
+                    continue
+
+                contributors = (
+                    await session.scalars(
+                        select(MemoryCandidateRow)
+                        .where(
+                            MemoryCandidateRow.tenant_id == tenant_id,
+                            MemoryCandidateRow.subject_identity_id == subject_identity_id,
+                            MemoryCandidateRow.predicate == predicate,
+                            MemoryCandidateRow.resulting_fact_id.in_(chain_ids),
+                            MemoryCandidateRow.validation_status == ValidationStatus.ACCEPTED.value,
+                            MemoryCandidateRow.source_message_id.is_not(None),
+                            MemoryCandidateRow.source_kind == SourceKind.MESSAGE.value,
+                            MemoryCandidateRow.trust_level == int(TrustLevel.L2_SELF_STATEMENT),
+                            MemoryCandidateRow.stated_by_identity_id == subject_identity_id,
+                        )
+                        .order_by(MemoryCandidateRow.occurred_at, MemoryCandidateRow.candidate_id)
+                        .with_for_update()
+                    )
+                ).all()
+                if value_kind(Predicate(predicate)) is ValueKind.SET:
+                    value: str | None = None
+                    for contributor in contributors:
+                        value = merge_values(value, contributor.value)
+                    survivors = contributors
+                else:
+                    survivors = [row for row in contributors if row.value == active.value]
+                    value = active.value if survivors else None
+
+                if not survivors or not value:
+                    closed_at = max(at, active.valid_from + timedelta(seconds=1))
+                    active.status = FactStatus.RETRACTED.value
+                    active.valid_to = closed_at
+                    active.superseded_by_id = None
+                    active.recorded_at = at
+                    changed += 1
+                    continue
+
+                latest = survivors[-1]
+                if value_kind(Predicate(predicate)) is ValueKind.SCALAR:
+                    active.source_candidate_id = latest.candidate_id
+                    active.recorded_at = at
+                    changed += 1
+                    continue
+
+                effective_at = max(at, active.valid_from + timedelta(seconds=1))
+                new_fact_id = _invalidation_fact_id(
+                    subject_identity_id,
+                    predicate,
+                    effective_at,
+                    value,
+                    source_message_id,
+                )
+                active.status = FactStatus.SUPERSEDED.value
+                active.valid_to = effective_at
+                active.superseded_by_id = new_fact_id
+                session.add(
+                    FactRecordRow(
+                        fact_id=new_fact_id,
+                        tenant_id=tenant_id,
+                        workspace_id=active.workspace_id,
+                        subject_identity_id=subject_identity_id,
+                        predicate=predicate,
+                        value=value,
+                        status=FactStatus.ACTIVE.value,
+                        confidence=active.confidence,
+                        sensitivity=active.sensitivity,
+                        valid_from=effective_at,
+                        valid_to=None,
+                        supersedes_id=active.fact_id,
+                        superseded_by_id=None,
+                        source_candidate_id=latest.candidate_id,
+                        recorded_at=at,
+                    )
+                )
+                for contributor in survivors:
+                    contributor.resulting_fact_id = new_fact_id
+                changed += 1
+
+            await self._source_fence(session, tenant_id, (source_message_id,), reason_code)
             await session.commit()
+        return changed
 
 
 class SqlMemoryCandidateRepository:
@@ -121,43 +449,74 @@ class SqlMemoryCandidateRepository:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
-    async def add(
+    async def commit_observation(
         self,
         *,
         tenant_id: str,
         workspace_id: str | None,
-        candidate: MemoryCandidate,
-        validation: ValidationResult,
+        subject_identity_id: str,
+        source_message_id: str,
+        expected_ledger: FactLedger,
+        records: Sequence[FactRecord],
+        candidates: Sequence[MemoryCandidateWrite],
         validated_at: datetime,
-        resulting_fact_id: str | None,
-    ) -> None:
-        stmt = (
-            pg_insert(MemoryCandidateRow)
-            .values(
-                candidate_id=candidate.candidate_id,
-                tenant_id=tenant_id,
-                workspace_id=workspace_id,
-                subject_identity_id=candidate.subject_identity_id,
-                predicate=candidate.predicate,
-                value=candidate.value,
-                source_kind=candidate.source_kind.value,
-                trust_level=int(candidate.trust_level),
-                stated_by_identity_id=candidate.stated_by_identity_id,
-                source_message_id=candidate.source_message_id,
-                source_ref=candidate.source_ref or None,
-                text_snippet=candidate.text_snippet or None,
-                sensitivity=candidate.sensitivity.value,
-                occurred_at=candidate.occurred_at,
-                validation_status=validation.status.value,
-                validation_reasons=[reason.value for reason in validation.reasons],
-                validated_at=validated_at,
-                resulting_fact_id=resulting_fact_id,
-            )
-            .on_conflict_do_nothing(index_elements=["candidate_id"])
-        )
+    ) -> ObservationCommitStatus:
+        if any(record.subject_identity_id != subject_identity_id for record in records) or any(
+            write.candidate.subject_identity_id != subject_identity_id
+            or write.candidate.source_message_id != source_message_id
+            for write in candidates
+        ):
+            raise ValueError("Observation writes must belong to the same subject and source")
         async with self._session_factory() as session:
-            await session.execute(stmt)
+            await _lock_subject(
+                session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
+            )
+            await _lock_source(session, tenant_id=tenant_id, source_message_id=source_message_id)
+            if await _source_invalidated(
+                session, tenant_id=tenant_id, source_message_id=source_message_id
+            ):
+                return ObservationCommitStatus.SOURCE_INVALIDATED
+            current = await _load_ledger(
+                session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
+            )
+            if {fact.fact_id: fact for fact in current.facts} != {
+                fact.fact_id: fact for fact in expected_ledger.facts
+            }:
+                return ObservationCommitStatus.LEDGER_CHANGED
+
+            # Candidate foreign keys require facts first, inside the same transaction.
+            await _save_facts(
+                session, tenant_id=tenant_id, workspace_id=workspace_id, records=records
+            )
+            for write in candidates:
+                candidate = write.candidate
+                stmt = (
+                    pg_insert(MemoryCandidateRow)
+                    .values(
+                        candidate_id=candidate.candidate_id,
+                        tenant_id=tenant_id,
+                        workspace_id=workspace_id,
+                        subject_identity_id=candidate.subject_identity_id,
+                        predicate=candidate.predicate,
+                        value=candidate.value,
+                        source_kind=candidate.source_kind.value,
+                        trust_level=int(candidate.trust_level),
+                        stated_by_identity_id=candidate.stated_by_identity_id,
+                        source_message_id=candidate.source_message_id,
+                        source_ref=candidate.source_ref or None,
+                        text_snippet=candidate.text_snippet or None,
+                        sensitivity=candidate.sensitivity.value,
+                        occurred_at=candidate.occurred_at,
+                        validation_status=write.validation.status.value,
+                        validation_reasons=[reason.value for reason in write.validation.reasons],
+                        validated_at=validated_at,
+                        resulting_fact_id=write.resulting_fact_id,
+                    )
+                    .on_conflict_do_nothing(index_elements=["candidate_id"])
+                )
+                await session.execute(stmt)
             await session.commit()
+        return ObservationCommitStatus.COMMITTED
 
 
 class SqlCommitmentRepository:
@@ -180,6 +539,13 @@ class SqlCommitmentRepository:
                 CommitmentRow.conversation_id == conversation_id,
                 CommitmentRow.created_by_channel_user_id == created_by_channel_user_id,
                 CommitmentRow.status == CommitmentStatus.AWAITING_CONFIRMATION.value,
+                ~select(MemorySourceInvalidationRow.source_message_id)
+                .where(
+                    MemorySourceInvalidationRow.tenant_id == tenant_id,
+                    MemorySourceInvalidationRow.source_message_id
+                    == CommitmentRow.source_message_id,
+                )
+                .exists(),
             )
             .order_by(CommitmentRow.requested_at.desc())
             .limit(1)
@@ -207,6 +573,13 @@ class SqlCommitmentRepository:
                             CommitmentRow.created_by_channel_user_id
                             == commitment.created_by_channel_user_id,
                             CommitmentRow.status == CommitmentStatus.AWAITING_CONFIRMATION.value,
+                            ~select(MemorySourceInvalidationRow.source_message_id)
+                            .where(
+                                MemorySourceInvalidationRow.tenant_id == commitment.tenant_id,
+                                MemorySourceInvalidationRow.source_message_id
+                                == CommitmentRow.source_message_id,
+                            )
+                            .exists(),
                         )
                         .order_by(CommitmentRow.requested_at.desc())
                         .limit(1)
@@ -226,6 +599,13 @@ class SqlCommitmentRepository:
                 CommitmentRow.commitment_id == commitment_id,
                 CommitmentRow.created_by_channel_user_id == created_by_channel_user_id,
                 CommitmentRow.status == CommitmentStatus.AWAITING_CONFIRMATION.value,
+                ~select(MemorySourceInvalidationRow.source_message_id)
+                .where(
+                    MemorySourceInvalidationRow.tenant_id == CommitmentRow.tenant_id,
+                    MemorySourceInvalidationRow.source_message_id
+                    == CommitmentRow.source_message_id,
+                )
+                .exists(),
             )
             .values(
                 status=CommitmentStatus.OPEN.value,
@@ -271,6 +651,13 @@ class SqlCommitmentRepository:
                 CommitmentRow.commitment_id == commitment_id,
                 CommitmentRow.created_by_channel_user_id == created_by_channel_user_id,
                 CommitmentRow.status == CommitmentStatus.OPEN.value,
+                ~select(MemorySourceInvalidationRow.source_message_id)
+                .where(
+                    MemorySourceInvalidationRow.tenant_id == CommitmentRow.tenant_id,
+                    MemorySourceInvalidationRow.source_message_id
+                    == CommitmentRow.source_message_id,
+                )
+                .exists(),
             )
             .values(
                 status=CommitmentStatus.COMPLETED.value,
@@ -293,6 +680,13 @@ class SqlCommitmentRepository:
                 CommitmentRow.tenant_id == tenant_id,
                 CommitmentRow.conversation_id == conversation_id,
                 CommitmentRow.status == CommitmentStatus.OPEN.value,
+                ~select(MemorySourceInvalidationRow.source_message_id)
+                .where(
+                    MemorySourceInvalidationRow.tenant_id == tenant_id,
+                    MemorySourceInvalidationRow.source_message_id
+                    == CommitmentRow.source_message_id,
+                )
+                .exists(),
             )
             .order_by(CommitmentRow.confirmed_at, CommitmentRow.commitment_id)
             .limit(50)
@@ -308,14 +702,24 @@ class SqlForgetStore:
     两条 DELETE 都按 ``(tenant_id, subject_identity_id[, predicate])`` 定位，
     不按状态筛——**历史版本也要一起消失**。留着 SUPERSEDED 的旧值等于
     "用户说忘掉成都，但成都还躺在历史里"。
+
+    来源屏障由组合根注入，并与删除使用同一事务；未装配时拒绝执行。
     """
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        source_fence: ForgetSourceFence | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._source_fence = source_fence
 
     async def delete_facts(
         self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
     ) -> ForgotFacts:
+        if self._source_fence is None:
+            raise RuntimeError("Transactional forget source fence is not configured")
         conditions = [
             FactRecordRow.tenant_id == tenant_id,
             FactRecordRow.subject_identity_id == subject_identity_id,
@@ -323,23 +727,65 @@ class SqlForgetStore:
         if predicates:
             conditions.append(FactRecordRow.predicate.in_(list(predicates)))
 
+        candidate_conditions = [
+            MemoryCandidateRow.tenant_id == tenant_id,
+            MemoryCandidateRow.subject_identity_id == subject_identity_id,
+            MemoryCandidateRow.source_message_id.is_not(None),
+        ]
+        if predicates:
+            candidate_conditions.append(MemoryCandidateRow.predicate.in_(list(predicates)))
+
         async with self._session_factory() as session:
+            await _lock_subject(
+                session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
+            )
             rows = (
                 await session.execute(
                     select(FactRecordRow.fact_id, FactRecordRow.value).where(*conditions)
                 )
             ).all()
+            source_rows = (
+                await session.scalars(
+                    select(MemoryCandidateRow.source_message_id)
+                    .where(*candidate_conditions)
+                    .distinct()
+                )
+            ).all()
+            await self._insert_forgotten_source_blocks(
+                session,
+                tenant_id=tenant_id,
+                subject_identity_id=subject_identity_id,
+                source_message_ids=[source for source in source_rows if source is not None],
+            )
             if rows:
                 await session.execute(delete(FactRecordRow).where(*conditions))
+            sources = (
+                await session.scalars(
+                    select(MemorySourceInvalidationRow.source_message_id)
+                    .where(
+                        MemorySourceInvalidationRow.tenant_id == tenant_id,
+                        MemorySourceInvalidationRow.subject_identity_id == subject_identity_id,
+                        MemorySourceInvalidationRow.reason_code == "forgotten",
+                    )
+                    .order_by(MemorySourceInvalidationRow.source_message_id)
+                )
+            ).all()
+            candidate_sources = {source for source in source_rows if source is not None}
+            if not candidate_sources.issubset(sources):
+                raise ValueError("Forgotten memory source belongs to a different subject")
+            await self._source_fence(session, tenant_id, sources)
             await session.commit()
         return ForgotFacts(
             fact_ids=tuple(row[0] for row in rows),
             values=tuple(row[1] for row in rows),
+            source_message_ids=tuple(sources),
         )
 
     async def delete_candidates(
         self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
     ) -> int:
+        if self._source_fence is None:
+            raise RuntimeError("Transactional forget source fence is not configured")
         conditions = [
             MemoryCandidateRow.tenant_id == tenant_id,
             MemoryCandidateRow.subject_identity_id == subject_identity_id,
@@ -347,12 +793,84 @@ class SqlForgetStore:
         if predicates:
             conditions.append(MemoryCandidateRow.predicate.in_(list(predicates)))
         async with self._session_factory() as session:
+            await _lock_subject(
+                session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
+            )
+            source_message_rows = (
+                await session.scalars(
+                    select(MemoryCandidateRow.source_message_id)
+                    .where(*conditions, MemoryCandidateRow.source_message_id.is_not(None))
+                    .distinct()
+                )
+            ).all()
+            source_message_ids = [
+                source_message_id
+                for source_message_id in source_message_rows
+                if isinstance(source_message_id, str)
+            ]
+            await self._insert_forgotten_source_blocks(
+                session,
+                tenant_id=tenant_id,
+                subject_identity_id=subject_identity_id,
+                source_message_ids=source_message_ids,
+            )
+            for source_message_id in source_message_ids:
+                await _cancel_source_commitments(
+                    session,
+                    tenant_id=tenant_id,
+                    subject_identity_id=subject_identity_id,
+                    source_message_id=source_message_id,
+                    at=None,
+                )
+            await self._source_fence(session, tenant_id, source_message_ids)
             result = cast(
                 CursorResult[Any],
                 await session.execute(delete(MemoryCandidateRow).where(*conditions)),
             )
             await session.commit()
         return int(result.rowcount or 0)
+
+    @staticmethod
+    async def _insert_forgotten_source_blocks(
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        source_message_ids: Sequence[str],
+    ) -> None:
+        if source_message_ids:
+            for source_message_id in sorted(set(source_message_ids)):
+                await _lock_source(
+                    session, tenant_id=tenant_id, source_message_id=source_message_id
+                )
+            inserted = set(
+                (
+                    await session.scalars(
+                        pg_insert(MemorySourceInvalidationRow)
+                        .values(
+                            [
+                                {
+                                    "tenant_id": tenant_id,
+                                    "source_message_id": source_message_id,
+                                    "subject_identity_id": subject_identity_id,
+                                    "correction_message_id": None,
+                                    "reason_code": "forgotten",
+                                }
+                                for source_message_id in sorted(set(source_message_ids))
+                            ]
+                        )
+                        .on_conflict_do_update(
+                            index_elements=["tenant_id", "source_message_id"],
+                            set_={"reason_code": "forgotten"},
+                            where=MemorySourceInvalidationRow.subject_identity_id
+                            == subject_identity_id,
+                        )
+                        .returning(MemorySourceInvalidationRow.source_message_id)
+                    )
+                ).all()
+            )
+            if inserted != set(source_message_ids):
+                raise ValueError("Forgotten memory source belongs to a different subject")
 
     async def delete_commitments(
         self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
@@ -406,22 +924,35 @@ class SqlForgetRequestLog:
             await session.commit()
         return int(request_id)
 
-    async def load(self, *, request_id: int) -> ForgetRequest | None:
+    async def begin(self, *, request_id: int, tenant_id: str) -> ForgetRun | None:
         async with self._session_factory() as session:
             row = (
                 await session.execute(
-                    select(ForgetRequestRow).where(ForgetRequestRow.request_id == request_id)
+                    select(ForgetRequestRow)
+                    .where(
+                        ForgetRequestRow.request_id == request_id,
+                        ForgetRequestRow.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
-        if row is None:
-            return None
-        return ForgetRequest(
-            subject_identity_id=row.subject_identity_id,
-            reason=row.reason,
-            predicates=tuple(row.predicates or ()),
-            targets=_targets_from(row.targets or ()),
-            requested_by=row.requested_by,
-        )
+            if row is None or row.status not in {"pending", "partial"}:
+                return None
+            result = ForgetRun(
+                request=ForgetRequest(
+                    subject_identity_id=row.subject_identity_id,
+                    reason=row.reason,
+                    predicates=tuple(row.predicates or ()),
+                    targets=_targets_from(row.targets or ()),
+                    requested_by=row.requested_by,
+                ),
+                previous_status=row.status,
+                completed_targets=tuple(row.completed_targets or ()),
+            )
+            row.status = "executing"
+            row.completed_at = None
+            await session.commit()
+        return result
 
     async def find_pending(
         self, *, tenant_id: str, subject_identity_id: str
@@ -452,22 +983,59 @@ class SqlForgetRequestLog:
             request_id=int(row.request_id), requested_at=row.requested_at, request=request
         )
 
-    async def mark_targets(self, *, request_id: int, completed: Sequence[str]) -> None:
+    async def transition_confirmation(
+        self, *, request_id: int, tenant_id: str, status: str, at: datetime
+    ) -> bool:
+        if status not in {"pending", "cancelled"}:
+            raise InvalidValueError("Invalid forget confirmation transition")
         async with self._session_factory() as session:
-            await session.execute(
+            result = await session.scalar(
                 update(ForgetRequestRow)
-                .where(ForgetRequestRow.request_id == request_id)
-                .values(completed_targets=sorted(completed))
+                .where(
+                    ForgetRequestRow.request_id == request_id,
+                    ForgetRequestRow.tenant_id == tenant_id,
+                    ForgetRequestRow.status == "awaiting_confirmation",
+                )
+                .values(status=status, completed_at=at if status == "cancelled" else None)
+                .returning(ForgetRequestRow.request_id)
             )
             await session.commit()
+        return result is not None
 
-    async def close(self, *, request_id: int, status: str, at: datetime) -> None:
+    async def mark_targets(
+        self, *, request_id: int, tenant_id: str, completed: Sequence[str]
+    ) -> None:
         async with self._session_factory() as session:
-            await session.execute(
+            result = await session.scalar(
                 update(ForgetRequestRow)
-                .where(ForgetRequestRow.request_id == request_id)
-                .values(status=status, completed_at=at)
+                .where(
+                    ForgetRequestRow.request_id == request_id,
+                    ForgetRequestRow.tenant_id == tenant_id,
+                    ForgetRequestRow.status == "executing",
+                )
+                .values(completed_targets=sorted(completed))
+                .returning(ForgetRequestRow.request_id)
             )
+            if result is None:
+                raise InvalidValueError("Forget request is not executing")
+            await session.commit()
+
+    async def close(self, *, request_id: int, tenant_id: str, status: str, at: datetime) -> None:
+        if status not in {"completed", "partial"}:
+            raise InvalidValueError("Invalid forget execution outcome")
+        async with self._session_factory() as session:
+            result = await session.scalar(
+                update(ForgetRequestRow)
+                .where(
+                    ForgetRequestRow.request_id == request_id,
+                    ForgetRequestRow.tenant_id == tenant_id,
+                    ForgetRequestRow.status == "executing",
+                )
+                .values(status=status, completed_at=at)
+                .returning(ForgetRequestRow.request_id)
+            )
+            if result is None:
+                raise InvalidValueError("Forget request is not executing")
             await session.commit()
 
 
@@ -482,6 +1050,22 @@ def _targets_from(values: Sequence[str]) -> frozenset[ForgetTarget]:
     if "commitment" not in values:
         known.add(ForgetTarget.COMMITMENT)
     return frozenset(known) or DEFAULT_TARGETS
+
+
+def _invalidation_fact_id(
+    identity_id: str,
+    predicate: str,
+    at: datetime,
+    value: str,
+    invalidated_source_message_id: str,
+) -> str:
+    digest = hashlib.sha256(
+        (
+            f"{identity_id}\x00{predicate}\x00{at.isoformat()}\x00{value}"
+            f"\x00{invalidated_source_message_id}"
+        ).encode()
+    ).hexdigest()
+    return f"fact_{digest[:32]}"
 
 
 def _to_domain(row: FactRecordRow, *, source_message_id: str | None = None) -> FactRecord:

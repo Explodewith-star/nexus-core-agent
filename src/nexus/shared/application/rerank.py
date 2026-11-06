@@ -34,11 +34,25 @@ class RerankHit:
     score: float
 
 
+@dataclass(frozen=True, kw_only=True)
+class RerankResponse:
+    hits: tuple[RerankHit, ...]
+    attempt_count: int
+
+
 class RerankCallError(RuntimeError):
-    def __init__(self, message: str, *, retryable: bool, status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool,
+        status: int | None = None,
+        attempt_count: int = 1,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.attempt_count = attempt_count
 
 
 @runtime_checkable
@@ -46,7 +60,7 @@ class IRerankerProvider(Protocol):
     @property
     def model_id(self) -> str: ...
 
-    async def rerank(self, request: RerankRequest) -> tuple[RerankHit, ...]:
+    async def rerank(self, request: RerankRequest) -> RerankResponse:
         """按相关性降序返回；可以少于 ``documents`` 的数量。
 
         返回的 ``doc_id`` 必须是入参里出现过的值——调用方靠它回查原文，

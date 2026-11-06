@@ -33,12 +33,14 @@ class ValidationReason(StrEnum):
     NEGATION_DETECTED = "negation_detected"
     SOURCE_TRUST_MISMATCH = "source_trust_mismatch"
     THIRD_PARTY_NEEDS_REVIEW = "third_party_needs_review"
+    SOURCE_INVALIDATED = "source_invalidated"
 
 
 class ValidationStatus(StrEnum):
     ACCEPTED = "accepted"
     NEEDS_REVIEW = "needs_review"
     REJECTED = "rejected"
+    INVALIDATED = "invalidated"
 
 
 @dataclass(frozen=True, kw_only=True)

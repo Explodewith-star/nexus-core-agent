@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -35,6 +36,8 @@ from nexus.modules.knowledge.application.ports import (
     FactRepository,
     IdentityResolver,
     MemoryCandidateRepository,
+    MemoryCandidateWrite,
+    ObservationCommitStatus,
 )
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord, FactStatus
 from nexus.modules.knowledge.domain.memory import MemoryCandidate, SourceKind, TrustLevel
@@ -54,6 +57,7 @@ from nexus.modules.knowledge.domain.validation import (
     ValidationResult,
     ValidationStatus,
 )
+from nexus.shared.application.content import semantic_text
 from nexus.shared.application.llm import (
     LlmCallError,
     LlmMessage,
@@ -66,6 +70,11 @@ from nexus.shared.domain.sensitivity import Sensitivity
 LOGGER = structlog.get_logger(__name__)
 
 _QUOTE_PAIRS = {'"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』"}
+_EPISODE_CORRECTION = re.compile(
+    r"说着玩|开玩笑|随口说|没这回事|不是真的|"
+    r"(?:之前|刚才|先前|前面).{0,16}(?:说|提到).{0,32}(?:取消|作废|不算|说错|玩笑)|"
+    r"(?:计划|安排|约定).{0,12}(?:取消|作废)|(?:取消|作废).{0,12}(?:计划|安排|约定)"
+)
 
 SYSTEM_PROMPT = """你在维护一份「关于聊天对象的基本印象」，用于之后聊天时更自然。
 
@@ -80,6 +89,7 @@ SYSTEM_PROMPT = """你在维护一份「关于聊天对象的基本印象」，�
 5. 每个候选必须提供「当前消息原文」中逐字连续出现的短引文；不能改写、拼接或引用背景历史。
 6. 只记录说话人明确表达的本人信息。引文必须能看出是说话人本人，不要把亲友的事记到说话人名下。
 7. value 用简短中文短语，不要整句照抄原话。
+8. 对先前经历/计划的取消、纠正、撤回不是新的稳定事实；不要将其抽成偏好或计划。
 
 谓词只能取下面这些（scalar 表示替换旧值，set 表示与已有值合并）：
 {menu}
@@ -118,6 +128,8 @@ class ExtractionOutcome:
     facts_written: int = 0
     """实际写入的事实行数（含被 supersede 的旧行）。"""
     error: str | None = None
+    source_blocked: bool = False
+    """来源已纠正或遗忘，是有意跳过而不是需要重试的错误。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -151,6 +163,15 @@ class MemoryExtractor:
         self._model = model
 
     async def observe(self, request: ObservationRequest) -> ExtractionOutcome:
+        body = semantic_text(request.text)
+        if not body:
+            LOGGER.info(
+                "memory.source_rejected",
+                message_id=request.source_message_id,
+                reason_code="no_semantic_text",
+            )
+            return ExtractionOutcome()
+        request = replace(request, text=body)
         try:
             identity_id = await self._identity.resolve(
                 tenant_id=request.tenant_id,
@@ -163,6 +184,32 @@ class MemoryExtractor:
         except Exception as exc:
             LOGGER.warning("memory.identity_failed", error=str(exc))
             return ExtractionOutcome(error="identity_failed")
+
+        try:
+            if await self._facts.source_invalidated(
+                tenant_id=request.tenant_id,
+                source_message_id=request.source_message_id,
+            ):
+                LOGGER.info(
+                    "memory.source_replay_blocked",
+                    message_id=request.source_message_id,
+                    reason_code="source_invalidated",
+                )
+                return ExtractionOutcome(source_blocked=True)
+            correction_message = await self._facts.is_correction_message(
+                tenant_id=request.tenant_id, message_id=request.source_message_id
+            )
+        except Exception as exc:
+            LOGGER.warning("memory.source_state_failed", error=str(exc))
+            return ExtractionOutcome(error="source_state_failed")
+
+        if _is_episode_correction(body) and not correction_message:
+            LOGGER.info(
+                "memory.correction_source_skipped",
+                message_id=request.source_message_id,
+                reason_code="episode_correction",
+            )
+            return ExtractionOutcome()
 
         try:
             ledger = await self._facts.load_ledger(
@@ -180,6 +227,26 @@ class MemoryExtractor:
             return ExtractionOutcome()
 
         return await self._persist(request, identity_id, ledger, dedupe_for_apply(raw))
+
+    async def invalidate_source(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        source_message_id: str,
+        correction_message_id: str | None,
+        reason_code: str,
+        at: datetime,
+    ) -> int:
+        """Invalidate only facts with this exact source and leave a replay fence."""
+        return await self._facts.invalidate_source(
+            tenant_id=tenant_id,
+            subject_identity_id=subject_identity_id,
+            source_message_id=source_message_id,
+            correction_message_id=correction_message_id,
+            reason_code=reason_code,
+            at=at,
+        )
 
     async def _extract(
         self, request: ObservationRequest, known: Sequence[FactRecord]
@@ -212,7 +279,8 @@ class MemoryExtractor:
     ) -> ExtractionOutcome:
         accepted = needs_review = rejected = 0
         dirty: dict[str, FactRecord] = {}
-        pending: list[tuple[MemoryCandidate, ValidationResult, str | None]] = []
+        expected_ledger = ledger
+        pending: list[MemoryCandidateWrite] = []
 
         for item in raw:
             if self._scoped_names and item.predicate is Predicate.NICKNAME:
@@ -254,26 +322,40 @@ class MemoryExtractor:
             else:
                 rejected += 1
 
-            pending.append((candidate, validation, fact_id))
-
-        # 顺序不能反：候选表的 resulting_fact_id 外键指向事实表，先写候选会
-        # 撞 ForeignKeyViolation（与"新会话先 save conversation 再 add message"同源）。
-        if dirty:
-            await self._facts.save(
-                tenant_id=request.tenant_id,
-                workspace_id=request.workspace_id,
-                records=list(dirty.values()),
+            pending.append(
+                MemoryCandidateWrite(
+                    candidate=candidate,
+                    validation=validation,
+                    resulting_fact_id=fact_id,
+                )
             )
 
-        for candidate, validation, fact_id in pending:
-            await self._candidates.add(
+        if pending:
+            status = await self._candidates.commit_observation(
                 tenant_id=request.tenant_id,
                 workspace_id=request.workspace_id,
-                candidate=candidate,
-                validation=validation,
+                subject_identity_id=identity_id,
+                source_message_id=request.source_message_id,
+                expected_ledger=expected_ledger,
+                records=tuple(dirty.values()),
+                candidates=pending,
                 validated_at=request.occurred_at,
-                resulting_fact_id=fact_id,
             )
+            if status is ObservationCommitStatus.SOURCE_INVALIDATED:
+                LOGGER.info(
+                    "memory.source_replay_blocked",
+                    message_id=request.source_message_id,
+                    reason_code="source_invalidated",
+                )
+                return ExtractionOutcome(source_blocked=True)
+            if status is ObservationCommitStatus.LEDGER_CHANGED:
+                LOGGER.warning(
+                    "memory.ledger_changed",
+                    message_id=request.source_message_id,
+                )
+                return ExtractionOutcome(error="ledger_changed")
+            if status is not ObservationCommitStatus.COMMITTED:
+                raise ValueError(f"Unknown observation commit status: {status}")
 
         LOGGER.info(
             "memory.extracted",
@@ -481,6 +563,16 @@ def _parse_candidates(raw: str) -> list[_RawCandidate]:
             )
         )
     return parsed
+
+
+def _is_episode_correction(text: str) -> bool:
+    if (
+        "?" in text
+        or "？" in text
+        or any(marker in text for marker in ("是不是", "吗", "要不要", "如果", "假如", "可能"))
+    ):
+        return False
+    return bool(_EPISODE_CORRECTION.search(text))
 
 
 def _to_candidate(

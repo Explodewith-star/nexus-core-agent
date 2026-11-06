@@ -148,6 +148,33 @@ class MemoryCandidateRow(Base):
     )
 
 
+class MemorySourceInvalidationRow(Base):
+    """Content-free replay fence for corrected or forgotten source messages."""
+
+    __tablename__ = "memory_source_invalidations"
+
+    tenant_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    source_message_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject_identity_id: Mapped[str] = mapped_column(Text, nullable=False)
+    correction_message_id: Mapped[str | None] = mapped_column(Text)
+    reason_code: Mapped[str] = mapped_column(Text, nullable=False)
+    invalidated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "reason_code IN ('corrected', 'forgotten')",
+            name="ck_memory_source_invalidation_reason",
+        ),
+        Index(
+            "ix_memory_source_invalidation_subject",
+            "tenant_id",
+            "subject_identity_id",
+        ),
+    )
+
+
 class CommitmentRow(Base):
     """User-confirmed commitment notes, private to their source conversation."""
 

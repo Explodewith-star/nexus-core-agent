@@ -48,6 +48,24 @@ class ProfileFacts:
     ) -> None:
         raise AssertionError("Read-only profile rendering must not save facts")
 
+    async def source_invalidated(self, *, tenant_id: str, source_message_id: str) -> bool:
+        return False
+
+    async def is_correction_message(self, *, tenant_id: str, message_id: str) -> bool:
+        return False
+
+    async def invalidate_source(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        source_message_id: str,
+        correction_message_id: str | None,
+        reason_code: str,
+        at: datetime,
+    ) -> int:
+        raise AssertionError("Read-only profile rendering must not invalidate sources")
+
 
 async def test_group_profile_and_evidence_have_identical_disclosure_scope() -> None:
     memory = ConversationMemory(identity=ProfileIdentity(), facts=ProfileFacts())
@@ -70,6 +88,31 @@ async def test_group_profile_and_evidence_have_identical_disclosure_scope() -> N
     assert "北京" not in rendered
     assert "北京" not in " ".join(text for _, text in evidence)
     assert {ref for ref, _ in evidence} == {"fact:f2"}
+
+
+async def test_memory_source_snapshot_matches_facts_visible_in_prompt() -> None:
+    memory = ConversationMemory(identity=ProfileIdentity(), facts=ProfileFacts())
+    source_by_ref = {"fact:f1": "m1", "fact:f2": "m2"}
+
+    for include_sensitive in (True, False):
+        evidence = await memory.evidence(
+            tenant_id="t1",
+            channel_type="wechat",
+            channel_instance_id="i1",
+            channel_user_id="u1",
+            seen_at=T0,
+            include_sensitive=include_sensitive,
+        )
+        source_ids = await memory.source_message_ids(
+            tenant_id="t1",
+            channel_type="wechat",
+            channel_instance_id="i1",
+            channel_user_id="u1",
+            seen_at=T0,
+            include_sensitive=include_sensitive,
+        )
+
+        assert set(source_ids) == {source_by_ref[ref] for ref, _ in evidence}
 
 
 def record(**overrides: object) -> FactRecord:

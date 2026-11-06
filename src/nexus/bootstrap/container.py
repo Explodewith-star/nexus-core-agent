@@ -8,12 +8,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
 from redis.asyncio import Redis
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from nexus.bootstrap.access import (
@@ -30,6 +31,7 @@ from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     AutoReplyWorker,
     MonthlyBudgetExceeded,
+    ResponseProducer,
 )
 from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
 from nexus.modules.conversation.application.episode_memory import EpisodeMemory
@@ -41,6 +43,8 @@ from nexus.modules.conversation.application.mind import (
     ReflectionWriter,
 )
 from nexus.modules.conversation.application.nudge import NudgeConfig, NudgeResponder
+from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
+from nexus.modules.conversation.application.ports import PendingMessageQuery
 from nexus.modules.conversation.application.preference import (
     PreferenceConfig,
     PreferenceService,
@@ -52,6 +56,14 @@ from nexus.modules.conversation.application.reply import (
     ReplyGenerator,
 )
 from nexus.modules.conversation.application.reply_pipeline import ReplyPipeline
+from nexus.modules.conversation.application.task_scheduler import (
+    ClaimSource,
+    EnhancementTaskWorker,
+    PersistentTaskScheduler,
+    TaskBoundProducer,
+    TaskExecution,
+)
+from nexus.modules.conversation.application.tasks import TaskQueue
 from nexus.modules.conversation.domain.output_policy import OutputPolicy
 from nexus.modules.conversation.domain.participation import (
     ParticipationConfig,
@@ -60,7 +72,12 @@ from nexus.modules.conversation.domain.participation import (
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
 from nexus.modules.conversation.domain.send_quota import SendQuotaConfig
 from nexus.modules.conversation.infrastructure.episode_memory import SqlEpisodeStore
-from nexus.modules.conversation.infrastructure.models import ConversationRow
+from nexus.modules.conversation.infrastructure.models import (
+    ConversationRow,
+    EpisodeRow,
+    EpisodeSourceRow,
+    MessageRow,
+)
 from nexus.modules.conversation.infrastructure.preference import EmbeddingPreferenceMatcher
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.conversation.infrastructure.repositories import (
@@ -70,8 +87,10 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlSendLedgerQuery,
 )
 from nexus.modules.conversation.infrastructure.social import SqlSocialForgetter
+from nexus.modules.conversation.infrastructure.task_queue import SqlTaskQueue
+from nexus.modules.conversation.infrastructure.task_source import SqlClaimSource
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
-from nexus.modules.conversation.interface.http import EnsureConversation
+from nexus.modules.conversation.interface.http import EnsureConversation, ResponseSourceValidity
 from nexus.modules.identity.api import build_resolve_identity
 from nexus.modules.knowledge.api import (
     ConversationMemory,
@@ -81,6 +100,12 @@ from nexus.modules.knowledge.api import (
     build_conversation_memory,
     build_forget_executor,
     build_forget_gate,
+)
+from nexus.modules.knowledge.infrastructure.models import (
+    CommitmentRow,
+    FactRecordRow,
+    MemoryCandidateRow,
+    MemorySourceInvalidationRow,
 )
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.embedding_cache import CachingEmbeddingProvider
@@ -94,9 +119,16 @@ from nexus.shared.infra.embedding_siliconflow import (
     SiliconFlowEmbeddingProvider,
     SiliconFlowRerankerProvider,
 )
+from nexus.shared.infra.llm_call_ledger import SqlLlmCallLedger
 from nexus.shared.infra.llm_deepseek import DeepSeekProvider
+from nexus.shared.infra.llm_tracing import TracedLlmProvider
 from nexus.shared.infra.media import RedisImageStore
+from nexus.shared.infra.model_call_tracing import (
+    TracedEmbeddingProvider,
+    TracedRerankerProvider,
+)
 from nexus.shared.infra.outbox import OutboxRelay
+from nexus.shared.infra.tracing import LoggingTracer
 
 
 class _UnconfiguredLlm:
@@ -123,6 +155,7 @@ class Container:
     receive_event_handler: ReceiveEventHandler
     produce_response_handler: ProduceResponseHandler
     ensure_conversation: EnsureConversation
+    response_source_is_valid: ResponseSourceValidity
     outbox_relay: OutboxRelay
     auto_reply_worker: AutoReplyWorker | None
     """``None`` 表示自动回复未启用（缺 ``agent_channel_user_id`` 或显式关闭）。"""
@@ -131,6 +164,8 @@ class Container:
     forget_executor: ForgetExecutor
     forget_gate: ForgetIntentGate | None
     """``None`` 表示未配置模型或显式关闭；此时只能走 ``POST /internal/forget``。"""
+    task_scheduler: PersistentTaskScheduler | None = None
+    task_queue: TaskQueue | None = None
     access_service: AccessService | None = None
     image_store: ImageStore | None = None
 
@@ -175,6 +210,168 @@ def _make_ensure_conversation(
             await session.commit()
 
     return ensure_conversation
+
+
+def _make_response_source_validity(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> ResponseSourceValidity:
+    async def source_is_valid(
+        tenant_id: str,
+        conversation_id: str,
+        channel_instance_id: str,
+        source_message_id: str,
+        source_refs: Sequence[str],
+    ) -> bool:
+        source_ids = {source_message_id}
+        fact_ids: set[str] = set()
+        episode_ids: set[str] = set()
+        commitment_ids: set[str] = set()
+        for ref in source_refs:
+            prefix, separator, identifier = ref.partition(":")
+            if not separator or not identifier:
+                return False
+            if prefix == "msg":
+                source_ids.add(identifier)
+            elif prefix == "fact":
+                fact_ids.add(identifier)
+            elif prefix == "episode":
+                episode_ids.add(identifier)
+            elif prefix == "commitment":
+                commitment_ids.add(identifier)
+            else:
+                return False
+
+        async with session_factory() as session:
+            target_exists = await session.scalar(
+                select(MessageRow.message_id)
+                .join(
+                    ConversationRow,
+                    ConversationRow.conversation_id == MessageRow.conversation_id,
+                )
+                .where(
+                    ConversationRow.tenant_id == tenant_id,
+                    ConversationRow.conversation_id == conversation_id,
+                    ConversationRow.channel_instance_id == channel_instance_id,
+                    MessageRow.message_id == source_message_id,
+                )
+                .limit(1)
+            )
+            if target_exists is None:
+                return False
+
+            if fact_ids:
+                facts = (
+                    await session.execute(
+                        select(FactRecordRow.fact_id, FactRecordRow.source_candidate_id).where(
+                            FactRecordRow.tenant_id == tenant_id,
+                            FactRecordRow.status == "active",
+                            FactRecordRow.fact_id.in_(fact_ids),
+                        )
+                    )
+                ).all()
+                if {row.fact_id for row in facts} != fact_ids or any(
+                    row.source_candidate_id is None for row in facts
+                ):
+                    return False
+                candidate_ids = {
+                    str(row.source_candidate_id)
+                    for row in facts
+                    if row.source_candidate_id is not None
+                }
+                if len(candidate_ids) != len(facts):
+                    return False
+                contributors = (
+                    await session.scalars(
+                        select(MemoryCandidateRow.source_message_id).where(
+                            MemoryCandidateRow.tenant_id == tenant_id,
+                            MemoryCandidateRow.validation_status == "accepted",
+                            MemoryCandidateRow.source_message_id.is_not(None),
+                            or_(
+                                MemoryCandidateRow.candidate_id.in_(candidate_ids),
+                                MemoryCandidateRow.resulting_fact_id.in_(fact_ids),
+                            ),
+                        )
+                    )
+                ).all()
+                if not contributors:
+                    return False
+                source_ids.update(
+                    contributor for contributor in contributors if contributor is not None
+                )
+
+            if episode_ids:
+                episodes = (
+                    await session.execute(
+                        select(
+                            EpisodeRow.episode_id,
+                            EpisodeRow.source_message_id,
+                            EpisodeRow.context_message_id,
+                        ).where(
+                            EpisodeRow.tenant_id == tenant_id,
+                            EpisodeRow.episode_id.in_(episode_ids),
+                        )
+                    )
+                ).all()
+                if {row.episode_id for row in episodes} != episode_ids:
+                    return False
+                source_ids.update(
+                    row.source_message_id for row in episodes if row.source_message_id
+                )
+                source_ids.update(
+                    row.context_message_id for row in episodes if row.context_message_id
+                )
+                contributing_sources = (
+                    await session.scalars(
+                        select(EpisodeSourceRow.message_id).where(
+                            EpisodeSourceRow.episode_id.in_(episode_ids)
+                        )
+                    )
+                ).all()
+                source_ids.update(contributing_sources)
+
+            if commitment_ids:
+                commitments = (
+                    await session.execute(
+                        select(CommitmentRow.commitment_id, CommitmentRow.source_message_id).where(
+                            CommitmentRow.tenant_id == tenant_id,
+                            CommitmentRow.conversation_id == conversation_id,
+                            CommitmentRow.status == "open",
+                            CommitmentRow.commitment_id.in_(commitment_ids),
+                        )
+                    )
+                ).all()
+                if {row.commitment_id for row in commitments} != commitment_ids:
+                    return False
+                source_ids.update(row.source_message_id for row in commitments)
+
+            existing_sources = set(
+                (
+                    await session.scalars(
+                        select(MessageRow.message_id)
+                        .join(
+                            ConversationRow,
+                            ConversationRow.conversation_id == MessageRow.conversation_id,
+                        )
+                        .where(
+                            ConversationRow.tenant_id == tenant_id,
+                            MessageRow.message_id.in_(source_ids),
+                        )
+                    )
+                ).all()
+            )
+            if existing_sources != source_ids:
+                return False
+            invalidated = await session.scalar(
+                select(MemorySourceInvalidationRow.source_message_id)
+                .where(
+                    MemorySourceInvalidationRow.tenant_id == tenant_id,
+                    MemorySourceInvalidationRow.source_message_id.in_(source_ids),
+                )
+                .limit(1)
+            )
+        return invalidated is None
+
+    return source_is_valid
 
 
 async def _month_cost(session_factory: async_sessionmaker[AsyncSession]) -> int:
@@ -228,16 +425,25 @@ def build_container(
         else None
     )
 
+    tracer = LoggingTracer(resolved_clock)
     configured = settings.deepseek_api_key
     resolved_llm: LlmProvider = (
         llm
         if llm is not None
         else (
-            DeepSeekProvider(configured, default_model=settings.llm_model)
+            DeepSeekProvider(configured, default_model=settings.llm_model, tracer=tracer)
             if configured
             else _UnconfiguredLlm()
         )
     )
+    call_ledger = SqlLlmCallLedger(session_factory) if settings.llm_call_ledger_enabled else None
+
+    def traced_llm(purpose: str) -> LlmProvider:
+        if call_ledger is None:
+            return TracedLlmProvider(resolved_llm, tracer, resolved_clock, purpose=purpose)
+        return TracedLlmProvider(
+            resolved_llm, tracer, resolved_clock, purpose=purpose, ledger=call_ledger
+        )
 
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(
@@ -252,7 +458,9 @@ def build_container(
             )
         ),
         generator=ReplyGenerator(
-            resolved_llm, resolved_clock, ReplyGenerationConfig(model=settings.llm_model)
+            traced_llm("reply_generation"),
+            resolved_clock,
+            ReplyGenerationConfig(model=settings.llm_model),
         ),
         output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
     )
@@ -277,10 +485,11 @@ def build_container(
     conversation_memory = build_conversation_memory(
         session_factory,
         identity=build_resolve_identity(session_factory),
-        llm=resolved_llm if (bool(configured) or llm is not None) else None,
+        llm=traced_llm("memory_extraction") if (bool(configured) or llm is not None) else None,
         model=settings.llm_model,
         extractor_enabled=settings.memory_enabled,
         scoped_names=settings.social_memory_enabled,
+        source_fence=SqlEpisodicRecall.fence_memory_sources,
     )
     commitment_memory = build_commitment_memory(
         session_factory,
@@ -304,11 +513,17 @@ def build_container(
     # 索引内容），同一个 (模型, 文本) 的向量是确定性的，不该付两次钱。
     embedding_provider = (
         CachingEmbeddingProvider(
-            SiliconFlowEmbeddingProvider(
-                settings.siliconflow_api_key,
-                model=settings.embedding_model,
-                base_url=settings.siliconflow_base_url,
-                dimension=settings.embedding_dimension,
+            TracedEmbeddingProvider(
+                SiliconFlowEmbeddingProvider(
+                    settings.siliconflow_api_key,
+                    model=settings.embedding_model,
+                    base_url=settings.siliconflow_base_url,
+                    dimension=settings.embedding_dimension,
+                    tracer=tracer,
+                ),
+                tracer,
+                resolved_clock,
+                ledger=call_ledger,
             ),
             max_entries=settings.embedding_cache_entries,
         )
@@ -317,33 +532,22 @@ def build_container(
         else None
     )
     reranker_provider = (
-        SiliconFlowRerankerProvider(
-            settings.siliconflow_api_key,
-            model=settings.rerank_model,
-            base_url=settings.siliconflow_base_url,
+        TracedRerankerProvider(
+            SiliconFlowRerankerProvider(
+                settings.siliconflow_api_key,
+                model=settings.rerank_model,
+                base_url=settings.siliconflow_base_url,
+                tracer=tracer,
+            ),
+            tracer,
+            resolved_clock,
+            ledger=call_ledger,
         )
         if embedding_provider is not None and settings.rerank_enabled
         else None
     )
-    episodic_recall = SqlEpisodicRecall(
-        session_factory, embedding=embedding_provider, reranker=reranker_provider
-    )
-    episode_memory = EpisodeMemory(
-        store=SqlEpisodeStore(
-            session_factory,
-            embedding=embedding_provider,
-            agent_channel_user_id=settings.agent_channel_user_id,
-        ),
-        identity=build_resolve_identity(session_factory),
-        llm=resolved_llm if (bool(configured) or llm is not None) else None,
-        model=settings.llm_model,
-        agent_channel_user_id=settings.agent_channel_user_id,
-    )
 
-    # 遗忘执行器：向量清理复用情节召回仓储（它拥有 embeddings 的写路径）。
-    # 知识模块只按结构调用，不 import 会话模块——
-    # 所以这里能注入，而它俩互不相识。
-    async def social_identity_lookup(
+    async def forget_identity_lookup(
         tenant_id: str, identity_id: str
     ) -> tuple[str, str, str] | None:
         async with session_factory() as session:
@@ -358,13 +562,38 @@ def build_container(
             ).first()
             return (row[0], row[1], row[2]) if row is not None else None
 
+    response_source_is_valid = _make_response_source_validity(session_factory)
+
+    episodic_recall = SqlEpisodicRecall(
+        session_factory,
+        embedding=embedding_provider,
+        reranker=reranker_provider,
+        identity_lookup=forget_identity_lookup,
+        agent_channel_user_id=settings.agent_channel_user_id,
+    )
+    episode_memory = EpisodeMemory(
+        store=SqlEpisodeStore(
+            session_factory,
+            embedding=embedding_provider,
+            agent_channel_user_id=settings.agent_channel_user_id,
+        ),
+        identity=build_resolve_identity(session_factory),
+        llm=traced_llm("episode_classification") if (bool(configured) or llm is not None) else None,
+        model=settings.llm_model,
+        agent_channel_user_id=settings.agent_channel_user_id,
+    )
+
+    # 遗忘执行器：向量清理复用情节召回仓储（它拥有 embeddings 的写路径）。
+    # 知识模块只按结构调用，不 import 会话模块——
+    # 所以这里能注入，而它俩互不相识。
     forget_executor = build_forget_executor(
         session_factory,
         vectors=episodic_recall,
         audit=SqlAuditTrail(session_factory),
         clock=resolved_clock,
+        source_fence=SqlEpisodicRecall.fence_forgotten_sources,
         episodes=episode_memory,
-        social=SqlSocialForgetter(session_factory, social_identity_lookup),
+        social=SqlSocialForgetter(session_factory, forget_identity_lookup),
     )
 
     # 会话内遗忘门：先问、后删。模型误判一次就永久丢数据，所以不自动执行。
@@ -372,7 +601,7 @@ def build_container(
     forget_gate = (
         build_forget_gate(
             session_factory,
-            llm=resolved_llm,
+            llm=traced_llm("forget_intent"),
             identity=build_resolve_identity(session_factory),
             executor=forget_executor,
             model=settings.llm_model,
@@ -403,6 +632,7 @@ def build_container(
                 interest_threshold=settings.interest_threshold,
                 weight_threshold=settings.preference_weight_threshold,
                 learn_enabled=settings.preference_learn_enabled,
+                allow_untracked_learned=not settings.memory_corrections_enabled,
             ),
         )
 
@@ -411,7 +641,7 @@ def build_container(
         clock=resolved_clock,
         pipeline=pipeline,
         claim_extractor=(
-            ClaimExtractor(resolved_llm, model=settings.llm_model)
+            ClaimExtractor(traced_llm("claim_verification"), model=settings.llm_model)
             if settings.claim_check_enabled and (bool(configured) or llm is not None)
             else None
         ),
@@ -424,6 +654,7 @@ def build_container(
                     enabled=settings.mind_enabled,
                     agent_id=settings.agent_channel_user_id or "self",
                     utc_offset_hours=settings.mind_utc_offset_hours,
+                    allow_untracked_reflections=not settings.memory_corrections_enabled,
                 )
             )
             if settings.mind_enabled
@@ -434,6 +665,7 @@ def build_container(
         social_enabled=settings.social_memory_enabled,
         developer_public=settings.developer_public,
         agent_channel_user_id=settings.agent_channel_user_id,
+        tracer=tracer,
     )
 
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
@@ -445,7 +677,7 @@ def build_container(
         reflection_runner = ReflectionRunner(
             uow_factory,
             ReflectionWriter(
-                resolved_llm,
+                traced_llm("reflection"),
                 resolved_clock,
                 agent_id=settings.agent_channel_user_id or "self",
                 utc_offset_hours=settings.mind_utc_offset_hours,
@@ -456,13 +688,88 @@ def build_container(
             # 都该记得"。少了这个参数就只能看当前会话，记忆共享只做了一半。
             person_messages=SqlPersonMessageQuery(session_factory),
         )
+    admin_gate = (
+        AccessAdminGate(
+            access=access_service,
+            targets=AccessTargetResolver(
+                SqlChatTargetResolver(session_factory),
+                ChannelContactTargetResolver(token=settings.internal_api_token),
+            ),
+            agent_channel_user_id=settings.agent_channel_user_id,
+            confirmation_ttl_seconds=settings.admin_confirmation_ttl_seconds,
+            llm=traced_llm("admin_intent") if bool(configured) or llm is not None else None,
+            model=settings.llm_model,
+            natural_language_enabled=settings.admin_nl_enabled,
+        )
+        if settings.owner_channel_user_id
+        else None
+    )
+    nudge_responder = (
+        NudgeResponder(
+            uow_factory,
+            resolved_clock,
+            NudgeConfig(utc_offset_hours=settings.mind_utc_offset_hours),
+        )
+        if settings.mind_enabled
+        else None
+    )
+    auto_reply_config: AutoReplyConfig | None = None
     if settings.auto_reply_enabled and settings.agent_channel_user_id:
-        auto_reply_worker = AutoReplyWorker(
-            source=SqlPendingMessageQuery(session_factory),
+        auto_reply_config = AutoReplyConfig(
+            agent_channel_user_id=settings.agent_channel_user_id,
+            contextual_nudge_enabled=settings.contextual_nudge_enabled,
+            conversation_segments_enabled=settings.conversation_segments_enabled,
+            memory_corrections_enabled=settings.memory_corrections_enabled,
+            vision_enabled=settings.vision_enabled,
+            vision_max_images=settings.vision_max_images,
+            persona=load_persona(settings.agent_persona_file),
+            lookback_seconds=settings.auto_reply_lookback_seconds,
+            history_limit=settings.auto_reply_history_limit,
+            recall_limit=settings.recall_limit,
+            max_chars=settings.auto_reply_max_chars,
+            group_max_chars=settings.auto_reply_group_max_chars,
+            interest_open=settings.interest_open,
+            group_controls_enabled=settings.group_controls_enabled,
+            interest_shadow=settings.interest_shadow,
+            interest_alive_window=timedelta(minutes=settings.interest_alive_minutes),
+            interest_alive_min_messages=settings.interest_alive_min_messages,
+            proactive_max_chars=settings.proactive_group_max_chars,
+            follow_up_enabled=settings.follow_up_enabled,
+            preferences=seed_preferences_text,
+            quota=SendQuotaConfig(
+                direct_hourly=settings.send_quota_direct_hourly,
+                direct_daily=settings.send_quota_direct_daily,
+                group_hourly=settings.send_quota_group_hourly,
+                group_daily=settings.send_quota_group_daily,
+                proactive_daily=settings.send_quota_proactive_daily,
+                proactive_min_gap_minutes=settings.send_quota_proactive_gap_minutes,
+                proactive_global_daily=settings.send_quota_proactive_global_daily,
+            ),
+            think_delay_seconds=(
+                settings.auto_reply_think_delay_min_seconds,
+                settings.auto_reply_think_delay_max_seconds,
+            ),
+            merge_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
+            merge_max_wait_seconds=settings.auto_reply_merge_max_wait_seconds,
+            merge_max_messages=settings.auto_reply_merge_max_messages,
+        )
+
+    def build_auto_reply_worker(
+        source: PendingMessageQuery,
+        producer: ResponseProducer,
+        *,
+        defer_observations: bool = False,
+    ) -> AutoReplyWorker:
+        if auto_reply_config is None:
+            raise RuntimeError("Auto-reply configuration requires an enabled, identified agent")
+        return AutoReplyWorker(
+            source=source,
             history=SqlConversationHistoryQuery(session_factory),
-            produce=produce_handler,
+            produce=producer,
             clock=resolved_clock,
+            tracer=tracer,
             memory=conversation_memory,
+            memory_corrector=conversation_memory,
             image_store=image_store,
             commitments=commitment_memory,
             episodes=episode_memory if settings.episode_memory_enabled else None,
@@ -470,73 +777,64 @@ def build_container(
             forget_gate=forget_gate,
             budget=budget,
             send_ledger=SqlSendLedgerQuery(session_factory),
-            # 她自己的口味：种子来自 config/preferences/*.json，长出来的在
-            # agent_preferences 表。**这不是用户画像**——画像回答"他是谁"，
-            # 口味回答"我是谁"。
             preferences=preference_service,
-            admin_gate=(
-                AccessAdminGate(
-                    access=access_service,
-                    targets=AccessTargetResolver(
-                        SqlChatTargetResolver(session_factory),
-                        ChannelContactTargetResolver(token=settings.internal_api_token),
-                    ),
-                    agent_channel_user_id=settings.agent_channel_user_id,
-                    confirmation_ttl_seconds=settings.admin_confirmation_ttl_seconds,
-                    llm=(resolved_llm if bool(configured) or llm is not None else None),
-                    model=settings.llm_model,
-                    natural_language_enabled=settings.admin_nl_enabled,
-                )
-                if settings.owner_channel_user_id
-                else None
-            ),
+            admin_gate=admin_gate,
             reflection=reflection_runner,
-            # 拍一拍：独立分支，模板短回应，不调模型。见 application/nudge.py。
-            nudge=(
-                NudgeResponder(
-                    uow_factory,
-                    resolved_clock,
-                    NudgeConfig(utc_offset_hours=settings.mind_utc_offset_hours),
-                )
-                if settings.mind_enabled
+            nudge=nudge_responder,
+            config=auto_reply_config,
+            defer_observations=defer_observations,
+            nudge_expression=(
+                NudgeExpressionGenerator(traced_llm("nudge_expression"), model=settings.llm_model)
+                if settings.contextual_nudge_enabled
                 else None
             ),
-            config=AutoReplyConfig(
-                agent_channel_user_id=settings.agent_channel_user_id,
-                vision_enabled=settings.vision_enabled,
-                vision_max_images=settings.vision_max_images,
-                persona=load_persona(settings.agent_persona_file),
-                lookback_seconds=settings.auto_reply_lookback_seconds,
-                history_limit=settings.auto_reply_history_limit,
-                recall_limit=settings.recall_limit,
-                max_chars=settings.auto_reply_max_chars,
-                group_max_chars=settings.auto_reply_group_max_chars,
-                interest_open=settings.interest_open,
-                group_controls_enabled=settings.group_controls_enabled,
-                interest_shadow=settings.interest_shadow,
-                interest_alive_window=timedelta(minutes=settings.interest_alive_minutes),
-                interest_alive_min_messages=settings.interest_alive_min_messages,
-                proactive_max_chars=settings.proactive_group_max_chars,
-                follow_up_enabled=settings.follow_up_enabled,
-                preferences=seed_preferences_text,
-                quota=SendQuotaConfig(
-                    direct_hourly=settings.send_quota_direct_hourly,
-                    direct_daily=settings.send_quota_direct_daily,
-                    group_hourly=settings.send_quota_group_hourly,
-                    group_daily=settings.send_quota_group_daily,
-                    proactive_daily=settings.send_quota_proactive_daily,
-                    proactive_min_gap_minutes=settings.send_quota_proactive_gap_minutes,
-                    proactive_global_daily=settings.send_quota_proactive_global_daily,
-                ),
-                think_delay_seconds=(
-                    settings.auto_reply_think_delay_min_seconds,
-                    settings.auto_reply_think_delay_max_seconds,
-                ),
-                # W5 消息聚合：等这个会话安静下来，把连发的几条并成一次回复
-                merge_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
-                merge_max_wait_seconds=settings.auto_reply_merge_max_wait_seconds,
-                merge_max_messages=settings.auto_reply_merge_max_messages,
-            ),
+        )
+
+    if settings.auto_reply_enabled and settings.agent_channel_user_id:
+        auto_reply_worker = build_auto_reply_worker(
+            SqlPendingMessageQuery(session_factory), produce_handler
+        )
+
+    task_scheduler: PersistentTaskScheduler | None = None
+    task_queue: TaskQueue | None = None
+    if settings.conversation_tasks_enabled:
+        if auto_reply_worker is None:
+            raise ValueError("Persistent conversation tasks require the auto-reply worker")
+
+        def build_task_worker(
+            source: ClaimSource, execution: TaskExecution
+        ) -> AutoReplyWorker | EnhancementTaskWorker:
+            if execution.head.task.pool == "enhancement":
+                observer = build_auto_reply_worker(
+                    source,
+                    produce_handler,
+                    defer_observations=True,
+                )
+                return EnhancementTaskWorker(
+                    source=source,
+                    execution=execution,
+                    observe=lambda item, include_reflection: observer.observe_persisted_message(
+                        item,
+                        include_reflection=include_reflection,
+                        raise_on_failure=True,
+                    ),
+                )
+            return build_auto_reply_worker(
+                source,
+                TaskBoundProducer(produce_handler, execution),
+                defer_observations=True,
+            )
+
+        task_queue = SqlTaskQueue(session_factory)
+        task_scheduler = PersistentTaskScheduler(
+            queue=task_queue,
+            clock=resolved_clock,
+            source_factory=lambda lease: SqlClaimSource(session_factory, lease, resolved_clock),
+            worker_factory=build_task_worker,
+            concurrency=settings.conversation_task_concurrency,
+            lease_duration=timedelta(seconds=settings.conversation_task_lease_seconds),
+            heartbeat_seconds=settings.conversation_task_heartbeat_seconds,
+            idle_seconds=settings.auto_reply_interval_seconds,
         )
 
     # 月度成本闸：预算没有后果就只是装饰。查间隔默认 5 分钟——
@@ -560,9 +858,16 @@ def build_container(
             clock=resolved_clock,
             social_enabled=settings.social_memory_enabled,
             agent_channel_user_id=settings.agent_channel_user_id,
+            conversation_segments_enabled=settings.conversation_segments_enabled,
+            tracer=tracer,
+            tasks_enabled=settings.conversation_tasks_enabled,
+            task_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
+            task_deadline=timedelta(seconds=settings.conversation_task_deadline_seconds),
+            task_max_attempts=settings.conversation_task_max_attempts,
         ),
         produce_response_handler=produce_handler,
         ensure_conversation=_make_ensure_conversation(session_factory),
+        response_source_is_valid=response_source_is_valid,
         outbox_relay=OutboxRelay(
             session_factory,
             redis,
@@ -573,6 +878,8 @@ def build_container(
         episodic_recall=episodic_recall,
         forget_executor=forget_executor,
         forget_gate=forget_gate,
+        task_scheduler=task_scheduler,
+        task_queue=task_queue,
         access_service=access_service,
         image_store=image_store,
     )

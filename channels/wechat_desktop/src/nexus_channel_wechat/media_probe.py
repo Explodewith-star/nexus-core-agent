@@ -11,10 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
 from typing import Protocol
 
-from cryptography.hazmat.primitives import padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-from nexus_channel_wechat.media_codec import ImageDecodeError, decrypt_image
+from nexus_channel_wechat.media_codec import ImageDecodeError, decrypt_image, decrypt_sticker
 from nexus_channel_wechat.media_keys import MediaKeys
 
 LANDMARK = b"global_config"
@@ -53,14 +50,15 @@ def decode_sticker_sample(data: bytes, *, seed: int, wxid: str) -> bytes:
     """Local cache key, deliberately not the per-sticker CDN key."""
     if not data or len(data) > 8 * 1024 * 1024 or len(data) % 16:
         raise ProbeError("sticker_sample_rejected")
-    key = MediaKeys.derive(seed, wxid).sticker
-    decoder = Cipher(algorithms.AES(key), modes.CBC(key)).decryptor()
-    padded = decoder.update(data) + decoder.finalize()
-    unpadder = padding.PKCS7(128).unpadder()
     try:
-        return unpadder.update(padded) + unpadder.finalize()
-    except ValueError:
-        raise ProbeError("sticker_padding_rejected") from None
+        return decrypt_sticker(data, MediaKeys.derive(seed, wxid))
+    except ImageDecodeError as error:
+        code = (
+            "sticker_padding_rejected"
+            if str(error) == "sticker_padding_invalid"
+            else "sticker_sample_rejected"
+        )
+        raise ProbeError(code) from None
 
 
 @dataclass(frozen=True, repr=False)

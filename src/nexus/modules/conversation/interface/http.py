@@ -15,8 +15,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -28,17 +28,20 @@ from nexus.modules.conversation.application.produce_response import (
     reason_code,
 )
 from nexus.modules.conversation.application.receive_event import ReceiveEventHandler
+from nexus.modules.conversation.application.tasks import TaskQueue
 from nexus.modules.conversation.interface.mapping import to_command, to_reply_command
 from nexus.modules.conversation.interface.schemas import (
     DecisionView,
     ReplyRequestBody,
     ReplyResponseBody,
+    ResponsePreflightRequest,
 )
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.result import Err
 
 #: 幂等前置动作：确保会话行存在（接口层不做持久化，由组合根注入实现）。
 EnsureConversation = Callable[[str, str, str | None, str, str], Awaitable[None]]
+ResponseSourceValidity = Callable[[str, str, str, str, Sequence[str]], Awaitable[bool]]
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,9 @@ class InternalApi:
     produce_response: ProduceResponseHandler
     ensure_conversation: EnsureConversation
     clock: Clock
+    task_queue: TaskQueue | None = None
+    response_source_is_valid: ResponseSourceValidity | None = None
+    response_source_fence_required: bool = False
 
 
 def build_router(api: InternalApi) -> APIRouter:
@@ -80,7 +86,10 @@ def build_router(api: InternalApi) -> APIRouter:
             payload.channel_instance_id,
         )
 
-        result = await api.produce_response.handle(to_reply_command(payload, now=api.clock.now()))
+        command = to_reply_command(payload, now=api.clock.now())
+        if api.response_source_fence_required:
+            command = replace(command, memory_source_fence_required=True)
+        result = await api.produce_response.handle(command)
 
         if isinstance(result, Err):
             error = result.error
@@ -90,6 +99,40 @@ def build_router(api: InternalApi) -> APIRouter:
             )
 
         return _view(result.value)
+
+    @router.post("/responses/preflight")
+    async def response_preflight(payload: ResponsePreflightRequest) -> dict[str, bool]:
+        if api.response_source_is_valid is None:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "response_preflight_unavailable"},
+            )
+        sendable = await api.response_source_is_valid(
+            payload.tenant_id,
+            payload.conversation_id,
+            payload.channel_instance_id,
+            payload.source_message_id,
+            tuple(payload.source_refs),
+        )
+        return {"sendable": sendable}
+
+    @router.post("/tasks/{task_id}/retry")
+    async def retry_enhancement(task_id: str) -> dict[str, str]:
+        if api.task_queue is None:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "task_recovery_disabled", "message": "任务恢复未启用"},
+            )
+        requeued = await api.task_queue.retry_failed_enhancement(
+            task_id,
+            now=api.clock.now(),
+        )
+        if not requeued:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "task_not_recoverable", "message": "任务不存在或不可恢复"},
+            )
+        return {"task_id": task_id, "state": "pending"}
 
     return router
 

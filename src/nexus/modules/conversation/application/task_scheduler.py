@@ -1,0 +1,300 @@
+"""Bounded execution for chat decisions and durable post-decision enhancements."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
+from typing import Protocol
+
+import structlog
+
+from nexus.modules.conversation.application.auto_reply import ResponseProducer
+from nexus.modules.conversation.application.ports import PendingMessage, PendingMessageQuery
+from nexus.modules.conversation.application.produce_response import (
+    ProduceResponseCommand,
+    ProduceResponseResult,
+)
+from nexus.modules.conversation.application.tasks import TaskQueue
+from nexus.modules.conversation.domain.tasks import TaskLease, TaskLeaseLostError
+from nexus.shared.application.clock import Clock
+from nexus.shared.application.result import Err, Result
+from nexus.shared.domain.errors import DomainError
+
+
+class ScheduledWorker(Protocol):
+    async def run_once(self) -> object: ...
+
+
+class ClaimSource(PendingMessageQuery, Protocol):
+    async def reserve(self, message_ids: tuple[str, ...]) -> tuple[TaskLease, ...]: ...
+
+    async def begin_observation(self) -> None: ...
+
+    async def end_observation(self) -> None: ...
+
+
+@dataclass
+class TaskExecution:
+    source: ClaimSource
+    head: TaskLease
+    leases: tuple[TaskLease, ...] = ()
+    error: DomainError | None = None
+    decided: bool = False
+    observation_failed: bool = False
+    lease_lost: bool = False
+
+
+class TaskBoundProducer:
+    """Inject exact batch leases without modifying AutoReplyWorker's decisions."""
+
+    def __init__(
+        self,
+        producer: ResponseProducer,
+        execution: TaskExecution,
+    ) -> None:
+        self._producer = producer
+        self._execution = execution
+
+    async def _command(self, command: ProduceResponseCommand) -> ProduceResponseCommand:
+        covered = {
+            command.message.message_id,
+            *command.merged_message_ids,
+            *command.overflow_message_ids,
+        }
+        leases = await self._execution.source.reserve(tuple(covered))
+        self._execution.leases = leases
+        return replace(command, task_leases=leases)
+
+    async def handle(
+        self,
+        command: ProduceResponseCommand,
+    ) -> Result[ProduceResponseResult, DomainError]:
+        try:
+            result = await self._producer.handle(await self._command(command))
+        except DomainError as error:
+            self._execution.error = error
+            return Err(error)
+        if isinstance(result, Err):
+            self._execution.error = result.error
+        else:
+            self._execution.decided = True
+        return result
+
+    async def abandon(self, command: ProduceResponseCommand, *, reason_code: str) -> None:
+        # A nonretryable pipeline error is finalized by the same fenced handler.
+        # Retryable errors must never be converted into a successful task.
+        if self._execution.error is not None and self._execution.error.retryable:
+            return
+        bound = await self._command(command)
+        await self._producer.abandon(bound, reason_code=reason_code)
+        self._execution.decided = True
+
+
+@dataclass
+class EnhancementTaskWorker:
+    source: ClaimSource
+    execution: TaskExecution
+    observe: Callable[[PendingMessage, bool], Awaitable[None]]
+
+    async def run_once(self) -> None:
+        task = self.execution.head.task
+        pending = await self.source.find_pending(
+            since=task.occurred_at,
+            exclude_sender=None,
+            limit=1,
+        )
+        if len(pending) != 1 or pending[0].message_id != task.source_message_id:
+            raise RuntimeError("Enhancement source message is unavailable")
+        await self.observe(
+            pending[0],
+            task.task_kind in ("observe_turn", "sync_observation"),
+        )
+        self.execution.decided = True
+
+
+@dataclass
+class PersistentTaskScheduler:
+    queue: TaskQueue
+    clock: Clock
+    source_factory: Callable[[TaskLease], ClaimSource]
+    worker_factory: Callable[[ClaimSource, TaskExecution], ScheduledWorker]
+    concurrency: int = 2
+    lease_duration: timedelta = timedelta(seconds=90)
+    heartbeat_seconds: float = 20
+    idle_seconds: float = 1
+    _active: set[asyncio.Task[None]] = field(default_factory=set, init=False)
+    _next_pool: str = field(default="chat", init=False)
+
+    def __post_init__(self) -> None:
+        if self.concurrency < 1:
+            raise ValueError("Task concurrency must be positive")
+        if self.lease_duration <= timedelta():
+            raise ValueError("Task lease duration must be positive")
+        if not 0 < self.heartbeat_seconds < self.lease_duration.total_seconds():
+            raise ValueError("Task heartbeat must be positive and shorter than its lease")
+        if not self.idle_seconds > 0:
+            raise ValueError("Task scheduler idle interval must be positive")
+
+    async def _claim_next(self) -> TaskLease | None:
+        preferred = self._next_pool
+        for pool in (preferred, "enhancement" if preferred == "chat" else "chat"):
+            lease = await self.queue.claim(
+                now=self.clock.now(),
+                pool=pool,
+                lease_duration=self.lease_duration,
+            )
+            if lease is not None:
+                self._next_pool = "enhancement" if pool == "chat" else "chat"
+                return lease
+        return None
+
+    async def run_once(self) -> bool:
+        lease = await self._claim_next()
+        if lease is None:
+            return False
+        await self._execute(lease)
+        return True
+
+    async def _retry_failed_attempt(self, execution: TaskExecution) -> bool:
+        if execution.decided or execution.observation_failed or execution.lease_lost:
+            return False
+        for lease in execution.leases or (execution.head,):
+            try:
+                await self.queue.retry(
+                    lease,
+                    now=self.clock.now(),
+                    error_code=(
+                        execution.error.code
+                        if execution.error is not None
+                        else "task_execution_failed"
+                    ),
+                    retryable=(execution.error.retryable if execution.error is not None else True),
+                )
+            except TaskLeaseLostError:
+                structlog.get_logger(__name__).warning(
+                    "task.retry_fenced",
+                    task_id=lease.task.task_id,
+                    attempt=lease.attempt,
+                )
+                return False
+            except Exception as error:
+                if isinstance(error, DomainError):
+                    execution.error = error
+                structlog.get_logger(__name__).warning(
+                    "task.retry_failed",
+                    task_id=lease.task.task_id,
+                    error_type=type(error).__name__,
+                )
+                return False
+        return True
+
+    async def _execute(self, lease: TaskLease) -> None:
+        source = self.source_factory(lease)
+        execution = TaskExecution(source, lease, (lease,))
+        work: asyncio.Task[object] | None = None
+        pulse: asyncio.Task[None] | None = None
+        try:
+            await source.begin_observation()
+            work = asyncio.create_task(self.worker_factory(source, execution).run_once())
+
+            async def heartbeat() -> None:
+                while True:
+                    await asyncio.sleep(self.heartbeat_seconds)
+                    if execution.decided:
+                        continue
+                    for member in execution.leases:
+                        try:
+                            await self.queue.renew(
+                                member,
+                                now=self.clock.now(),
+                                duration=self.lease_duration,
+                            )
+                        except TaskLeaseLostError:
+                            if not execution.decided:
+                                execution.lease_lost = True
+                                raise
+
+            pulse = asyncio.create_task(heartbeat())
+            done, _ = await asyncio.wait((work, pulse), return_when=asyncio.FIRST_COMPLETED)
+            if pulse in done:
+                await pulse
+            await work
+            if not execution.decided:
+                error = execution.error
+                for member in execution.leases:
+                    await self.queue.retry(
+                        member,
+                        now=self.clock.now(),
+                        error_code=error.code if error is not None else "task_deferred",
+                        retryable=error.retryable if error is not None else True,
+                    )
+            elif lease.task.pool == "enhancement":
+                await self.queue.finish(lease, now=self.clock.now())
+            # Only a successfully returned worker releases the observation barrier.
+            # Crashes/unknown observer outcomes stay fail-closed for explicit repair.
+            if not execution.observation_failed:
+                await source.end_observation()
+            else:
+                structlog.get_logger(__name__).warning(
+                    "task.observation_failed",
+                    task_id=lease.task.task_id,
+                    observation_barrier="pending",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            structlog.get_logger(__name__).warning(
+                "task.execution_failed",
+                task_id=lease.task.task_id,
+                error_type=type(error).__name__,
+                observation_barrier="pending",
+            )
+            if await self._retry_failed_attempt(execution):
+                try:
+                    await source.end_observation()
+                except Exception as close_error:
+                    structlog.get_logger(__name__).warning(
+                        "task.observation_close_failed",
+                        task_id=lease.task.task_id,
+                        error_type=type(close_error).__name__,
+                        observation_barrier="pending",
+                    )
+        finally:
+            children = tuple(task for task in (work, pulse) if task is not None)
+            for task in children:
+                task.cancel()
+            for task in children:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    async def run_forever(self, *, stop: asyncio.Event) -> None:
+        try:
+            while not stop.is_set():
+                for task in self._active:
+                    if task.done() and not task.cancelled() and task.exception() is not None:
+                        structlog.get_logger(__name__).warning("task.start_failed")
+                self._active = {task for task in self._active if not task.done()}
+                if len(self._active) < self.concurrency:
+                    lease = await self._claim_next()
+                    if lease is not None:
+                        self._active.add(asyncio.create_task(self._execute(lease)))
+                        continue
+                stop_waiter = asyncio.create_task(stop.wait())
+                try:
+                    await asyncio.wait(
+                        (*self._active, stop_waiter),
+                        timeout=self.idle_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    stop_waiter.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stop_waiter
+        finally:
+            for task in self._active:
+                task.cancel()
+            await asyncio.gather(*self._active, return_exceptions=True)
+            self._active.clear()

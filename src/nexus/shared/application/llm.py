@@ -70,15 +70,30 @@ class LlmResponse:
     usage: LlmUsage
     finish_reason: str | None = None
     latency_ms: int = 0
+    attempt_count: int = 1
+
+    def __post_init__(self) -> None:
+        if self.attempt_count < 1:
+            raise ValueError("attempt_count 至少为 1")
 
 
 class LlmCallError(RuntimeError):
     """调用失败。``retryable`` 决定上层是否退避重试。"""
 
-    def __init__(self, message: str, *, retryable: bool, status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool,
+        status: int | None = None,
+        attempt_count: int = 1,
+    ) -> None:
+        if attempt_count < 0:
+            raise ValueError("attempt_count 不能为负")
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.attempt_count = attempt_count
 
 
 @runtime_checkable

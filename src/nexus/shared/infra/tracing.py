@@ -1,4 +1,4 @@
-"""Tracer 实现：Noop / InMemory / OpenTelemetry。
+"""Tracer 实现：Noop / InMemory / 本地结构化日志 / OpenTelemetry。
 
 OpenTelemetry 是**可选依赖**：未安装时 ``configure_tracing`` 返回 NoopTracer，
 并给出一次明确警告，绝不因为可观测性缺失而让业务崩溃。
@@ -9,9 +9,15 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from time import perf_counter
 from typing import Any
+from uuid import uuid4
 
+import structlog
+
+from nexus.shared.application.clock import Clock
 from nexus.shared.application.tracing import AttributeValue, Span
 
 LOGGER = logging.getLogger("nexus.observability")
@@ -110,6 +116,81 @@ class InMemoryTracer:
 
     def named(self, name: str) -> list[RecordedSpan]:
         return [span for span in self.spans if span.name == name]
+
+
+@dataclass(frozen=True)
+class _LogContext:
+    trace_id: str
+    operation_id: str
+    attributes: Mapping[str, AttributeValue]
+
+
+_LOG_CONTEXT: ContextVar[_LogContext | None] = ContextVar("nexus_log_trace", default=None)
+
+
+def current_trace_attributes() -> Mapping[str, AttributeValue]:
+    context = _LOG_CONTEXT.get()
+    return dict(context.attributes) if context is not None else {}
+
+
+class LoggingTracer:
+    """Local structured spans without an SDK or exporting message contents."""
+
+    def __init__(self, clock: Clock) -> None:
+        self._clock = clock
+        self._logger = structlog.get_logger("nexus.observability")
+
+    @contextmanager
+    def span(
+        self, name: str, attributes: Mapping[str, AttributeValue] | None = None
+    ) -> Iterator[RecordedSpan]:
+        parent = _LOG_CONTEXT.get()
+        operation_id = uuid4().hex
+        inherited = dict(parent.attributes) if parent is not None else {}
+        inherited.update(attributes or {})
+        context = _LogContext(
+            trace_id=parent.trace_id if parent is not None else operation_id,
+            operation_id=operation_id,
+            attributes=inherited,
+        )
+        token = _LOG_CONTEXT.set(context)
+        recorded = RecordedSpan(name=name, attributes=inherited.copy())
+        started_at = self._clock.now().isoformat()
+        started = perf_counter()
+        common = {
+            "span_name": name,
+            "trace_id": context.trace_id,
+            "operation_id": operation_id,
+            "parent_operation_id": parent.operation_id if parent is not None else None,
+            "started_at": started_at,
+        }
+        try:
+            self._logger.info("span.started", **common, attributes=recorded.attributes.copy())
+            try:
+                yield recorded
+            except BaseException as exc:
+                recorded.record_error(exc)
+                raise
+            else:
+                recorded.set_ok()
+            finally:
+                self._logger.info(
+                    "span.finished",
+                    **common,
+                    finished_at=self._clock.now().isoformat(),
+                    duration_ms=round((perf_counter() - started) * 1000, 3),
+                    status=recorded.status,
+                    attributes=recorded.attributes,
+                    events=recorded.events,
+                    error_types=[type(error).__name__ for error in recorded.errors],
+                )
+        finally:
+            _LOG_CONTEXT.reset(token)
+
+    @property
+    def trace_id(self) -> str | None:
+        active = _LOG_CONTEXT.get()
+        return active.trace_id if active is not None else None
 
 
 # ---------------------------------------------------------------------- OTel
@@ -227,6 +308,7 @@ def span_attributes(**attributes: AttributeValue) -> dict[str, AttributeValue]:
 
 __all__ = [
     "InMemoryTracer",
+    "LoggingTracer",
     "NoopSpan",
     "NoopTracer",
     "OtelTracer",

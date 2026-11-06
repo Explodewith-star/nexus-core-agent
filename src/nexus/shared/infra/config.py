@@ -94,6 +94,26 @@ class Settings(BaseSettings):
     auto_reply_enabled: bool = Field(
         default=True, description="入站消息是否自动触发回复生成（仍受参与策略与预算约束）"
     )
+    contextual_nudge_enabled: bool = Field(
+        default=False,
+        description="W6 bounded contextual nudge expression; requires separate rollout",
+    )
+    llm_call_ledger_enabled: bool = Field(
+        default=False, description="Durable content-free LLM calls; migrate before enabling"
+    )
+    conversation_segments_enabled: bool = Field(
+        default=False,
+        description="W6 bounded reply obligations beyond non-directed soft turn limit",
+    )
+    conversation_tasks_enabled: bool = Field(
+        default=False,
+        description="Use PostgreSQL task scheduling instead of legacy auto-reply polling",
+    )
+    conversation_task_concurrency: int = Field(default=2, ge=1, le=16)
+    conversation_task_lease_seconds: int = Field(default=90, gt=0)
+    conversation_task_heartbeat_seconds: float = Field(default=20, gt=0)
+    conversation_task_deadline_seconds: int = Field(default=1800, gt=0)
+    conversation_task_max_attempts: int = Field(default=3, ge=1, le=10)
     social_memory_enabled: bool = Field(
         default=False, description="Source-backed names and delivery-confirmed social relationships"
     )
@@ -288,6 +308,10 @@ class Settings(BaseSettings):
         default=True,
         description="是否从对话中抽取「关于对方的稳定事实」。关闭则只读已有画像不写。",
     )
+    memory_corrections_enabled: bool = Field(
+        default=False,
+        description="仅对明确自我纠正且唯一匹配的本人引用，封锁旧记忆来源并学习纠正内容。",
+    )
     memory_history_limit: int = Field(
         default=8,
         ge=0,
@@ -366,6 +390,18 @@ class Settings(BaseSettings):
             raise ValueError(
                 "设置 NEXUS_OWNER_CHANNEL_USER_ID 时必须同时设置 NEXUS_INTERNAL_API_TOKEN"
             )
+        if self.memory_corrections_enabled and not self.internal_api_token:
+            raise ValueError(
+                "启用 NEXUS_MEMORY_CORRECTIONS_ENABLED 时必须配置 NEXUS_INTERNAL_API_TOKEN"
+            )
+        if self.conversation_tasks_enabled and (
+            not self.auto_reply_enabled or not self.agent_channel_user_id
+        ):
+            raise ValueError(
+                "启用 NEXUS_CONVERSATION_TASKS_ENABLED 时必须启用自动回复并配置 Agent 渠道身份"
+            )
+        if self.conversation_task_heartbeat_seconds >= self.conversation_task_lease_seconds:
+            raise ValueError("任务心跳间隔必须小于租约时长")
         return self
 
     @property

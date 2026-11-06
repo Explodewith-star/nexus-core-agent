@@ -34,7 +34,7 @@ import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 import structlog
 
@@ -51,6 +51,7 @@ from nexus.modules.conversation.application.episode_memory import (
 from nexus.modules.conversation.application.images import image_failure, image_refs, load_images
 from nexus.modules.conversation.application.mind import ReflectionRunner
 from nexus.modules.conversation.application.nudge import NudgeResponder
+from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
 from nexus.modules.conversation.application.ports import (
     CommitmentMemoryManager,
     ConversationHistoryQuery,
@@ -60,6 +61,7 @@ from nexus.modules.conversation.application.ports import (
     HistoryCursor,
     HistoryMessage,
     MemoryForgetGate,
+    MemorySourceCorrector,
     PendingMessage,
     PendingMessageQuery,
     RecalledMessage,
@@ -72,7 +74,7 @@ from nexus.modules.conversation.application.preference import (
 )
 from nexus.modules.conversation.application.produce_response import (
     ProduceResponseCommand,
-    ProduceResponseHandler,
+    ProduceResponseResult,
     reason_code,
 )
 from nexus.modules.conversation.application.prompt import (
@@ -80,6 +82,10 @@ from nexus.modules.conversation.application.prompt import (
     DIRECT_RULES,
     GROUP_RULES,
     StableBlocks,
+)
+from nexus.modules.conversation.domain.correction import (
+    is_explicit_self_correction,
+    normalize_correction_quote,
 )
 from nexus.modules.conversation.domain.hanging import detect, follow_up_instruction
 from nexus.modules.conversation.domain.participation import (
@@ -100,10 +106,12 @@ from nexus.modules.conversation.domain.send_quota import (
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.shared.application.clock import Clock
+from nexus.shared.application.content import semantic_text
 from nexus.shared.application.llm import LlmImage
 from nexus.shared.application.media import ImageStore
-from nexus.shared.application.result import Err
-from nexus.shared.domain.errors import InvalidValueError
+from nexus.shared.application.result import Err, Result
+from nexus.shared.application.tracing import Tracer, observe_span
+from nexus.shared.domain.errors import DomainError, InvalidValueError
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -117,6 +125,9 @@ class AutoReplyConfig:
 
     agent_channel_user_id: str
     vision_enabled: bool = False
+    contextual_nudge_enabled: bool = False
+    conversation_segments_enabled: bool = False
+    memory_corrections_enabled: bool = False
     group_controls_enabled: bool = False
     vision_max_images: int = 3
     lookback_seconds: int = 300
@@ -387,6 +398,43 @@ def _text_of(content: Mapping[str, Any]) -> str | None:
     ]
     joined = "\n".join(text for text in texts if text.strip()).strip()
     return joined or None
+
+
+def _quoted_correction_source(
+    item: PendingMessage, history_messages: Sequence[HistoryMessage]
+) -> HistoryMessage | None:
+    if not is_explicit_self_correction(_text_of(item.content)):
+        return None
+    parts = item.content.get("parts")
+    if not isinstance(parts, list):
+        return None
+    quotes = [part for part in parts if isinstance(part, dict) and part.get("type") == "quote"]
+    if len(quotes) != 1 or quotes[0].get("quoted_sender_id") != item.sender_channel_user_id:
+        return None
+    quote = quotes[0]
+    quoted_message_id = quote.get("quoted_message_id")
+    quoted_text = quote.get("quoted_text")
+    if not isinstance(quoted_message_id, str) and not isinstance(quoted_text, str):
+        return None
+    matches = [
+        message
+        for message in history_messages
+        if message.sender_channel_user_id == item.sender_channel_user_id
+        and (
+            message.message_id == quoted_message_id
+            if isinstance(quoted_message_id, str)
+            else isinstance(quoted_text, str)
+            and normalize_correction_quote(semantic_text(_text_of(message.content) or ""))
+            == normalize_correction_quote(semantic_text(quoted_text))
+        )
+    ]
+    if len(matches) != 1:
+        return None
+    if isinstance(quoted_text, str) and normalize_correction_quote(
+        semantic_text(_text_of(matches[0].content) or "")
+    ) != normalize_correction_quote(semantic_text(quoted_text)):
+        return None
+    return matches[0]
 
 
 def _mentions(content: Mapping[str, Any], agent_id: str) -> bool:
@@ -872,6 +920,8 @@ def to_produce_command(
     forced_reply: str = "",
     system_action_code: str = "",
     evidence: tuple[EvidenceItem, ...] = (),
+    memory_source_refs: tuple[str, ...] = (),
+    preference_source_messages: tuple[tuple[str, str], ...] = (),
     quota: SendQuotaDecision | None = None,
     addressed_to: str = "",
     interest_score: float = 0.0,
@@ -948,12 +998,24 @@ def to_produce_command(
         recalled_messages=recalled,
         forced_reply=forced_reply,
         system_action_code=system_action_code,
+        conversation_segments_enabled=config.conversation_segments_enabled,
         evidence=evidence,
+        memory_source_refs=tuple(
+            dict.fromkeys(
+                (
+                    *memory_source_refs,
+                    *(f"msg:{item.message_id}" for item in items),
+                )
+            )
+        ),
+        preference_source_messages=preference_source_messages
+        or tuple((item.message_id, _text_of(item.content) or "") for item in items),
         max_chars=(
             config.proactive_max_chars
             if proactive
             else config.max_chars_for(pending.conversation_kind)
         ),
+        memory_source_fence_required=config.memory_corrections_enabled,
         quota=quota,
         addressed_to=addressed_to,
         merged_message_ids=tuple(item.message_id for item in batch),
@@ -973,6 +1035,14 @@ def to_produce_command(
 # ------------------------------------------------------------------- worker
 
 
+class ResponseProducer(Protocol):
+    async def handle(
+        self, command: ProduceResponseCommand
+    ) -> Result[ProduceResponseResult, DomainError]: ...
+
+    async def abandon(self, command: ProduceResponseCommand, *, reason_code: str) -> None: ...
+
+
 class AutoReplyWorker:
     """轮询未决策消息并逐条走 ``ProduceResponseHandler``。
 
@@ -987,11 +1057,12 @@ class AutoReplyWorker:
         *,
         source: PendingMessageQuery,
         history: ConversationHistoryQuery,
-        produce: ProduceResponseHandler,
+        produce: ResponseProducer,
         clock: Clock,
         config: AutoReplyConfig,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         memory: ConversationMemory | None = None,
+        memory_corrector: MemorySourceCorrector | None = None,
         commitments: CommitmentMemoryManager | None = None,
         episodes: EpisodeMemoryManager | None = None,
         recall: EpisodicRecall | None = None,
@@ -1003,14 +1074,19 @@ class AutoReplyWorker:
         preferences: PreferenceService | None = None,
         admin_gate: AccessAdminGate | None = None,
         image_store: ImageStore | None = None,
+        tracer: Tracer | None = None,
+        nudge_expression: NudgeExpressionGenerator | None = None,
+        defer_observations: bool = False,
     ) -> None:
         self._source = source
+        self._tracer = tracer
         self._history = history
         self._produce = produce
         self._clock = clock
         self._config = config
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
         self._memory = memory
+        self._memory_corrector = memory_corrector
         self._commitments = commitments
         self._episodes = episodes
         self._recall = recall
@@ -1024,6 +1100,8 @@ class AutoReplyWorker:
         self._reflection = reflection
         #: ``None`` = 拍一拍走普通决策（不特殊处理）。
         self._nudge = nudge
+        self._nudge_expression = nudge_expression
+        self._defer_observations = defer_observations
         #: ``None`` = 她没有偏好（不主动插话）。
         self._preferences = preferences
         # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
@@ -1047,6 +1125,29 @@ class AutoReplyWorker:
             # （P5）——话头悬着没人接，才是真人补位的时候，而不是"到点了"。
             return await self._follow_up_once(now)
 
+        with observe_span(
+            self._tracer,
+            "conversation.turn",
+            {
+                "tenant_id": pending[0].tenant_id,
+                "conversation_id": pending[0].conversation_id,
+                "message_id": pending[0].message_id,
+            },
+        ) as span:
+            result = await self._process_pending(pending, now, budget_allowed=budget_allowed)
+            if span is not None:
+                span.set_attributes(
+                    {
+                        "reason_code": result.reason_code or "",
+                        "error_code": result.error or "",
+                        "replied": result.replied,
+                    }
+                )
+            return result
+
+    async def _process_pending(
+        self, pending: Sequence[PendingMessage], now: datetime, *, budget_allowed: bool
+    ) -> AutoReplyTick:
         # 一次只处理最早的那个**轮次**：并发决定会让多条回复同时涌向通道，
         # 那正是风控最敏感的模式。注意「一次」的单位是轮次不是消息（W5）：
         # 同一个人连发的几条会合并成一次生成、一条回复。
@@ -1060,12 +1161,15 @@ class AutoReplyWorker:
             and _is_nudge(head)
             and _mentions(head.content, self._config.agent_channel_user_id)
         ):
-            return await self._handle_nudge(head, scanned=len(pending))
+            return await self._handle_nudge(
+                head, scanned=len(pending), budget_allowed=budget_allowed
+            )
 
         # 拟人延迟必须在**决定之前**：真人看到消息先读完再想，不是立刻回复。
         # 这条延迟比打字延迟更能消除机器指纹——因为它打散的是"回应时机"，
         # 而机器在这个维度上是稳定的 2~3 秒。
-        await self._think_delay()
+        with observe_span(self._tracer, "conversation.think_delay"):
+            await self._think_delay()
 
         if self._admin_gate is not None:
             try:
@@ -1146,7 +1250,8 @@ class AutoReplyWorker:
             return await self._handle_forced(head, commitment_intercept, scanned=len(pending))
 
         interest_burst = self._uses_interest_burst(head)
-        turn = await self._resolve_turn(head)
+        with observe_span(self._tracer, "conversation.aggregate"):
+            turn = await self._resolve_turn(head)
         now = self._clock.now()
         if turn.tail.message_id != head.message_id:
             tail_intercept = await self._intercept_forget(turn.tail)
@@ -1160,7 +1265,97 @@ class AutoReplyWorker:
 
         item = turn.tail
         merged = turn.merged
-        history, history_messages = await self._load_history(item, cursor_message=turn.head)
+        with observe_span(self._tracer, "conversation.history"):
+            history, history_messages = await self._load_history(item, cursor_message=turn.head)
+        if self._config.memory_corrections_enabled:
+            history_messages = tuple(
+                message
+                for message in history_messages
+                if message.sender_channel_user_id != self._config.agent_channel_user_id
+                or message.source_message_ids
+            )
+            history = render_history(
+                history_messages,
+                agent_id=self._config.agent_channel_user_id,
+                conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+            )
+        history_source_message_ids = tuple(
+            sorted(
+                {
+                    source_id
+                    for message in history_messages
+                    for source_id in message.source_message_ids
+                }
+            )
+        )
+        if (
+            self._config.memory_corrections_enabled
+            and self._memory_corrector is not None
+            and len(turn.items) == 1
+        ):
+            correction_source = _quoted_correction_source(item, history_messages)
+            if correction_source is not None:
+                try:
+                    changed = await self._memory_corrector.invalidate_source(
+                        tenant_id=item.tenant_id,
+                        channel_type=item.channel_type,
+                        channel_instance_id=item.channel_instance_id,
+                        channel_user_id=item.sender_channel_user_id,
+                        source_message_id=correction_source.message_id,
+                        correction_message_id=item.message_id,
+                        at=item.occurred_at,
+                    )
+                except Exception as exc:
+                    structlog.get_logger(__name__).warning(
+                        "auto_reply.memory_correction_failed",
+                        message_id=item.message_id,
+                        source_message_id=correction_source.message_id,
+                        error=str(exc),
+                    )
+                    return AutoReplyTick(
+                        scanned=len(pending),
+                        message_id=item.message_id,
+                        error="memory_correction_failed",
+                    )
+                structlog.get_logger(__name__).info(
+                    "auto_reply.memory_source_corrected",
+                    message_id=item.message_id,
+                    source_message_id=correction_source.message_id,
+                    changed_facts=changed,
+                )
+                history_messages = tuple(
+                    message
+                    for message in history_messages
+                    if message.message_id != correction_source.message_id
+                )
+                history = render_history(
+                    history_messages,
+                    agent_id=self._config.agent_channel_user_id,
+                    conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+                )
+        memory_source_refs_before: tuple[str, ...] = ()
+        if self._config.memory_corrections_enabled:
+            try:
+                memory_source_refs_before = await self._memory_source_refs(item)
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.memory_source_snapshot_failed",
+                    message_id=item.message_id,
+                    error_type=type(exc).__name__,
+                )
+                return AutoReplyTick(
+                    scanned=len(pending),
+                    message_id=item.message_id,
+                    error="memory_source_snapshot_failed",
+                )
+            memory_source_refs_before = tuple(
+                sorted(
+                    {
+                        *memory_source_refs_before,
+                        *(f"msg:{source_id}" for source_id in history_source_message_ids),
+                    }
+                )
+            )
         history_ids = tuple(message.message_id for message in history_messages)
         episode_recall = EpisodeRecall()
         if self._episodes is not None:
@@ -1168,16 +1363,19 @@ class AutoReplyWorker:
             for member in turn.items:
                 await self._episodes.protect(member)
             try:
-                episode_recall = await self._episodes.recall(item, now=now)
+                with observe_span(self._tracer, "conversation.episode_recall"):
+                    episode_recall = await self._episodes.recall(item, now=now)
             except Exception as exc:
                 structlog.get_logger(__name__).warning(
                     "auto_reply.episode_recall_failed", error=str(exc)
                 )
-        memory = await self._describe_memory(item)
+        with observe_span(self._tracer, "conversation.memory_read"):
+            memory = await self._describe_memory(item)
         commitment_memory = await self._describe_commitments(item)
         if commitment_memory:
             memory = "\n\n".join(part for part in (memory, commitment_memory) if part)
-        recalled, recalled_hits = await self._recall_messages(item, history_ids=history_ids)
+        with observe_span(self._tracer, "conversation.message_recall"):
+            recalled, recalled_hits = await self._recall_messages(item, history_ids=history_ids)
         if episode_recall.text:
             recalled = "\n\n".join(part for part in (recalled, episode_recall.text) if part)
         evidence = await self._evidence_pool(
@@ -1187,6 +1385,97 @@ class AutoReplyWorker:
             recalled_hits=recalled_hits,
         )
         evidence = (*evidence, *episode_recall.evidence)
+        memory_source_refs: tuple[str, ...] = ()
+        if self._config.memory_corrections_enabled:
+            try:
+                memory_source_refs_after = await self._memory_source_refs(item)
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.memory_source_snapshot_failed",
+                    message_id=item.message_id,
+                    error_type=type(exc).__name__,
+                )
+                return AutoReplyTick(
+                    scanned=len(pending),
+                    message_id=item.message_id,
+                    error="memory_source_snapshot_failed",
+                )
+            memory_source_refs_after = tuple(
+                sorted(
+                    {
+                        *memory_source_refs_after,
+                        *(f"msg:{source_id}" for source_id in history_source_message_ids),
+                    }
+                )
+            )
+            if memory_source_refs_before != memory_source_refs_after:
+                structlog.get_logger(__name__).info(
+                    "auto_reply.memory_sources_changed_before_generation",
+                    message_id=item.message_id,
+                )
+                return AutoReplyTick(
+                    scanned=len(pending),
+                    message_id=item.message_id,
+                    error="memory_sources_changed",
+                )
+            causal_source_ids = tuple(
+                sorted(
+                    {
+                        *history_source_message_ids,
+                        *(
+                            source_id
+                            for recalled_hit in recalled_hits
+                            for source_id in recalled_hit.source_message_ids
+                        ),
+                    }
+                )
+            )
+            memory_reader = self._memory
+            if causal_source_ids:
+                if memory_reader is None:
+                    structlog.get_logger(__name__).warning(
+                        "auto_reply.causal_sources_unverifiable",
+                        message_id=item.message_id,
+                    )
+                    return AutoReplyTick(
+                        scanned=len(pending),
+                        message_id=item.message_id,
+                        error="causal_sources_unverifiable",
+                    )
+                try:
+                    for source_id in causal_source_ids:
+                        if await memory_reader.source_invalidated(
+                            tenant_id=item.tenant_id,
+                            source_message_id=source_id,
+                        ):
+                            structlog.get_logger(__name__).info(
+                                "auto_reply.causal_source_invalidated",
+                                message_id=item.message_id,
+                            )
+                            return AutoReplyTick(
+                                scanned=len(pending),
+                                message_id=item.message_id,
+                                error="causal_source_invalidated",
+                            )
+                except Exception as exc:
+                    structlog.get_logger(__name__).warning(
+                        "auto_reply.causal_source_check_failed",
+                        message_id=item.message_id,
+                        error_type=type(exc).__name__,
+                    )
+                    return AutoReplyTick(
+                        scanned=len(pending),
+                        message_id=item.message_id,
+                        error="causal_source_check_failed",
+                    )
+            memory_source_refs = tuple(
+                sorted(
+                    {
+                        *memory_source_refs_after,
+                        *(f"msg:{source_id}" for source_id in causal_source_ids),
+                    }
+                )
+            )
         try:
             replies = (
                 await self._history.recent_reply_turns(
@@ -1234,6 +1523,51 @@ class AutoReplyWorker:
             if interest_burst
             else await self._preference_snapshot(item)
         )
+        if self._config.memory_corrections_enabled and snapshot.source_message_ids:
+            if self._memory is None:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.preference_sources_unverifiable",
+                    message_id=item.message_id,
+                )
+                return AutoReplyTick(
+                    scanned=len(pending),
+                    message_id=item.message_id,
+                    error="preference_sources_unverifiable",
+                )
+            try:
+                for source_message_id in snapshot.source_message_ids:
+                    if await self._memory.source_invalidated(
+                        tenant_id=item.tenant_id,
+                        source_message_id=source_message_id,
+                    ):
+                        structlog.get_logger(__name__).info(
+                            "auto_reply.preference_source_invalidated",
+                            message_id=item.message_id,
+                        )
+                        return AutoReplyTick(
+                            scanned=len(pending),
+                            message_id=item.message_id,
+                            error="preference_source_invalidated",
+                        )
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.preference_source_check_failed",
+                    message_id=item.message_id,
+                    error_type=type(exc).__name__,
+                )
+                return AutoReplyTick(
+                    scanned=len(pending),
+                    message_id=item.message_id,
+                    error="preference_source_check_failed",
+                )
+            memory_source_refs = tuple(
+                dict.fromkeys(
+                    (
+                        *memory_source_refs,
+                        *(f"msg:{item}" for item in snapshot.source_message_ids),
+                    )
+                )
+            )
         # 命中分同时用于两件事：参与决策（要不要开口）与注入（她会怎么反应）。
         # 注意"被拦住"只影响**要不要开口**，不影响注入：那条消息 @ 了别人时
         # 她不该插嘴，但如果里面踩了她的雷，她仍然该知道自己被踩了。
@@ -1315,6 +1649,10 @@ class AutoReplyWorker:
             memory=memory,
             recalled=recalled,
             evidence=evidence,
+            memory_source_refs=memory_source_refs,
+            preference_source_messages=tuple(
+                (member.message_id, _text_of(member.content) or "") for member in turn.items
+            ),
             quota=quota,
             addressed_to="" if item.conversation_kind is ConversationKind.DIRECT else addressed,
             interest_score=interest,
@@ -1356,24 +1694,21 @@ class AutoReplyWorker:
         # 记忆是增强项，失败不该影响"这条消息已经处理过"这个事实。
         # 逐条做（不是只做批尾）：批内每句话都可能有可抽取的事实，
         # 只处理批尾等于把同批其他消息的内容挡在记忆之外。
-        for member in turn.items:
-            if image_failure(member.content):
-                continue
-            if self._episodes is not None:
-                try:
-                    await self._episodes.observe(member, history=history_messages, now=now)
-                except Exception as exc:
-                    structlog.get_logger(__name__).warning(
-                        "auto_reply.episode_observe_failed",
-                        message_id=member.message_id,
-                        error=str(exc),
-                    )
-            await self._observe(member, history)
-            await self._index(member)
-
-        # 反思放在最后：回复已经在 outbox 里了，通道会自己取走。
-        # 多出来的这一次调用只延后**下一条**消息，且每天最多 3 次。
-        await self._reflect(item, history_messages, history)
+        if not self._defer_observations:
+            for member in turn.items:
+                await self.observe_persisted_message(
+                    member,
+                    history_messages=history_messages,
+                    history=history,
+                    now=now,
+                )
+            # 反思放在最后：回复已经在 outbox 里了，通道会自己取走。
+            with observe_span(
+                self._tracer,
+                "conversation.reflect",
+                {"message_id": item.message_id},
+            ):
+                await self._reflect(item, history_messages, history)
 
         return AutoReplyTick(
             scanned=len(pending),
@@ -1383,6 +1718,96 @@ class AutoReplyWorker:
             covered=_covered(turn),
             merged=len(merged),
         )
+
+    async def observe_persisted_message(
+        self,
+        item: PendingMessage,
+        *,
+        history_messages: Sequence[HistoryMessage] | None = None,
+        history: str | None = None,
+        now: datetime | None = None,
+        include_reflection: bool = False,
+        raise_on_failure: bool = False,
+    ) -> None:
+        """Run the idempotent post-decision observers for a durable enhancement task."""
+        if history_messages is None or history is None:
+            if self._config.history_limit > 0:
+                history_messages = tuple(
+                    await self._history.recent_messages(
+                        conversation_id=item.conversation_id,
+                        cursor=HistoryCursor.of(item),
+                        limit=self._config.history_limit,
+                    )
+                )
+                history = render_history(
+                    history_messages,
+                    agent_id=self._config.agent_channel_user_id,
+                    conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+                )
+            else:
+                history_messages, history = (), ""
+        if self._memory is not None:
+            try:
+                blocked = await self._memory.source_invalidated(
+                    tenant_id=item.tenant_id, source_message_id=item.message_id
+                )
+            except Exception as exc:
+                if raise_on_failure:
+                    raise
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.source_state_failed", message_id=item.message_id, error=str(exc)
+                )
+                return
+            if blocked:
+                structlog.get_logger(__name__).info(
+                    "auto_reply.source_replay_blocked", message_id=item.message_id
+                )
+                return
+        if image_failure(item.content):
+            if include_reflection:
+                await self._reflect(
+                    item,
+                    history_messages,
+                    history,
+                    raise_on_failure=raise_on_failure,
+                )
+            return
+        observed_at = now or self._clock.now()
+        with observe_span(
+            self._tracer, "conversation.memory_observe", {"message_id": item.message_id}
+        ):
+            if not await self._observe(item, history, raise_on_failure=raise_on_failure):
+                return
+        if self._episodes is not None:
+            try:
+                with observe_span(
+                    self._tracer,
+                    "conversation.episode_observe",
+                    {"message_id": item.message_id},
+                ):
+                    await self._episodes.observe(item, history=history_messages, now=observed_at)
+            except Exception as exc:
+                if raise_on_failure:
+                    raise
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.episode_observe_failed",
+                    message_id=item.message_id,
+                    error=str(exc),
+                )
+        with observe_span(
+            self._tracer, "conversation.message_index", {"message_id": item.message_id}
+        ):
+            await self._index(item, raise_on_failure=raise_on_failure)
+        if include_reflection:
+            with observe_span(
+                self._tracer, "conversation.reflect", {"message_id": item.message_id}
+            ):
+                await self._reflect(
+                    item,
+                    history_messages,
+                    history,
+                    raise_on_failure=raise_on_failure,
+                )
 
     async def _handle_forced(
         self, item: PendingMessage, intercept: Any, *, scanned: int
@@ -1428,12 +1853,15 @@ class AutoReplyWorker:
             covered=(item.message_id,),
         )
 
-    async def _handle_nudge(self, item: PendingMessage, *, scanned: int) -> AutoReplyTick:
-        """拍一拍：模板短回应 / 玩笑拒收 / 静默忽略，**全程不调模型**。
+    async def _handle_nudge(
+        self, item: PendingMessage, *, scanned: int, budget_allowed: bool = True
+    ) -> AutoReplyTick:
+        """Permission first; merge a quiet adjacent same-speaker burst before expression.
 
         ``THROTTLED`` 与 ``DAILY_CAP`` 是真沉默，但仍然要写 ``chat_actions``
         ——那张表兼作"这条消息决策过没有"的标记，漏写会让同一拍被反复处理
-        并反复记账（额度会被自己吃光）。
+        并反复记账（额度会被自己吃光）。只有连续、已静默、同一发言人的文本
+        才能并入；其他人的话和未形成完整轮次的文本继续独立处理。
         """
         nudge = self._nudge
         if nudge is None:  # pragma: no cover - 调用方已判空
@@ -1443,10 +1871,101 @@ class AutoReplyWorker:
             channel_user_id=item.sender_channel_user_id,
             conversation_id=item.conversation_id,
         )
+        related_items: tuple[PendingMessage, ...] = ()
+        overflow: tuple[str, ...] = ()
+        if (
+            decision.text
+            and self._config.contextual_nudge_enabled
+            and self._nudge_expression is not None
+            and budget_allowed
+        ):
+            pending = await self._pending_snapshot()
+            item_index = next(
+                (
+                    index
+                    for index, candidate in enumerate(pending)
+                    if candidate.message_id == item.message_id
+                ),
+                None,
+            )
+            if item_index is not None and item_index + 1 < len(pending):
+                candidate = pending[item_index + 1]
+                delta = (candidate.occurred_at - item.occurred_at).total_seconds()
+                if (
+                    candidate.conversation_id == item.conversation_id
+                    and candidate.sender_channel_user_id == item.sender_channel_user_id
+                    and not _is_nudge(candidate)
+                    and 0 <= delta <= 120
+                    and bool(semantic_text(_text_of(candidate.content) or ""))
+                ):
+                    turn = await self._resolve_turn(item)
+                    merged = turn.items[1:]
+                    if (
+                        turn.head.message_id == item.message_id
+                        and merged
+                        and all(
+                            candidate.conversation_id == item.conversation_id
+                            and candidate.sender_channel_user_id == item.sender_channel_user_id
+                            and not _is_nudge(candidate)
+                            and bool(semantic_text(_text_of(candidate.content) or ""))
+                            and not _mentions_other(
+                                candidate.content, self._config.agent_channel_user_id
+                            )
+                            and not _quotes_other(
+                                candidate.content, self._config.agent_channel_user_id
+                            )
+                            and group_control(_text_of(candidate.content)) is None
+                            for candidate in merged
+                        )
+                    ):
+                        related_items = merged
+                        overflow = turn.dropped
+        expression_text = decision.text
+        transcript = ""
+        if (
+            expression_text
+            and self._config.contextual_nudge_enabled
+            and self._nudge_expression is not None
+            and budget_allowed
+        ):
+            _, history_messages = await self._load_history(item)
+            if related_items:
+                history_messages = (
+                    *history_messages,
+                    *(
+                        HistoryMessage(
+                            message_id=related.message_id,
+                            sender_channel_user_id=related.sender_channel_user_id,
+                            occurred_at=related.occurred_at,
+                            content=related.content,
+                        )
+                        for related in related_items
+                    ),
+                )
+            transcript = render_history(
+                history_messages,
+                agent_id=self._config.agent_channel_user_id,
+                conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+            )
+            expression = await self._nudge_expression.express(
+                history=transcript, persona=self._config.persona
+            )
+            expression_text = expression.text
+            structlog.get_logger(__name__).info(
+                "nudge.expression", message_id=item.message_id, status=expression.status
+            )
         command = to_produce_command(
             item,
             config=self._config,
-            forced_reply=decision.text,
+            batch=related_items if decision.text else (),
+            batch_text="\n".join(
+                filter(None, (_text_of(related.content) for related in related_items))
+            )
+            if decision.text
+            else "",
+            overflow=overflow if decision.text else (),
+            history=transcript if expression_text and self._config.contextual_nudge_enabled else "",
+            forced_reply=expression_text,
             system_action_code=f"nudge_{decision.verdict.value}",
             channel_user_id=item.sender_channel_user_id,
             nudged=True,
@@ -1458,7 +1977,11 @@ class AutoReplyWorker:
                 message_id=item.message_id,
                 replied=False,
                 reason_code=f"nudge_{decision.verdict.value}",
-                covered=(item.message_id,),
+                covered=(
+                    item.message_id,
+                    *command.merged_message_ids,
+                    *command.overflow_message_ids,
+                ),
             )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -1468,14 +1991,22 @@ class AutoReplyWorker:
                 message_id=item.message_id,
                 replied=False,
                 reason_code=f"nudge_failed:{result.error.code}",
-                covered=(item.message_id,),
+                covered=(
+                    item.message_id,
+                    *command.merged_message_ids,
+                    *command.overflow_message_ids,
+                ),
             )
         return AutoReplyTick(
             scanned=scanned,
             message_id=item.message_id,
             replied=result.value.sendable,
             reason_code=f"nudge_{decision.verdict.value}",
-            covered=(item.message_id,),
+            covered=(
+                item.message_id,
+                *command.merged_message_ids,
+                *command.overflow_message_ids,
+            ),
         )
 
     async def _reflect(
@@ -1483,6 +2014,8 @@ class AutoReplyWorker:
         item: PendingMessage,
         history_messages: Sequence[HistoryMessage],
         history: str,
+        *,
+        raise_on_failure: bool = False,
     ) -> None:
         """反思**按人跨会话**累积（第二阶段）。
 
@@ -1494,6 +2027,13 @@ class AutoReplyWorker:
         **注入仍然只在私聊**（见 ``MindService.load(include_reflections=...)``）：
         反思是对一个人的私密判断，在群里说出来就是泄露。
         """
+        if self._config.memory_corrections_enabled:
+            structlog.get_logger(__name__).info(
+                "auto_reply.reflection_skipped",
+                message_id=item.message_id,
+                reason_code="source_provenance_unavailable",
+            )
+            return
         if self._reflection is None:
             return
         await self._reflection.run(
@@ -1505,6 +2045,7 @@ class AutoReplyWorker:
             agent_id=self._config.agent_channel_user_id,
             recent=history_messages,
             transcript=history,
+            raise_on_failure=raise_on_failure,
         )
 
     async def _resolve_turn(self, head: PendingMessage) -> PendingTurn:
@@ -1857,7 +2398,7 @@ class AutoReplyWorker:
 
         return tuple(pool)
 
-    async def _index(self, item: PendingMessage) -> None:
+    async def _index(self, item: PendingMessage, *, raise_on_failure: bool = False) -> None:
         """把这条消息写进向量索引，供以后召回。
 
         放在决策之后：索引是"为了将来"，不该拖慢或阻断这一次回复。
@@ -1876,8 +2417,11 @@ class AutoReplyWorker:
                         content=item.content,
                     ),
                 ),
+                raise_on_failure=raise_on_failure,
             )
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            if raise_on_failure:
+                raise
             structlog.get_logger(__name__).warning("auto_reply.index_failed", error=str(exc))
 
     async def _describe_memory(self, item: PendingMessage) -> str:
@@ -1904,6 +2448,28 @@ class AutoReplyWorker:
                 "auto_reply.memory_describe_failed", error=str(exc)
             )
             return ""
+
+    async def _memory_source_refs(self, item: PendingMessage) -> tuple[str, ...]:
+        corrector = self._memory_corrector
+        if corrector is None:
+            raise RuntimeError("memory source guard is not configured")
+        source_ids = await corrector.source_message_ids(
+            tenant_id=item.tenant_id,
+            channel_type=item.channel_type,
+            channel_instance_id=item.channel_instance_id,
+            channel_user_id=item.sender_channel_user_id,
+            seen_at=item.occurred_at,
+            include_sensitive=item.conversation_kind is ConversationKind.DIRECT,
+        )
+        refs = {f"msg:{source_id}" for source_id in source_ids}
+        if self._commitments is not None:
+            refs.update(
+                await self._commitments.source_references(
+                    tenant_id=item.tenant_id,
+                    conversation_id=item.conversation_id,
+                )
+            )
+        return tuple(sorted(refs))
 
     async def _quota_decision(
         self,
@@ -2106,7 +2672,11 @@ class AutoReplyWorker:
             return PreferenceSnapshot()
         try:
             return await self._preferences.load(
-                agent_id=self._config.agent_channel_user_id, text=text
+                agent_id=self._config.agent_channel_user_id,
+                text=text,
+                tenant_id=item.tenant_id,
+                channel_type=item.channel_type,
+                channel_instance_id=item.channel_instance_id,
             )
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
             structlog.get_logger(__name__).warning("auto_reply.preference_failed", error=str(exc))
@@ -2120,6 +2690,9 @@ class AutoReplyWorker:
             return await self._preferences.load_batch(
                 agent_id=self._config.agent_channel_user_id,
                 texts=texts,
+                tenant_id=turn.tail.tenant_id,
+                channel_type=turn.tail.channel_type,
+                channel_instance_id=turn.tail.channel_instance_id,
             )
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
             structlog.get_logger(__name__).warning(
@@ -2129,19 +2702,25 @@ class AutoReplyWorker:
             )
             return PreferenceSnapshot()
 
-    async def _observe(self, item: PendingMessage, history: str) -> None:
+    async def _observe(
+        self,
+        item: PendingMessage,
+        history: str,
+        *,
+        raise_on_failure: bool = False,
+    ) -> bool:
         """抽取本条消息里的事实。
 
         低信息量的消息（"嗯""好的""哈哈"）不送抽取：既浪费一次模型调用，
         也不可能含稳定事实。这个预筛是"每条都抽"与"贵到不敢抽"之间的折中。
         """
         if self._memory is None:
-            return
-        text = _text_of(item.content)
+            return True
+        text = semantic_text(_text_of(item.content) or "")
         if not text or is_low_information(text):
-            return
+            return True
         try:
-            await self._memory.observe(
+            outcome = await self._memory.observe(
                 tenant_id=item.tenant_id,
                 workspace_id=item.workspace_id,
                 channel_type=item.channel_type,
@@ -2153,10 +2732,25 @@ class AutoReplyWorker:
                 history=history,
                 occurred_at=item.occurred_at,
             )
+            if outcome.source_blocked:
+                return False
+            if outcome.error:
+                if raise_on_failure:
+                    raise RuntimeError(f"memory_observation_failed:{outcome.error}")
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.memory_observe_failed",
+                    message_id=item.message_id,
+                    reason_code=outcome.error,
+                )
+                return False
+            return True
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            if raise_on_failure:
+                raise
             structlog.get_logger(__name__).warning(
                 "auto_reply.memory_observe_failed", error=str(exc)
             )
+            return False
 
     async def _think_delay(self) -> None:
         low, high = self._config.think_delay_seconds

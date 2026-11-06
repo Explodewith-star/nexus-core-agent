@@ -28,6 +28,7 @@ import structlog
 
 from nexus.modules.knowledge.application.ports import (
     ForgetRequestLog,
+    ForgetRun,
     ForgetStore,
     ForgotFacts,
 )
@@ -52,6 +53,14 @@ NOT_APPLICABLE: frozenset[ForgetTarget] = frozenset(
 _MAX_FRAGMENT_CHARS = 24
 
 
+class _ManualReviewRequiredError(RuntimeError):
+    pass
+
+
+class _MissingPrerequisiteError(RuntimeError):
+    pass
+
+
 @runtime_checkable
 class VectorPurger(Protocol):
     """清理向量索引。实现由组合根注入（目前是会话模块的情节召回仓储）。
@@ -67,12 +76,18 @@ class VectorPurger(Protocol):
         """按对象坐标删向量。"""
         ...
 
-    async def purge_containing_text(self, *, tenant_id: str, fragments: Sequence[str]) -> int:
+    async def purge_sources(self, *, tenant_id: str, source_message_ids: Sequence[str]) -> int:
+        """封存并清理已失效来源及其派生向量。"""
+        ...
+
+    async def purge_containing_text(
+        self, *, tenant_id: str, subject_identity_id: str, fragments: Sequence[str]
+    ) -> int:
         """删掉正文包含任一片段的向量。"""
         ...
 
 
-class EpisodeForgetter(Protocol):
+class SubjectForgetter(Protocol):
     async def forget(
         self,
         *,
@@ -80,6 +95,18 @@ class EpisodeForgetter(Protocol):
         subject_identity_id: str,
         predicates: Sequence[str],
     ) -> int: ...
+
+
+class EpisodeForgetter(Protocol):
+    async def forget_with_counts(
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        source_message_ids: Sequence[str],
+        fragments: Sequence[str],
+    ) -> tuple[int, int]: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -139,7 +166,7 @@ class ForgetExecutor:
         audit: AuditTrail,
         clock: Clock,
         episodes: EpisodeForgetter | None = None,
-        social: EpisodeForgetter | None = None,
+        social: SubjectForgetter | None = None,
     ) -> None:
         self._store = store
         self._vectors = vectors
@@ -166,7 +193,10 @@ class ForgetExecutor:
             requested_by=request.requested_by,
             status=status,
         )
-        return await self._run(request_id=request_id, request=request, tenant_id=tenant_id)
+        run = await self._requests.begin(request_id=request_id, tenant_id=tenant_id)
+        if run is None:
+            raise RuntimeError("新登记的遗忘请求无法开始")
+        return await self._run(request_id=request_id, run=run, tenant_id=tenant_id)
 
     async def resume(self, *, request_id: int, tenant_id: str) -> ForgetOutcome | None:
         """执行一条**已登记**的请求（用户确认后走这里）。
@@ -175,16 +205,20 @@ class ForgetExecutor:
         "请求 A 等确认""请求 B 执行完毕"两条，看不出它们是一件事。
         读不到行时返回 ``None``。
         """
-        request = await self._requests.load(request_id=request_id)
-        if request is None:
+        run = await self._requests.begin(request_id=request_id, tenant_id=tenant_id)
+        if run is None:
+            LOGGER.warning("forget.resume_not_available", request_id=request_id)
             return None
-        return await self._run(request_id=request_id, request=request, tenant_id=tenant_id)
+        return await self._run(request_id=request_id, run=run, tenant_id=tenant_id)
 
-    async def _run(
-        self, *, request_id: int, request: ForgetRequest, tenant_id: str
-    ) -> ForgetOutcome:
+    async def _run(self, *, request_id: int, run: ForgetRun, tenant_id: str) -> ForgetOutcome:
+        request = run.request
         progress = _Progress()
-        targets = sorted(request.targets, key=lambda item: item.value)
+        fact_targets = (ForgetTarget.STRUCTURED_FACT, ForgetTarget.FACT_HISTORY)
+        targets = sorted(request.targets, key=lambda item: (item not in fact_targets, item.value))
+        recovery_requires_review = run.previous_status == "partial" or any(
+            target.value in run.completed_targets for target in fact_targets
+        )
 
         for target in targets:
             try:
@@ -194,12 +228,47 @@ class ForgetExecutor:
                     tenant_id=tenant_id,
                     progress=progress,
                 )
+                if (
+                    recovery_requires_review
+                    and target.value not in run.completed_targets
+                    and (
+                        target is ForgetTarget.VECTOR_INDEX
+                        or (
+                            target is ForgetTarget.EPISODE
+                            and self._episodes is not None
+                            and bool(request.predicates)
+                            and "episode" not in request.predicates
+                        )
+                    )
+                ):
+                    raise _ManualReviewRequiredError(
+                        "已清理可定位的来源，但缺少完整恢复清单，需要人工核验"
+                    )
+                if _has_unmatchable_values(progress.facts.values) and (
+                    target is ForgetTarget.VECTOR_INDEX
+                    or (
+                        target is ForgetTarget.EPISODE
+                        and self._episodes is not None
+                        and bool(request.predicates)
+                        and "episode" not in request.predicates
+                    )
+                ):
+                    raise _ManualReviewRequiredError("部分遗忘值无法安全匹配关联内容，需要人工核验")
             except Exception as exc:  # 单点失败不该让其余目标被跳过
+                reason = (
+                    "manual_review_required"
+                    if isinstance(exc, _ManualReviewRequiredError)
+                    else "missing_prerequisite"
+                    if isinstance(exc, _MissingPrerequisiteError)
+                    else "target_failed"
+                )
                 LOGGER.warning(
                     "forget.target_failed",
                     request_id=request_id,
                     target=target.value,
-                    error=str(exc),
+                    reason_code=reason,
+                    error_type=type(exc).__name__,
+                    database_code=getattr(getattr(exc, "orig", None), "sqlstate", None),
                 )
                 progress.failed.append(target.value)
             else:
@@ -215,11 +284,15 @@ class ForgetExecutor:
             # 每完成一个目标就落一次状态：中途崩溃时，重跑能看出做到了哪一步。
             # **只记真正做完的**——不适用范围不写进 completed_targets，
             # 否则将来真接入图谱投影时，历史请求会被当成"已经清过了"。
-            await self._requests.mark_targets(request_id=request_id, completed=progress.completed)
+            await self._requests.mark_targets(
+                request_id=request_id, tenant_id=tenant_id, completed=progress.completed
+            )
 
         status = "completed" if not progress.failed else "partial"
         now = self._clock.now()
-        await self._requests.close(request_id=request_id, status=status, at=now)
+        await self._requests.close(
+            request_id=request_id, tenant_id=tenant_id, status=status, at=now
+        )
         await self._audit.append(
             AuditEntry(
                 tenant_id=tenant_id,
@@ -292,11 +365,21 @@ class ForgetExecutor:
             return
         if target is ForgetTarget.EPISODE:
             if self._episodes is not None:
-                progress.deleted_episodes = await self._episodes.forget(
+                if (
+                    request.predicates
+                    and "episode" not in request.predicates
+                    and not progress.facts_done
+                ):
+                    raise _MissingPrerequisiteError("缺少事实来源，无法确认相关情节已清理")
+                episodes, vectors = await self._episodes.forget_with_counts(
                     tenant_id=tenant_id,
                     subject_identity_id=request.subject_identity_id,
                     predicates=request.predicates,
+                    source_message_ids=progress.facts.source_message_ids,
+                    fragments=_fragments_of(progress.facts.values),
                 )
+                progress.deleted_episodes += episodes
+                progress.deleted_vectors += vectors
             return
 
         # 结构化事实与历史版本由同一条 DELETE 一起清掉（按主体+谓词，不按状态筛）。
@@ -328,12 +411,18 @@ class ForgetExecutor:
             return
 
         if target is ForgetTarget.VECTOR_INDEX:
-            progress.deleted_vectors = await self._purge_vectors(
-                tenant_id=tenant_id, progress=progress
+            if not progress.facts_done:
+                raise _MissingPrerequisiteError("缺少事实来源，无法确认相关向量已清理")
+            progress.deleted_vectors += await self._purge_vectors(
+                tenant_id=tenant_id,
+                subject_identity_id=request.subject_identity_id,
+                progress=progress,
             )
             return
 
-    async def _purge_vectors(self, *, tenant_id: str, progress: _Progress) -> int:
+    async def _purge_vectors(
+        self, *, tenant_id: str, subject_identity_id: str, progress: _Progress
+    ) -> int:
         """清两处向量：事实自身的、以及包含被遗忘值的消息。
 
         第二处是关键。事实删了但"我住在成都"这句话的向量还在，语义召回
@@ -349,11 +438,15 @@ class ForgetExecutor:
                 object_type="fact",
                 object_ids=progress.facts.fact_ids,
             )
+        if progress.facts.source_message_ids:
+            deleted += await self._vectors.purge_sources(
+                tenant_id=tenant_id, source_message_ids=progress.facts.source_message_ids
+            )
 
         fragments = _fragments_of(progress.facts.values)
         if fragments:
             deleted += await self._vectors.purge_containing_text(
-                tenant_id=tenant_id, fragments=fragments
+                tenant_id=tenant_id, subject_identity_id=subject_identity_id, fragments=fragments
             )
         return deleted
 
@@ -373,9 +466,18 @@ def _fragments_of(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(fragments)
 
 
+def _has_unmatchable_values(values: Sequence[str]) -> bool:
+    return any(
+        piece.strip() and not 1 < len(piece.strip()) <= _MAX_FRAGMENT_CHARS
+        for value in values
+        for piece in value.split(_SET_SEPARATOR)
+    )
+
+
 __all__ = [
     "NOT_APPLICABLE",
     "ForgetExecutor",
     "ForgetOutcome",
+    "SubjectForgetter",
     "VectorPurger",
 ]

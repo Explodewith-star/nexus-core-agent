@@ -103,3 +103,32 @@ def test_rhythm_rejects_unknown_level() -> None:
         assert "turbo" in str(exc)
     else:  # pragma: no cover - 明确失败比静默降级好
         raise AssertionError("未知节奏档位必须报错")
+
+
+def test_media_key_auto_refresh_is_opt_in() -> None:
+    config = ChannelConfig.from_env({})
+
+    assert config.media_key_auto_refresh is False
+    assert config.media_key_sample_file == ""
+
+
+def test_media_key_auto_refresh_requires_a_fixed_absolute_sample() -> None:
+    env = {
+        "NEXUS_VISION_ENABLED": "true",
+        "NEXUS_INTERNAL_API_TOKEN": "x" * 32,
+        "NEXUS_CHANNEL_MEDIA_KEY_FILE": r"C:\keys\media.dpapi",
+        "NEXUS_CHANNEL_MEDIA_KEY_AUTO_REFRESH": "true",
+        "NEXUS_CHANNEL_MEDIA_KEY_SAMPLE_FILE": r"C:\images\approved.dat",
+    }
+
+    config = ChannelConfig.from_env(env)
+
+    assert config.media_key_auto_refresh is True
+    assert config.media_key_sample_file == r"C:\images\approved.dat"
+
+    try:
+        ChannelConfig.from_env({**env, "NEXUS_CHANNEL_MEDIA_KEY_SAMPLE_FILE": "relative.dat"})
+    except ValueError as exc:
+        assert "绝对路径" in str(exc)
+    else:  # pragma: no cover - an auto-refresh sample must be explicit and stable
+        raise AssertionError("自动刷新必须要求绝对样本路径")

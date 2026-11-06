@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from nexus.modules.conversation.application.social import SocialRepository
+from nexus.modules.conversation.application.tasks import TaskRepository
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceRef
@@ -113,6 +114,7 @@ class HistoryMessage:
     sender_channel_user_id: str
     occurred_at: datetime
     content: Mapping[str, Any]
+    source_message_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -455,7 +457,15 @@ class AgentReflectionRepository(Protocol):
     """反思的读写与限流统计。"""
 
     async def recent(
-        self, *, agent_id: str, subject_id: str, limit: int
+        self,
+        *,
+        agent_id: str,
+        subject_id: str,
+        limit: int,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
     ) -> Sequence[Reflection]: ...
 
     async def add(
@@ -514,12 +524,27 @@ class PreferenceRepository(Protocol):
     **种子偏好不走这里**：那是设定（文件），这是经历（表）。
     """
 
-    async def active(self, agent_id: str) -> Sequence[LearnedPreference]:
+    async def active(
+        self,
+        agent_id: str,
+        *,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
+    ) -> Sequence[LearnedPreference]:
         """``curious`` + ``like`` 两类，按强度降序。归档的不返回。"""
         ...
 
     async def candidates(
-        self, agent_id: str, *, since: datetime
+        self,
+        agent_id: str,
+        *,
+        since: datetime,
+        require_sources: bool = False,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
     ) -> Sequence[tuple[str, tuple[str, ...], int]]:
         """``(topic_key, endorsers, seen_count)``——给 G2 交叉验证用。"""
         ...
@@ -532,6 +557,10 @@ class PreferenceRepository(Protocol):
         topic: str,
         endorser: str,
         occurred_at: datetime,
+        source_message_id: str | None = None,
+        tenant_id: str | None = None,
+        channel_type: str | None = None,
+        channel_instance_id: str | None = None,
     ) -> None:
         """记一次"某人推荐了某样东西"。
 
@@ -571,6 +600,7 @@ class ConversationUnitOfWork(UnitOfWork, Protocol):
     nudges: NudgeLedger
     preferences: PreferenceRepository
     social: SocialRepository
+    tasks: TaskRepository
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -585,6 +615,14 @@ class EvidenceItem:
 
     ref: str
     text: str
+
+
+class MemoryObservation(Protocol):
+    @property
+    def error(self) -> str | None: ...
+
+    @property
+    def source_blocked(self) -> bool: ...
 
 
 class ConversationMemory(Protocol):
@@ -649,12 +687,43 @@ class ConversationMemory(Protocol):
         occurred_at: datetime,
         workspace_id: str | None = None,
         display_name: str | None = None,
-    ) -> object:
+    ) -> MemoryObservation:
         """记录当前消息中有原文证据的事实；历史只能作上下文，不能作事实来源。
 
         同样不得抛异常。
         """
         ...
+
+    async def source_invalidated(self, *, tenant_id: str, source_message_id: str) -> bool:
+        """查询来源防复活标记；查询失败时必须向调用方报告。"""
+        ...
+
+
+class MemorySourceCorrector(Protocol):
+    """Snapshot and invalidate user-memory sources before reply generation."""
+
+    async def source_message_ids(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        include_sensitive: bool,
+    ) -> tuple[str, ...]: ...
+
+    async def invalidate_source(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        source_message_id: str,
+        correction_message_id: str,
+        at: datetime,
+    ) -> int: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -670,6 +739,7 @@ class RecalledMessage:
     occurred_at: datetime
     text: str
     score: float = 0.0
+    source_message_ids: tuple[str, ...] = ()
 
 
 class ForgetIntercept(Protocol):
@@ -729,6 +799,10 @@ class CommitmentMemoryManager(Protocol):
         self, *, tenant_id: str, conversation_id: str, channel_user_id: str
     ) -> str: ...
 
+    async def source_references(
+        self, *, tenant_id: str, conversation_id: str
+    ) -> tuple[str, ...]: ...
+
 
 class EpisodicRecall(Protocol):
     """对「更早说过的话」做语义召回。
@@ -747,6 +821,7 @@ class EpisodicRecall(Protocol):
         tenant_id: str,
         conversation_id: str,
         messages: Sequence[HistoryMessage],
+        raise_on_failure: bool = False,
     ) -> int:
         """把消息写入向量索引，返回新写入条数。
 

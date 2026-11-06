@@ -19,6 +19,7 @@ from nexus.modules.knowledge.application.forget import (
     EpisodeForgetter,
     ForgetExecutor,
     ForgetOutcome,
+    SubjectForgetter,
     VectorPurger,
 )
 from nexus.modules.knowledge.application.forget_intent import ForgetIntentGate
@@ -31,6 +32,8 @@ from nexus.modules.knowledge.application.ports import (
 )
 from nexus.modules.knowledge.domain.taxonomy import redact as redact_memory_text
 from nexus.modules.knowledge.infrastructure.repositories import (
+    ForgetSourceFence,
+    MemorySourceFence,
     SqlCommitmentRepository,
     SqlFactRepository,
     SqlForgetRequestLog,
@@ -105,15 +108,17 @@ def build_forget_executor(
     vectors: VectorPurger | None,
     audit: AuditTrail,
     clock: Clock,
+    source_fence: ForgetSourceFence,
     episodes: EpisodeForgetter | None = None,
-    social: EpisodeForgetter | None = None,
+    social: SubjectForgetter | None = None,
 ) -> ForgetExecutor:
     """装配遗忘执行器。
 
     ``vectors`` 由组合根注入会话模块的情节召回仓储——知识模块不 import
     它，只按结构调用（``VectorPurger`` 是结构型 Protocol）。
+    ``source_fence`` 必须使用传入的事务写会话侧屏障，失败时连事实删除一起回滚。
     """
-    store: ForgetStore = SqlForgetStore(session_factory)
+    store: ForgetStore = SqlForgetStore(session_factory, source_fence=source_fence)
     requests: ForgetRequestLog = SqlForgetRequestLog(session_factory)
     return ForgetExecutor(
         store=store,
@@ -134,13 +139,14 @@ def build_conversation_memory(
     model: str = "deepseek-flash",
     extractor_enabled: bool = True,
     scoped_names: bool = False,
+    source_fence: MemorySourceFence | None = None,
 ) -> ConversationMemory:
     """装配记忆门面。
 
     ``llm is None`` 或 ``extractor_enabled=False`` 时只做读取（``describe``），
     不建抽取器——"只想看画像不想花钱"是合理用法。
     """
-    facts: FactRepository = SqlFactRepository(session_factory)
+    facts: FactRepository = SqlFactRepository(session_factory, source_fence=source_fence)
 
     extractor: MemoryExtractor | None = None
     if llm is not None and extractor_enabled:

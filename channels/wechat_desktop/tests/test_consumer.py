@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -20,6 +20,7 @@ import redis
 from redis import Redis
 
 from nexus_channel_wechat.consumer import ResponseConsumer
+from nexus_channel_wechat.response_preflight import SourcePreflightUnavailableError
 from nexus_channel_wechat.sender import SendResult, UiaSender
 
 REDIS_URL = os.environ.get("NEXUS_CHANNEL_TEST_REDIS_URL", "redis://127.0.0.1:6380/0")
@@ -87,6 +88,7 @@ def payload(
     action: str = "reply",
     expires_at: str | None = None,
     conversation_id: str = "chat-1",
+    source_fence_required: bool = False,
 ) -> dict[str, Any]:
     # response_id 默认随机：幂等键是 instance+response_id，固定值会让用例互相干扰
     resolved_id = response_id or f"resp-{uuid.uuid4().hex[:8]}"
@@ -101,6 +103,9 @@ def payload(
         "action": action,
     }
     if action == "reply":
+        if source_fence_required:
+            body["reply_to"] = {"message_id": "source-1", "quote": False}
+            body["ext"] = {"memory_source_fence_required": True}
         body["content_parts"] = [{"type": "text", "text": text}]
         body["delivery"] = {
             "mode": "immediate",
@@ -128,6 +133,7 @@ def consumer(
     *,
     defer_retry_seconds: float = 15.0,
     defer_max_seconds: float = 300.0,
+    source_preflight: Callable[[dict[str, Any]], bool] | None = None,
 ) -> ResponseConsumer:
     stream, group = names
     c = ResponseConsumer(
@@ -140,6 +146,7 @@ def consumer(
         block_ms=10,
         defer_retry_seconds=defer_retry_seconds,
         defer_max_seconds=defer_max_seconds,
+        source_preflight=source_preflight,
     )
     c.ensure_group()
     return c
@@ -159,6 +166,86 @@ def test_reply_is_sent_and_acked(client, names) -> None:  # type: ignore[no-unty
     # ACK 掉之后 pending 应为空
     pending = client.xpending(names[0], names[1])
     assert pending["pending"] == 0
+
+
+def test_fenced_reply_requires_successful_source_preflight(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    checked: list[str] = []
+
+    def preflight(body: dict[str, Any]) -> bool:
+        checked.append(str(body["reply_to"]["message_id"]))
+        return True
+
+    push(client, names[0], payload(source_fence_required=True))
+    stats = consumer(client, sender, names, source_preflight=preflight).run_once()
+
+    assert stats.sent == 1
+    assert checked == ["source-1"]
+    assert sender.calls == [("chat-1", "先看 df -h 确认分区")]
+
+
+def test_invalidated_source_is_skipped_before_send(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    push(client, names[0], payload(source_fence_required=True))
+
+    stats = consumer(client, sender, names, source_preflight=lambda _body: False).run_once()
+
+    assert stats.sent == 0 and stats.skipped == 1
+    assert sender.calls == []
+    assert client.xpending(names[0], names[1])["pending"] == 0
+
+
+def test_source_preflight_runs_before_each_text_part(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    checks = iter((True, False))
+    body = payload(source_fence_required=True)
+    body["content_parts"] = [
+        {"type": "text", "text": "第一段"},
+        {"type": "text", "text": "第二段"},
+    ]
+    push(client, names[0], body)
+
+    stats = consumer(
+        client,
+        sender,
+        names,
+        source_preflight=lambda _body: next(checks),
+    ).run_once()
+
+    assert stats.sent == 0 and stats.skipped == 1
+    assert sender.calls == [("chat-1", "第一段")]
+    assert client.xpending(names[0], names[1])["pending"] == 0
+
+
+def test_missing_source_preflight_fails_closed(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    push(client, names[0], payload(source_fence_required=True))
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 0 and stats.skipped == 1
+    assert sender.calls == []
+    assert client.xpending(names[0], names[1])["pending"] == 0
+
+
+def test_unavailable_source_preflight_defers_without_sending(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+
+    def unavailable(_body: dict[str, Any]) -> bool:
+        raise SourcePreflightUnavailableError("http_503")
+
+    push(client, names[0], payload(source_fence_required=True))
+    stats = consumer(
+        client,
+        sender,
+        names,
+        source_preflight=unavailable,
+        defer_retry_seconds=0.01,
+    ).run_once()
+
+    assert stats.sent == 0 and stats.deferred == 1
+    assert sender.calls == []
+    assert client.xpending(names[0], names[1])["pending"] == 1
 
 
 def test_multiple_text_parts_are_sent_one_by_one(client, names) -> None:  # type: ignore[no-untyped-def]
@@ -350,8 +437,11 @@ def test_pre_send_failure_waits_before_retry_and_is_not_acked(client, names, mon
 
 
 def test_safe_failure_deferral_expires_with_actual_reason_in_warning(
-    client, names, monkeypatch, caplog
-) -> None:  # type: ignore[no-untyped-def]
+    client: Redis,
+    names: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     clock = [1000.0]
     monkeypatch.setattr("nexus_channel_wechat.consumer.time.monotonic", lambda: clock[0])
     reason = "发送前数据库水位不可用，未操作发送"
@@ -439,9 +529,9 @@ def test_skip_retry_waits_between_attempts(client, names) -> None:  # type: igno
 
 
 def test_skip_is_given_up_after_deadline_with_warning(
-    client,
-    names,
-    caplog,  # type: ignore[no-untyped-def]
+    client: Redis,
+    names: tuple[str, str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """一直不方便发不能无限攒着：到点放弃，而且必须是 WARNING。
 

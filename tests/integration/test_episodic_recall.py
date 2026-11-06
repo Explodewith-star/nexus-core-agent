@@ -34,7 +34,7 @@ from nexus.shared.application.embedding import (
     EmbeddingResponse,
     EmbeddingUsage,
 )
-from nexus.shared.application.rerank import RerankHit, RerankRequest
+from nexus.shared.application.rerank import RerankHit, RerankRequest, RerankResponse
 from nexus.shared.infra.config import get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
 
@@ -110,15 +110,18 @@ class FixedReranker:
     def model_id(self) -> str:
         return "fake-rerank"
 
-    async def rerank(self, request: RerankRequest) -> tuple[RerankHit, ...]:
+    async def rerank(self, request: RerankRequest) -> RerankResponse:
         self.calls += 1
         if self._fail:
             raise RerankHitError("rerank 挂了")
         known = {document.doc_id for document in request.documents}
-        return tuple(
-            RerankHit(doc_id=doc_id, score=1.0 - index / 10)
-            for index, doc_id in enumerate(self._order)
-            if doc_id in known
+        return RerankResponse(
+            hits=tuple(
+                RerankHit(doc_id=doc_id, score=1.0 - index / 10)
+                for index, doc_id in enumerate(self._order)
+                if doc_id in known
+            ),
+            attempt_count=1,
         )
 
 

@@ -19,17 +19,28 @@ _IMAGES = frozenset({"image", "图片", "3"})
 _STICKERS = frozenset({"emoji", "动画表情", "表情", "47"})
 
 
+class DeferredMediaError(RuntimeError):
+    def __init__(self, code: str, fallback_event: dict[str, Any]) -> None:
+        super().__init__(code)
+        self.code = code
+        self.fallback_event = fallback_event
+
+
 class ImageEventMapper:
     def __init__(
         self,
         *,
         config: ChannelConfig,
         read: Callable[[RawMessage], bytes] | None,
+        read_sticker: Callable[[RawMessage], bytes] | None = None,
         upload: Callable[[dict[str, Any], bytes], dict[str, Any]] | None,
+        defer_missing_local: bool = False,
     ) -> None:
         self._config = config
         self._read = read
+        self._read_sticker = read_sticker
         self._upload = upload
+        self._defer_missing_local = defer_missing_local
 
     @staticmethod
     def _unavailable(
@@ -39,13 +50,15 @@ class ImageEventMapper:
         code: str,
         text: str,
         error_type: str = "not_attempted",
+        log_warning: bool = True,
     ) -> dict[str, Any]:
-        LOGGER.warning(
-            "image.unavailable message_id=%s code=%s error_type=%s",
-            message_id,
-            code,
-            error_type,
-        )
+        if log_warning:
+            LOGGER.warning(
+                "image.unavailable message_id=%s code=%s error_type=%s",
+                message_id,
+                code,
+                error_type,
+            )
         event["content_parts"] = [
             {"type": "system", "event": "media.image_unavailable", "text": text},
             {"type": "text", "text": "[图片读取失败]"},
@@ -57,19 +70,17 @@ class ImageEventMapper:
         if raw.msg_type not in _IMAGES | _STICKERS or raw.sender_id == self._config.self_wxid:
             return event
         message_id = event["message"]["message_id"]
-        if raw.msg_type in _STICKERS:
-            return self._unavailable(
-                event,
-                message_id=message_id,
-                code="native_sticker_not_supported",
-                text="收到的是微信原生表情标记，目前不能读取表情图像内容。",
-            )
+        is_sticker = raw.msg_type in _STICKERS
         if not self._config.vision_enabled:
             return self._unavailable(
                 event,
                 message_id=message_id,
                 code="vision_disabled",
-                text="图片识别目前未启用；这条消息只包含图片标记，没有图片内容。",
+                text=(
+                    "表情识别目前未启用；这条消息只包含微信原生表情标记。"
+                    if is_sticker
+                    else "图片识别目前未启用；这条消息只包含图片标记，没有图片内容。"
+                ),
             )
         if raw.chat_id not in self._config.whitelist:
             return self._unavailable(
@@ -78,13 +89,23 @@ class ImageEventMapper:
                 code="vision_chat_not_allowlisted",
                 text="此会话未获准进行图片识别；图片不会发送给模型。",
             )
+        if is_sticker and self._read_sticker is None:
+            return self._unavailable(
+                event,
+                message_id=message_id,
+                code="sticker_reader_not_ready",
+                text="收到的是微信原生表情标记，但本地表情读取器尚未就绪。",
+            )
         try:
-            if self._read is None or self._upload is None:
+            read = self._read_sticker if is_sticker else self._read
+            if read is None or self._upload is None:
                 raise ValueError("image_reader_not_ready")
-            data = self._read(raw)
+            data = read(raw)
             if not data or len(data) > 8 * 1024 * 1024:
                 raise ValueError("image_size_invalid")
             part = self._upload(event, data)
+            if is_sticker:
+                part = {**part, "is_sticker": True}
         except (
             OSError,
             ValueError,
@@ -93,6 +114,20 @@ class ImageEventMapper:
             struct.error,
             httpx.HTTPError,
         ) as exc:
+            if (
+                self._defer_missing_local
+                and isinstance(exc, ImageDecodeError)
+                and str(exc) == "image_not_available_locally"
+            ):
+                fallback = self._unavailable(
+                    event,
+                    message_id=message_id,
+                    code=str(exc),
+                    text="这张图片暂时没读到，请检查通道日志中的错误码。",
+                    error_type=type(exc).__name__,
+                    log_warning=False,
+                )
+                raise DeferredMediaError(str(exc), fallback) from exc
             if isinstance(exc, (MediaKeyError, ImageDecodeError)):
                 code = str(exc)
             elif isinstance(exc, httpx.HTTPStatusError):
