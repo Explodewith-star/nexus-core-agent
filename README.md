@@ -183,6 +183,37 @@ tests/
 本次仅离线和合成图片验证，不自动修改真实配置或启动微信服务。
 范围、限制和验收步骤见[图片理解 P3-R2](docs/20-会话能力/全渠道智能会话Agent平台_图片理解与文字接话_P3-R2.md)。
 
+### 动图、语音、引用与表情
+
+除了静态图片，她现在还能看懂/听懂更多东西，全部**默认关闭**、只在白名单会话里做，
+任何一步失败都退回占位（不影响文字链路）：
+
+| 能力 | 开关 | 说明 |
+|---|---|---|
+| 动图多帧 | `NEXUS_VISION_ENABLED` | 先解全片再等距采样（3 帧）。微信把动图放在 `.dat`，静态副本反而可能只有一帧 |
+| 视频封面 | 同上 | 只读明文 `_thumb.jpg`，不需要媒体密钥；封面会标注「只看得到这一幕」 |
+| 语音转写 | `NEXUS_VOICE_ASR_ENABLED` | SILK → WAV（内置 `silk-wasm`，MIT）→ 硅基流动 ASR。**需要 Node ≥ 18**；音频会发给第三方 ASR |
+| 引用内容 | 同上两个 | 引用表情按 md5 定位、引用图片按 svrid 反查本地行（文件名不是正文里的 md5）、引用语音补转写 |
+| 她发表情 | `NEXUS_CHANNEL_STICKER_SEND_ENABLED` + `NEXUS_STICKER_CATALOG_FILE` | 见下 |
+
+**出站表情**分两步：
+
+```powershell
+# 1. 一次性生成表情目录标签（本机私有，写到 .state/，不进仓库；收藏变了要重跑）
+cd channels/wechat_desktop
+uv run python scripts/describe_stickers.py --out ../../.state/sticker_labels.json
+```
+
+2. 平台侧 `NEXUS_STICKER_CATALOG_FILE` 把目录喂进回复 Prompt（她自己挑，不是随机挑），
+   通道侧 `NEXUS_CHANNEL_STICKER_CATALOG_FILE` 构建可发目录。
+
+面板不在 UIA 树里，只能截图 + 坐标点击，点错一格就是把别的表情发出去且撤不回来。
+所以默认 `NEXUS_CHANNEL_STICKER_DRY_RUN=true`：面板照开、匹配照样算，**只是不点**，
+日志会写「本会点击 cell=(r,c) score=… margin=…」。确认格子无误后再改 `false`。
+
+细节与实测数据见[图片识别与原生收藏表情 P3-R2](docs/20-会话能力/全渠道智能会话Agent平台_图片识别与原生收藏表情实施方案_P3-R2.md)
+（§37 多帧、§38 看图记忆、§41 语音、§43–44 引用、§45 出站表情）。
+
 ### 可信身份与微信社交学习
 
 迁移到最新版本后，`NEXUS_SOCIAL_MEMORY_ENABLED=true` 启用来源称呼与送达确认关系。
