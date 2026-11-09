@@ -883,6 +883,13 @@ def _render_parts(content: Mapping[str, Any]) -> str:
             quoted = part.get("quoted_text")
             if isinstance(quoted, str) and quoted.strip():
                 rendered.append(f"（引用）{quoted.strip()}")
+        elif kind == "system" and part.get("event") == "media.observed":
+            # 「她当时看到过什么」。用第一人称标注成她的记忆，而不是客观描述：
+            # 她可能看错，也可能只扫了一眼；写成"图片内容是…"会让模型
+            # 把一句印象当成事实去断言，正好撞上证据门禁。
+            seen = part.get("text")
+            if isinstance(seen, str) and seen.strip():
+                rendered.append(f"（你当时看到过：{seen.strip()}）")
         else:
             rendered.append(_PART_PLACEHOLDERS.get(kind, f"[{kind or '未知'}]"))
     return " ".join(rendered) or "[无内容]"
@@ -937,6 +944,7 @@ def to_produce_command(
     shadow: bool = False,
     images: tuple[LlmImage, ...] = (),
     image_error: str = "",
+    media_note: str = "",
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -963,6 +971,7 @@ def to_produce_command(
         tenant_id=pending.tenant_id,
         images=images,
         image_error=image_error,
+        media_note=media_note,
         workspace_id=pending.workspace_id,
         conversation_id=pending.conversation_id,
         channel_type=pending.channel_type,
@@ -1621,7 +1630,7 @@ class AutoReplyWorker:
                 sender_id=item.sender_channel_user_id,
                 conjunction_members=conjunction,
             )
-        images, image_error = (
+        images, image_error, media_note = (
             await load_images(
                 turn.items,
                 history_messages,
@@ -1638,13 +1647,14 @@ class AutoReplyWorker:
                 )
                 or continuation
             )
-            else ((), "")
+            else ((), "", "")
         )
         command = to_produce_command(
             item,
             config=self._config,
             images=images,
             image_error=image_error,
+            media_note=media_note,
             history=history,
             memory=memory,
             recalled=recalled,

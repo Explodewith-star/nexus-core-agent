@@ -1,4 +1,9 @@
-"""Explicit, supervised media-key initialization. Never invoked by channel startup."""
+"""Supervised media-key initialization.
+
+Manual runs require an explicit operator authorization flag. Channel startup invokes the same
+supervised worker only when ``NEXUS_CHANNEL_MEDIA_KEY_AUTO_REFRESH`` is explicitly enabled, and
+always with one fixed operator-approved V2 sample.
+"""
 
 from __future__ import annotations
 

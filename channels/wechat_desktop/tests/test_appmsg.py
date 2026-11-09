@@ -6,6 +6,8 @@ fixture 全部按 wechatauto 实现推导合成（见 appmsg.py 顶部注释）�
 
 from __future__ import annotations
 
+import pytest
+
 from nexus_channel_wechat.appmsg import (
     AppMsgSubType,
     parse_appmsg,
@@ -95,7 +97,8 @@ def test_quote_with_group_prefix_is_parsed() -> None:
 
 def test_quote_of_non_text_is_flagged() -> None:
     xml = """<appmsg><type>57</type><title>这是啥</title>
-    <refermsg><content>&lt;msg&gt;&lt;img /&gt;&lt;/msg&gt;</content>
+    <refermsg><type>3</type><svrid>3712871075656526826</svrid>
+    <content>&lt;msg&gt;&lt;img /&gt;&lt;/msg&gt;</content>
     <chatusr>wxid_x</chatusr><displayname>某人</displayname></refermsg></appmsg>"""
 
     parsed = parse_appmsg(xml)
@@ -103,6 +106,35 @@ def test_quote_of_non_text_is_flagged() -> None:
     assert parsed is not None
     assert parsed.quote is not None
     assert parsed.quote.is_non_text is True
+    # 光知道"非文本"没用：必须知道是图片还是语音，模型才接得上话。
+    assert parsed.quote.media_kind == "图片"
+    assert parsed.quote.msg_type == 3
+    # svrid 是唯一能反查本地那条消息的线索，refermsg 里没有 local_id。
+    assert parsed.quote.server_id == "3712871075656526826"
+
+
+@pytest.mark.parametrize(
+    ("content", "msg_type", "kind"),
+    [
+        ('&lt;msg&gt;&lt;voicemsg voicelength="2000"/&gt;&lt;/msg&gt;', "34", "语音"),
+        ("&lt;msg&gt;&lt;videomsg/&gt;&lt;/msg&gt;", "43", "视频"),
+        ('&lt;msg&gt;&lt;emoji md5="' + "a" * 32 + '"/&gt;&lt;/msg&gt;', "47", "表情"),
+        ("只是文本", "1", ""),
+    ],
+)
+def test_quoted_media_kind_is_derived_from_content_or_type(
+    content: str, msg_type: str, kind: str
+) -> None:
+    xml = (
+        f"<appmsg><type>57</type><title>看这个</title><refermsg><type>{msg_type}</type>"
+        f"<content>{content}</content><chatusr>wxid_x</chatusr>"
+        "<displayname>某人</displayname></refermsg></appmsg>"
+    )
+
+    parsed = parse_appmsg(xml)
+
+    assert parsed is not None and parsed.quote is not None
+    assert parsed.quote.media_kind == kind
 
 
 def test_entities_are_unescaped() -> None:

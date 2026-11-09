@@ -16,6 +16,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 
+from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
 from nexus.modules.conversation.application.prompt import (
     DynamicBlocks,
     StableBlocks,
@@ -124,6 +125,17 @@ class ReplyDraft:
     只在她这轮确实被取悦时才用于"长出新爱好"（G1），而且必须能在对方原话里
     找到——见 ``application/preference.py`` 的校验。**空串是常态**：
     大多数对话里没有值得记下来的新东西。宁可一直空着，也不要记错。
+    """
+    image_gist: str = ""
+    """她**这轮从图里看到了什么**，一句话（≤40 字）。
+
+    这条只在**本轮有图片**时请求，落成该消息上的 ``media.observed`` 段，
+    让后续轮次的历史里能看到"（她当时看到过：…）"而不是干巴巴的 ``[图片]``。
+    为什么由同一次调用产出：多一次视觉调用就多一份钱和延迟，而"她刚看过这张图"
+    本来就是这一轮正在发生的事。
+
+    **它不是事实、不进 ``fact_records``**：这是她的印象，可能看错，也可能被
+    人设染色——"她记得自己看到过什么"本来就该是这个样子。
     """
     feeling: str = "neutral"
     """这一轮让她什么感觉，取值见 ``domain.mind.Appraisal``。
@@ -275,6 +287,7 @@ class ReplyGenerator:
                 thought=parsed.thought,
                 feeling=parsed.feeling,
                 noticed=parsed.noticed,
+                image_gist=parsed.image_gist,
             )
         )
 
@@ -373,6 +386,15 @@ class ReplyGenerator:
             )
         if command.extra_instruction:
             lines.append(command.extra_instruction)
+        if command.images:
+            # 有图才问：无图轮多问一个字段只会让 Prompt 变长、模型更容易跑偏。
+            # 写成"约束"不是"可以"——给模型的选项写宽松等于没写（见项目经验）。
+            lines.append(
+                '另外，这一轮有图片。在 JSON 里加一个 "image_gist" 字段：用一句话'
+                f"（不超过 {OBSERVATION_MAX_CHARS} 字）写下**你从图里实际看到的东西**，"
+                "这是给你自己以后回忆用的备注，不会发给对方。看不清就写「图有点糊，看不清」，"
+                "绝对不要猜图里没有的东西、也不要写你的感受。"
+            )
         return "\n".join(lines)
 
 
@@ -386,6 +408,7 @@ class _ParsedReply:
     thought: str = ""
     feeling: str = "neutral"
     noticed: str = ""
+    image_gist: str = ""
 
 
 def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _ParsedReply | None:
@@ -423,6 +446,12 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
     feeling_text = raw_feeling.strip().lower() if isinstance(raw_feeling, str) else "neutral"
     raw_noticed = payload.get("noticed", "")
     noticed_text = raw_noticed.strip()[:24] if isinstance(raw_noticed, str) else ""
+    raw_gist = payload.get("image_gist", "")
+    # 模型漏写或写超都不算协议违规：这是"顺手给的备注"，为它判失败会让
+    # 一条能正常发出的回复被丢掉。
+    gist_text = (
+        " ".join(raw_gist.split())[:OBSERVATION_MAX_CHARS] if isinstance(raw_gist, str) else ""
+    )
 
     # 分条时以 parts 为准，reply 只是兜底；两者都不给就等于空回复。
     text = _normalize(reply or "\n".join(parts))
@@ -435,6 +464,7 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
             thought=thought_text,
             feeling=feeling_text,
             noticed=noticed_text,
+            image_gist=gist_text,
         )
     if not text:
         return _ParsedReply(
@@ -445,6 +475,7 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
             thought=thought_text,
             feeling=feeling_text,
             noticed=noticed_text,
+            image_gist=gist_text,
         )
 
     # 模型被 token 上限截断时，最后一句往往是半截（实测出现过只剩一个 "5."）。
@@ -471,6 +502,7 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
         thought=thought_text,
         feeling=feeling_text,
         noticed=noticed_text,
+        image_gist=gist_text,
     )
 
 

@@ -15,6 +15,7 @@
 | Python | 3.12.x | 由 uv 安装，**不要用系统 3.14**（AI 依赖 wheel 覆盖不全） |
 | Git | 任意 | — |
 | Docker | 可选 | 集成测试需要；也可用于起数据库 |
+| Node.js | ≥ 18 | **仅语音转写需要**。微信语音是 SILK v3，ffmpeg 不支持；Python 侧唯一成熟的 `pilk` 是 GPL-3.0 且需 MSVC 编译，所以用 MIT 的 `silk-wasm`（已随通道包内置 wasm，只需 Node 运行时） |
 
 ```powershell
 uv python install 3.12
@@ -89,6 +90,38 @@ uv run pre-commit install
 ```powershell
 uv run pytest -m integration
 ```
+
+> **必须配 `NEXUS_TEST_DATABASE_URL`，否则集成测试全部 skip。**
+> 集成测试的 fixture 用 `TRUNCATE ... CASCADE` 清库；在 `tests/conftest.py`
+> 加上这道闸门之前，它与真实运行共用 `.env` 里的 `NEXUS_DATABASE_URL`——
+> 2026-11-09 因此把真实会话、消息、决策审计整段清空过一次。
+>
+> 准备一个专用库（一次性）：
+>
+> ```powershell
+> docker exec nexus-postgres psql -U nexus -d postgres -c "CREATE DATABASE nexus_test;"
+> # 复制一个指向 nexus_test 的 URL 到 .env：
+> # NEXUS_TEST_DATABASE_URL=postgresql+asyncpg://nexus:...@localhost:5432/nexus_test
+> $env:NEXUS_DATABASE_URL=(读取 .env 的 NEXUS_TEST_DATABASE_URL); uv run alembic upgrade head
+> ```
+
+### 历史数据修复（误清库之后）
+
+```powershell
+# 1) 通道 venv：从微信本地库导出（只读，不联网、不读媒体）
+cd channels/wechat_desktop
+uv run python scripts/export_history.py --days 30 --out C:/tmp/history.jsonl
+
+# 2) 平台 venv：写回平台库（幂等，可 --dry-run）
+cd ../..
+uv run python scripts/backfill_messages.py --file C:/tmp/history.jsonl --dry-run
+uv run python scripts/backfill_messages.py --file C:/tmp/history.jsonl
+```
+
+`message_id` 规则是 `{chat_id}:{local_id}`，所以补写后 `embeddings` 里还活着的
+向量会按 `object_id` 自动复活，**不需要重新花钱嵌入**；`memory_candidates` /
+`fact_records` 的来源链也会接回去。脚本会同时写 `chat_actions`
+（`reason_code=history_backfill`），否则历史消息会被自动回复当成新消息反复回复。
 
 ---
 

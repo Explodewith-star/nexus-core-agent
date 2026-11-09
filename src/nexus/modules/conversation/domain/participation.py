@@ -117,6 +117,13 @@ class ParticipationReason(StrEnum):
     #: 她判断值不值得插；这个是**没有新消息**，她回头看。
     #: 归入非 directed——它计的是主动额度，风控上看待得比被动回复重一个量级。
     FOLLOW_UP = "follow_up"
+    #: **历史回填**：这条消息是从微信本地库补写进来的历史，不是实时事件。
+    #:
+    #: 存在的唯一理由：``chat_actions`` 兼作"这条消息决策过没有"的标记，
+    #: 而自动回复靠 ``NOT EXISTS`` 判断。回填时若不写它，30 天前的消息会被
+    #: 当成未处理的新消息，她会一条条去回复历史。
+    #: 永远不会由参与策略产出，也不属于 directed。
+    HISTORY_BACKFILL = "history_backfill"
 
     @property
     def is_directed(self) -> bool:

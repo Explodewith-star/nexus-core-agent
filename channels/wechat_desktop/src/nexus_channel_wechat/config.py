@@ -54,6 +54,13 @@ class ChannelConfig:
     media_key_file: str = ""
     media_key_auto_refresh: bool = False
     media_key_sample_file: str = ""
+    #: 语音转写。**默认关闭**：它会把音频发到第三方 ASR（硅基流动），
+    #: 属于"要不要把声音内容交给外部"的决定，必须显式开启。
+    voice_asr_enabled: bool = False
+    voice_asr_api_key: str = ""
+    voice_asr_base_url: str = "https://api.siliconflow.cn/v1"
+    voice_asr_model: str = "FunAudioLLM/SenseVoiceSmall"
+    voice_asr_timeout_seconds: float = 45.0
 
     #: 模拟打字速度（字/秒）。vendor 用「剪贴板 + Ctrl+V」一次性粘贴，
     #: 从客户端看是"输入框突然出现一整段文字"，与真人逐字输入差异极大。
@@ -95,6 +102,8 @@ class ChannelConfig:
                 raise ValueError("自动刷新媒体密钥必须配置密钥文件和固定V2样本")
             if not Path(self.media_key_sample_file).is_absolute():
                 raise ValueError("NEXUS_CHANNEL_MEDIA_KEY_SAMPLE_FILE 必须是绝对路径")
+        if self.voice_asr_enabled and not self.voice_asr_api_key:
+            raise ValueError("语音转写需要 NEXUS_VOICE_ASR_API_KEY（或 NEXUS_SILICONFLOW_API_KEY）")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> ChannelConfig:
@@ -150,6 +159,15 @@ class ChannelConfig:
             media_key_auto_refresh=get("MEDIA_KEY_AUTO_REFRESH", "false").lower()
             in {"1", "true", "yes"},
             media_key_sample_file=get("MEDIA_KEY_SAMPLE_FILE").strip(),
+            voice_asr_enabled=source.get("NEXUS_VOICE_ASR_ENABLED", "false").lower()
+            in {"1", "true", "yes"},
+            voice_asr_api_key=(
+                source.get("NEXUS_VOICE_ASR_API_KEY", "").strip()
+                or source.get("NEXUS_SILICONFLOW_API_KEY", "").strip()
+            ),
+            voice_asr_base_url=get_or("VOICE_ASR_BASE_URL", "https://api.siliconflow.cn/v1"),
+            voice_asr_model=get_or("VOICE_ASR_MODEL", "FunAudioLLM/SenseVoiceSmall"),
+            voice_asr_timeout_seconds=float(get_or("VOICE_ASR_TIMEOUT_SECONDS", "45")),
             typing_speed_cps=float(get_or("TYPING_SPEED_CPS", "4.0")),
             typing_max_seconds=float(get_or("TYPING_MAX_SECONDS", "90")),
             breaker_failures=int(get_or("BREAKER_FAILURES", "3")),

@@ -43,6 +43,7 @@ from nexus.modules.conversation.domain.value_objects import (
     IncomingMessage,
 )
 from nexus.modules.conversation.domain.world_state import ConversationState
+from nexus.modules.conversation.infrastructure.repositories import SqlMessageRepository
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
 from nexus.shared.application.llm import LlmProvider, LlmRequest, LlmResponse, LlmUsage
 from nexus.shared.application.result import Ok
@@ -344,3 +345,46 @@ async def test_budget_row_survives_restart_with_same_energy(seeded_factory) -> N
     assert isinstance(restored, AutonomyBudget)
     assert restored.rules.max_energy == 100
     assert restored.last_refill_at == NOW
+
+
+async def test_image_observation_is_appended_once_and_keeps_existing_parts(seeded_factory) -> None:  # type: ignore[no-untyped-def]
+    """真库验收：手写 JSONB 拼接必须只追加、且重复调用不叠加。
+
+    这条 SQL 是原生文本（数组拼接与字符串拼接在 SQLAlchemy 里都是 `+`，
+    读代码看不出对错），只有真库能证明它落成了 `parts || [observation]`。
+    """
+    async with seeded_factory() as s:
+        await s.execute(
+            text(
+                "INSERT INTO messages "
+                "(message_id, conversation_id, sender_channel_user_id, content, occurred_at) "
+                "VALUES (:m, :c, :sender, CAST(:content AS jsonb), :at)"
+            ),
+            {
+                "m": "m-img",
+                "c": CONVERSATION_ID,
+                "sender": "wxid_friend",
+                "content": json.dumps({"parts": [{"type": "image", "media_ref": "image:abc"}]}),
+                "at": NOW,
+            },
+        )
+        await s.commit()
+
+    async with seeded_factory() as s:
+        repository = SqlMessageRepository(s)
+        await repository.attach_observation("m-img", "  一只橘猫   趴在键盘上 ")
+        await repository.attach_observation("m-img", "一只橘猫   趴在键盘上")
+        await repository.attach_observation("m-img", "")
+        await s.commit()
+
+    raw = await scalar(
+        seeded_factory, "SELECT content FROM messages WHERE message_id=:m", m="m-img"
+    )
+    parts = raw["parts"] if isinstance(raw, dict) else json.loads(raw)["parts"]
+    assert parts[0] == {"type": "image", "media_ref": "image:abc"}
+    assert len(parts) == 2, parts
+    assert parts[1] == {
+        "type": "system",
+        "event": "media.observed",
+        "text": "一只橘猫 趴在键盘上",
+    }

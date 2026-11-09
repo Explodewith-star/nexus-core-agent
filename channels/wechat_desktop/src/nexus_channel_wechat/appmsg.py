@@ -40,6 +40,11 @@ _APPMSG_START = "<appmsg"
 _TYPE_TAG = re.compile(r"<type>\s*(\d+)\s*</type>")
 _GROUP_PREFIX = re.compile(r"^[A-Za-z0-9_\-]{4,}:\n")
 
+#: 本地库 `type` 列的取值（引用/卡片类消息）。**实测真实值是中文
+#: 「文件/链接/卡片」**，不是数字 `49`——按数字判断会让引用解析在真机上
+#: 永远不触发，而且不报错（只是 quietly 变成普通文本）。
+APPMSG_TYPES = frozenset({"文件/链接/卡片", "链接", "49", "appmsg"})
+
 
 class AppMsgSubType(IntEnum):
     TEXT = 1
@@ -56,16 +61,59 @@ class AppMsgSubType(IntEnum):
 
 @dataclass(frozen=True, kw_only=True)
 class QuoteInfo:
-    """引用回复的目标。"""
+    """引用回复的目标。
+
+    ``msg_type`` / ``server_id`` 是**被引用那条消息**的身份，不是这条引用消息的：
+
+    * ``msg_type`` 决定"引用的是图片还是语音"——只判断 ``content`` 是不是
+      XML，只能得到"某段非文本"，模型看到的就是 ``[非文本]``，等于什么都没说；
+    * ``server_id`` 是本地库反查的关键：拿到它才能找到被引用的那条消息、
+      进而读取那张图/那条语音。refermsg 里**没有** local_id。
+
+    实测 refermsg 结构（278 条引用样本）：``<type>1</type><svrid>…</svrid>
+    <fromusr>…</fromusr><chatusr>…</chatusr><displayname>…</displayname>
+    <content>…</content><createtime>…</createtime>``。
+    """
 
     content: str
     sender_channel_user_id: str
     sender_display_name: str
+    msg_type: int = 0
+    server_id: str = ""
+    create_time: int = 0
 
     @property
     def is_non_text(self) -> bool:
         """被引用的内容本身是 XML（图片/文件等）。"""
         return self.content.lstrip().startswith("<")
+
+    @property
+    def media_kind(self) -> str:
+        """被引用内容的类型标签；文本返回空串。
+
+        微信 local_type：3 图片、34 语音、43 视频、47 动画表情、49 链接/文件。
+        优先看 ``content`` 的 XML 根元素（``<img>``/``<voicemsg>``/``<videomsg>``/
+        ``<emoji>``），因为它比 ``type`` 更不容易在版本升级时漂移。
+        """
+        body = self.content.lstrip()
+        if not body.startswith("<"):
+            return ""
+        lowered = body[:200].lower()
+        if "<voicemsg" in lowered:
+            return "语音"
+        if "<videomsg" in lowered:
+            return "视频"
+        if "<emoji" in lowered:
+            return "表情"
+        if "<img" in lowered or "<opener" in lowered:
+            return "图片"
+        return {
+            3: "图片",
+            34: "语音",
+            43: "视频",
+            47: "表情",
+            49: "链接或文件",
+        }.get(self.msg_type, "内容")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -119,6 +167,13 @@ def parse_appmsg(content: str, *, sender_channel_user_id: str = "") -> ParsedApp
     if start < 0:
         return None
     body = body[start:]
+    # 本地库里的 content 是整条 ``<msg><appmsg>…</appmsg></msg>``，从 ``<appmsg``
+    # 起截会留下尾巴 ``</msg>``，ElementTree 报 "junk after document element"，
+    # 于是**所有真实样本都落到正则回退分支**——而那条分支不填被引用消息的
+    # ``type/svrid/createtime``，等于白解析。这里截到 ``</appmsg>`` 为止。
+    end = body.rfind("</appmsg>")
+    if end >= 0:
+        body = body[: end + len("</appmsg>")]
 
     parsed = _parse_with_elementtree(body)
     if parsed is not None:
@@ -155,6 +210,9 @@ def _parse_with_elementtree(body: str) -> ParsedAppMsg | None:
             content=_unescape(_text(refer, "content")),
             sender_channel_user_id=_text(refer, "chatusr"),
             sender_display_name=_unescape(_text(refer, "displayname")),
+            msg_type=_int_or_none(_text(refer, "type")) or 0,
+            server_id=_text(refer, "svrid").strip(),
+            create_time=_int_or_none(_text(refer, "createtime")) or 0,
         )
 
     pat = root.find("patinfo")
@@ -222,6 +280,11 @@ def _parse_with_regex(body: str) -> ParsedAppMsg | None:
             content=_unescape(_block(refer, "content")),
             sender_channel_user_id=_block(refer, "chatusr"),
             sender_display_name=_unescape(_block(refer, "displayname")),
+            # 回退分支也要填齐：漏了这几个字段，"引用的是哪种媒体"和
+            # "去哪个时间目录找本地文件"就都无从判断。
+            msg_type=_int_or_none(_block(refer, "type")) or 0,
+            server_id=_block(refer, "svrid").strip(),
+            create_time=_int_or_none(_block(refer, "createtime")) or 0,
         )
 
     pat = _block(body, "patinfo")

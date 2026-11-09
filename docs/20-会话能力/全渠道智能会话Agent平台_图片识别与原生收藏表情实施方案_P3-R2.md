@@ -854,3 +854,622 @@ B3的typed sticker出站、逐段幂等／结果回采和真实条数限速未�
 - 定向`test_config.py`、`test_media_pipeline.py`、`test_local_media_ingest.py`通过；
   改动文件Ruff lint/format与mypy通过。此刻微信与服务均停止，因此本次只完成离线／模拟验证；
   自动刷新在新微信进程上的真实启动验证待用户启动。
+
+## 34. 收藏表情本地定位突破（2026-11-09）
+
+### 之前的读法为什么必然失败
+
+`LocalStickerReader` 原来只扫两个目录：会话当月 `msg/attach/<chat_hash>/<month>/Emoticon`，
+以及 `business/emoticon` **根目录**且非递归。实测 `business/emoticon` 下只有
+`Persist`／`PersistStore`／`Thumb`／`ThumbStore` 四个子目录，根目录**没有任何文件**，
+所以收藏表情在结构上就不可能被找到。
+
+### 实测确认的身份链
+
+- 微信有专门的 `db_storage/emoticon/emoticon.db`，其中
+  `kNonStoreEmoticonTable`（10 行）字段为 `type, md5, caption, product_id, aes_key, cdn_url, ...`；
+  `kFavEmoticonOrderTable` 只有一列 `md5`；另有 `kStoreEmoticon*`（贴纸包，9 包／168 文件／216 文案）。
+- 本地素材在 `business/emoticon/Persist/<md5[:2]>/<md5>`，缩略图是同名
+  `Thumb/<md5[:2]>/<md5>.thumb`。实测目录内共 8 个 Persist 文件、8 个 Thumb 文件。
+- **`kNonStoreEmoticonTable.md5` 与 Persist 文件名 8/8 精确匹配**，另 2 行 md5 非 32 位十六进制
+  （属贴纸包引用，不作为单条收藏）。这与方案早先记录的"原 8 收藏"数字一致。
+- 群消息里收到的 type47（`:790`／`:791`／`:792`／`:796`）其 `md5` 不在收藏桶里，
+  该群 `msg/attach` 下也没有 `Emoticon` 目录。**当时的结论"本地确实不存在"是错的**——
+  它们其实在 `cache/<月>/Emoticon` 里，只是那个目录不在当时的搜索范围内。更正见 §35。
+
+### 实现
+
+- `_hashed_bucket_paths` 按 `md5[:2]` 直接拼路径定位 `Persist`／`Thumb`，O(1) 不遍历；
+  顺序固定为先 `Persist` 后 `Thumb`——缩略图会让模型对着糊图瞎猜内容。
+- 命中收藏桶就不再扫会话缓存；未命中才回退到原有的有界会话 `Emoticon` 扫描。
+- 全部候选仍受 8MiB／像素／4096 长边限制，链接与越界路径 fail-closed，多候选歧义拒绝。
+- 新增 5 条回归：桶内命中、Persist 优先于 Thumb（缩略图可解码但内容不同）、
+  Persist 缺失时回退 Thumb、未收藏时明确 `image_not_available_locally`。
+  通道全量 **337 passed**、Ruff lint/format、mypy 通过。
+
+### 真实本地解码验证（微信 4.2.0.13，会话 PID 11092）
+
+用户选择"只做本地只读验证"（未启动平台／通道、不联网、不调用模型）。先按已授权的自动刷新路径
+用固定 `:476` 样本刷新密钥到当前会话（`verified_samples=1`），随后：
+
+- 直接解密：10 条收藏里 8 条 md5 为 32 位，全部在 `Persist` 与 `Thumb` 中定位成功；
+  **8/8 用账号派生 key 解密成功**（不需要 `aes_key` 列），其中 6 条解出静态 PNG
+  （50×52、504×490、850×850、484×504、512×512、512×512），2 条为动图被明确拒绝。
+- 走正式 `LocalStickerReader`（消息 XML → md5 → 桶定位 → 解密 → 隔离规范化）复验：
+  **8 条中 6 条成功**、2 条 `image_animation_unsupported`，无其他错误码。
+
+### 验证中发现并修掉的真实 bug
+
+首轮正式读取器只成功 3/8，其余报 `image_identifier_ambiguous`。根因是把 `Persist` 与 `Thumb`
+平铺成同级候选一起解码：两者**是不同内容**（实测原图 850×850、缩略图 160×160），
+得到两个摘要后被判成"多候选"。改为按层级只取第一个有文件的层（原图优先，缩略图兜底），
+并补了"缩略图可解码但内容不同"的回归——原来的测试用不可解码的假缩略图，抓不到这个 bug。
+
+### 仍未完成
+
+- 动图：2/8 收藏是动图，当前明确拒绝；有界多帧理解未实现。
+- B1 收藏目录人工审核、B2 UIA 收藏条目身份、B3 typed 出站均未开始——即"能读懂"不等于"能发"。
+
+## 35. 端到端实测失败与第三处缓存目录（2026-11-09 19:17）
+
+### 实测经过
+
+用户在已批准私聊真实发送一个表情，通道日志：
+
+```text
+media.deferred message_id=wxid_zmc0nknlz49h22:570 timeout_seconds=15.0
+media.deferred_expired ... code=image_not_available_locally waited_seconds=15.3
+```
+
+平台记录该消息无 `ImagePart`、决策 `media_unavailable`、成本 0，随后按模板真实回复了一条
+"这张图片暂时没读到"（23 字）。**不是密钥问题**——同一时刻通道启动日志是
+`media.key_auto_refresh_succeeded verified_samples=1` + `media.readiness status=ready`。
+
+### 根因：还有第三处缓存目录没被搜索
+
+按文件名全账号检索该消息的 md5，命中：
+
+```text
+cache/2026-11/Emoticon/05/05bb9219372a2da85509ae4d081acaa0
+```
+
+即 `cache/<YYYY-MM>/Emoticon/<md5[:2]>/<md5>`。此前只搜 `business/emoticon/Persist`、
+`business/emoticon/Thumb` 和会话 `msg/attach/<hash>/<month>/Emoticon`，**这一处完全没覆盖**。
+该消息的 md5 在 `emoticon.db` 所有表、所有列里都查不到，说明它既不是单条收藏，也不在已装贴纸包清单里，
+就是"最近用到／收到"的缓存。
+
+### 修复与验证
+
+- 新增 `cache/*/Emoticon/<bucket>/<md5>` 层级，跨月但上限 36 个月；层级顺序为
+  收藏原图 → 缓存原图 → 缩略图，仍只取第一个有文件的层级（避免原图/缩略图被判歧义）。
+- 对同一条 `:570` 复跑正式 `LocalStickerReader`：错误码由 `image_not_available_locally`
+  变为 **`image_animation_unsupported`**——文件找到了，它是个**动图**。
+- 新增回归 `test_local_sticker_reader_finds_recently_cached_sticker`。
+  定向测试、Ruff lint/format、mypy 通过。
+
+### 复查：更正"别人发的表情本地没有文件"的错误结论
+
+补上 `cache/` 层级后，用**生产同款完整行**（`get_message_row`，含 `sender_username`）复测群里 4 条：
+
+| 消息 | 结果 |
+|---|---|
+| `:791` | **ok，72,638 字节静态图** |
+| `:790`／`:792`／`:796` | `image_animation_unsupported`（动图） |
+
+说明"别人发来的表情本地读不到"是**搜索范围不全造成的误判**，不是方向问题、也不是微信没下载。
+`_to_raw` 依赖 `sender_username` 剥离群前缀；用精简的 `get_message_rows_for_media` 行构造消息会
+因缺该字段而误报 `sticker_identifier_ambiguous`——这只是测试脚本取错行，不是产品缺陷。
+
+## 36. 部分媒体失败连累整批（2026-11-09 19:25）
+
+用户连发两条：`:573`（动图表情，`media.image_unavailable`）与 `:574`（静态表情，
+**成功生成 ImagePart**）。两条在 6 秒静默窗内合并成一批（`:573` 记 `merged_into:…:574`），
+结果整批决策 `reply` / `media_unavailable` / 成本 0，只回了一条模板话术——用户看到的就是
+"第二个图片没有回答"。
+
+### 根因
+
+`application/images.py::load_images` 里：
+
+```python
+failure = next((image_failure(item.content) for item in current if image_failure(item.content)), "")
+if failure:
+    return (), failure
+```
+
+**只要批里有任何一条媒体失败，就把同批已验证成功、已上传成 `ImagePart` 的图片一起丢弃**，
+再经 `reply_pipeline.py` 的 `if command.image_error:` 直接走 forced 错误回复、完全不调用模型。
+同一条消息里的证据被另一条消息的失败连坐，这是方向性错误。
+
+### 修复
+
+- `load_images` 改为返回 `(images, image_error, media_note)`：
+  全部失败才 `image_error`（走原模板）；**部分失败**保留已读到的图，另给 `media_note`。
+- `media_note` 经 `ProduceResponseCommand`／`ReplyPipelineCommand` 追加进「本轮要求」，
+  明确要求模型"只针对确实看到的图回应，不要假装看到没读到的那张，必要时让她重发静态截图"——
+  这样既不用错误话术盖掉答案，也不静默丢媒体。
+- `reply_pipeline.run` 的强制错误分支加 `and not command.images`，防回归。
+- 新增回归：`test_partial_media_failure_keeps_the_images_that_did_load`、
+  `test_all_media_failed_still_uses_the_error_reply`。unit+contract **1430 passed**，
+  Ruff lint/format、mypy 通过。
+
+### 结论：动图是当前真正的拦路虎
+
+实测样本里 2/8 收藏、用户私聊发的 `:570`、以及群里 3/4 条，都是动图。静态链路已通
+（收藏 6/8、群聊 `:791` 均可解出图像），但"表情包"绝大多数是动图，不解决多帧就满足不了
+"任何表情都能读懂"。多帧需要：有界采样（如 ≤3 帧）→ 每帧独立规范化 →
+以**多张图像**同属一条消息进入模型，并明确标注"采样帧、未覆盖全部动作"。
+这会改动 `ImageEventMapper` 单图假设与提示词说明，属独立一批工作。
+
+---
+
+## 37. 动图多帧理解落地（2026-11-09 20:05）
+
+§36 结尾把动图列成唯一的系统性缺口。本章记录实现方式、**不新增跨语言契约字段**的
+理由，以及本轮实测到的三个真坑。
+
+### 37.1 契约选择：一条消息多张 `ImagePart` = 一张动图的多帧
+
+`ImagePart` 是 `additionalProperties: false`，加 `frame_index`/`frame_count` 就要改
+`contracts/*.schema.json` 并重新生成 `src/nexus/contracts/`，还会传播到所有通道适配器。
+既然契约本来就允许一条消息带多个 `ImagePart`，就把语义定成：
+
+> **同一条消息里的多个 `ImagePart` 是同一张动图的采样帧。**
+
+好处：通道与平台都不新增字段；模型侧天然就是"多看几张图"；坏处：平台必须自己推断
+"这是动图"，所以推断规则只写在一处（`images.py::_apply_frame_budget`）。
+
+### 37.2 通道侧：解码器改成有界多帧
+
+- `media_codec.normalize_frames(data, max_frames=MAX_FRAMES)` 返回 1..N 帧规范化 PNG：
+  - `wxgf`（HEVC）路径用 ffmpeg 的 `-frames:v max_frames+1` 多解一帧，再按
+    `_sample_indices` **等距采样**（首尾必取），所以"是不是动图"和"取哪几帧"是一次解码决定的。
+  - GIF/WebP/APNG 走 PIL `n_frames`，同样等距采样。
+  - 静态图仍然只返回 1 帧，行为与以前逐字一致。
+- `decode_isolated`（无参数）**保持静态语义**：worker 不带 `--frames` 时仍走
+  `normalize_static`，动图照样抛 `image_animation_unsupported`。老契约不破，
+  多帧是新入口 `decode_frames_isolated(data, max_frames=MAX_FRAMES)`。
+- `MAX_FRAMES = 2`（`media_codec`）。为什么不是 3：平台 `vision_max_images=3`，
+  一轮里只要有两张图就装不下 3 帧，取 2 让"动图 + 静态图"这批还能各自留一帧。
+- `LocalImageReader` / `LocalStickerReader` 改为返回 `tuple[bytes, ...]`，
+  `source.read_local_image/read_local_sticker` 同步改签名。
+- `ImageEventMapper` 每帧上传一个 `ImagePart`（`is_sticker` 每帧都打）。
+
+### 37.3 三个真坑
+
+1. **`decode_isolated` 隐式降级**。第一版把 worker 默认值改成 `--frames 1`，结果
+   `normalize_static` 对动图不再报错、静默返回首帧——**旧断言立刻挂掉反而是好事**，
+   否则"动图只取首帧"会以"看起来正常"的方式重新引入（`test_animated_image_never_becomes_first_frame`
+   正是为这个存在的）。现在 worker 无 `--frames` 时一律走静态分支。
+2. **多帧输出上限**。`run_bounded` 的 stdout 上限原本固定 8 MiB，单帧合法就能接近它，
+   两帧拼接会被判 `image_decode_output_limit`。改 `run_bounded(..., limit=...)`，
+   `decode_frames_isolated` 传 `MAX_BYTES * max_frames`。
+3. **一帧传失败连累整条**。`ImageEventMapper` 逐帧上传，任一张 `httpx` 失败会抛出去让
+   整条消息变成 `media.image_unavailable`——这正是 §36 那类"整条读不到"的翻版。
+   现在逐帧 try/except，**只要有一帧成功就用已成功的帧**，全失败才报错
+   （`test_one_failed_frame_keeps_the_frames_that_uploaded`）。
+   收藏表情侧的歧义判定同理改成"逐帧摘要一致"（`test_local_sticker_reader_rejects_ambiguous_current_rows_keeps_frames`）。
+
+### 37.4 平台侧：按「消息」分配图片预算
+
+`images.py::_apply_frame_budget`：
+
+- 上限判定**按消息条数**，不按图张数——否则一张 3 帧动图就会被自己顶成"图片太多了"。
+- 每条消息先保 **1 帧**（"每张图都必须被看到"），剩余预算优先给帧多的消息。
+  一轮 2 条（动图 2 帧 + 静态 1 张）正好用满 3；
+  一轮 3 条（含 3 帧动图）则各留 1 帧，并在 `media_note` 里写明"你只拿到了其中一帧"。
+- `media_note` 现在承载两类披露：部分图没读到、看到的是动图抽帧。文案都是**约束式**
+  （"不要断言你没看到的那部分"），不是"可以留意"。
+- `_UNAVAILABLE` / "图片太多" 的用户话术去掉了"静态图片"字样（动图已支持，再写就自相矛盾）。
+
+### 37.5 验证
+
+- 新增/改写：`test_wxgf_animation_is_sampled_into_multiple_frames`（真 ffmpeg 编 3 帧
+  HEVC → 抽出 2 帧）、`test_animated_image_file_yields_every_sampled_frame`、
+  `test_animation_frames_of_one_message_are_all_sent_and_disclosed`、
+  `test_frame_budget_gives_the_animation_room_before_a_still_picture`、
+  `test_frames_beyond_the_budget_are_trimmed_instead_of_losing_the_turn`、
+  `test_animation_frames_become_one_part_per_frame`、
+  `test_animation_stored_in_dat_wins_over_static_hd_copy`、
+  `test_unreadable_variant_falls_back_to_the_other_file`。
+- 通道 **345 passed**；平台 unit+contract **1433 passed**；Ruff lint/format、mypy
+  （平台 256 文件 + 通道 45 文件）全通过。
+- **待真机确认**：服务必须重启（当前跑的是旧代码），再用大号发动图表情/动图相册图，
+  看 `image.frames_attached message_id=... frames=2` 与最终回复。
+
+### 37.6 真机只读探针：动图的动作只在 `.dat`（2026-11-09 20:35）
+
+按用户"任何图片和表情包都要读懂"的要求，先把"本地文件到底是什么"量清楚：用
+账号派生 key 解密账号目录下的真实文件（**只读、不联网、不启动服务、不动 UI**）。
+
+| 观测 | 数字 |
+|---|---|
+| `Img/` 下的同源文件对（`<md5>.dat` + `<md5>_h.dat`） | 23 对 |
+| 两者解密后**逐字节相同** | 14 对 |
+| 两者不同 | 8 对，其中 **4 对是"`_h.dat` 1 帧、`.dat` 2 帧"**（动作只在 `.dat`） |
+| `_h.dat` 本身读不了 | 2 对：9,724,818 B（超 8 MiB 上限）、3,398,880 B（`ffd8ffe1` 起头的 MPO/JPEG 变体被格式门禁拒） |
+| 收藏表情 `Persist` | 8 条中 2 条 `frames=4`（此前一律被拒） |
+| `cache/2026-10/Emoticon` 抽样 | 大量 `frames=4`／`frames=2` |
+
+结论：**旧实现优先读 `_h.dat`，导致普通微信图片里的动图被系统性当成静态图**——
+只要 `.dat` 是动图、`_h.dat` 是静态副本，动作就永远看不到，而且不会报错。
+这不是"动图表情"的问题，是**别人发的普通图片**的问题。
+
+修复（`local_images.py`）：候选顺序改为 `.dat` → `_h.dat`，并在两件事上取胜：
+1. **任一候选解出多帧就立刻返回**（动画优先，静态副本再清晰也不取代"这条消息本来在动"）；
+2. 全是静态时取**像素面积更大**的那份（从规范化 PNG 的 IHDR 直接读，不重新解码）。
+
+顺带解决了上面 2 对"`_h.dat` 读不了"的样本：以前整条 `image_format_unsupported`/`image_size_invalid`，
+现在自动退到 `.dat`。新增回归 `test_animation_stored_in_dat_wins_over_static_hd_copy`、
+`test_unreadable_variant_falls_back_to_the_other_file`。
+
+### 37.7 已知限制（写清楚，别下次又当成 bug 查）
+
+- 采样是**等距**的，不是均匀覆盖动作语义；一个 3 秒的表情只给 2 帧，可能漏掉起承转合。
+- 只取 ≤2 帧 = 只看到"开头和结尾各一帧"，快速闪烁类表情仍可能被理解错。
+- 收藏表情里 `Persist` 是原图（可动）、`Thumb` 是 160px 静态缩略图，层级顺序不变：
+  命中 `Persist` 就绝不看 `Thumb`。
+- 视频（`msg_type 43`）与语音仍未接入，不在本章范围。
+
+---
+
+## 38. 「她记得那张图」：把看到的东西挂回图片消息（2026-11-09 21:05）
+
+§37 解决的是"这一轮能不能看到"。这一章解决**下一轮**。
+
+### 38.1 问题：看完就忘
+
+三个事实叠在一起，等于"她只在一瞬间看得见图"：
+
+| 位置 | 现状 |
+|---|---|
+| 历史渲染 | `auto_reply._render_parts` 把图片段渲染成 `[图片]` 占位——模型看不到内容 |
+| 图片本体 | 存 Redis，**TTL 1 小时**，且只在当轮以 `LlmImage` 进模型 |
+| 追问回看 | `load_images` 只对**同一发送者 5 分钟内**的追问才回看上一张图 |
+
+所以用户问"刚才那张图里那个东西是什么"，隔了几分钟就只剩 `[图片]`。用户体感是
+**失忆**，比"没看懂"更糟——因为"没看懂"至少还能解释，"刚才给你看过"却答不上来。
+
+### 38.2 方案：同一次调用产出 `image_gist`，落回那条消息
+
+- **产出**：`if command.images:` 才在指令里要求模型多给一个 `image_gist` 字段
+  （≤40 字，"你从图里实际看到的东西"，看不清就写看不清、不许猜）。无图轮
+  Prompt **逐字不变**，所以评估基线不受影响。
+- **解析**：`reply._parse` 把它当"顺手给的备注"——缺失或超长都不判失败，
+  与 `thought` / `noticed` 同一档。【为什么】为它判失败会让一条能发的回复被丢掉。
+- **落库**：`MessageRepository.attach_observation` 追加一段
+  `{"type":"system","event":"media.observed","text":...}` 到**图片消息自己**的
+  `content.parts` 里（`LlmImage.source_message_id` 已经说明每张图来自哪条消息）。
+- **渲染**：历史里变成 `[图片] （你当时看到过：一只橘猫趴在键盘上）`。
+
+### 38.3 四个决定的理由
+
+1. **不新建表**。这条观察属于那条消息；历史窗口、证据池、遗忘按值清理全都按
+   `messages` 走。另开一张表等于让"她记得"绕开所有已有边界，将来清理要再补一遍。
+2. **渲染成"你当时看到过"而不是"图片内容是"**。她可能看错、可能只扫了一眼；
+   写成客观描述会让模型把一句印象当事实去断言，正好撞上证据门禁。
+   写成她的记忆，证据池里自然带着 `msg:<id>` 引用，复述时可追溯。
+3. **独立事务、放在主事务提交之后**。失败只留一行 WARNING。
+   【踩坑预警】在主事务里 `try/except` 是没用的——PostgreSQL 会把整个事务标记成
+   aborted，后面的 `commit()` 照样失败，等于一条已生成的回复被一条备注拖死。
+4. **不索引进向量召回**。`recall._plain_text` 只取 `text` 段，所以这条观察不会被
+   bge-m3 索引。理由：索引发生在决策之后、观察写入更晚，要索引就得二次嵌入
+   （与"已索引过的消息不能再花钱嵌入一次"冲突）。代价见 38.5。
+
+### 38.4 验证
+
+- 单元：`test_seen_image_is_remembered_on_the_picture_message`、
+  `test_missing_image_gist_is_not_an_error_and_writes_nothing`、
+  `test_observation_failure_never_blocks_the_reply`、
+  `test_image_observation_is_parsed_and_capped`、
+  `test_image_gist_is_only_requested_when_this_turn_has_pictures`、
+  `test_render_history_shows_what_she_saw_in_an_earlier_picture`。
+- **真库集成**：`test_image_observation_is_appended_once_and_keeps_existing_parts`
+  —— 手写 JSONB 拼接是原生 SQL（数组拼接与字符串拼接在 SQLAlchemy 里都是 `+`，
+  读代码看不出对错），只有真库能证明它落成 `parts || [observation]`、原有
+  `image` 段还在、重复调用不叠加、空备注不写。
+- 平台 unit+contract **1439 passed**；Ruff lint/format、mypy 通过。
+- `eval_reply.py --synthetic-only` 连跑两次：第一次 `overreach_rate 0.0127`
+  未达标、第二次 0.0 全绿——同一语料两次结果不同，属模型抖动；无图轮 Prompt
+  逐字未变（有单测断言"无图时不含 `image_gist`"）。
+
+### 38.5 已知限制
+
+- **跨窗口仍会忘**：观察只在 `recent_messages` 窗口内可见。隔天问"上周那张猫"
+  需要把它索引进向量召回，那是另一批工作（要改 `recall._plain_text` + 处理
+  二次嵌入的花费纪律）。
+- **模型可能不写**：`image_gist` 是可选字段，实测缺失率待真机统计。
+  缺失时行为退回本章之前（历史只有 `[图片]`），不会更糟。
+- **印象会被染色**：她可能把图描述成"可爱的小猫"，而客观是"三花猫"。这是有意的
+  ——她记住的是她的印象，不是图像元数据。
+
+---
+
+## 39. 视频封面看懂了，语音仍然阻塞（2026-11-09 21:20）
+
+### 39.1 先量清楚本地到底有什么
+
+| 观测 | 数字 | 含义 |
+|---|---|---|
+| `msg/video/**` 文件 | 18 个，**全部是 `<id>_thumb.jpg`，0 个 mp4** | 原视频只有用户点开过才下载，封面一直都在 |
+| 视频消息（`type` 实测值是中文「视频」，不是 `"43"`） | 7 条（两个群） | 有真实样本可验 |
+| `packed_info` 里的视频 id | 明文 protobuf 夹 32 位 ASCII 十六进制 | **不用解压**就能取（type47 才要 zstd） |
+| `packed_info` 与 `<id>_thumb.jpg` 匹配 | **7/7 命中** | 封面的命名规则可靠 |
+| 语音消息（200 会话 × 3000 条） | **0 条** | 语音链路无法验证 |
+
+### 39.2 视频：封面当一帧图（已真机验证）
+
+- 新增 `local_videos.py::LocalVideoThumbnailReader`：定位消息行 → 取视频 id →
+  在 `msg/video/<YYYY-MM>/<id>_thumb.jpg` 找封面（跨月回退 3 个月，有界）→
+  走同一条 `decode_frames_isolated` 规范化。
+- **不需要 DPAPI 媒体密钥**：封面是明文 jpg。这一点很重要——微信重启后密钥
+  会失效，而视频封面仍然读得到。
+- `ImageEventMapper` 把 `_VIDEOS = {"video", "视频", "43"}` 纳入同一路径，
+  给 image part 加 `caption="这是一段视频的封面（只看得到这一幕，不是全部画面）"`。
+- 平台侧 `images.py::image_captions` 把 caption 拼进 `media_note`，模型才知道
+  "这不是完整视频"。**用契约里已有的 `ImagePart.caption`，不动 schema。**
+- 真机验证：7/7 条视频消息读出封面，288×288 ~ 735×413，都是有效图像。
+
+### 39.3 语音：不写没有样本验证不了的代码
+
+语音要走通需要三件事，缺一不可：
+
+1. `media_*.db` 的 `VoiceInfo.voice_data` 是 **SILK v3** 二进制，ffmpeg **不支持**，
+   需要一个新解码器（`pilk` 或 silk-v3-decoder）；
+2. 解码后才有 WAV/MP3 能送 ASR（硅基流动 `SenseVoiceSmall`，要配 key 与成本闸）；
+3. **一条真实语音样本**才能验证 1+2。
+
+本机 200 个会话里 0 条语音消息，第 3 条直接不成立。所以这一版**只记录阻塞条件**，
+不引入依赖、不写看起来能跑但无法证明的链路。
+
+**解除阻塞的条件**：你在白名单会话里发一条语音（微信里播过/收过，才会写进
+`VoiceInfo`），我就能按 §39.2 同样的步骤先做只读探针（解出 silk → 转 wav →
+本地确认能播），再接 ASR。
+
+### 39.4 已知限制
+
+- **回填的历史视频消息仍是 `[视频]` 占位**：回填脚本刻意不读媒体（要通道 venv +
+   上传到 Redis），7 条历史视频要等「她再收到新视频」才会看到封面。
+- 没有 mp4 时不尝试抽帧：实测本机 0 个 mp4，且抽帧对"封面已足够"的场景收益很小。
+- 封面只有一帧：快速动作的视频仍可能看不懂（与动图 ≤2 帧同类限制）。
+
+---
+
+## 40. 事故：动图"只在开头采样"（2026-11-09 21:35）
+
+用户发了一张杰哥动图，她的回复是"这背影一看就是死磕屏幕呢"——把梗图当成了一张
+背影照片。用户指出"最后一帧应该有正面才对"，这一句把根因逼出来了。
+
+### 40.1 事实链
+
+| 观测 | 结果 |
+|---|---|
+| 库里 `wxid_zmc0nknlz49h22:582` 的 content | **2 个 image part + 1 条 `media.observed`**，说明多帧与看图记忆都通了 |
+| 她那轮看到的 `image_gist` | "一个戴眼镜的短发男子背对镜头坐在电脑前，屏幕泛蓝" |
+| 从 Redis 取回那两帧 | **两张几乎完全相同的背影** |
+| 收藏目录里的原表情（md5 `c9c04dbc…`） | **33 帧**，末帧是**正脸回眸** |
+
+### 40.2 根因：`max_frames + 1`
+
+`media_codec._wxgf_frames` 当时写着 `-frames:v max_frames + 1`，于是：
+
+```text
+ffmpeg 只解 3 帧 → _split_pngs 得到 3 帧 → _sample_indices(3, 2) = (0, 2)
+```
+
+**采样是在"已经裁掉的前 3 帧"里做的，不是在全片上做的。** 这条动图前 30 帧都是
+背影，末帧才有正脸，所以无论怎么调 `max_frames` 都不可能看到关键画面。
+
+GIF/WebP 走 PIL `n_frames` 那条路一直是对的——**只有 wxgf（HEVC）这条，也就是
+微信动图表情的主流容器，从第一天起就是错的**。
+
+### 40.3 修复
+
+- `MAX_SCAN_FRAMES = 120`：**先解一段全片**（有界），再在全片上 `_sample_indices`。
+  扫描期单独给 `MAX_SCAN_BYTES = 48MB` 与 20s 超时。
+- `MAX_FRAMES` 2 → 3：平台 `vision_max_images=3`，单张动图正好占满，首/中/末三点覆盖。
+- 新增回归 `test_wxgf_animation_samples_the_whole_clip_not_just_the_opening`：
+  用 ffmpeg 生成"33 帧里只有末帧是亮的"，旧实现必然拿不到亮帧，新实现必须抓到。
+- 真机复验：同一个 md5 用生产路径解码，第 3 帧就是正脸回眸（见 `fixed_frame_2.png`）。
+
+### 40.4 顺带修掉的第二个问题：没告诉模型"这是表情包"
+
+`ImagePart.is_sticker` 通道一直在打，但平台 `load_images` **只取 media_ref，把它丢了**。
+所以模型不知道"这是别人发的梗图"，只会老实描述画面细节。
+
+新增 `images.py::has_sticker_image` → `media_note` 追加：
+「其中有图是对方发的表情包（梗图）：认得出这个梗就顺着玩，认不出就用一句话说不太认得，
+不要把它当成普通照片去描述画面细节。」
+
+### 40.5 诚实的边界
+
+- **认不认得出具体梗仍是模型先验知识问题**。我们能保证的是"把关键画面给它、告诉它这是
+  梗图"；给到正脸后它能否说出"杰哥不要"取决于模型，不是链路。
+- 帧数 3 对"信息在字幕/音频里"的动图仍然无能为力——那种动图画面几乎不变，
+  真正的信息是声音，属语音链路（§39.3 仍阻塞）。
+- 静态动图（多帧几乎相同）目前仍会发 3 张相似图，未做帧去重；先观察真实分布再决定。
+
+---
+
+## 41. 语音听懂：SILK → Node(wasm) → ASR（2026-11-09 22:05）
+
+用户发了一条 2 秒语音（`wxid_zmc0nknlz49h22:588`），这是本机第一条真实语音样本，
+也第一次让这条链路可以被**验证而不是估算**。
+
+### 41.1 事实
+
+| 观测 | 结果 |
+|---|---|
+| `VoiceInfo.voice_data` | 3,794 字节，头 `\x02#!SILK_V3`（**明文 SILK，不需要媒体密钥**） |
+| 解码 | `silk-wasm` → 2,100ms、98,880 字节 PCM @24kHz |
+| ASR | 硅基流动 `FunAudioLLM/SenseVoiceSmall` → HTTP 200，中文文本合理 |
+| 全账号语音消息数 | 200 会话里 **1 条**（所以必须先有样本才做这件事） |
+
+### 41.2 为什么是 Node，而不是纯 Python
+
+| 方案 | 结论 |
+|---|---|
+| ffmpeg | **不支持 SILK**，`imageio_ffmpeg` 无能为力 |
+| `pilk`（Python 唯一成熟实现） | **GPL-3.0**（本项目 Apache-2.0）+ 需要 MSVC 编译 → 双重否决 |
+| `silk-wasm`（MIT，纯 wasm） | ✅ 采用。只有 JS 绑定，所以起一个最小 Node 子进程 |
+| `wasmtime` + 手写胶水 | 纯 pip 依赖，但 Emscripten 内存管理胶水易碎，暂不选 |
+
+实现：`silk_codec/`（`silk-wasm.cjs` + `silk.wasm` + `decode.cjs`，MIT，234KB）
+随包内置——**已验证 wheel 里包含这四个文件**，不是只在源码树里能跑。
+`silk.py::check_node` 在启动自检里跑，Node 缺失只让语音降级，不阻塞文本链路。
+
+### 41.3 失败方向
+
+| 情况 | 行为 |
+|---|---|
+| Node 缺失 / wasm 缺失 | `silk_node_missing`，语音保留 `[语音]` 占位 |
+| SILK 容器坏 | `silk_input_invalid`（先校验魔术头，不白起子进程） |
+| 解码/ASR 失败 | 记 WARNING，**保留占位继续走**——语音听不懂不该让整条消息消失 |
+| 微信没落盘这条语音 | `voice_status.available=false` 直接跳过，不试下载 |
+| ASR 402/401/422 | **不可重试**（额度/Key/格式，重试一万次也一样） |
+| ASR 429/5xx/网络 | 可重试（`AsrError.retryable`） |
+
+### 41.4 隐私与成本（写清楚，别以后当 bug）
+
+- **默认关闭**（`NEXUS_VOICE_ASR_ENABLED=false`）：转写会把音频发到第三方 ASR。
+  这是"要不要把声音交给外部"的决定，必须显式开启。仅白名单会话生效。
+- 临时 `.silk` / `.pcm` 一律 `TemporaryDirectory` 清理——语音是明文，不能随手写进 %TEMP%。
+- **ASR 花费目前不进平台 `chat_actions.cost_micro_usd` 账本**（只记通道日志）。
+  真要并账，得先把"音频上传到平台"的接口做出来，那是另一批工作。
+
+### 41.5 验证
+
+- 真实样本：`silk_to_wav` 解出 24kHz/单声道/16bit，时长与 2.1 秒吻合；ASR 返回中文。
+- 测试 fixture 用**合成的 1.5 秒 440Hz SILK**（`tests/fixtures/voice_synthetic.silk`，
+  用 `silk-wasm` encoder 生成）。**不把真实用户语音提交进仓库**——即使只有两秒。
+- 通道 **369 passed**、Ruff lint/format、mypy 通过；平台 gate 6 步全通。
+
+---
+
+## 42. 引用消息：先分清"引用的是什么"（2026-11-09 22:15）
+
+用户提出一个必须检查的场景：别人**引用**一条消息（私聊或群聊）时，她能不能识别
+被引用的文字、图片、语音。
+
+### 42.1 现状（有数据）
+
+扫了 4 个会话的 **278 条引用消息**：`non_text = 0`——本机还没有"引用媒体"的样本。
+而代码这边确实有缺陷：
+
+```python
+"quoted_text": "[非文本]" if quote.is_non_text else quote.content
+```
+
+被引用的是图片或语音时，她只看到 `[非文本]`：既不知道是图还是语音，更看不到内容。
+
+### 42.2 refermsg 的真实结构（这次扫出来的）
+
+```xml
+<refermsg>
+  <type>3</type>                          <!-- 被引用那条消息的 local_type -->
+  <svrid>3712871075656526826</svrid>      <!-- 服务器 ID：唯一能反查本地消息的线索 -->
+  <fromusr>…</fromusr><chatusr>…</chatusr>
+  <displayname>…</displayname>
+  <content>&lt;msg&gt;&lt;img/&gt;&lt;/msg&gt;</content>
+  <createtime>1793514515</createtime>
+</refermsg>
+```
+
+**没有 local_id**，所以"想读到被引用的那张图"只能靠 `svrid` 反查。
+
+### 42.3 这一版做了什么
+
+- `QuoteInfo` 增加 `msg_type` / `server_id` / `create_time`，并新增 `media_kind`
+  （优先看 `content` 的 XML 根元素 `<img>`/`<voicemsg>`/`<videomsg>`/`<emoji>`，
+  因为根元素比 `type` 数字更不容易随版本漂移；再退回 `type` 映射）。
+- 引用占位从 `[非文本]` 细化为 `[引用了一张图片]` / `[引用了一条语音]` /
+  `[引用了一个表情]` / `[引用了一段视频]`。她至少知道对方在说什么。
+
+### 42.4 还没做（等一个真实样本）
+
+真正"看到被引用的图 / 听到被引用的语音"需要：
+
+1. 用 `svrid` 反查本地库拿到被引用消息的 `local_id`；
+2. 把它当成一条额外的媒体消息，走已有的 `LocalImageReader` / `LocalStickerReader` /
+   `LocalVoiceTranscriber`；
+3. 在 `media_note` 里注明"这是对方引用的那张图"，否则模型会把两张图搞混。
+
+`svrid` 已经解析出来了，接口留好了。**验证需要一条真实样本**：你在微信里
+"引用一条图片消息"或"引用一条语音"回复一次，我就能照 §40 的方式做只读探针。
+
+
+
+
+
+
+## 43. 引用媒体真的读出来了（表情 / 图片 / 语音）（2026-11-09 22:20）
+
+§42 只做到"分清引用的是哪种内容"。这一节把它做实：**对方引用一条表情或图片时，
+她真的能看到那张图**。三个真机发现都是"不报错、只是静默不工作"的那种。
+
+### 43.1 发现一：本地库 `type` 的真实值是中文，不是 `49`
+
+§42 的判据写成 `msg_type in {"49", "appmsg", "链接"}`，而真机扫描到的值是
+**「文件/链接/卡片」**：
+
+```text
+row_types = {文本: 1889, 文件/链接/卡片: 237, 语音: 2, 动画表情: 280, 图片: 110, …}
+```
+
+后果：`_quoted_media` 在第一行就 `return`，`quoted_md5` 永远是空串——
+**整条引用媒体链路在真机上从未触发过**，而且不报错。现在判据只有一处
+（`appmsg.APPMSG_TYPES`），`mapper` / `source` / `media` 都引用它，
+并有一条参数化单测钉住四种真实取值。
+
+### 43.2 发现二：`parse_appmsg` 一直在走正则回退分支
+
+`parse_appmsg` 从 `<appmsg` 起截正文，而本地库的 content 是整条
+`<msg><appmsg>…</appmsg></msg>`——尾巴 `</msg>` 让 ElementTree 报
+*"junk after document element"*，于是**所有真实样本都落到 `_parse_with_regex`**，
+而那条分支不填被引用消息的 `type / svrid / createtime`（只有 chatusr/content/
+displayname）。`media_kind` 靠 content 的 XML 根元素判断，所以"分清类型"看起来正常，
+但 svrid 和 createtime 一直是空的——图片反查和月份目录都会因此失效。
+
+修法：截到 `</appmsg>` 为止；同时把回退分支的三个字段补齐（XML 真的坏了时也要对）。
+
+### 43.3 发现三：图片文件名**不是**正文里的 md5
+
+表情可以按 `md5` 直接定位（`business/emoticon/Persist/<md5[:2]>/<md5>`），
+图片不行：同一个会话 400 行图片正文 md5 与 `Img/` 目录里的文件名 **0 命中**。
+文件名的来源是 `packed_info` 里那 32 位十六进制，只有拿到**那条消息的行**才有。
+
+所以：
+
+| 引用内容 | 定位方式 | 验证 |
+|---|---|---|
+| 表情 | refermsg 里的 `md5` → 收藏桶 / 会话缓存 | 5/5 读出（其中 1 个 3 帧动图） |
+| 图片 | refermsg 里的 `svrid` → `get_image_rows` 里同 `server_id` 的行（实测 `:14326` → `:14315`） | 1/1 读出 |
+| 语音 | 只有 `svrid`（语音消息"回复某条消息"时在 `<extcommoninfo><refermsg>`，连 content 都没有） | 目标不是语音行，暂无法端到端验证 |
+
+### 43.4 顺带补上 `_t.dat`（缩略图）
+
+被引用的那张图本机**只有缩略图** `ae5dd19…_t.dat`，`_SUFFIXES` 里没有这个后缀，
+于是"读不到"被报成"本机没有"。缩略图约 160px，但**看得清不如看得见**：
+她至少能说出"一张截图，右下角有个弹窗"。后缀表改为
+`(".dat", "_h.dat", "_t.dat")`，仍按动图优先、静态取像素面积最大者。
+
+### 43.5 事件形态
+
+引用消息的 `content_parts` 变成：
+
+```text
+[quote: 引用了一个表情]  [text: 这个图你有何看法]  [image (caption: 这是对方刚刚引用的
+一条表情，不是新发的消息；对方问的是它。)]
+```
+
+- 图片/表情：追加 `image` 段（`is_sticker` 只在表情时为 true）；
+- 语音：追加一段 `text`：`[对方引用的那条语音说的是] …`（转写失败就什么都不加）；
+- 链接/文件/视频类引用：**直接不碰**（本地没有素材，白扫一遍库只是噪音）。
+
+### 43.6 测试与真机验证
+
+- 通道测试 369 → **393 passed**；平台 unit+contract 1441 passed；`gate.py` 6 步全过。
+- 真机只读探针（19 条带引用的消息，走生产代码 `_to_raw` → `ImageEventMapper`，
+  upload 用替身、语音转写用替身）：**6/6 可读的引用都拿到了字节**
+  （`:593` 312 KB、`:590` 3 帧、`:14326` 图片 38 KB），其余 13 条是链接/文件引用，
+  按设计不动。

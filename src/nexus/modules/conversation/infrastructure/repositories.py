@@ -5,14 +5,16 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, or_, select, tuple_, update
+from sqlalchemy import func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
 from nexus.modules.conversation.application.ports import (
     HistoryCursor,
     HistoryMessage,
@@ -196,6 +198,22 @@ class SqlMessageRepository:
             .on_conflict_do_nothing(index_elements=["message_id"])
         )
         await self._session.execute(stmt)
+
+    async def attach_observation(self, message_id: str, note: str) -> None:
+        """幂等追加一条 ``media.observed`` 段；同一消息只留第一次看到的印象。"""
+        text_note = " ".join(note.split())[:OBSERVATION_MAX_CHARS]
+        if not text_note:
+            return
+        observation = json.dumps([{"type": "system", "event": "media.observed", "text": text_note}])
+        # 用原生 SQL 而不是 JSONB 的 `+` 运算符：数组拼接与字符串拼接在
+        # SQLAlchemy 里是同一个 `+`，编译结果取决于类型推断，读代码看不出对错。
+        stmt = text(
+            "UPDATE messages SET content = jsonb_set("
+            "content, '{parts}', COALESCE(content->'parts', '[]'::jsonb) || CAST(:obs AS jsonb)) "
+            "WHERE message_id = :message_id "
+            "AND NOT (COALESCE(content->'parts', '[]'::jsonb) @> CAST(:obs AS jsonb))"
+        )
+        await self._session.execute(stmt, {"obs": observation, "message_id": message_id})
 
 
 class SqlConversationHistoryQuery:

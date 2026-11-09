@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from nexus_channel_wechat.appmsg import ParsedAppMsg, parse_appmsg
+from nexus_channel_wechat.appmsg import APPMSG_TYPES, ParsedAppMsg, parse_appmsg
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.messages import RawMessage
 
@@ -38,8 +38,8 @@ _PLACEHOLDERS: dict[str, str] = {
     "红包": "[红包]",
 }
 
-#: 需要尝试 appmsg 解析的类型
-_APPMSG_TYPES = frozenset({"文件/链接/卡片", "链接", "49"})
+#: 需要尝试 appmsg 解析的类型（判据只有一处：`appmsg.APPMSG_TYPES`）
+_APPMSG_TYPES = APPMSG_TYPES
 
 
 def message_key(config: ChannelConfig, raw: RawMessage) -> str:
@@ -155,14 +155,21 @@ def _quote_parts(appmsg: ParsedAppMsg) -> list[dict[str, Any]]:
 
     微信桌面通道的 refermsg 不提供原消息 ID，因此只带被引用文本与发起人；
     契约允许 ``quoted_message_id`` 缺省（见 canonical-event.schema.json）。
+
+    **被引用的是图片/语音时必须说清是哪种**：以前一律写 ``[非文本]``，
+    模型只知道"引用了某段非文字"，既不能看图也接不上话。现在按被引用内容的
+    类型写成 ``[引用了一张图片]`` / ``[引用了一条语音]``——同时 ``QuoteInfo``
+    会带上被引用消息的 ``server_id``，为后续"真的把那图/那条语音读出来"留好接口。
     """
     quote = appmsg.quote
     if quote is None:
         return [{"type": "text", "text": appmsg.title or "[引用消息]"}]
+    kind = quote.media_kind
+    quoted_text = f"[引用了一个{kind}]" if kind else quote.content
     parts: list[dict[str, Any]] = [
         {
             "type": "quote",
-            "quoted_text": "[非文本]" if quote.is_non_text else quote.content,
+            "quoted_text": quoted_text,
             "quoted_sender_id": quote.sender_channel_user_id,
         }
     ]

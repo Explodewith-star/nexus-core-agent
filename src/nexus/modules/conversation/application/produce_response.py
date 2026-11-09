@@ -133,6 +133,8 @@ class ProduceResponseCommand:
     task_leases: tuple[TaskLease, ...] = ()
     images: tuple[LlmImage, ...] = ()
     image_error: str = ""
+    media_note: str = ""
+    """部分媒体没读到时的提示（仍用已读到的图生成回复，但要告诉模型有东西没看到）。"""
     conversation_id: str
     message: IncomingMessage
     signal: ParticipationSignal
@@ -564,6 +566,7 @@ class ProduceResponseHandler:
                     images=command.images,
                     image_error=command.image_error,
                     forced_reply=command.forced_reply,
+                    media_note=command.media_note,
                     claims=verified.claims,
                     max_chars=command.max_chars,
                     quota=command.quota,
@@ -572,7 +575,9 @@ class ProduceResponseHandler:
                     mind=snapshot.render() if snapshot is not None else "",
                     partner=partner_context,
                     preference=command.preference,
-                    extra_instruction=command.follow_up,
+                    extra_instruction="\n".join(
+                        part for part in (command.follow_up, command.media_note) if part
+                    ),
                     # 总开关同时决定"要不要产出独白"：关掉时提示词逐字回到
                     # 引入之前，这样它才真的能用来隔离问题。
                     collect_thought=snapshot is not None,
@@ -692,6 +697,7 @@ class ProduceResponseHandler:
         except DomainError as error:
             return Err(error)
 
+        await self._record_image_observation(command, reply)
         return Ok(
             ProduceResponseResult(
                 outcome=reply,
@@ -739,6 +745,46 @@ class ProduceResponseHandler:
             )
         except Exception as exc:  # pragma: no cover - 学习是增强项
             LOGGER.warning("preference.learn_failed", error=str(exc))
+
+    async def _record_image_observation(
+        self,
+        command: ProduceResponseCommand,
+        reply: ReplyOutcome,
+    ) -> None:
+        """把她这轮"从图里看到的东西"挂回**那些图片消息**上。
+
+        为什么必须落库：``recent_messages`` 只渲染 ``[图片]`` 占位，图片本身
+        存在 Redis 且 1 小时过期。没有这条备注，她下一轮就真的不记得看过什么，
+        用户体感是"失忆"——比"没看懂"更糟。
+
+        为什么挂在图片消息上而不是回复上：下次被问起时，被问的是**那张图**。
+        ``LlmImage.source_message_id`` 已经告诉她每张图来自哪条消息，不需要猜。
+
+        **为什么用独立事务、放在主事务提交之后**：这一层是增强项，写不进去
+        只该留一行 WARNING；但在主事务里捕获写失败没有用——PostgreSQL 会把
+        整个事务标记成 aborted，``commit()`` 照样失败，等于一条已经生成好的
+        回复被一条备注拖死。
+        """
+        draft = reply.draft
+        if draft is None or not command.images:
+            return
+        note = draft.image_gist.strip()
+        if not note:
+            return
+        message_ids = list(
+            dict.fromkeys(
+                image.source_message_id for image in command.images if image.source_message_id
+            )
+        )
+        if not message_ids:
+            return
+        try:
+            async with self._uow_factory() as uow:
+                for message_id in message_ids:
+                    await uow.messages.attach_observation(message_id, note)
+                await uow.commit()
+        except Exception as exc:  # pragma: no cover - 观察是增强项
+            LOGGER.warning("media.observation_failed", error=str(exc))
 
     async def _verify_extracted_claims(
         self,

@@ -20,6 +20,7 @@ import logging
 import os
 import threading
 from pathlib import Path
+from typing import Any
 
 import redis
 from dotenv import load_dotenv
@@ -32,6 +33,7 @@ from nexus_channel_wechat.consumer import ResponseConsumer
 from nexus_channel_wechat.contact_lookup import ContactLookupServer
 from nexus_channel_wechat.local_images import LocalImageReader
 from nexus_channel_wechat.local_stickers import LocalStickerReader
+from nexus_channel_wechat.local_videos import LocalVideoThumbnailReader
 from nexus_channel_wechat.media import ImageEventMapper
 from nexus_channel_wechat.media_codec import ImageDecodeError, check_decoder
 from nexus_channel_wechat.media_keys import KeyScope, MediaKeyError, MediaKeyStore
@@ -42,7 +44,7 @@ from nexus_channel_wechat.preflight import run_preflight
 from nexus_channel_wechat.response_preflight import HttpResponseSourcePreflight
 from nexus_channel_wechat.sender import OutboundSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
-from nexus_channel_wechat.source import FixtureSource, WechatDbSource
+from nexus_channel_wechat.source import FixtureSource, WechatDbSource, load_wechatauto
 
 LOGGER = logging.getLogger("nexus.channel.wechat")
 
@@ -83,6 +85,43 @@ def _build_source(config: ChannelConfig) -> MessageSource:
 
     image_reader = None
     sticker_reader = None
+    video_reader = None
+    voice_reader = None
+    #: 引用消息里被引用的那张表情/图片。与普通表情共用同一个读取器（收藏桶 → 会话缓存）。
+    quoted_reader = None
+    quoted_image_reader = None
+    if config.voice_asr_enabled:
+        try:
+            from nexus_channel_wechat.asr import SiliconFlowAsr
+            from nexus_channel_wechat.local_voices import (
+                LocalVoiceTranscriber,
+                download_voice_bytes,
+            )
+            from nexus_channel_wechat.silk import check_node
+
+            check_node()
+            wechatauto = load_wechatauto(config.wechatauto_path)
+
+            def media_factory(db: Any) -> Any:
+                return wechatauto.MediaDownloader(db)
+
+            asr = SiliconFlowAsr(
+                config.voice_asr_api_key,
+                base_url=config.voice_asr_base_url,
+                model=config.voice_asr_model,
+                timeout_seconds=config.voice_asr_timeout_seconds,
+            )
+            voice_reader = LocalVoiceTranscriber(
+                download=lambda db, raw: download_voice_bytes(db, raw, media_factory=media_factory),
+                transcribe=asr.transcribe,
+                media_factory=media_factory,
+            )
+            LOGGER.info("media.readiness voice=true model=%s", config.voice_asr_model)
+        except Exception as error:  # Node 缺失等情况不阻塞文本链路
+            LOGGER.warning(
+                "voice.readiness status=unavailable code=%s; 语音保留 [语音] 占位",
+                getattr(error, "code", type(error).__name__),
+            )
     if not config.vision_enabled:
         LOGGER.warning("media.readiness status=disabled reason=vision_disabled")
     else:
@@ -114,8 +153,12 @@ def _build_source(config: ChannelConfig) -> MessageSource:
                 check_decoder()
             image_reader = LocalImageReader(store, scope)
             sticker_reader = LocalStickerReader(store, scope)
+            quoted_reader = sticker_reader.read_quoted
+            quoted_image_reader = image_reader.read_by_server_id
+            # 视频封面是明文 jpg，不需要密钥——所以即使密钥失效，封面仍可读。
+            video_reader = LocalVideoThumbnailReader()
             LOGGER.info(
-                "media.readiness status=ready static_images=true scope_chats=%s",
+                "media.readiness status=ready static_images=true videos=true scope_chats=%s",
                 len(config.whitelist),
             )
         except (MediaKeyError, ImageDecodeError, OSError, ImportError, RuntimeError) as error:
@@ -149,6 +192,10 @@ def _build_source(config: ChannelConfig) -> MessageSource:
         startup_backlog_seconds=config.startup_backlog_seconds,
         image_reader=image_reader,
         sticker_reader=sticker_reader,
+        video_reader=video_reader,
+        voice_reader=voice_reader,
+        quoted_reader=quoted_reader,
+        quoted_image_reader=quoted_image_reader,
         test_chat_id=config.test_chat_id,
     )
 
@@ -229,6 +276,12 @@ def main() -> int:
         config=config,
         read=source.read_local_image if isinstance(source, WechatDbSource) else None,
         read_sticker=source.read_local_sticker if isinstance(source, WechatDbSource) else None,
+        read_video=source.read_local_video if isinstance(source, WechatDbSource) else None,
+        read_voice=source.read_local_voice if isinstance(source, WechatDbSource) else None,
+        read_quoted=(source.read_quoted_media if isinstance(source, WechatDbSource) else None),
+        read_quoted_voice=(
+            source.read_quoted_voice if isinstance(source, WechatDbSource) else None
+        ),
         upload=sink.upload_image if isinstance(sink, HttpSink) else None,
         defer_missing_local=True,
     )

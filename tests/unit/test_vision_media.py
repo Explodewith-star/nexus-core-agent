@@ -193,7 +193,7 @@ async def test_invalid_url_or_path_is_never_resolved() -> None:
 
 async def test_turn_loads_original_scope_and_fails_explicitly_for_missing_image() -> None:
     images, client, ref = await saved_image()
-    loaded, error = await load_images(
+    loaded, error, _note = await load_images(
         (pending(ref),),
         (),
         store=images,
@@ -203,7 +203,7 @@ async def test_turn_loads_original_scope_and_fails_explicitly_for_missing_image(
     )
     assert not error and len(loaded) == 1
     client.get.return_value = None
-    loaded, error = await load_images(
+    loaded, error, _note = await load_images(
         (pending(ref),),
         (),
         store=images,
@@ -214,10 +214,63 @@ async def test_turn_loads_original_scope_and_fails_explicitly_for_missing_image(
     assert not loaded and error
 
 
+async def test_partial_media_failure_keeps_the_images_that_did_load() -> None:
+    """回归：一条动图失败 + 一条静态图成功同批时，不能把静态图一起丢掉。
+
+    实测事故：用户连发动图表情和静态图，两落同一批次。旧实现只要批里有
+    任何 ``media.image_unavailable`` 就 ``return (), failure``，同批已上传成功的
+    静态图被连累丢弃，整轮跳过模型、只回模板错误——用户看到"第二张图没回答"。
+    """
+    images, _client, ref = await saved_image()
+    failed = pending(
+        ref,
+        message_id="wxid_peer:1",
+        content={
+            "parts": [
+                {"type": "system", "event": "media.image_unavailable", "text": "这张是动图"},
+                {"type": "text", "text": "[图片读取失败]"},
+            ]
+        },
+    )
+    good = pending(ref)
+
+    loaded, error, note = await load_images(
+        (failed, good),
+        (),
+        store=images,
+        at=NOW,
+        max_images=3,
+        agent_id="self",
+    )
+
+    assert not error, "部分失败不该升级成整轮失败"
+    assert len(loaded) == 1, "已读到的静态图必须保留"
+    assert note, "必须告知模型有东西没看到，不能静默丢"
+
+
+async def test_all_media_failed_still_uses_the_error_reply() -> None:
+    images, _, ref = await saved_image()
+    failed = pending(
+        ref,
+        content={
+            "parts": [
+                {"type": "system", "event": "media.image_unavailable", "text": "没读到"},
+            ]
+        },
+    )
+
+    loaded, error, note = await load_images(
+        (failed,), (), store=images, at=NOW, max_images=3, agent_id="self"
+    )
+
+    assert not loaded and error and not note
+
+
 async def test_image_count_limit_does_not_load_a_partial_turn() -> None:
     images, client, ref = await saved_image()
-    loaded, error = await load_images(
-        (pending(ref, content={"parts": [{"type": "image", "media_ref": ref}] * 4}),),
+    overflow = tuple(pending(ref, message_id=f"wxid_peer:{index}") for index in range(4))
+    loaded, error, _note = await load_images(
+        overflow,
         (),
         store=images,
         at=NOW,
@@ -228,6 +281,131 @@ async def test_image_count_limit_does_not_load_a_partial_turn() -> None:
     client.get.assert_not_called()
 
 
+async def stored_frames(
+    specs: list[tuple[str, int]],
+) -> tuple[RedisImageStore, dict[str, list[str]]]:
+    """按 `(message_id, 帧数)` 存图，并让 mock 按 ref 返回各自的缓存记录。"""
+    images, client = store()
+    refs: dict[str, list[str]] = {}
+    for message_id, count in specs:
+        scope = replace(SCOPE, message_id=message_id)
+        saved: list[str] = []
+        for index in range(count):
+            image = await images.save(scope, picture(size=(32 + index, 16)), at=NOW)
+            saved.append(image.media_ref)
+        refs[message_id] = saved
+    lookup = {call.args[2]: call.args[4] for call in client.eval.call_args_list}
+
+    async def cached(key: str) -> str | None:
+        return lookup.get(key)
+
+    client.get.side_effect = cached
+    return images, refs
+
+
+def picture_message(message_id: str, refs: list[str]) -> PendingMessage:
+    return pending(
+        refs[0],
+        message_id=message_id,
+        content={"parts": [{"type": "image", "media_ref": ref} for ref in refs]},
+    )
+
+
+async def test_sticker_message_tells_the_model_it_is_a_meme() -> None:
+    """真实事故：她把 33 帧的梗图当成"一张背影照片"去描述画面。
+
+    模型认不认得出具体梗另说，但"这是表情包"这个前提**必须**给它——否则它只会
+    老老实实描述画面细节，用户看到的就是"agent 看不出来"。
+    """
+    images, _client, ref = await saved_image()
+    message = pending(
+        ref,
+        content={"parts": [{"type": "image", "media_ref": ref, "is_sticker": True}]},
+    )
+
+    loaded, error, note = await load_images(
+        (message,), (), store=images, at=NOW, max_images=3, agent_id="self"
+    )
+
+    assert not error and len(loaded) == 1
+    assert "表情包" in note
+
+
+async def test_video_cover_caption_reaches_the_model_note() -> None:
+    """视频只给了一帧封面，必须让模型知道——否则它会把封面当成整段视频。"""
+    images, _client, ref = await saved_image()
+    message = pending(
+        ref,
+        content={
+            "parts": [
+                {
+                    "type": "image",
+                    "media_ref": ref,
+                    "caption": "这是一段视频的封面（只看得到这一幕，不是全部画面）",
+                },
+                {"type": "text", "text": "[视频]"},
+            ]
+        },
+    )
+
+    loaded, error, note = await load_images(
+        (message,), (), store=images, at=NOW, max_images=3, agent_id="self"
+    )
+
+    assert not error
+    assert len(loaded) == 1
+    assert "视频的封面" in note
+
+
+async def test_animation_frames_of_one_message_are_all_sent_and_disclosed() -> None:
+    """一条消息多张图 = 一张动图的多帧：全部给模型，并说明这是抽帧。"""
+    images, refs = await stored_frames([(SCOPE.message_id, 2)])
+    animated = picture_message(SCOPE.message_id, refs[SCOPE.message_id])
+
+    loaded, error, note = await load_images(
+        (animated,), (), store=images, at=NOW, max_images=3, agent_id="self"
+    )
+
+    assert not error
+    assert [item.media_ref for item in loaded] == refs[SCOPE.message_id]
+    assert "动图" in note
+
+
+async def test_frame_budget_gives_the_animation_room_before_a_still_picture() -> None:
+    """同批两张图：动图要两帧、静态图一帧，正好用满 3 张预算。"""
+    images, refs = await stored_frames([("wxid_peer:1", 2), ("wxid_peer:2", 1)])
+    batch = (
+        picture_message("wxid_peer:1", refs["wxid_peer:1"]),
+        picture_message("wxid_peer:2", refs["wxid_peer:2"]),
+    )
+
+    loaded, error, note = await load_images(
+        batch, (), store=images, at=NOW, max_images=3, agent_id="self"
+    )
+
+    assert not error
+    assert [item.media_ref for item in loaded] == [*refs["wxid_peer:1"], *refs["wxid_peer:2"]]
+    assert "动图" in note
+
+
+async def test_frames_beyond_the_budget_are_trimmed_instead_of_losing_the_turn() -> None:
+    """3 条消息 + 一条 3 帧动图：预算不够时只给一帧，绝不退化成"图片太多了"。"""
+    images, refs = await stored_frames([("wxid_peer:1", 3), ("wxid_peer:2", 1), ("wxid_peer:3", 1)])
+    batch = tuple(picture_message(message_id, frames) for message_id, frames in refs.items())
+
+    loaded, error, note = await load_images(
+        batch, (), store=images, at=NOW, max_images=3, agent_id="self"
+    )
+
+    assert not error
+    assert [item.media_ref for item in loaded] == [
+        refs["wxid_peer:1"][0],
+        refs["wxid_peer:2"][0],
+        refs["wxid_peer:3"][0],
+    ]
+    assert "只拿到了其中一帧" in note
+
+
 async def test_follow_up_only_reuses_same_senders_recent_image() -> None:
     images, client, ref = await saved_image()
     prior = HistoryMessage(
@@ -236,7 +414,7 @@ async def test_follow_up_only_reuses_same_senders_recent_image() -> None:
         occurred_at=NOW,
         content=pending(ref).content,
     )
-    loaded, error = await load_images(
+    loaded, error, _note = await load_images(
         (
             pending(
                 ref, message_id="new", content={"parts": [{"type": "text", "text": "这图啥意思"}]}
@@ -251,7 +429,7 @@ async def test_follow_up_only_reuses_same_senders_recent_image() -> None:
     )
     assert not error and loaded[0].source_message_id == SCOPE.message_id
     client.get.reset_mock()
-    loaded, _ = await load_images(
+    loaded, _, _note = await load_images(
         (pending(ref, message_id="new", content={"parts": []}),),
         (replace(prior, sender_channel_user_id="someone-else"),),
         store=images,

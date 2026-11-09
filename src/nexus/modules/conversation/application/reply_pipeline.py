@@ -52,6 +52,9 @@ from nexus.shared.domain.sensitivity import Sensitivity
 class ReplyPipelineCommand:
     images: tuple[LlmImage, ...] = ()
     image_error: str = ""
+    media_note: str = ""
+    """部分媒体没读到时追加给模型的一段提示；与 ``image_error`` 互斥：
+    后者表示整轮无可用图片、直接回错误话术。"""
     conversation_id: str
     message: IncomingMessage
     signal: ParticipationSignal
@@ -179,7 +182,9 @@ class ReplyPipeline:
         if not decision.should_reply:
             return Ok(ReplyOutcome(decision=decision))
 
-        if command.image_error:
+        # 只有"整轮一张都读不到"才跳过模型。部分失败已降级成 media_note
+        # （见 load_images），同批里读成功的图必须照常交给模型。
+        if command.image_error and not command.images:
             outcome = _forced_outcome(replace(command, forced_reply=command.image_error))
             return Ok(
                 replace(

@@ -573,6 +573,79 @@ async def test_unfenced_direct_responses_keep_reflections() -> None:
     assert uow.reflections.recent_calls == 1
 
 
+async def test_seen_image_is_remembered_on_the_picture_message() -> None:
+    """她"看到过什么"必须落回那张图上，否则下一轮历史里只剩 [图片]。"""
+    generator = FakeLlm(
+        json.dumps(
+            {
+                "should_send": True,
+                "reply": "这猫好胖。",
+                "reason": "direct",
+                "image_gist": "一只橘猫趴在键盘上",
+            }
+        )
+    )
+    uow = FakeUnitOfWork()
+    image = LlmImage(
+        source_message_id="m1",
+        media_ref="image:test",
+        mime_type="image/png",
+        data=b"synthetic",
+    )
+
+    result = value_of(await handler(uow, generator).handle(command(images=(image,))))
+
+    assert result.sendable
+    assert uow.messages.rows == [("m1", "一只橘猫趴在键盘上")]
+
+
+async def test_missing_image_gist_is_not_an_error_and_writes_nothing() -> None:
+    """模型漏写备注是常态：不判失败、不写空串，回复照旧发出去。"""
+    generator = FakeLlm(ok_reply("这猫好胖。"))
+    uow = FakeUnitOfWork()
+    image = LlmImage(
+        source_message_id="m1",
+        media_ref="image:test",
+        mime_type="image/png",
+        data=b"synthetic",
+    )
+
+    result = value_of(await handler(uow, generator).handle(command(images=(image,))))
+
+    assert result.sendable
+    assert not uow.messages.rows
+
+
+async def test_observation_failure_never_blocks_the_reply() -> None:
+    """备注写不进去只该留一行 WARNING——不能把一条已生成的回复拖死。"""
+    generator = FakeLlm(
+        json.dumps(
+            {
+                "should_send": True,
+                "reply": "这猫好胖。",
+                "reason": "direct",
+                "image_gist": "一只橘猫趴在键盘上",
+            }
+        )
+    )
+    uow = FakeUnitOfWork()
+
+    async def failing_observation(message_id: str, note: str) -> None:
+        raise RuntimeError("db down")
+
+    uow.messages.attach_observation = failing_observation  # type: ignore[method-assign]
+    image = LlmImage(
+        source_message_id="m1",
+        media_ref="image:test",
+        mime_type="image/png",
+        data=b"synthetic",
+    )
+
+    result = value_of(await handler(uow, generator).handle(command(images=(image,))))
+
+    assert result.sendable and len(uow.outbox.rows) == 1
+
+
 async def test_picture_verification_failure_never_sends_unverified_draft() -> None:
     generator = SequenceLlm([ok_reply("图片上写着 HTTP 404。")] * 2)
     extractor = SequenceLlm([LlmCallError("offline", retryable=True)] * 2)
@@ -842,6 +915,16 @@ class FakeReflections:
         return self.rows[-1].created_at if self.rows else None
 
 
+@dataclass
+class FakeMessageObservations:
+    """只实现 ``attach_observation``：她"看到了什么"是 append-only 的备注。"""
+
+    rows: list[tuple[str, str]] = field(default_factory=list)
+
+    async def attach_observation(self, message_id: str, note: str) -> None:
+        self.rows.append((message_id, note))
+
+
 class FakeUnitOfWork:
     """带快照回滚的事务替身，语义与真实 UoW 一致。"""
 
@@ -855,6 +938,7 @@ class FakeUnitOfWork:
         self.thoughts = FakeThoughts()
         self.reflections = FakeReflections()
         self.social = FakeSocial()
+        self.messages = FakeMessageObservations()
         self.committed = False
         self.rolled_back = False
         self._snapshot: tuple[Any, ...] | None = None

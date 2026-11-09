@@ -23,6 +23,7 @@ from xml.etree.ElementTree import ParseError
 from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring
 
+from nexus_channel_wechat.appmsg import APPMSG_TYPES, parse_appmsg
 from nexus_channel_wechat.contact_lookup import ContactMatch, exact_contact_matches
 from nexus_channel_wechat.media_keys import MediaKeyError
 from nexus_channel_wechat.message_payload import decode_bounded_text, strip_group_sender_prefix
@@ -38,6 +39,64 @@ _IGNORED_PREFIXES = ("gh_", "weixin", "fmessage", "medianote", "floatbottle")
 #: ``<sysmsg>`` XML，当成用户消息上报会在历史里插进一个 ``unknown`` 发言人。
 _SYSTEM_TYPES = frozenset({"系统消息"})
 _SOURCE_LIMIT = 64 * 1024
+
+
+def _quoted_media(content: str, msg_type: str) -> tuple[str, str, int, str]:
+    """引用消息里被引用内容的 (md5, 类型, 时间, svrid)。
+
+    refermsg 的 ``<content>`` 是**转义后的消息 XML**，里面直接带 ``md5="…"``：
+
+    * 引用表情：``<msg><emoji md5="66047f74…"/></msg>``
+    * 引用图片：``<msg><img md5="…"/></msg>``
+
+    所以表情不需要用 ``svrid`` 去反查本地库——这条路径更短。**图片不行**：
+    实测图片文件名不是这个 md5（同会话 400 行正文 md5 与 `Img/` 目录 0 命中），
+    只能靠 ``svrid`` 找本地行，所以 svrid 也要一起带出去。
+
+    语音消息"回复某条消息"时，引用信息在 ``<extcommoninfo><refermsg>`` 里，
+    **只有 svrid 和 createtime**（没有 chatusr/content）——那种情况把类型留空，
+    由读取侧按 svrid 反查后再判断。
+    """
+    if msg_type in APPMSG_TYPES:
+        try:
+            parsed = parse_appmsg(content)
+        except Exception:
+            return "", "", 0, ""
+        quote = parsed.quote if parsed is not None else None
+        if quote is not None:
+            kind = quote.media_kind
+            if not kind:
+                return "", "", 0, ""
+            matches = _MD5_IN_QUOTE.findall(quote.content)
+            # 同一个 md5 会在 emoji 标签里重复四五次（androidmd5/s60v3md5…），去重后取第一个。
+            md5 = matches[0].lower() if matches else ""
+            return md5, kind, quote.create_time, quote.server_id
+    if msg_type in _SELF_QUOTE_TYPES:
+        created, server_id = _extcommoninfo_quote(content)
+        return "", "", created, server_id
+    return "", "", 0, ""
+
+
+def _extcommoninfo_quote(content: str) -> tuple[int, str]:
+    """``<extcommoninfo><refermsg>`` 里的 (createtime, svrid)。取不到就返回空。"""
+    if not content or "refermsg" not in content:
+        return 0, ""
+    try:
+        root = fromstring(content)
+    except (ValueError, UnicodeError, ParseError, DefusedXmlException):
+        return 0, ""
+    server_id = (root.findtext(".//refermsg/svrid") or "").strip()
+    created = (root.findtext(".//refermsg/createtime") or "").strip()
+    if not server_id.isdigit():
+        return 0, ""
+    return (int(created) if created.isdigit() else 0), server_id
+
+
+_MD5_IN_QUOTE = re.compile(r'md5\s*=\s*"([0-9a-fA-F]{32})"')
+#: "回复某条消息"时，引用信息藏在 ``extcommoninfo`` 里的消息类型。
+_SELF_QUOTE_TYPES = frozenset({"语音"})
+#: 反查被引用语音时扫描的本地行数上限。
+_QUOTED_ROW_SCAN = 500
 
 
 def _mentioned_users(source: object) -> tuple[str, ...]:
@@ -124,8 +183,12 @@ class WechatDbSource:
         startup_backlog_seconds: int = 120,
         session_limit: int = 60,
         message_limit: int = 25,
-        image_reader: Callable[[Any, RawMessage], bytes] | None = None,
-        sticker_reader: Callable[[Any, RawMessage], bytes] | None = None,
+        image_reader: Callable[[Any, RawMessage], tuple[bytes, ...]] | None = None,
+        sticker_reader: Callable[[Any, RawMessage], tuple[bytes, ...]] | None = None,
+        video_reader: Callable[[Any, RawMessage], tuple[bytes, ...]] | None = None,
+        voice_reader: Callable[[Any, RawMessage], str] | None = None,
+        quoted_reader: Callable[..., tuple[bytes, ...]] | None = None,
+        quoted_image_reader: Callable[..., tuple[bytes, ...]] | None = None,
         test_chat_id: str = "",
     ) -> None:
         self._db = db
@@ -140,6 +203,10 @@ class WechatDbSource:
         self._self_names: tuple[str, ...] | None = None
         self._image_reader = image_reader
         self._sticker_reader = sticker_reader
+        self._video_reader = video_reader
+        self._voice_reader = voice_reader
+        self._quoted_reader = quoted_reader
+        self._quoted_image_reader = quoted_image_reader
         self._test_chat_id = test_chat_id
         self._test_chat_session_found: bool | None = None
         self._test_chat_poll_count = 0
@@ -157,7 +224,7 @@ class WechatDbSource:
         """Resolve only exact nick/remark/WeChat-ID matches from the local contact DB."""
         return exact_contact_matches(self._db, query)
 
-    def read_local_image(self, raw: RawMessage) -> bytes:
+    def read_local_image(self, raw: RawMessage) -> tuple[bytes, ...]:
         if not raw.source_shard:
             raise ValueError("image_shard_missing")
         if not re.fullmatch(r"[A-Za-z0-9_.@-]+", raw.chat_id):
@@ -166,7 +233,7 @@ class WechatDbSource:
             raise MediaKeyError("media_keys_unconfigured")
         return self._image_reader(self._db, raw)
 
-    def read_local_sticker(self, raw: RawMessage) -> bytes:
+    def read_local_sticker(self, raw: RawMessage) -> tuple[bytes, ...]:
         if not raw.source_shard:
             raise ValueError("sticker_shard_missing")
         if not re.fullmatch(r"[A-Za-z0-9_.@-]+", raw.chat_id):
@@ -174,6 +241,96 @@ class WechatDbSource:
         if self._sticker_reader is None:
             raise MediaKeyError("sticker_reader_unconfigured")
         return self._sticker_reader(self._db, raw)
+
+    def read_local_video(self, raw: RawMessage) -> tuple[bytes, ...]:
+        """视频封面帧。**不需要媒体密钥**：封面是明文 jpg。"""
+        if not raw.source_shard:
+            raise ValueError("image_shard_missing")
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]+", raw.chat_id):
+            raise ValueError("image_chat_invalid")
+        if self._video_reader is None:
+            raise MediaKeyError("video_reader_unconfigured")
+        return self._video_reader(self._db, raw)
+
+    def read_local_voice(self, raw: RawMessage) -> str:
+        """语音转写。**不需要媒体密钥**，但需要 Node 解 SILK。失败返回空串。"""
+        if not raw.source_shard or not re.fullmatch(r"[A-Za-z0-9_.@-]+", raw.chat_id):
+            return ""
+        if self._voice_reader is None:
+            return ""
+        return self._voice_reader(self._db, raw)
+
+    def read_quoted_media(self, raw: RawMessage) -> tuple[bytes, ...]:
+        """被引用/被回复的那张表情或图片。
+
+        表情按 ``md5`` 直接定位（refermsg 里就带着）；图片只能按 ``svrid``
+        反查本地行——正文里的 md5 **不是**文件名。
+        """
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]+", raw.chat_id):
+            raise ValueError("quoted_chat_invalid")
+        if raw.quoted_kind and raw.quoted_kind not in ("表情", "图片"):
+            return ()
+        # 图片**不能**按 md5 走：那个 md5 不是文件名。其余有 md5 的（表情）走 md5。
+        if raw.quoted_kind != "图片" and raw.quoted_md5:
+            if self._quoted_reader is None or not raw.source_shard:
+                return ()
+            return self._quoted_reader(
+                self._db,
+                raw.quoted_md5,
+                chat_id=raw.chat_id,
+                create_time=raw.quoted_create_time or raw.create_time,
+            )
+        if raw.quoted_server_id and self._quoted_image_reader is not None:
+            return self._quoted_image_reader(
+                self._db,
+                raw.quoted_server_id,
+                chat_id=raw.chat_id,
+                create_time=raw.quoted_create_time or raw.create_time,
+            )
+        return ()
+
+    def read_quoted_voice(self, raw: RawMessage) -> str:
+        """被引用的那条语音的转写文本。
+
+        只有 ``svrid``，所以先用窄查询找到本地 ``local_id``，再走普通语音转写。
+        任何一步找不到都返回空串——占位符还在，不会更糟。
+        """
+        if self._voice_reader is None or not raw.quoted_server_id:
+            return ""
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]+", raw.chat_id):
+            return ""
+        try:
+            rows = [
+                row
+                for row in self._db.get_voice_rows(raw.chat_id, limit=_QUOTED_ROW_SCAN)
+                if str(row.get("server_id") or "") == raw.quoted_server_id
+            ]
+        except Exception as exc:
+            LOGGER.warning("quoted.voice_lookup_failed error_type=%s", type(exc).__name__)
+            return ""
+        if len(rows) != 1:
+            return ""
+        target = rows[0]
+        local_id = int(target.get("local_id") or 0)
+        if not local_id:
+            return ""
+        row = self._db.get_message_row(
+            raw.chat_id, local_id, local_type=34, shard=target.get("shard") or None
+        )
+        if not row:
+            return ""
+        proxy = RawMessage(
+            chat_id=raw.chat_id,
+            chat_name=raw.chat_name,
+            is_group=raw.is_group,
+            sender_id=str(row.get("sender_username") or ""),
+            sender_name="",
+            local_id=local_id,
+            create_time=int(row.get("create_time") or 0),
+            msg_type="语音",
+            source_shard=str(row.get("shard") or ""),
+        )
+        return self._voice_reader(self._db, proxy)
 
     # ------------------------------------------------------------------ 轮询
     def poll(self) -> list[RawMessage]:
@@ -284,6 +441,8 @@ class WechatDbSource:
         sender_id = str(row.get("sender_username") or "")
         content = strip_group_sender_prefix(str(row.get("content") or ""), sender_id)
         mentions = _mentioned_users(row.get("source")) if is_group else ()
+        msg_type = str(row.get("type") or "text")
+        quoted_md5, quoted_kind, quoted_time, quoted_server_id = _quoted_media(content, msg_type)
         return RawMessage(
             chat_id=chat_id,
             chat_name=chat_name,
@@ -293,7 +452,7 @@ class WechatDbSource:
             local_id=int(row.get("local_id") or 0),
             create_time=int(row.get("create_time") or 0),
             text=content,
-            msg_type=str(row.get("type") or "text"),
+            msg_type=msg_type,
             mentions_me=(
                 sender_id != self._self_wxid and self._self_wxid in mentions
                 if mentions
@@ -303,6 +462,10 @@ class WechatDbSource:
             quotes_me=bool(self._self_wxid) and self._self_wxid in content,
             raw_content=content,
             source_shard=str(row.get("shard") or ""),
+            quoted_md5=quoted_md5,
+            quoted_kind=quoted_kind,
+            quoted_create_time=quoted_time,
+            quoted_server_id=quoted_server_id,
         )
 
     def _self_display_names(self) -> tuple[str, ...]:

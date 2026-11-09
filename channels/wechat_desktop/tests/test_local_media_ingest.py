@@ -44,7 +44,7 @@ PART: dict[str, Any] = {
 
 
 def test_enabled_mapper_uploads_scoped_bytes_and_emits_image_part() -> None:
-    read = Mock(return_value=b"synthetic")
+    read = Mock(return_value=(b"synthetic",))
     upload = Mock(return_value=PART)
     event = ImageEventMapper(config=CONFIG, read=read, upload=upload)(RAW)
     assert event["content_parts"] == [PART]
@@ -146,7 +146,7 @@ def test_native_sticker_is_explicitly_not_visual_content(enabled: bool) -> None:
 
 
 def test_native_sticker_upload_is_marked_for_visual_interpretation() -> None:
-    read, read_sticker = Mock(), Mock(return_value=b"synthetic-sticker")
+    read, read_sticker = Mock(), Mock(return_value=(b"synthetic-sticker",))
     upload = Mock(return_value=PART)
     mapper = ImageEventMapper(
         config=CONFIG,
@@ -161,6 +161,27 @@ def test_native_sticker_upload_is_marked_for_visual_interpretation() -> None:
     read.assert_not_called()
     read_sticker.assert_called_once()
     assert upload.call_args.args[1] == b"synthetic-sticker"
+
+
+def test_animation_frames_become_one_part_per_frame() -> None:
+    read = Mock(return_value=(b"frame-0", b"frame-1"))
+    upload = Mock(side_effect=[PART, {**PART, "media_ref": "image:" + "b" * 64}])
+    event = ImageEventMapper(config=CONFIG, read=read, upload=upload)(RAW)
+
+    assert [part["media_ref"] for part in event["content_parts"]] == [
+        PART["media_ref"],
+        "image:" + "b" * 64,
+    ]
+    assert [call.args[1] for call in upload.call_args_list] == [b"frame-0", b"frame-1"]
+
+
+def test_one_failed_frame_keeps_the_frames_that_uploaded() -> None:
+    """一帧传失败不能连累同一条动图已传上去的帧——否则又是"整条读不到"。"""
+    read = Mock(return_value=(b"frame-0", b"frame-1"))
+    upload = Mock(side_effect=[PART, httpx.HTTPError("boom")])
+    event = ImageEventMapper(config=CONFIG, read=read, upload=upload)(RAW)
+
+    assert event["content_parts"] == [PART]
 
 
 def test_image_from_non_allowlisted_chat_is_never_read_or_uploaded() -> None:
@@ -212,7 +233,7 @@ def test_platform_upload_http_error_has_actionable_code() -> None:
             "unauthorized", request=response.request, response=response
         )
     )
-    event = ImageEventMapper(config=CONFIG, read=lambda _: b"synthetic", upload=upload)(RAW)
+    event = ImageEventMapper(config=CONFIG, read=lambda _: (b"synthetic",), upload=upload)(RAW)
 
     assert "HTTP 401" in event["content_parts"][0]["text"]
 
@@ -255,7 +276,7 @@ def test_uploader_sends_binary_and_scope_not_a_local_path() -> None:
     client = httpx.Client(transport=httpx.MockTransport(respond))
     sink = HttpSink("http://test", client=client, internal_api_token="x" * 32)
     mapper = ImageEventMapper(
-        config=CONFIG, read=lambda raw: b"synthetic", upload=sink.upload_image
+        config=CONFIG, read=lambda raw: (b"synthetic",), upload=sink.upload_image
     )
     assert mapper(RAW)["content_parts"] == [PART]
     assert calls[0].url.path == "/internal/media/images"

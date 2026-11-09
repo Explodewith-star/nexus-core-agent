@@ -105,6 +105,15 @@ class MessageRepository(Protocol):
         content: Mapping[str, Any],
     ) -> None: ...
 
+    async def attach_observation(self, message_id: str, note: str) -> None:
+        """把「她当时从这张图里看到了什么」挂到消息上，幂等。
+
+        为什么挂在 ``messages.content`` 里而不是新表：这条观察**属于那条消息**，
+        而历史窗口、证据池、遗忘按值清理都是按 ``messages`` 走的。另开一张表
+        等于让"她记得"这件事绕开所有已有的边界，将来清理时要再补一遍。
+        """
+        ...
+
 
 @dataclass(frozen=True, kw_only=True)
 class HistoryMessage:

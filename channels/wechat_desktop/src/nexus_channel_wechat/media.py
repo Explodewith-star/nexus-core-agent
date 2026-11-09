@@ -8,15 +8,26 @@ from typing import Any
 
 import httpx
 
+from nexus_channel_wechat.appmsg import APPMSG_TYPES
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.mapper import to_canonical_event
-from nexus_channel_wechat.media_codec import ImageDecodeError
+from nexus_channel_wechat.media_codec import MAX_FRAMES, ImageDecodeError
 from nexus_channel_wechat.media_keys import MediaKeyError
 from nexus_channel_wechat.messages import RawMessage
 
 LOGGER = logging.getLogger("nexus.channel.wechat.media")
 _IMAGES = frozenset({"image", "图片", "3"})
 _STICKERS = frozenset({"emoji", "动画表情", "表情", "47"})
+_VIDEOS = frozenset({"video", "视频", "43"})
+_VOICES = frozenset({"voice", "语音", "34"})
+#: 引用消息（appmsg 里带 refermsg）在本地库里的 type——判据只有一处，见 appmsg.APPMSG_TYPES。
+_QUOTED_MEDIA_TYPES = APPMSG_TYPES
+#: 引用内容里"本机能读到素材"的类型：表情按 md5、图片按 svrid。
+_QUOTED_MEDIA_KINDS = frozenset({"表情", "图片"})
+_UPLOAD_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, struct.error, httpx.HTTPError)
+
+#: 视频只看到封面一帧，必须说清楚，否则模型会把封面当成整段视频的内容。
+_VIDEO_CAPTION = "这是一段视频的封面（只看得到这一幕，不是全部画面）"
 
 
 class DeferredMediaError(RuntimeError):
@@ -31,16 +42,133 @@ class ImageEventMapper:
         self,
         *,
         config: ChannelConfig,
-        read: Callable[[RawMessage], bytes] | None,
-        read_sticker: Callable[[RawMessage], bytes] | None = None,
+        read: Callable[[RawMessage], tuple[bytes, ...]] | None,
+        read_sticker: Callable[[RawMessage], tuple[bytes, ...]] | None = None,
+        read_video: Callable[[RawMessage], tuple[bytes, ...]] | None = None,
+        read_voice: Callable[[RawMessage], str] | None = None,
+        read_quoted: Callable[[RawMessage], tuple[bytes, ...]] | None = None,
+        read_quoted_voice: Callable[[RawMessage], str] | None = None,
         upload: Callable[[dict[str, Any], bytes], dict[str, Any]] | None,
         defer_missing_local: bool = False,
     ) -> None:
         self._config = config
         self._read = read
         self._read_sticker = read_sticker
+        self._read_video = read_video
+        self._read_voice = read_voice
+        self._read_quoted = read_quoted
+        self._read_quoted_voice = read_quoted_voice
         self._upload = upload
         self._defer_missing_local = defer_missing_local
+
+    def _quoted_event(self, event: dict[str, Any], raw: RawMessage) -> dict[str, Any] | None:
+        """对方引用了表情/图片/语音时，把**被引用的那条内容**也读出来。
+
+        以前只写 ``[非文本]``：她知道"对方引用了点什么"，但既看不到内容，
+        也接不上"这个图你有何看法"这种问句——实测她就回了一句
+        "图没带过来，我这边只看到文字"。返回 ``None`` 表示"这次没什么可加的"，
+        调用方继续走原有分支。
+        """
+        if not raw.quoted_md5 and not raw.quoted_server_id:
+            return None
+        if raw.chat_id not in self._config.whitelist:
+            return None
+        if raw.quoted_kind == "语音" or (not raw.quoted_kind and raw.msg_type in _VOICES):
+            return self._quoted_voice_event(event, raw)
+        # 链接/文件/视频类引用没有本地素材可读，直接不碰（否则会白扫一遍本地库）。
+        if raw.quoted_kind and raw.quoted_kind not in _QUOTED_MEDIA_KINDS:
+            return None
+        return self._quoted_image_event(event, raw)
+
+    def _quoted_voice_event(self, event: dict[str, Any], raw: RawMessage) -> dict[str, Any] | None:
+        """被引用的是语音：补一句转写。
+
+        语音消息"回复某条消息"时引用信息里只有 ``svrid``（没有 content），
+        所以要按 svrid 反查原语音；查不到就保持占位，不会更糟。
+        """
+        if self._read_quoted_voice is None:
+            return None
+        try:
+            text = self._read_quoted_voice(raw)
+        except Exception as exc:
+            LOGGER.info(
+                "media.quoted_voice_unavailable message_id=%s error_type=%s",
+                event["message"]["message_id"],
+                type(exc).__name__,
+            )
+            return None
+        if not text:
+            return None
+        event["content_parts"] = [
+            *event["content_parts"],
+            {"type": "text", "text": f"[对方引用的那条语音说的是] {text}"},
+        ]
+        return event
+
+    def _quoted_image_event(self, event: dict[str, Any], raw: RawMessage) -> dict[str, Any] | None:
+        """被引用的是表情/图片：把那张图交给模型看。
+
+        表情按 md5 定位；图片只能按 svrid 反查本地行（文件名不是正文里的 md5）。
+        读不到就保持 ``[引用了一个表情]`` 这类占位——引用的问题本身还能用文字回答。
+        """
+        if self._read_quoted is None or self._upload is None:
+            return None
+        try:
+            frames = tuple(self._read_quoted(raw))[:MAX_FRAMES]
+        except Exception as exc:
+            LOGGER.info(
+                "media.quoted_unavailable message_id=%s kind=%s error_type=%s",
+                event["message"]["message_id"],
+                raw.quoted_kind,
+                type(exc).__name__,
+            )
+            return None
+        kind = raw.quoted_kind or "图片"
+        parts: list[dict[str, Any]] = []
+        for frame in frames:
+            try:
+                part = self._upload(event, frame)
+            except _UPLOAD_ERRORS as exc:
+                LOGGER.warning(
+                    "media.quoted_upload_failed message_id=%s error_type=%s",
+                    event["message"]["message_id"],
+                    type(exc).__name__,
+                )
+                continue
+            parts.append(
+                {
+                    **part,
+                    "caption": f"这是对方刚刚引用的一条{kind}，不是新发的消息；对方问的是它。",
+                    "is_sticker": kind == "表情",
+                }
+            )
+        if not parts:
+            return None
+        event["content_parts"] = [*event["content_parts"], *parts]
+        return event
+
+    def _voice_event(self, event: dict[str, Any], raw: RawMessage) -> dict[str, Any]:
+        """语音：转写成功就用文本替换 ``[语音]`` 占位，失败保持原样。
+
+        语音**不走视觉开关**（它不是看一眼的事），但同样只在白名单会话里做——
+        转写会把音频发到第三方 ASR，这是隐私边界，不能因为"顺手"就放开。
+        """
+        if self._read_voice is None or raw.chat_id not in self._config.whitelist:
+            return event
+        if raw.sender_id == self._config.self_wxid:
+            return event
+        try:
+            text = self._read_voice(raw)
+        except Exception as exc:  # 转写是增强项，任何异常都退回占位
+            LOGGER.warning(
+                "voice.transcribe_failed message_id=%s error_type=%s",
+                event["message"]["message_id"],
+                type(exc).__name__,
+            )
+            return event
+        if text:
+            event["content_parts"] = [{"type": "text", "text": f"[语音] {text}"}]
+        return event
 
     @staticmethod
     def _unavailable(
@@ -67,10 +195,19 @@ class ImageEventMapper:
 
     def __call__(self, raw: RawMessage) -> dict[str, Any]:
         event = to_canonical_event(raw, config=self._config)
-        if raw.msg_type not in _IMAGES | _STICKERS or raw.sender_id == self._config.self_wxid:
+        if raw.quoted_md5 or raw.quoted_server_id:
+            quoted = self._quoted_event(event, raw)
+            if quoted is not None:
+                return quoted
+        if raw.msg_type in _VOICES:
+            return self._voice_event(event, raw)
+        if raw.msg_type not in _IMAGES | _STICKERS | _VIDEOS:
+            return event
+        if raw.sender_id == self._config.self_wxid:
             return event
         message_id = event["message"]["message_id"]
         is_sticker = raw.msg_type in _STICKERS
+        is_video = raw.msg_type in _VIDEOS
         if not self._config.vision_enabled:
             return self._unavailable(
                 event,
@@ -79,6 +216,8 @@ class ImageEventMapper:
                 text=(
                     "表情识别目前未启用；这条消息只包含微信原生表情标记。"
                     if is_sticker
+                    else "视频识别目前未启用；这条消息只有视频标记，没有画面。"
+                    if is_video
                     else "图片识别目前未启用；这条消息只包含图片标记，没有图片内容。"
                 ),
             )
@@ -96,16 +235,40 @@ class ImageEventMapper:
                 code="sticker_reader_not_ready",
                 text="收到的是微信原生表情标记，但本地表情读取器尚未就绪。",
             )
+        if is_video and self._read_video is None:
+            return self._unavailable(
+                event,
+                message_id=message_id,
+                code="video_reader_not_ready",
+                text="收到的是视频，但本地视频封面读取器尚未就绪。",
+            )
         try:
-            read = self._read_sticker if is_sticker else self._read
+            read = (
+                self._read_sticker if is_sticker else self._read_video if is_video else self._read
+            )
             if read is None or self._upload is None:
                 raise ValueError("image_reader_not_ready")
-            data = read(raw)
-            if not data or len(data) > 8 * 1024 * 1024:
+            frames = tuple(read(raw))[:MAX_FRAMES]
+            if not frames or any(not frame or len(frame) > 8 * 1024 * 1024 for frame in frames):
                 raise ValueError("image_size_invalid")
-            part = self._upload(event, data)
-            if is_sticker:
-                part = {**part, "is_sticker": True}
+            parts: list[dict[str, Any]] = []
+            failure: Exception | None = None
+            for frame in frames:
+                try:
+                    part = self._upload(event, frame)
+                except _UPLOAD_ERRORS as exc:
+                    # 一帧传失败不该连累同一条动图里已经传上去的帧。
+                    failure = failure or exc
+                    continue
+                if is_sticker:
+                    part = {**part, "is_sticker": True}
+                elif is_video:
+                    part = {**part, "caption": _VIDEO_CAPTION}
+                parts.append(part)
+            if not parts:
+                raise failure if failure is not None else ValueError("image_upload_failed")
+            if len(parts) > 1:
+                LOGGER.info("image.frames_attached message_id=%s frames=%d", message_id, len(parts))
         except (
             OSError,
             ValueError,
@@ -142,13 +305,15 @@ class ImageEventMapper:
                 else "图片读取尚未配置或密钥已失效，需要维护者重新初始化；可以先用文字告诉我。"
                 if isinstance(exc, MediaKeyError)
                 else (
-                    "这张是动图，目前只能看静态图片，请换成截图发我。"
+                    "这张动图我这边没解开，请换成截图发我。"
                     if isinstance(exc, ImageDecodeError)
                     and str(exc) == "image_animation_unsupported"
                     else (
                         f"图片上传被平台拒绝（HTTP {exc.response.status_code}），"
                         "请检查平台媒体配置。"
                         if isinstance(exc, httpx.HTTPStatusError)
+                        else "这段视频的封面我这边没读到，可以先用文字说一句。"
+                        if is_video
                         else "这张图片暂时没读到，请检查通道日志中的错误码。"
                     )
                 )
@@ -161,5 +326,5 @@ class ImageEventMapper:
                 error_type=type(exc).__name__,
             )
         else:
-            event["content_parts"] = [part]
+            event["content_parts"] = parts
         return event

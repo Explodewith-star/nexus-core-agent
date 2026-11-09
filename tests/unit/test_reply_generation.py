@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
 from nexus.modules.conversation.application.prompt import StableBlocks
 from nexus.modules.conversation.application.reply import (
     GenerateReplyCommand,
@@ -17,6 +18,7 @@ from nexus.modules.conversation.domain.participation import (
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.shared.application.llm import (
     LlmCallError,
+    LlmImage,
     LlmProvider,
     LlmRequest,
     LlmResponse,
@@ -62,6 +64,7 @@ def command(
     max_chars: int = 200,
     reason: ParticipationReason | None = None,
     batch_size: int = 1,
+    images: tuple[LlmImage, ...] = (),
 ) -> GenerateReplyCommand:
     return GenerateReplyCommand(
         conversation_id="c1",
@@ -71,6 +74,7 @@ def command(
             occurred_at=NOW,
             channel_sequence=1,
         ),
+        images=images,
         decision=ParticipationDecision(
             should_reply=True,
             reason=reason or ParticipationReason.DIRECT_MENTION,
@@ -89,6 +93,47 @@ def command(
 def generator(llm: LlmProvider, *, max_chars: int = 200) -> ReplyGenerator:
     return ReplyGenerator(
         llm, FakeClock(), ReplyGenerationConfig(max_chars=max_chars, model="deepseek-flash")
+    )
+
+
+async def test_image_observation_is_parsed_and_capped() -> None:
+    """``image_gist`` 是顺手给的备注：解析它、截到上限，但绝不因它判失败。"""
+    gist = "一只橘猫趴在键盘上" * 6
+    llm = FakeLlm(
+        json.dumps(
+            {
+                "should_send": True,
+                "reply": "这猫好胖。",
+                "reason": "direct",
+                "image_gist": gist,
+            }
+        )
+    )
+
+    result = await generator(llm).generate(command(images=(_image(),)))
+
+    assert isinstance(result, Ok)
+    assert 0 < len(result.value.image_gist) <= OBSERVATION_MAX_CHARS
+
+
+async def test_image_gist_is_only_requested_when_this_turn_has_pictures() -> None:
+    """无图轮多问一个字段只会让 Prompt 变长、模型更容易跑偏。"""
+    with_image = FakeLlm(json.dumps({"should_send": True, "reply": "好", "reason": "direct"}))
+    without_image = FakeLlm(json.dumps({"should_send": True, "reply": "好", "reason": "direct"}))
+
+    await generator(with_image).generate(command(images=(_image(),)))
+    await generator(without_image).generate(command())
+
+    assert "image_gist" in with_image.requests[0].messages[-1].content
+    assert "image_gist" not in without_image.requests[0].messages[-1].content
+
+
+def _image() -> LlmImage:
+    return LlmImage(
+        source_message_id="m1",
+        media_ref="image:test",
+        mime_type="image/png",
+        data=b"synthetic",
     )
 
 

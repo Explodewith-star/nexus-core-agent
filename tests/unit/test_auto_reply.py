@@ -1985,6 +1985,32 @@ def test_render_history_keeps_placeholders_for_media() -> None:
     assert rendered == "对方: [图片]"
 
 
+def test_render_history_shows_what_she_saw_in_an_earlier_picture() -> None:
+    """她看过的那张图必须留下印象，否则下一轮只剩 [图片]——用户体感是失忆。"""
+    rendered = render_history(
+        [
+            HistoryMessage(
+                message_id="m-1",
+                sender_channel_user_id="wxid_friend",
+                occurred_at=NOW,
+                content={
+                    "parts": [
+                        {"type": "image", "media_ref": "m/1.jpg"},
+                        {
+                            "type": "system",
+                            "event": "media.observed",
+                            "text": "一只橘猫趴在键盘上",
+                        },
+                    ]
+                },
+            )
+        ],
+        agent_id=AGENT,
+    )
+
+    assert rendered == "对方: [图片] （你当时看到过：一只橘猫趴在键盘上）"
+
+
 def test_render_history_keeps_quoted_text() -> None:
     """引用段带着被引用的原文，丢掉会让"回复某句"失去语义。"""
     rendered = render_history(
