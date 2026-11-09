@@ -1543,3 +1543,22 @@ def test_source_read_quoted_media_skips_unreadable_kinds() -> None:
         source.read_quoted_media(replace(RAW, quoted_kind="链接或文件", quoted_md5="a" * 32)) == ()
     )
     quoted_reader.assert_not_called()
+
+
+def test_quoted_sticker_respects_the_vision_switch() -> None:
+    """视觉关掉时，被引用的表情同样不该被读、被上传——隐私边界对引用也成立。"""
+    from nexus_channel_wechat.media import ImageEventMapper
+
+    reader = Mock(return_value=(b"synthetic",))
+    upload = Mock(return_value=PART)
+
+    event = ImageEventMapper(
+        config=replace(CONFIG, vision_enabled=False),
+        read=None,
+        upload=upload,
+        read_quoted=reader,
+    )(quoted_sticker_raw())
+
+    reader.assert_not_called()
+    upload.assert_not_called()
+    assert [part["type"] for part in event["content_parts"]] == ["quote", "text"]

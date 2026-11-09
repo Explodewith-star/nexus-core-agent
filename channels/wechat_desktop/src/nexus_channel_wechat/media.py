@@ -113,6 +113,9 @@ class ImageEventMapper:
         """
         if self._read_quoted is None or self._upload is None:
             return None
+        # 与普通图片同一条隐私边界：视觉关掉时不该把被引用的图也发出去。
+        if not self._config.vision_enabled:
+            return None
         try:
             frames = tuple(self._read_quoted(raw))[:MAX_FRAMES]
         except Exception as exc:
