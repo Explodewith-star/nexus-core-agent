@@ -1832,6 +1832,45 @@ def test_quote_of_someone_else_does_not_count() -> None:
     assert command.signal.replies_to_agent is False
 
 
+def test_quoting_your_own_message_is_not_talking_to_someone_else() -> None:
+    """回归 2026-11-09 真机：群里引用**自己**发的表情问「这个图好玩吗」。
+
+    旧判据只看"引用的不是她"，于是判成 `addressed_to_other`，
+    **带引用的消息整批被无视**（`:927`/`:929` 都是这么被吞掉的）。
+    """
+    command = to_produce_command(
+        pending(
+            sender_channel_user_id="u1",
+            content={
+                "parts": [
+                    {"type": "quote", "quoted_text": "这个图好玩吗", "quoted_sender_id": "u1"},
+                    {"type": "text", "text": "那这个帅吗"},
+                ]
+            },
+        ),
+        config=CONFIG,
+    )
+
+    assert command.signal.mentions_other is False
+
+
+def test_quoting_a_third_party_still_counts_as_talking_to_someone_else() -> None:
+    command = to_produce_command(
+        pending(
+            sender_channel_user_id="u1",
+            content={
+                "parts": [
+                    {"type": "quote", "quoted_text": "先这样", "quoted_sender_id": "u2"},
+                    {"type": "text", "text": "你看下这个报错"},
+                ]
+            },
+        ),
+        config=CONFIG,
+    )
+
+    assert command.signal.mentions_other is True
+
+
 def test_direct_conversation_marks_direct_message() -> None:
     direct = to_produce_command(pending(conversation_kind=ConversationKind.DIRECT), config=CONFIG)
     group = to_produce_command(pending(conversation_kind=ConversationKind.GROUP), config=CONFIG)

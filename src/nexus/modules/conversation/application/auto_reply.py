@@ -494,15 +494,24 @@ def _mentions_other(content: Mapping[str, Any], agent_id: str) -> bool:
     return not _mentions(content, agent_id)
 
 
-def _quotes_other(content: Mapping[str, Any], agent_id: str) -> bool:
+def _quotes_other(content: Mapping[str, Any], agent_id: str, sender_id: str = "") -> bool:
+    """这条消息引用的是**第三方**的话（既不是她，也不是发送者自己）。
+
+    引用 ≠ 在对谁说话。2026-11-09 真机：群里用户引用**自己**刚发的表情问
+    「这个图好玩吗」，旧判据只看"引用的不是她"，于是判成"他在跟别人说话"
+    → `addressed_to_other` → **带引用的消息全被无视**（`:927`/`:929`）。
+    正确的边界是"引用了一个第三人的话"，那才是插话的刹车。
+    """
     parts = content.get("parts")
-    return isinstance(parts, list) and any(
-        isinstance(part, dict)
-        and part.get("type") == "quote"
-        and part.get("quoted_sender_id")
-        and part["quoted_sender_id"] != agent_id
-        for part in parts
-    )
+    if not isinstance(parts, list):
+        return False
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") != "quote":
+            continue
+        quoted = str(part.get("quoted_sender_id") or "")
+        if quoted and quoted not in {agent_id, sender_id}:
+            return True
+    return False
 
 
 def _is_nudge(item: PendingMessage) -> bool:
@@ -727,7 +736,7 @@ def select_turn(
             and item.sender_channel_user_id == head.sender_channel_user_id
             and selected[-1].sender_channel_user_id == head.sender_channel_user_id
             and not _mentions_other(item.content, agent_id)
-            and not _quotes_other(item.content, agent_id)
+            and not _quotes_other(item.content, agent_id, item.sender_channel_user_id)
             and group_control(_text_of(item.content)) is None
             and 0 <= (item.occurred_at - selected[-1].occurred_at).total_seconds() <= quiet_seconds
             and quiet_seconds > 0
@@ -762,7 +771,7 @@ def select_interest_burst(
         head.conversation_kind is ConversationKind.DIRECT
         or _is_directed(head, agent_id)
         or _mentions_other(head.content, agent_id)
-        or _quotes_other(head.content, agent_id)
+        or _quotes_other(head.content, agent_id, head.sender_channel_user_id)
         or quiet_seconds <= 0
     ):
         return PendingTurn(items=(head,))
@@ -784,7 +793,7 @@ def select_interest_burst(
             or item.conversation_kind is ConversationKind.DIRECT
             or _is_directed(item, agent_id)
             or _mentions_other(item.content, agent_id)
-            or _quotes_other(item.content, agent_id)
+            or _quotes_other(item.content, agent_id, item.sender_channel_user_id)
         ):
             break
         gap = (item.occurred_at - previous.occurred_at).total_seconds()
@@ -993,7 +1002,7 @@ def to_produce_command(
             nudged=nudged,
             mentions_other=(
                 _mentions_other(pending.content, agent_id)
-                or _quotes_other(pending.content, agent_id)
+                or _quotes_other(pending.content, agent_id, pending.sender_channel_user_id)
             ),
             # 有 follow_up 说明这一轮是她自己挑起的（P5），不是对方找她。
             proactive=bool(follow_up),
@@ -1516,7 +1525,11 @@ class AutoReplyWorker:
             and not any(
                 (
                     _mentions_other(message.content, self._config.agent_channel_user_id)
-                    or _quotes_other(message.content, self._config.agent_channel_user_id)
+                    or _quotes_other(
+                        message.content,
+                        self._config.agent_channel_user_id,
+                        message.sender_channel_user_id,
+                    )
                 )
                 for message in turn_messages
             )
@@ -2149,7 +2162,9 @@ class AutoReplyWorker:
             and item.conversation_kind is ConversationKind.GROUP
             and not _is_directed(item, self._config.agent_channel_user_id)
             and not _mentions_other(item.content, self._config.agent_channel_user_id)
-            and not _quotes_other(item.content, self._config.agent_channel_user_id)
+            and not _quotes_other(
+                item.content, self._config.agent_channel_user_id, item.sender_channel_user_id
+            )
             and bool(_text_of(item.content))
         )
 
@@ -2625,7 +2640,9 @@ class AutoReplyWorker:
         text = _text_of(item.content)
         if not text:
             return "empty_text"
-        if _mentions_other(item.content, agent_id) or _quotes_other(item.content, agent_id):
+        if _mentions_other(item.content, agent_id) or _quotes_other(
+            item.content, agent_id, item.sender_channel_user_id
+        ):
             return "mentions_other"
         if item.conversation_kind is not ConversationKind.DIRECT and not self._group_is_alive(
             history_messages, now=now, current_message_count=current_message_count

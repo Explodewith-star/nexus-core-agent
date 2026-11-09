@@ -1685,3 +1685,54 @@ false/overreach/too_long/hard_cut/degenerate/sentence_reuse 全 0），挑表情
 22:40 在 `50042988874@chatroom:329` 有一条 `no_reply / generation_failed`，
 是另一个群的生成失败，不在语音链路上。语音链路的失败一律降级为 `[语音]` 占位，
 不会写 `generation_failed`。
+## 47. 群聊里"引用的消息"被整批无视（2026-11-10 00:05）
+
+用户反馈"引用的图片还是不行"，并给了聊天截图：三条带引用的消息（两条表情、一张图）
+她一条都没回，只回了一条不相干的话。查平台库，**媒体全部读到了**，问题在**参与决策**。
+
+### 47.1 证据（`fishTest` 群，2026-11-09 23:51–23:53）
+
+```text
+:925  引用了一个表情 + 「这个图好玩吗」    parts: quote + text + image(300×300, sticker)   → no_reply / generation_failed
+:926  「@我真的不是肥鱼」                  parts: text                                      → reply / direct_mention
+:927  引用了一个图片 + 「那这个帅吗」      parts: quote + text + image(210×280)             → no_reply / addressed_to_other
+:929  引用了一个表情 + 「这个笑容你喜欢吗」 parts: quote + text + image(376×376, sticker)   → no_reply / addressed_to_other
+```
+
+把两条图片从 Redis 取回来逐张看：`:925` 是"非常恐怖兄弟"的蓝耳白猫表情，
+`:927` 是一个戴眼镜的人举着手机（画面里还有"灯 闪 铃"三个字）——**都清晰可读**，
+而且我直接用同一个模型问"这张图里有什么"，它描述得完全正确。
+所以不是通道读不到，也不是模型看不见，是**她压根没被允许回**。
+
+### 47.2 根因：`_quotes_other` 把"引用自己"当成"在跟别人说话"
+
+```python
+# 旧实现
+def _quotes_other(content, agent_id):
+    return any(part.quoted_sender_id != agent_id for part in quote_parts)
+```
+
+`mentions_other = _mentions_other(...) or _quotes_other(...)`，而
+`ParticipationPolicy` 里 `mentions_other and not is_hard_directed` → **`addressed_to_other` 直接拒回**。
+
+于是：只要群里有人**引用任何不是她说的内容**，这条消息就永远得不到回复。
+本次三条全是引用**发送者自己**刚发的东西（`quoted_sender_id == 发送者`），照样被拒。
+
+**改法**：引用的边界是"第三个人的话"——既不是她、也不是发送者自己，才算"他在跟别人说话"。
+`sender_id` 显式传进 `_quotes_other`（7 个调用点全部更新），并加两条单测钉住
+"引用自己不算""引用第三方仍然算"。
+
+### 47.3 另一条：`generation_failed` 没记错误码
+
+`:925` 那次是生成阶段失败（模型调用），但 `chat_actions.reason_code` 只有
+`generation_failed`、`model_reason` 为空——**查不到是哪一类失败**。
+诊断链路在这一格断了；下次再遇到要先补这个码（`generation_failed:<code>`）。
+
+### 47.4 顺带：被引用表情"看得到目录项、读不出字节"
+
+`:599`/`:615` 引用的那张表情（`943ebaae…`）在
+`cache/2026-11/Emoticon/94/` 下**列得出来**（473,600 B），但 `File.Exists` /
+Python `open` 都是 `FileNotFoundError`。也就是说目录项在、字节读不到（微信缓存的
+churn / 占位文件），我们的读取器把它当"本机没有"是**正确**的降级——
+但这解释了为什么"再测一次有时行有时不行"。真要根治，需要走 vendor 的按需下载
+（`MediaDownloader`）而不是读缓存。
