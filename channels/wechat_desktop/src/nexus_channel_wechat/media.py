@@ -170,7 +170,9 @@ class ImageEventMapper:
             )
             return event
         if text:
-            event["content_parts"] = [{"type": "text", "text": f"[语音] {text}"}]
+            # 标记必须说清「文字就是内容」：实测她收到 `[语音] 你今晚吃了什么？`
+            # 之后回的是"语音我这边还是没声儿"——把 `[语音]` 当成了"一段听不到的音频"。
+            event["content_parts"] = [{"type": "text", "text": f"[语音（已转成文字）] {text}"}]
         return event
 
     @staticmethod

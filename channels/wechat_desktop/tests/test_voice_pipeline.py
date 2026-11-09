@@ -164,7 +164,9 @@ def test_voice_message_becomes_text_and_falls_back_to_placeholder() -> None:
 
     event = mapper(replace(RAW, msg_type="语音"))
 
-    assert event["content_parts"] == [{"type": "text", "text": "[语音] 晚上吃的什么大肥鱼"}]
+    assert event["content_parts"] == [
+        {"type": "text", "text": "[语音（已转成文字）] 晚上吃的什么大肥鱼"}
+    ]
 
     broken = ImageEventMapper(
         config=CONFIG, read=None, read_voice=Mock(side_effect=RuntimeError("x")), upload=Mock()

@@ -244,3 +244,55 @@ def test_empty_returns_none() -> None:
 
 def test_appmsg_without_type_returns_none() -> None:
     assert parse_appmsg("<appmsg><title>x</title></appmsg>") is None
+
+
+@pytest.mark.parametrize(
+    ("content", "md5", "created"),
+    [
+        # 实测 :599 —— 动图的 refermsg content 根本不是 XML。
+        (
+            "wxid_zmc0nknlz49h22:1794223851603:0:943ebaae79b8857b12d986c2527bbe32::0",
+            "943ebaae79b8857b12d986c2527bbe32",
+            1794223851,
+        ),
+        # 实测 :595 —— 同一个账号引用的另一条动图（flag=1）。
+        (
+            "wxid_zmc0nknlz49h22:1794223498475:1:1ca7c69ca800881cbede70efab81f95d::0",
+            "1ca7c69ca800881cbede70efab81f95d",
+            1794223498,
+        ),
+    ],
+)
+def test_sticker_quote_reference_is_not_xml(content: str, md5: str, created: int) -> None:
+    """回归：动图引用的 content 是 `wxid:毫秒:flag:md5::len`，按 XML 判断会当成文字。
+
+    症状是模型读到 `wxid_…:1794223851603:0:943eb…::0` 这一整串，
+    既看不出是表情，也读不到图。
+    """
+    xml = (
+        f"<appmsg><type>57</type><title>这个呢</title><refermsg><type>47</type>"
+        f"<content>{content}</content><chatusr>wxid_x</chatusr>"
+        "<displayname>某人</displayname></refermsg></appmsg>"
+    )
+
+    parsed = parse_appmsg(xml)
+
+    assert parsed is not None and parsed.quote is not None
+    assert parsed.quote.is_non_text is True
+    assert parsed.quote.media_kind == "表情"
+    assert parsed.quote.sticker_md5 == md5
+    assert parsed.quote.sticker_reference == (md5, created)
+
+
+def test_plain_text_quote_is_never_a_sticker_reference() -> None:
+    xml = (
+        "<appmsg><type>57</type><title>嗯</title><refermsg><type>1</type>"
+        "<content>时间是 10:30:45 你说的</content><chatusr>wxid_x</chatusr>"
+        "<displayname>某人</displayname></refermsg></appmsg>"
+    )
+
+    parsed = parse_appmsg(xml)
+
+    assert parsed is not None and parsed.quote is not None
+    assert parsed.quote.sticker_md5 == ""
+    assert parsed.quote.media_kind == ""

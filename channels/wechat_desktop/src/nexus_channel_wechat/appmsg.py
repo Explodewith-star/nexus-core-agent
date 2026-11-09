@@ -39,6 +39,10 @@ from defusedxml.ElementTree import fromstring as safe_fromstring
 _APPMSG_START = "<appmsg"
 _TYPE_TAG = re.compile(r"<type>\s*(\d+)\s*</type>")
 _GROUP_PREFIX = re.compile(r"^[A-Za-z0-9_\-]{4,}:\n")
+#: 表情引用的**非 XML** 形态：``wxid_xxx:<毫秒时间戳>:<flag>:<md5>::<len>``。
+_STICKER_REF = re.compile(
+    r"^[A-Za-z0-9_\-@.]+:(\d{10,})\s*:\s*\d+\s*:\s*([0-9a-fA-F]{32})", re.IGNORECASE
+)
 
 #: 本地库 `type` 列的取值（引用/卡片类消息）。**实测真实值是中文
 #: 「文件/链接/卡片」**，不是数字 `49`——按数字判断会让引用解析在真机上
@@ -84,8 +88,26 @@ class QuoteInfo:
 
     @property
     def is_non_text(self) -> bool:
-        """被引用的内容本身是 XML（图片/文件等）。"""
-        return self.content.lstrip().startswith("<")
+        """被引用的内容不是纯文字（XML 里的图/文件，或表情引用串）。"""
+        return self.content.lstrip().startswith("<") or bool(self.sticker_md5)
+
+    @property
+    def sticker_reference(self) -> tuple[str, int]:
+        """表情引用串里的 (md5, 秒级时间)。
+
+        **动图引用不是 XML**：实测 ``:595`` / ``:599`` 的 refermsg content 是
+        ``wxid_xxx:1794223851603:0:943ebaae…::0`` 这种拼接串，前缀不是 ``<``，
+        于是 ``media_kind`` 判成"文字"，模型直接读到这一整串 base64 味的垃圾，
+        图也没读出来。第二个字段是**毫秒**时间戳，第四个是表情 md5。
+        """
+        match = _STICKER_REF.match(self.content.strip())
+        if match is None:
+            return "", 0
+        return match.group(2).lower(), int(match.group(1)) // 1000
+
+    @property
+    def sticker_md5(self) -> str:
+        return self.sticker_reference[0]
 
     @property
     def media_kind(self) -> str:
@@ -95,6 +117,8 @@ class QuoteInfo:
         优先看 ``content`` 的 XML 根元素（``<img>``/``<voicemsg>``/``<videomsg>``/
         ``<emoji>``），因为它比 ``type`` 更不容易在版本升级时漂移。
         """
+        if self.sticker_md5:
+            return "表情"
         body = self.content.lstrip()
         if not body.startswith("<"):
             return ""

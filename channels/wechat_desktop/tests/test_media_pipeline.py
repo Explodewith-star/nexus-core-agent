@@ -1562,3 +1562,61 @@ def test_quoted_sticker_respects_the_vision_switch() -> None:
     reader.assert_not_called()
     upload.assert_not_called()
     assert [part["type"] for part in event["content_parts"]] == ["quote", "text"]
+
+
+def test_quoted_animated_sticker_reference_is_read_by_md5() -> None:
+    """回归 `:599`：动图引用的 md5 只在拼接串里，按 XML 判断就整条丢掉。"""
+    from nexus_channel_wechat.source import _quoted_media
+
+    appmsg = (
+        "<msg><appmsg><type>57</type><title>看看这个</title><refermsg>"
+        "<type>47</type><svrid>3248729553147201374</svrid>"
+        "<content>wxid_zmc0nknlz49h22:1794223851603:0:"
+        + _QUOTED_MD5
+        + "::0</content><createtime>1794223851</createtime></refermsg></appmsg></msg>"
+    )
+
+    assert _quoted_media(appmsg, _REAL_APPMSG_TYPE) == (
+        _QUOTED_MD5,
+        "表情",
+        1794223851,
+        "3248729553147201374",
+    )
+
+
+def test_quoted_animated_sticker_is_attached_as_a_vision_part(tmp_path: Path) -> None:
+    from nexus_channel_wechat.media import ImageEventMapper
+    from nexus_channel_wechat.source import _quoted_media
+
+    db, sticker_reader = quoted_sticker_db(tmp_path)
+    source = WechatDbSource(db, quoted_reader=sticker_reader.read_quoted)
+    appmsg = (
+        "<msg><appmsg><type>57</type><title>看看这个</title><refermsg>"
+        "<type>47</type><svrid>3248729553147201374</svrid>"
+        "<content>wxid_zmc0nknlz49h22:1794223851603:0:"
+        + _QUOTED_MD5
+        + "::0</content><createtime>1794223851</createtime></refermsg></appmsg></msg>"
+    )
+    md5, kind, created, server_id = _quoted_media(appmsg, _REAL_APPMSG_TYPE)
+    raw = replace(
+        RAW,
+        msg_type=_REAL_APPMSG_TYPE,
+        raw_content=appmsg,
+        quoted_md5=md5,
+        quoted_kind=kind,
+        quoted_create_time=created,
+        quoted_server_id=server_id,
+    )
+
+    event = ImageEventMapper(
+        config=CONFIG,
+        read=None,
+        upload=Mock(return_value=PART),
+        read_quoted=source.read_quoted_media,
+    )(raw)
+
+    parts = event["content_parts"]
+    # 引用占位必须是「引用了一个表情」，而不是那一整串 wxid:毫秒:flag:md5::0。
+    assert parts[0]["quoted_text"] == "[引用了一个表情]"
+    assert parts[-1]["media_ref"] == PART["media_ref"]
+    assert parts[-1]["is_sticker"] is True

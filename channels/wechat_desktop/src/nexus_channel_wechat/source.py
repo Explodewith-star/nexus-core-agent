@@ -64,6 +64,10 @@ def _quoted_media(content: str, msg_type: str) -> tuple[str, str, int, str]:
             return "", "", 0, ""
         quote = parsed.quote if parsed is not None else None
         if quote is not None:
+            sticker_md5, sticker_time = quote.sticker_reference
+            if sticker_md5:
+                # 动图引用不是 XML（`wxid:毫秒:flag:md5::len`），只能从串里取。
+                return sticker_md5, "表情", sticker_time, quote.server_id
             kind = quote.media_kind
             if not kind:
                 return "", "", 0, ""
