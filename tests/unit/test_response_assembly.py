@@ -9,7 +9,12 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 
-from nexus.contracts.canonical_response import Action, CanonicalResponse, DeferReason
+from nexus.contracts.canonical_response import (
+    Action,
+    CanonicalResponse,
+    DeferReason,
+    OutboundPart2,
+)
 from nexus.modules.conversation.application.reply import ReplyDraft
 from nexus.modules.conversation.application.reply_pipeline import ReplyOutcome
 from nexus.modules.conversation.application.response import (
@@ -306,3 +311,39 @@ def test_sensitivity_level_is_not_leaked() -> None:
     dumped = json.dumps(response.model_dump(mode="json"), ensure_ascii=False)
     assert "sensitivity" not in dumped
     assert Sensitivity.INTERNAL.value not in dumped
+
+
+def test_sticker_is_emitted_as_a_sticker_media_ref() -> None:
+    """表情不新增契约字段：用 ``image`` 段 + ``sticker:<md5>`` 的 media_ref 表达。"""
+    md5 = "66047f74cb583db50429ab876947eeaf"
+    outcome = sendable_outcome()
+    outcome = ReplyOutcome(
+        decision=outcome.decision,
+        draft=ReplyDraft(
+            text="行吧。",
+            model="deepseek-flash",
+            usage=USAGE,
+            latency_ms=42,
+            sticker=md5,
+        ),
+        policy=outcome.policy,
+        claims=(),
+    )
+
+    response = build_response(outcome=outcome, context=context(), usage=USAGE, latency_ms=42)
+
+    assert response.content_parts is not None
+    kinds = [part.root.type for part in response.content_parts]
+    assert kinds == ["text", "image"]
+    sticker_part = response.content_parts[-1].root
+    assert isinstance(sticker_part, OutboundPart2)
+    assert sticker_part.media_ref == f"sticker:{md5}"
+
+
+def test_reply_without_a_sticker_has_only_text_parts() -> None:
+    response = build_response(
+        outcome=sendable_outcome(), context=context(), usage=USAGE, latency_ms=42
+    )
+
+    assert response.content_parts is not None
+    assert [part.root.type for part in response.content_parts] == ["text"]

@@ -34,3 +34,6 @@ reports/
 
 # Commit message temp file (created with git commit -F)
 commit_msg.txt
+
+# 本机私有状态（表情目录标签等：从用户自己的收藏推导出来的，不进仓库）
+.state/

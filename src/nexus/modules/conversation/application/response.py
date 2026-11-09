@@ -157,6 +157,11 @@ def build_response(
     else:
         parts = (draft.text,)
     payload["content_parts"] = [{"type": "text", "text": item} for item in parts]
+    if draft.sticker:
+        # 表情用 ``image`` 段 + ``sticker:<md5>`` 的 media_ref 表达：
+        # 契约的 ``media_ref`` 本来就是自由字符串，而通道要的是"哪张表情"，
+        # 不是"一个上传过的媒体引用"。不新增跨语言字段。
+        payload["content_parts"].append({"type": "image", "media_ref": f"sticker:{draft.sticker}"})
     payload["delivery"] = _delivery(context.delivery, negotiation)
     payload["render"] = _render(context, negotiation)
     payload["audit"] = _audit(outcome, usage, latency_ms, provider, model, at=context.created_at)

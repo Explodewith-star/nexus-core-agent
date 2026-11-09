@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -173,6 +174,33 @@ class Container:
         """释放连接。重复调用安全。"""
         await self.redis.aclose()
         await self.engine.dispose()
+
+
+def load_sticker_catalog(path: str) -> tuple[tuple[str, str], ...]:
+    """读收藏表情目录（md5 -> 描述）。
+
+    目录是本机私有的（来自用户自己的收藏），所以走配置文件而不是常量。
+    读不到/格式错都返回空——**不知道有哪些表情就不会发表情**，
+    这比"以为有、结果发错"安全得多。
+    """
+    if not path:
+        return ()
+    from pathlib import Path
+
+    file = Path(path)
+    if not file.is_file():
+        return ()
+    try:
+        payload = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(payload, dict):
+        return ()
+    return tuple(
+        (str(md5).lower(), str(label).strip())
+        for md5, label in payload.items()
+        if isinstance(md5, str) and len(md5) == 32 and isinstance(label, str) and label.strip()
+    )
 
 
 def _make_ensure_conversation(
@@ -460,7 +488,10 @@ def build_container(
         generator=ReplyGenerator(
             traced_llm("reply_generation"),
             resolved_clock,
-            ReplyGenerationConfig(model=settings.llm_model),
+            ReplyGenerationConfig(
+                model=settings.llm_model,
+                sticker_catalog=load_sticker_catalog(settings.sticker_catalog_file),
+            ),
         ),
         output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
     )

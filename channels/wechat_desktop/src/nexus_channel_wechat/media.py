@@ -61,61 +61,68 @@ class ImageEventMapper:
         self._upload = upload
         self._defer_missing_local = defer_missing_local
 
-    def _quoted_event(self, event: dict[str, Any], raw: RawMessage) -> dict[str, Any] | None:
+    def _quoted_event(self, event: dict[str, Any], raw: RawMessage) -> None:
         """对方引用了表情/图片/语音时，把**被引用的那条内容**也读出来。
 
         以前只写 ``[非文本]``：她知道"对方引用了点什么"，但既看不到内容，
         也接不上"这个图你有何看法"这种问句——实测她就回了一句
-        "图没带过来，我这边只看到文字"。返回 ``None`` 表示"这次没什么可加的"，
-        调用方继续走原有分支。
+        "图没带过来，我这边只看到文字"。
+
+        **就地追加，不接管事件**：语音消息本身可能既是一条语音、又是对某条消息的
+        回复，两者都要保留（早先"接管"写法会吃掉后半段）。
         """
         if not raw.quoted_md5 and not raw.quoted_server_id:
-            return None
+            return
         if raw.chat_id not in self._config.whitelist:
-            return None
+            return
         if raw.quoted_kind == "语音" or (not raw.quoted_kind and raw.msg_type in _VOICES):
-            return self._quoted_voice_event(event, raw)
+            self._quoted_voice_event(event, raw)
+            return
         # 链接/文件/视频类引用没有本地素材可读，直接不碰（否则会白扫一遍本地库）。
         if raw.quoted_kind and raw.quoted_kind not in _QUOTED_MEDIA_KINDS:
-            return None
-        return self._quoted_image_event(event, raw)
+            return
+        self._quoted_image_event(event, raw)
 
-    def _quoted_voice_event(self, event: dict[str, Any], raw: RawMessage) -> dict[str, Any] | None:
+    def _quoted_voice_event(self, event: dict[str, Any], raw: RawMessage) -> None:
         """被引用的是语音：补一句转写。
 
         语音消息"回复某条消息"时引用信息里只有 ``svrid``（没有 content），
-        所以要按 svrid 反查原语音；查不到就保持占位，不会更糟。
+        所以要按 svrid 反查原语音；查不到时**说清"这是在回复某条消息"**——
+        不写这句，模型会把一条回复当成一句凭空冒出来的话。
         """
-        if self._read_quoted_voice is None:
-            return None
-        try:
-            text = self._read_quoted_voice(raw)
-        except Exception as exc:
-            LOGGER.info(
-                "media.quoted_voice_unavailable message_id=%s error_type=%s",
-                event["message"]["message_id"],
-                type(exc).__name__,
-            )
-            return None
-        if not text:
-            return None
-        event["content_parts"] = [
-            *event["content_parts"],
-            {"type": "text", "text": f"[对方引用的那条语音说的是] {text}"},
-        ]
-        return event
+        text = ""
+        if self._read_quoted_voice is not None:
+            try:
+                text = self._read_quoted_voice(raw)
+            except Exception as exc:
+                LOGGER.info(
+                    "media.quoted_voice_unavailable message_id=%s error_type=%s",
+                    event["message"]["message_id"],
+                    type(exc).__name__,
+                )
+        if text:
+            event["content_parts"] = [
+                *event["content_parts"],
+                {"type": "text", "text": f"[对方引用的那条语音说的是] {text}"},
+            ]
+            return
+        if raw.msg_type in _VOICES and raw.quoted_server_id:
+            event["content_parts"] = [
+                *event["content_parts"],
+                {"type": "text", "text": "（这条语音是在回复某条消息，被回复的那条我这边看不到）"},
+            ]
 
-    def _quoted_image_event(self, event: dict[str, Any], raw: RawMessage) -> dict[str, Any] | None:
+    def _quoted_image_event(self, event: dict[str, Any], raw: RawMessage) -> None:
         """被引用的是表情/图片：把那张图交给模型看。
 
         表情按 md5 定位；图片只能按 svrid 反查本地行（文件名不是正文里的 md5）。
         读不到就保持 ``[引用了一个表情]`` 这类占位——引用的问题本身还能用文字回答。
         """
         if self._read_quoted is None or self._upload is None:
-            return None
+            return
         # 与普通图片同一条隐私边界：视觉关掉时不该把被引用的图也发出去。
         if not self._config.vision_enabled:
-            return None
+            return
         try:
             frames = tuple(self._read_quoted(raw))[:MAX_FRAMES]
         except Exception as exc:
@@ -125,7 +132,7 @@ class ImageEventMapper:
                 raw.quoted_kind,
                 type(exc).__name__,
             )
-            return None
+            return
         kind = raw.quoted_kind or "图片"
         parts: list[dict[str, Any]] = []
         for frame in frames:
@@ -145,10 +152,8 @@ class ImageEventMapper:
                     "is_sticker": kind == "表情",
                 }
             )
-        if not parts:
-            return None
-        event["content_parts"] = [*event["content_parts"], *parts]
-        return event
+        if parts:
+            event["content_parts"] = [*event["content_parts"], *parts]
 
     def _voice_event(self, event: dict[str, Any], raw: RawMessage) -> dict[str, Any]:
         """语音：转写成功就用文本替换 ``[语音]`` 占位，失败保持原样。
@@ -200,12 +205,12 @@ class ImageEventMapper:
 
     def __call__(self, raw: RawMessage) -> dict[str, Any]:
         event = to_canonical_event(raw, config=self._config)
-        if raw.quoted_md5 or raw.quoted_server_id:
-            quoted = self._quoted_event(event, raw)
-            if quoted is not None:
-                return quoted
+        # 语音先转写：一条语音**同时**可能是在回复某条消息，两者都要保留。
         if raw.msg_type in _VOICES:
-            return self._voice_event(event, raw)
+            event = self._voice_event(event, raw)
+        if raw.quoted_md5 or raw.quoted_server_id:
+            self._quoted_event(event, raw)
+            return event
         if raw.msg_type not in _IMAGES | _STICKERS | _VIDEOS:
             return event
         if raw.sender_id == self._config.self_wxid:

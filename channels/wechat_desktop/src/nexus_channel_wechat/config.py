@@ -41,6 +41,14 @@ class ChannelConfig:
     #: 但**从不自动还原**——不调 ``release_foreground()`` 的话，用户每收到
     #: 一条自动回复，VS Code / 浏览器就被永久吞进任务栏。
     restore_foreground: bool = True
+    #: 发表情（点表情面板）。**默认关闭**：面板不在 UIA 树里，只能按坐标点，
+    #: 点错一格就是把别的表情发出去且撤不回来。
+    sticker_send_enabled: bool = False
+    #: 表情 dry-run：面板照开、匹配照样算，但**不点**。默认 True，
+    #: 让人先在日志里看到"本会点哪一格、置信度多少"，确认后再关掉。
+    sticker_dry_run: bool = True
+    #: 收藏表情的语义标签缓存（md5 -> 描述）。没有它模型不知道该发哪个。
+    sticker_catalog_file: str = ""
 
     self_wxid: str = ""
     whitelist: tuple[str, ...] = field(default_factory=tuple)
@@ -145,6 +153,10 @@ class ChannelConfig:
             skip_when_fullscreen=get("SKIP_WHEN_FULLSCREEN", "true").lower()
             in {"1", "true", "yes"},
             restore_foreground=get("RESTORE_FOREGROUND", "true").lower() in {"1", "true", "yes"},
+            sticker_send_enabled=get("STICKER_SEND_ENABLED", "false").lower()
+            in {"1", "true", "yes"},
+            sticker_dry_run=get("STICKER_DRY_RUN", "true").lower() in {"1", "true", "yes"},
+            sticker_catalog_file=get("STICKER_CATALOG_FILE").strip(),
             self_wxid=get("SELF_WXID"),
             whitelist=whitelist,
             owner_channel_user_id=source.get("NEXUS_OWNER_CHANNEL_USER_ID", "").strip(),

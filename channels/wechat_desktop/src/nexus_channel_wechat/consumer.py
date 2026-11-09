@@ -219,7 +219,8 @@ class ResponseConsumer:
 
         conversation_id = payload.get("conversation_id")
         texts = _extract_texts(payload)
-        if not conversation_id or not texts:
+        stickers = _extract_stickers(payload)
+        if not conversation_id or not (texts or stickers):
             LOGGER.warning("响应缺少会话或正文，跳过：entry=%s", entry_id)
             self._ack(entry_id)
             return ConsumeStats(read=1, skipped=1)
@@ -265,7 +266,10 @@ class ResponseConsumer:
         source_fence_required = (
             isinstance(ext, dict) and ext.get("memory_source_fence_required") is True
         )
-        for index, text in enumerate(texts):
+        # 文字在前、表情在后：一条"文字 + 表情"的回复里，表情是收尾的那个动作。
+        jobs: list[tuple[str, str]] = [(("text"), text) for text in texts]
+        jobs += [("sticker", md5) for md5 in stickers]
+        for index, (kind, value) in enumerate(jobs):
             part_key = f"{response_id}#{index}" if response_id else ""
             if part_key and self._was_sent(part_key):
                 # 崩溃/重投后重进：已经发出去的段绝不再发一遍
@@ -294,7 +298,7 @@ class ResponseConsumer:
                     self._note_skip(
                         entry_id,
                         conversation_id,
-                        len(texts),
+                        len(jobs),
                         sent_parts,
                         reason=f"source_preflight_unavailable:{type(exc).__name__}",
                     )
@@ -312,12 +316,28 @@ class ResponseConsumer:
                     "会话速率超限，丢弃本条（不再补发）：conversation=%s part=%d/%d",
                     conversation_id,
                     index + 1,
-                    len(texts),
+                    len(jobs),
                 )
                 self._ack(entry_id)
                 return ConsumeStats(read=1, skipped=1)
 
-            result = self._sender.send_text(str(conversation_id), text)
+            result = (
+                self._sender.send_text(str(conversation_id), value)
+                if kind == "text"
+                else self._sender.send_sticker(str(conversation_id), value)
+            )
+            if result.declined:
+                # 主动放弃（表情没启用 / 面板上认不准）。既不算失败也不算待重试，
+                # 但**必须留痕**：否则"她为什么没发表情"永远查不到。
+                LOGGER.info(
+                    "放弃这一段：conversation=%s part=%d/%d kind=%s detail=%s",
+                    conversation_id,
+                    index + 1,
+                    len(jobs),
+                    kind,
+                    result.detail,
+                )
+                continue
             if result.skipped:
                 # 本轮跳过（全屏保护等）是护栏生效，不是通道坏了。
                 # 算成失败会让一次看视频就触发熔断。
@@ -342,7 +362,7 @@ class ResponseConsumer:
                     "conversation=%s part=%d/%d detail=%s",
                     conversation_id,
                     index + 1,
-                    len(texts),
+                    len(jobs),
                     result.detail,
                 )
                 self._deferred.pop(entry_id, None)
@@ -354,11 +374,11 @@ class ResponseConsumer:
                     "发送失败（不 ACK，留待重试）：conversation=%s part=%d/%d detail=%s",
                     conversation_id,
                     index + 1,
-                    len(texts),
+                    len(jobs),
                     result.detail,
                 )
                 self._note_skip(
-                    entry_id, conversation_id, len(texts), sent_parts, reason=result.detail
+                    entry_id, conversation_id, len(jobs), sent_parts, reason=result.detail
                 )
                 return ConsumeStats(read=1, failed=1, deferred=1)
 
@@ -378,7 +398,7 @@ class ResponseConsumer:
         if skipped_parts:
             # 有段被跳过：不 ACK、进重试表。已发出的段靠 part_key 幂等，
             # 重试时只会补齐缺的那几段，不会重复。
-            self._note_skip(entry_id, conversation_id, len(texts), sent_parts, reason=defer_reason)
+            self._note_skip(entry_id, conversation_id, len(jobs), sent_parts, reason=defer_reason)
             return ConsumeStats(read=1, skipped=1, deferred=1)
 
         if sent_parts == 0:
@@ -498,8 +518,7 @@ def _extract_texts(payload: dict[str, Any]) -> list[str]:
     """取出要发的每一段文本。
 
     **每段就是一条独立的微信消息**（W3 分条）：契约的 ``content_parts``
-    本来就是数组，以前只是一个元素所以看着像"拼成一条"。媒体分段等
-    P3-R2 接通再做，现在只取 ``text``。
+    本来就是数组，以前只是一个元素所以看着像"拼成一条"。
     """
     parts = payload.get("content_parts")
     if not isinstance(parts, list):
@@ -509,6 +528,30 @@ def _extract_texts(payload: dict[str, Any]) -> list[str]:
         for part in parts
         if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
     ]
+
+
+#: 表情分段的 ``media_ref`` 前缀。用 ``image`` 段 + 这个前缀表达"发一张原生表情"，
+#: 不新增契约字段：契约里 ``OutboundPart.image.media_ref`` 本来就是自由字符串，
+#: 而通道要的是"哪张表情"，不是"一个上传过的媒体引用"。
+STICKER_PREFIX = "sticker:"
+
+
+def _extract_stickers(payload: dict[str, Any]) -> list[str]:
+    """取出要发的表情（md5）。"""
+    parts = payload.get("content_parts")
+    if not isinstance(parts, list):
+        return []
+    found: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") != "image":
+            continue
+        ref = str(part.get("media_ref") or "")
+        if not ref.startswith(STICKER_PREFIX):
+            continue
+        md5 = ref[len(STICKER_PREFIX) :].strip().lower()
+        if len(md5) == 32 and all(ch in "0123456789abcdef" for ch in md5):
+            found.append(md5)
+    return found
 
 
 def _is_expired(payload: dict[str, Any]) -> bool:

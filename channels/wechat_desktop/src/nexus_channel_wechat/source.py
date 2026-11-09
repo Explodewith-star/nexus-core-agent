@@ -293,6 +293,12 @@ class WechatDbSource:
             )
         return ()
 
+    def read_favorite_sticker(self, md5: str) -> tuple[bytes, ...]:
+        """按 md5 读**收藏**表情（构建表情目录用，不依赖具体消息行）。"""
+        if self._quoted_reader is None or not md5:
+            return ()
+        return self._quoted_reader(self._db, md5, chat_id="", create_time=0)
+
     def read_quoted_voice(self, raw: RawMessage) -> str:
         """被引用的那条语音的转写文本。
 

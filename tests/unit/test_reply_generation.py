@@ -463,3 +463,71 @@ async def test_undirected_message_allows_declining() -> None:
     user_content = llm.requests[0].messages[1].content
     assert "不值得接" in user_content
     assert "必须给出回复" not in user_content
+
+
+# ------------------------------------------------------------------ 表情
+
+STICKER_MD5 = "66047f74cb583db50429ab876947eeaf"
+
+
+def sticker_generator(llm: LlmProvider) -> ReplyGenerator:
+    return ReplyGenerator(
+        llm,
+        FakeClock(),
+        ReplyGenerationConfig(
+            model="deepseek-flash",
+            sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"), ("1" * 32, "看戏")),
+        ),
+    )
+
+
+async def test_sticker_is_only_requested_when_a_catalog_exists() -> None:
+    """没有目录就不问这个问题：多问一个字段只会让 Prompt 变长、模型更容易跑偏。"""
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+
+    await generator(llm).generate(command())
+
+    prompt = llm.requests[0].messages[-1].content
+    assert "sticker" not in prompt
+
+
+async def test_sticker_catalog_is_offered_and_pick_is_resolved_to_md5() -> None:
+    llm = FakeLlm(
+        json.dumps(
+            {"should_send": True, "reply": "行吧。", "sticker": STICKER_MD5[:8], "reason": "direct"}
+        )
+    )
+
+    result = await sticker_generator(llm).generate(command())
+
+    prompt = llm.requests[0].messages[-1].content
+    assert STICKER_MD5[:8] in prompt
+    assert "鲸鱼娘举问号" in prompt
+    assert isinstance(result, Ok)
+    assert result.value.sticker == STICKER_MD5
+
+
+async def test_sticker_outside_the_catalog_is_dropped_not_fatal() -> None:
+    """模型编一个不存在的编号：只是这次不发表情，回复照发。"""
+    llm = FakeLlm(
+        json.dumps({"should_send": True, "reply": "行吧。", "sticker": "deadbeef", "reason": "x"})
+    )
+
+    result = await sticker_generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.sticker == ""
+    assert result.value.text == "行吧。"
+
+
+async def test_suppressed_reply_never_carries_a_sticker() -> None:
+    llm = FakeLlm(
+        json.dumps(
+            {"should_send": False, "reply": "", "sticker": STICKER_MD5[:8], "reason": "small_talk"}
+        )
+    )
+
+    result = await sticker_generator(llm).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.sticker == ""

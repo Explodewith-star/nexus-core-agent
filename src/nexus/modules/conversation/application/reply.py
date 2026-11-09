@@ -49,6 +49,10 @@ class ReplyGenerationConfig(ValueObject):
     max_chars: int = 200
     temperature: float = 0.8
     max_output_tokens: int = 400
+    #: 可发表情目录：(md5, 描述)。空 = 她不知道自己有哪些表情，也不会发表情。
+    #: 放这里而不是放 prompt 常量里：目录是本机私有的（它来自用户自己的收藏），
+    #: 不能写进代码或文档。
+    sticker_catalog: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.max_chars <= 0:
@@ -143,6 +147,13 @@ class ReplyDraft:
     由模型自评而不是由代码猜关键词："滚"出现在"滚动重启"里的误判，
     比不做情绪判断更伤拟人感。代码只负责把它限制在闭集里、并且**只**用它
     演化状态，不让它反过来决定发不发。
+    """
+    sticker: str = ""
+    """这一轮想配的**收藏表情 md5**（空串 = 不发表情）。
+
+    只可能是 ``ReplyGenerationConfig.sticker_catalog`` 里的值：模型给别的值
+    一律作废。为什么让模型挑而不是随机挑：表情是"这句话的情绪"，只有写这句话的
+    人知道该配哪个；随机挑等于在聊天里掷骰子。
     """
 
 
@@ -288,8 +299,22 @@ class ReplyGenerator:
                 feeling=parsed.feeling,
                 noticed=parsed.noticed,
                 image_gist=parsed.image_gist,
+                sticker=self._resolve_sticker(parsed.sticker),
             )
         )
+
+    def _resolve_sticker(self, value: str) -> str:
+        """把模型挑的编号/前缀换算成目录里的完整 md5；不在目录里就作废。
+
+        作废而不是报错：模型偶尔会编一个不存在的编号，为它整条回复失败
+        （用户看到的是"它不回我"）代价远高于这次不发表情。
+        """
+        if not value or not self._config.sticker_catalog:
+            return ""
+        for md5, _label in self._config.sticker_catalog:
+            if value in {md5.lower(), md5[:8].lower()}:
+                return md5
+        return ""
 
     def _instruction(self, command: GenerateReplyCommand, *, max_chars: int) -> str:
         body = (command.message_text or "").strip()
@@ -395,7 +420,26 @@ class ReplyGenerator:
                 "这是给你自己以后回忆用的备注，不会发给对方。看不清就写「图有点糊，看不清」，"
                 "绝对不要猜图里没有的东西、也不要写你的感受。"
             )
+        if self._config.sticker_catalog:
+            lines.append(self._sticker_instruction())
         return "\n".join(lines)
+
+    def _sticker_instruction(self) -> str:
+        """表情目录。**写成约束不是可能性**（"可以配"实测等于不会用）。
+
+        目录里只给短 id 与描述：完整 md5 是噪音，模型只需要"挑哪个"。
+        """
+        options = "；".join(
+            f"{md5[:8]}＝{label or '（没描述）'}" for md5, label in self._config.sticker_catalog
+        )
+        return (
+            '在 JSON 里加一个 "sticker" 字段：当这一轮**情绪到位**时——真的想笑、想无语、'
+            "想卖个萌、想表示「我懂了」，或者光靠文字说不清那个语气——就从下面的表情目录里"
+            "挑**一个**填它的编号，**不要攒着不用**；其余情况填空字符串。"
+            f"目录：{options}。"
+            "频率大概十条里挑一条：不挑是常态，但整场对话一次都不挑也不像人。"
+            "不许填目录以外的值，也不许一轮挑两个。"
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -409,6 +453,7 @@ class _ParsedReply:
     feeling: str = "neutral"
     noticed: str = ""
     image_gist: str = ""
+    sticker: str = ""
 
 
 def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _ParsedReply | None:
@@ -452,6 +497,11 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
     gist_text = (
         " ".join(raw_gist.split())[:OBSERVATION_MAX_CHARS] if isinstance(raw_gist, str) else ""
     )
+    raw_sticker = payload.get("sticker", "")
+    # 这里只做"形状检查"，能不能用由调用方按目录判定（它才知道目录）。
+    sticker_text = raw_sticker.strip().lower() if isinstance(raw_sticker, str) else ""
+    if sticker_text and not re.fullmatch(r"[0-9a-z]{4,32}", sticker_text):
+        sticker_text = ""
 
     # 分条时以 parts 为准，reply 只是兜底；两者都不给就等于空回复。
     text = _normalize(reply or "\n".join(parts))
@@ -503,6 +553,7 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
         feeling=feeling_text,
         noticed=noticed_text,
         image_gist=gist_text,
+        sticker=sticker_text,
     )
 
 

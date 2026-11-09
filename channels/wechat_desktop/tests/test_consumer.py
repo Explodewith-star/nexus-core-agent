@@ -39,6 +39,8 @@ class RecordingSender:
         skipped: bool = False,
     ) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.sticker_calls: list[tuple[str, str]] = []
+        self.declined = False
         self.ok = ok
         self.detail = detail
         self.retryable = retryable
@@ -48,6 +50,12 @@ class RecordingSender:
         self.calls.append((conversation_id, text))
         if self.skipped:
             return SendResult(ok=False, detail="前台是全屏应用", skipped=True, retryable=True)
+        return SendResult(ok=self.ok, detail=self.detail, dry_run=True, retryable=self.retryable)
+
+    def send_sticker(self, conversation_id: str, md5: str) -> SendResult:
+        self.sticker_calls.append((conversation_id, md5))
+        if self.declined:
+            return SendResult(ok=False, detail="panel_match_uncertain", declined=True)
         return SendResult(ok=self.ok, detail=self.detail, dry_run=True, retryable=self.retryable)
 
 
@@ -659,3 +667,72 @@ def test_rate_guard_caps_actual_sends_not_decisions(client, names) -> None:  # t
     c.run_once()
 
     assert [call[1] for call in sender.calls] == ["甲", "乙"], "每分钟 2 条，第 3 段必须拦下"
+
+
+# ------------------------------------------------------------------ 表情分段
+
+STICKER_MD5 = "66047f74cb583db50429ab876947eeaf"
+
+
+def sticker_payload(**kwargs: Any) -> dict[str, Any]:
+    body = payload(**kwargs)
+    body["content_parts"] = [
+        *body["content_parts"],
+        {"type": "image", "media_ref": f"sticker:{STICKER_MD5}"},
+    ]
+    return body
+
+
+def test_sticker_part_is_sent_after_the_text(client, names) -> None:  # type: ignore[no-untyped-def]
+    """一条"文字 + 表情"的回复：文字先发，表情后发，都算真实条数。"""
+    sender = RecordingSender()
+    push(client, names[0], sticker_payload())
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 1
+    assert sender.calls == [("chat-1", "先看 df -h 确认分区")]
+    assert sender.sticker_calls == [("chat-1", STICKER_MD5)]
+
+
+def test_declined_sticker_is_acked_not_retried(client, names) -> None:  # type: ignore[no-untyped-def]
+    """认不准 → 主动不发：不重试、不进熔断，文字照常发出去。"""
+    sender = RecordingSender()
+    sender.declined = True
+    push(client, names[0], sticker_payload())
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 1
+    assert sender.calls == [("chat-1", "先看 df -h 确认分区")]
+    assert client.xpending(names[0], names[1])["pending"] == 0
+
+
+def test_only_sticker_reply_is_still_sent(client, names) -> None:  # type: ignore[no-untyped-def]
+    sender = RecordingSender()
+    body = sticker_payload()
+    body["content_parts"] = [{"type": "image", "media_ref": f"sticker:{STICKER_MD5}"}]
+    push(client, names[0], body)
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert stats.sent == 1
+    assert sender.calls == []
+    assert sender.sticker_calls == [("chat-1", STICKER_MD5)]
+
+
+def test_malformed_sticker_ref_is_ignored(client, names) -> None:  # type: ignore[no-untyped-def]
+    """media_ref 不像 md5 就当成没有表情，绝不能拿着脏值去点面板。"""
+    sender = RecordingSender()
+    body = payload()
+    body["content_parts"] = [
+        {"type": "text", "text": "嗯"},
+        {"type": "image", "media_ref": "sticker:../../etc"},
+        {"type": "image", "media_ref": "image:abc"},
+    ]
+    push(client, names[0], body)
+
+    consumer(client, sender, names).run_once()
+
+    assert sender.calls == [("chat-1", "嗯")]
+    assert sender.sticker_calls == []

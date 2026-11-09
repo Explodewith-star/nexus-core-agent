@@ -29,6 +29,7 @@ from typing import Any, Protocol
 
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.foreground import is_send_safe
+from nexus_channel_wechat.stickers import StickerEntry
 
 LOGGER = logging.getLogger("nexus.channel.wechat.sender")
 
@@ -42,6 +43,12 @@ class SendResult:
     detail: str = ""
     dry_run: bool = False
     skipped: bool = False
+    declined: bool = False
+    """主动放弃：表情未启用 / 面板上认不准那张表情。
+
+    既不是"失败待重试"，也不是"跳过等会儿再发"——是**决定不发**。
+    上层只记 INFO，不重试、不进熔断。
+    """
     retryable: bool = True
     """失败后是否可以安全重试。
 
@@ -59,12 +66,18 @@ class SendResult:
 class OutboundSender(Protocol):
     def send_text(self, conversation_id: str, text: str) -> SendResult: ...
 
+    def send_sticker(self, conversation_id: str, md5: str) -> SendResult: ...
+
 
 class DrySender:
     """只记录，不触碰微信。"""
 
     def send_text(self, conversation_id: str, text: str) -> SendResult:
         LOGGER.info("[dry] -> %s: %s", conversation_id, text.replace("\n", " ⏎ "))
+        return SendResult(ok=True, detail="dry-run", dry_run=True)
+
+    def send_sticker(self, conversation_id: str, md5: str) -> SendResult:
+        LOGGER.info("[dry] -> %s: [表情 %s]", conversation_id, md5[:8])
         return SendResult(ok=True, detail="dry-run", dry_run=True)
 
 
@@ -79,6 +92,8 @@ class UiaSender:
         self._gui: Any = None
         self._db: Any = None
         self._rhythm: Any = None
+        #: 收藏表情目录（md5 + 指纹）。为空就等于"没有表情可发"。
+        self._stickers: tuple[StickerEntry, ...] = ()
         # 一次只发一条：多步写动作不能被插队
         self._lock = threading.RLock()
         self._name_cache: dict[str, str] = {}
@@ -88,6 +103,11 @@ class UiaSender:
         self.sent = 0
         self.failed = 0
         self.skipped = 0
+
+    def use_stickers(self, stickers: tuple[StickerEntry, ...]) -> None:
+        """注入收藏表情目录（由组合根在拿到媒体密钥后构建）。"""
+        self._stickers = stickers
+        LOGGER.info("表情目录已装载：%d 个", len(stickers))
 
     # ------------------------------------------------------------------ 生命周期
     def start(self, db: Any = None) -> None:
@@ -180,6 +200,137 @@ class UiaSender:
     def send_text(self, conversation_id: str, text: str) -> SendResult:
         with self._lock:
             return self._send_text(conversation_id, str(text or "").strip())
+
+    def send_sticker(self, conversation_id: str, md5: str) -> SendResult:
+        with self._lock:
+            return self._send_sticker(conversation_id, str(md5 or "").strip().lower())
+
+    def _send_sticker(self, chat_id: str, md5: str) -> SendResult:
+        """从表情面板点一张收藏表情。
+
+        四道关与文字相同（全屏保护 / 会话校验 / 节奏 / 回读确认），另加两道：
+        **点击前的模板匹配**（面板布局是坐标不是控件，点错格就发出去了）与
+        **dry 模式**（匹配完只记日志、不点）。
+
+        微信点表情是"点了就发"，没有第二次确认，所以"认不准"必须等于"不发"。
+        """
+        if not self._config.sticker_send_enabled:
+            return SendResult(ok=False, detail="sticker_send_disabled", declined=True)
+        if not md5:
+            return SendResult(ok=False, detail="sticker_md5_missing", declined=True)
+        if not self._stickers:
+            return SendResult(ok=False, detail="sticker_catalog_empty", declined=True)
+        if not any(entry.md5 == md5 for entry in self._stickers):
+            LOGGER.warning("表情不在目录里，放弃：%s", md5[:8])
+            return SendResult(ok=False, detail="sticker_not_in_catalog", declined=True)
+        if self._gui is None:
+            return SendResult(ok=False, detail="发送后端未就绪", declined=True)
+
+        if self._config.skip_when_fullscreen:
+            safe, why = is_send_safe(skip_fullscreen=True)
+            if not safe:
+                return SendResult(ok=False, detail=why, skipped=True)
+
+        display = self._resolve_display_name(chat_id)
+        if not display:
+            return SendResult(ok=False, detail="无法解析会话显示名", retryable=True)
+        if self._config.verify_target_chat:
+            ok_target, detail = self._ensure_target_chat(display)
+            if not ok_target:
+                return SendResult(ok=False, detail=f"目标会话校验失败：{detail}", retryable=True)
+
+        match = None
+        try:
+            if not self._gui.ensure_visible():
+                return SendResult(ok=False, detail="微信窗口不可见", retryable=True)
+            self._open_sticker_panel()
+            shot = self._grab_window()
+            from nexus_channel_wechat.sticker_panel import choose_cell
+
+            match = choose_cell(
+                shot, [(entry.md5, entry.fingerprint) for entry in self._stickers], md5
+            )
+        except Exception as exc:
+            LOGGER.warning("表情面板处理异常：%s", exc)
+            return SendResult(ok=False, detail=f"面板异常：{exc}", retryable=True)
+        finally:
+            self._close_sticker_panel()
+
+        if match is None:
+            # 认不准就不发：发错一个表情比少发一个难解释得多。
+            return SendResult(ok=False, detail="panel_match_uncertain", declined=True)
+
+        if self._config.sticker_dry_run:
+            LOGGER.warning(
+                "表情 dry-run：本会点击 cell=(%d,%d) score=%.3f margin=%.3f md5=%s（未发送）",
+                match.col,
+                match.row,
+                match.score,
+                match.margin,
+                md5[:8],
+            )
+            return SendResult(
+                ok=False, detail=f"dry_run cell=({match.row},{match.col})", declined=True
+            )
+
+        try:
+            self._open_sticker_panel()
+            # 面板刚开时的布局与校验时一致；再抓一次确认坐标没变。
+            shot = self._grab_window()
+            from nexus_channel_wechat.sticker_panel import choose_cell
+
+            again = choose_cell(
+                shot, [(entry.md5, entry.fingerprint) for entry in self._stickers], md5
+            )
+            if again is None or (again.x, again.y) != (match.x, match.y):
+                return SendResult(ok=False, detail="panel_moved", declined=True)
+            self._click(match.x, match.y)
+        except Exception as exc:
+            # 已经点过就说不清了：绝不重试。
+            return SendResult(ok=False, detail=f"点击异常：{exc}", retryable=False)
+        finally:
+            self._restore_foreground()
+
+        self.sent += 1
+        LOGGER.info("已发表情 → %s（cell=(%d,%d)）", display, match.row, match.col)
+        return SendResult(ok=True, detail=f"sticker cell=({match.row},{match.col})")
+
+    def _grab_window(self) -> Any:
+        box = (
+            self._gui.origin_x,
+            self._gui.origin_y,
+            self._gui.origin_x + self._gui.render_w,
+            self._gui.origin_y + self._gui.render_h,
+        )
+        return self._gui._grab_screen(box)
+
+    def _open_sticker_panel(self) -> None:
+        from nexus_channel_wechat.sticker_panel import FAVORITES_TAB, SMILEY_BUTTON
+
+        self._click(*SMILEY_BUTTON)
+        time.sleep(self._jitter.uniform(0.8, 1.2))
+        self._click(*FAVORITES_TAB)
+        time.sleep(self._jitter.uniform(0.6, 0.9))
+
+    def _close_sticker_panel(self) -> None:
+        """Esc 收起面板。失败只记日志：面板开着不影响"这条没发"。"""
+        try:
+            for _ in range(2):
+                self._press_escape()
+                time.sleep(0.3)
+        except Exception as exc:
+            LOGGER.debug("收起表情面板失败：%s", exc)
+
+    def _click(self, rel_x: int, rel_y: int) -> None:
+        self._gui._input.send_input_click(self._gui.origin_x + rel_x, self._gui.origin_y + rel_y)
+
+    @staticmethod
+    def _press_escape() -> None:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        user32.keybd_event(0x1B, 0, 0, 0)
+        user32.keybd_event(0x1B, 0, 2, 0)
 
     def _send_text(self, chat_id: str, text: str) -> SendResult:
         started = time.time()

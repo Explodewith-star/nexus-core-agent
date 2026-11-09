@@ -1620,3 +1620,59 @@ def test_quoted_animated_sticker_is_attached_as_a_vision_part(tmp_path: Path) ->
     assert parts[0]["quoted_text"] == "[引用了一个表情]"
     assert parts[-1]["media_ref"] == PART["media_ref"]
     assert parts[-1]["is_sticker"] is True
+
+
+def test_voice_that_replies_to_something_keeps_both_facts() -> None:
+    """实测 `:591`：一条语音**同时**是在回复某条消息。
+
+    早先"引用接管事件"的写法会把这条语音自己的内容吃掉——只剩一句转写，
+    或者只剩占位。两件事必须都在。
+    """
+    from nexus_channel_wechat.media import ImageEventMapper
+
+    raw = replace(
+        RAW,
+        msg_type="语音",
+        text="<msg><voicemsg/></msg>",
+        quoted_server_id="1435788577468690240",
+        quoted_kind="",
+        quoted_create_time=1794223850,
+    )
+
+    event = ImageEventMapper(
+        config=CONFIG,
+        read=None,
+        upload=None,
+        read_voice=Mock(return_value="你今晚吃了什么"),
+        read_quoted_voice=Mock(return_value=""),
+    )(raw)
+
+    texts = [part.get("text") for part in event["content_parts"]]
+    assert texts[0] == "[语音（已转成文字）] 你今晚吃了什么"
+    assert any("在回复某条消息" in (item or "") for item in texts)
+
+
+def test_quoted_voice_transcript_is_appended_not_replacing_the_message() -> None:
+    from nexus_channel_wechat.media import ImageEventMapper
+
+    raw = replace(
+        RAW,
+        msg_type="语音",
+        text="<msg><voicemsg/></msg>",
+        quoted_server_id="1435788577468690240",
+        quoted_kind="语音",
+    )
+
+    event = ImageEventMapper(
+        config=CONFIG,
+        read=None,
+        upload=None,
+        read_voice=Mock(return_value="我这边刚开完会"),
+        read_quoted_voice=Mock(return_value="晚上一起吃饭吗"),
+    )(raw)
+
+    texts = [part.get("text") for part in event["content_parts"]]
+    assert texts == [
+        "[语音（已转成文字）] 我这边刚开完会",
+        "[对方引用的那条语音说的是] 晚上一起吃饭吗",
+    ]

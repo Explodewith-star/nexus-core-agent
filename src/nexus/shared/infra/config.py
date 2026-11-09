@@ -354,6 +354,11 @@ class Settings(BaseSettings):
         description="部分证据的陈述是否放行。默认放行：聊天场景里因为一句半有依据的话"
         "就整条不发，体验上等于突然不理人。",
     )
+    sticker_catalog_file: str = Field(
+        default="",
+        description="收藏表情目录（JSON：md5 -> 两到八个字的描述）。"
+        "留空 = 她不知道自己有哪些表情，也就不会发表情。",
+    )
     monthly_budget_micro_usd: int = Field(
         default=0,
         ge=0,

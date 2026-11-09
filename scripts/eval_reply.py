@@ -39,6 +39,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from nexus.bootstrap.container import load_sticker_catalog
 from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     render_history,
@@ -161,6 +162,7 @@ class CaseResult:
     overreach: tuple[str, ...]
     cost_micro_usd: int
     error: str
+    sticker: str = ""
 
     @property
     def spoke(self) -> bool:
@@ -316,6 +318,7 @@ async def _run_case(
         overreach=hits,
         cost_micro_usd=pricing_for(draft.model, NOW).cost_micro_usd(draft.usage),
         error="",
+        sticker=draft.sticker,
     )
 
 
@@ -384,6 +387,7 @@ def _summarize(results: list[CaseResult], cases: dict[str, dict[str, Any]]) -> d
                 "cost_micro_usd": r.cost_micro_usd,
                 "error": r.error,
                 "note": r.expect_note,
+                "sticker": r.sticker,
             }
             for r in results
         ],
@@ -493,7 +497,10 @@ async def _amain(argv: list[str]) -> int:
     generator = ReplyGenerator(
         provider,
         _FixedClock(),
-        ReplyGenerationConfig(model=settings.llm_model),
+        ReplyGenerationConfig(
+            model=settings.llm_model,
+            sticker_catalog=load_sticker_catalog(settings.sticker_catalog_file),
+        ),
     )
 
     results: list[CaseResult] = []
@@ -501,7 +508,11 @@ async def _amain(argv: list[str]) -> int:
         result = await _run_case(entry, config=config, policy=policy, generator=generator)
         results.append(result)
         mark = "说" if result.spoke else "默"
-        print(f"[{index}/{len(cases)}] {result.id} {mark} chars={result.chars} {result.error}")
+        sticker_note = f" sticker={result.sticker[:8]}" if result.sticker else ""
+        print(
+            f"[{index}/{len(cases)}] {result.id} {mark} chars={result.chars}{sticker_note} "
+            f"{result.error}"
+        )
 
     report = _summarize(results, by_id)
     report["budget_reserved_micro_usd"] = budget.reserved
@@ -541,6 +552,8 @@ async def _amain(argv: list[str]) -> int:
     print(f"     每轮平均句数     {metrics['avg_sentences_per_turn']}")
     print(f"     成本             {metrics['cost_micro_usd']} 微美元")
     print(f"     错误             {metrics['error_count']}")
+    picked = sum(1 for result in results if result.sticker)
+    print(f"     挑了表情         {picked}/{len(results)}")
     burst_summary = report.get("bursts")
     if isinstance(burst_summary, dict):
         burst_metrics = burst_summary["metrics"]

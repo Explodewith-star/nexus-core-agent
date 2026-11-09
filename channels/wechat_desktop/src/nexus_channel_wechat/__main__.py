@@ -42,9 +42,10 @@ from nexus_channel_wechat.messages import MessageSource
 from nexus_channel_wechat.policy import PolicyRefresher
 from nexus_channel_wechat.preflight import run_preflight
 from nexus_channel_wechat.response_preflight import HttpResponseSourcePreflight
-from nexus_channel_wechat.sender import OutboundSender, build_sender
+from nexus_channel_wechat.sender import OutboundSender, UiaSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource, load_wechatauto
+from nexus_channel_wechat.stickers import build_catalog, load_labels
 
 LOGGER = logging.getLogger("nexus.channel.wechat")
 
@@ -200,6 +201,31 @@ def _build_source(config: ChannelConfig) -> MessageSource:
     )
 
 
+def _load_sticker_catalog(config: ChannelConfig, sender: Any, source: MessageSource) -> None:
+    """把收藏表情目录交给发送后端。
+
+    没有目录、没有密钥、没开开关时都**静默跳过**——发表情是增强项，
+    任何一步不满足都只影响"这次不发表情"，不能影响文字链路。
+    """
+    if not config.sticker_send_enabled:
+        return
+    if not isinstance(sender, UiaSender):
+        return
+    if not isinstance(source, WechatDbSource):
+        LOGGER.warning("表情发送需要本机消息源，当前来源不支持，已跳过")
+        return
+    try:
+        labels = load_labels(config.sticker_catalog_file)
+        stickers = build_catalog(source._db, source.read_favorite_sticker, labels)
+    except Exception as exc:  # 目录构建失败不该拦住通道启动
+        LOGGER.warning("表情目录构建失败：%s", type(exc).__name__)
+        return
+    if stickers:
+        sender.use_stickers(stickers)
+    else:
+        LOGGER.warning("表情目录为空（收藏表情未读到素材），本次不发表情")
+
+
 def _build_sink(config: ChannelConfig) -> EventSink:
     if os.environ.get("NEXUS_CHANNEL_SINK", "http") == "stdout":
         return StdoutSink()
@@ -264,6 +290,7 @@ def main() -> int:
     sender = build_sender(config)
     source = _build_source(config)
     sink = _build_sink(config)
+    _load_sticker_catalog(config, sender, source)
     LOGGER.info(
         "配置：instance=%s backend=%s platform=%s redis=%s",
         config.channel_instance_id,
