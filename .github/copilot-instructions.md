@@ -384,6 +384,12 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 已知事故：2026-09-21 本机账号触发风控被要求重新登录，诱因就是固定间隔 + 光标瞬移 + 命中同一像素
 （详见 `channels/wechat_desktop/vendor/wechatauto/rhythm.py` 的文档字符串）。
 
+**绝不发全局按键**：`keybd_event` / `SendInput` 打的键是发给**当前前台窗口**的，不是发给微信的。
+2026-11-09 表情面板用「连按两次 Esc 收起面板」，那两下把用户的**微信主窗口关了**。
+收起面板一律「再点一次同一个按钮」，或干脆什么都不做（用户会自己关）。同理，任何
+"为了自检"而开关面板/切 tab 的代码都**不能**留在业务流程里——放进 `scripts/probe_*.py`，
+由人盯着手动跑。
+
 **白名单陷阱**：`NEXUS_CHANNEL_WHITELIST` 填的是**会话 chat_id**，不是发送者 wxid。
 私聊的 chat_id 才是对方 wxid，群聊是 `xxx@chatroom`。填错不会报错，只是什么都采集不到。
 

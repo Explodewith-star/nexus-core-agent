@@ -226,6 +226,18 @@ class UiaSender:
         if self._gui is None:
             return SendResult(ok=False, detail="发送后端未就绪", declined=True)
 
+        if self._config.sticker_dry_run:
+            # **dry 一律不碰界面**：曾经为了"自检"在 dry 里开面板再按 Esc 收起，
+            # 那两下全局 Esc 把用户的微信窗口关了（2026-11-09 真机事故）。
+            # 要自检请跑 scripts/probe_sticker_panel.py（人工盯着跑）。
+            LOGGER.warning(
+                "表情 dry-run：不触碰微信界面（本会发 md5=%s）。"
+                "验证面板定位请跑 scripts/probe_sticker_panel.py；"
+                "真发请把 NEXUS_CHANNEL_STICKER_DRY_RUN 设为 false",
+                md5[:8],
+            )
+            return SendResult(ok=False, detail="dry_run_offline", declined=True)
+
         if self._config.skip_when_fullscreen:
             safe, why = is_send_safe(skip_fullscreen=True)
             if not safe:
@@ -239,56 +251,34 @@ class UiaSender:
             if not ok_target:
                 return SendResult(ok=False, detail=f"目标会话校验失败：{detail}", retryable=True)
 
+        from nexus_channel_wechat.sticker_panel import choose_cell
+
+        catalog = [(entry.md5, entry.fingerprint) for entry in self._stickers]
         match = None
+        opened = False
         try:
             if not self._gui.ensure_visible():
                 return SendResult(ok=False, detail="微信窗口不可见", retryable=True)
             self._open_sticker_panel()
-            shot = self._grab_window()
-            from nexus_channel_wechat.sticker_panel import choose_cell
-
-            match = choose_cell(
-                shot, [(entry.md5, entry.fingerprint) for entry in self._stickers], md5
-            )
-        except Exception as exc:
-            LOGGER.warning("表情面板处理异常：%s", exc)
-            return SendResult(ok=False, detail=f"面板异常：{exc}", retryable=True)
-        finally:
-            self._close_sticker_panel()
-
-        if match is None:
-            # 认不准就不发：发错一个表情比少发一个难解释得多。
-            return SendResult(ok=False, detail="panel_match_uncertain", declined=True)
-
-        if self._config.sticker_dry_run:
-            LOGGER.warning(
-                "表情 dry-run：本会点击 cell=(%d,%d) score=%.3f margin=%.3f md5=%s（未发送）",
-                match.col,
-                match.row,
-                match.score,
-                match.margin,
-                md5[:8],
-            )
-            return SendResult(
-                ok=False, detail=f"dry_run cell=({match.row},{match.col})", declined=True
-            )
-
-        try:
-            self._open_sticker_panel()
-            # 面板刚开时的布局与校验时一致；再抓一次确认坐标没变。
-            shot = self._grab_window()
-            from nexus_channel_wechat.sticker_panel import choose_cell
-
-            again = choose_cell(
-                shot, [(entry.md5, entry.fingerprint) for entry in self._stickers], md5
-            )
+            opened = True
+            match = choose_cell(self._grab_window(), catalog, md5)
+            if match is None:
+                # 认不准就不发：发错一个表情比少发一个难解释得多。
+                return SendResult(ok=False, detail="panel_match_uncertain", declined=True)
+            # 点之前再抓一次：面板展开动画会让坐标漂移。
+            again = choose_cell(self._grab_window(), catalog, md5)
             if again is None or (again.x, again.y) != (match.x, match.y):
                 return SendResult(ok=False, detail="panel_moved", declined=True)
             self._click(match.x, match.y)
+            # 微信点表情即发、面板随之收起；**不要再点按钮**，那会把面板又打开。
+            opened = False
         except Exception as exc:
             # 已经点过就说不清了：绝不重试。
-            return SendResult(ok=False, detail=f"点击异常：{exc}", retryable=False)
+            LOGGER.error("表情发送异常：%s", exc)
+            return SendResult(ok=False, detail=f"表情发送异常：{exc}", retryable=False)
         finally:
+            if opened:
+                self._close_sticker_panel()
             self._restore_foreground()
 
         self.sent += 1
@@ -313,24 +303,24 @@ class UiaSender:
         time.sleep(self._jitter.uniform(0.6, 0.9))
 
     def _close_sticker_panel(self) -> None:
-        """Esc 收起面板。失败只记日志：面板开着不影响"这条没发"。"""
+        """把面板收起来：**点同一个按钮切换**，绝不发全局按键。
+
+        2026-11-09 真机事故：原先用 ``keybd_event`` 连按两次 Esc 收面板，
+        那两下是**发给当前前台窗口**的——用户的微信主窗口因此被关掉。
+        按钮就在我们自己刚点开的位置，再点一次即可收起，且不会波及别的窗口。
+        """
+        from nexus_channel_wechat.sticker_panel import SMILEY_BUTTON
+
         try:
-            for _ in range(2):
-                self._press_escape()
-                time.sleep(0.3)
+            if self._gui is None:
+                return
+            self._click(*SMILEY_BUTTON)
+            time.sleep(0.4)
         except Exception as exc:
             LOGGER.debug("收起表情面板失败：%s", exc)
 
     def _click(self, rel_x: int, rel_y: int) -> None:
         self._gui._input.send_input_click(self._gui.origin_x + rel_x, self._gui.origin_y + rel_y)
-
-    @staticmethod
-    def _press_escape() -> None:
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        user32.keybd_event(0x1B, 0, 0, 0)
-        user32.keybd_event(0x1B, 0, 2, 0)
 
     def _send_text(self, chat_id: str, text: str) -> SendResult:
         started = time.time()

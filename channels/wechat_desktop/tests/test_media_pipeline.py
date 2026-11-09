@@ -1648,7 +1648,7 @@ def test_voice_that_replies_to_something_keeps_both_facts() -> None:
     )(raw)
 
     texts = [part.get("text") for part in event["content_parts"]]
-    assert texts[0] == "[语音（已转成文字）] 你今晚吃了什么"
+    assert texts[0] == "[你听到的语音] 你今晚吃了什么"
     assert any("在回复某条消息" in (item or "") for item in texts)
 
 
@@ -1673,6 +1673,6 @@ def test_quoted_voice_transcript_is_appended_not_replacing_the_message() -> None
 
     texts = [part.get("text") for part in event["content_parts"]]
     assert texts == [
-        "[语音（已转成文字）] 我这边刚开完会",
+        "[你听到的语音] 我这边刚开完会",
         "[对方引用的那条语音说的是] 晚上一起吃饭吗",
     ]

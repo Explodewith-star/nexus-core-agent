@@ -175,9 +175,10 @@ class ImageEventMapper:
             )
             return event
         if text:
-            # 标记必须说清「文字就是内容」：实测她收到 `[语音] 你今晚吃了什么？`
-            # 之后回的是"语音我这边还是没声儿"——把 `[语音]` 当成了"一段听不到的音频"。
-            event["content_parts"] = [{"type": "text", "text": f"[语音（已转成文字）] {text}"}]
+            # 标记从"你听到的"写起：写成"已转成文字"时，模型会理解成
+            # "别人替我转了文字、但我没听到"，于是回「我真听不到、你打字吧」——
+            # 连续两次真机实测都这样（见方案 §46）。文字就是她听到的内容。
+            event["content_parts"] = [{"type": "text", "text": f"[你听到的语音] {text}"}]
         return event
 
     @staticmethod

@@ -50,6 +50,20 @@ def test_direct_chat_rules_prefer_short_natural_replies() -> None:
     assert "连环追问" in DIRECT_RULES
 
 
+def test_rules_treat_a_transcript_as_heard_speech() -> None:
+    """回归 2026-11-09 真机：转写成功了她却回「我真听不到，你打字吧」。
+
+    语音进来时已经是文字，模型按"我是语言模型"推断自己没耳朵——必须显式写成
+    约束：拿到文字就等于听见了，不能说听不到/让对方打字。
+    """
+    for rules in (GROUP_RULES, DIRECT_RULES):
+        assert "那就等于你听见了" in rules
+        assert "我听不到声音" in rules
+        assert "你打字说" in rules
+        # 真的什么都没拿到时仍要允许她说明——不能一刀切成"永远说看得见"。
+        assert "才可以说看不到/听不到" in rules
+
+
 def test_chat_rules_avoid_routine_terminal_periods_but_keep_tone_marks() -> None:
     for rules in (GROUP_RULES, DIRECT_RULES):
         assert "短句和普通陈述句不要以句号" in rules
