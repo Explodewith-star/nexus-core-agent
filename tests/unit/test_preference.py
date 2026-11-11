@@ -29,6 +29,7 @@ from nexus.modules.conversation.domain.preference import (
     render_hint,
     render_static,
 )
+from nexus.modules.conversation.infrastructure.preference import MATCHER_TOPIC_BUDGET
 from nexus.shared.domain.errors import InvalidValueError
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -208,6 +209,20 @@ class TestSeedFile:
                 )
                 # 单字 topic 对 embedding 没有区分度（"吃" vs "吃火锅"）
                 assert len(topic) >= 2, f"{entry['id']} 的 topic「{topic}」太短"
+
+    def test_seed_topics_fit_the_matcher_budget(self) -> None:
+        """种子 topic 总数不能超过打分器的输入上限。
+
+        **超了会被静默截断**：`EmbeddingPreferenceMatcher` 按偏好顺序扁平化后
+        只取前 `MATCHER_TOPIC_BUDGET` 个，排在后面的偏好整条不参与打分。
+        2026-11-11 加 `pets` 时实测踩到（53 > 40），pets 只剩前 8 个 topic 生效，
+        日志一声不响，现象只是"这个偏好好像不太灵"。
+        """
+        payload = self.payload()
+        total = sum(len(entry.get("topics") or ()) for entry in payload["likes"])
+        assert total <= MATCHER_TOPIC_BUDGET, (
+            f"种子 topic 共 {total} 个，超过打分器上限 {MATCHER_TOPIC_BUDGET} 会被静默截断"
+        )
 
     def test_dislikes_use_literal_patterns_not_topics(self) -> None:
         """厌恶项必须走字面匹配。

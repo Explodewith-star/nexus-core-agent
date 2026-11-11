@@ -31,6 +31,21 @@ from nexus.shared.application.embedding import EmbeddingRequest, IEmbeddingProvi
 
 LOGGER = structlog.get_logger(__name__)
 
+#: 一次打分里最多携带多少个 topic。
+#:
+#: **这是成本上限，也是静默丢功能的危险点**：扁平化后按偏好顺序截断，
+#: 排在后面的偏好会整条不参与打分。2026-11-11 加 `pets` 时实测踩到：
+#: 种子 topic 总数 53 > 40，pets 只剩前 8 个 topic 生效，而日志里一声不响，
+#: 现象只是“这个偏好好像不太灵”。
+#:
+#: 取 64 而不是 40 的理由：**topic 串是常量**，`CachingEmbeddingProvider`
+#: 的 LRU 命中之后边际成本近似为零（冷启动那一次多几十条短文本，可忽略）。
+#: 真正要防的是"打包一个几百条的词表进去"，所以仍保留上限 + 告警。
+#:
+#: `tests/unit/test_preference.py` 有一条用例钉住"种子文件的总数不能超过
+#: 这个上限"。扩偏好之前先看它。
+MATCHER_TOPIC_BUDGET = 64
+
 
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
     """余弦相似度。维度不一致时返回 0（宁可沉默，不要炸链路）。"""
@@ -47,7 +62,9 @@ def cosine(left: Sequence[float], right: Sequence[float]) -> float:
 class EmbeddingPreferenceMatcher:
     """对每条偏好单独算相似度，返回 ``{pref_id: score}``。"""
 
-    def __init__(self, provider: IEmbeddingProvider, *, max_topics: int = 40) -> None:
+    def __init__(
+        self, provider: IEmbeddingProvider, *, max_topics: int = MATCHER_TOPIC_BUDGET
+    ) -> None:
         if max_topics <= 0:
             raise ValueError("max_topics 必须为正")
         self._provider = provider
@@ -70,15 +87,25 @@ class EmbeddingPreferenceMatcher:
 
         # 扁平化：[(pref_id, topic), ...]，同时守住总输入上限。
         flattened: list[tuple[str, str]] = []
+        configured = 0
         for pref_id, topics in groups.items():
             for topic in topics:
                 cleaned = (topic or "").strip()
-                if cleaned:
+                if not cleaned:
+                    continue
+                configured += 1
+                if len(flattened) < self._max_topics:
                     flattened.append((pref_id, cleaned))
-                if len(flattened) >= self._max_topics:
-                    break
-            if len(flattened) >= self._max_topics:
-                break
+        if configured > len(flattened):
+            # **绝不静默截断**：排在后面的偏好会整条失效，症状是"这个偏好不灵"，
+            # 而排查方向会跑到阈值和模型上去。
+            LOGGER.warning(
+                "preference.topics_truncated",
+                configured=configured,
+                used=len(flattened),
+                max_topics=self._max_topics,
+                consequence="排在后面的偏好不参与打分，等于没配",
+            )
         if not flattened:
             return tuple(scores_by_text)
 
