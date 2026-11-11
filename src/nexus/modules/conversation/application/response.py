@@ -69,6 +69,15 @@ class ResponseContext:
     capabilities: ChannelCapabilities | None = None
     memory_source_fence_required: bool = False
     memory_source_refs: tuple[str, ...] = ()
+    quote: bool = False
+    """是否要用微信"引用某条消息"的形式发这条回复。"""
+    quote_target_text: str = ""
+    """被引用的那条消息的原文。
+
+    为什么由平台下发而不是让通道去库里查：微信的 ``local_id`` 跨分片不唯一，
+    同一个号可能对应另一条消息（实测本账号有一万多组同号行）。通道按它去反查，
+    最坏的结果是引用了错误的那一条。平台手里本来就有这条消息的正文。
+    """
 
 
 def build_idempotency_key(*, conversation_id: str, reply_to_message_id: str, text: str) -> str:
@@ -114,6 +123,11 @@ def build_response(
             "memory_source_fence_required": True,
             "memory_source_refs": list(context.memory_source_refs),
         }
+    if context.quote:
+        # 引用需要"引用哪一条"的原文：微信只能按屏幕上那行字定位消息。
+        target = (context.quote_target_text or "").strip()
+        if target:
+            payload.setdefault("ext", {})["quote_target_text"] = target[:200]
 
     if not outcome.sendable:
         payload["action"] = "no_reply"
@@ -132,7 +146,7 @@ def build_response(
         raise ValueError("sendable 成立时 draft 必须存在")
 
     payload["action"] = "reply"
-    payload["reply_to"] = {"message_id": outcome.decision.message_id, "quote": False}
+    payload["reply_to"] = {"message_id": outcome.decision.message_id, "quote": context.quote}
 
     negotiation = _negotiate(context, draft.text)
     if negotiation is not None and not negotiation.feasible:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from nexus.modules.conversation.application.nudge import NUDGE_DECLINES, NUDGE_REPLIES
 from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
 from nexus.shared.application.llm import (
     LlmCallError,
@@ -21,6 +22,25 @@ class FakeLlm:
         return self.outcome
 
 
+class QueueLlm:
+    """按顺序返回多个结果：用来验证「第一次不合格、第二次合格」。"""
+
+    def __init__(self, *outcomes: LlmResponse | Exception) -> None:
+        self.outcomes = list(outcomes)
+        self.requests: list[LlmRequest] = []
+
+    async def complete(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _reply(text: str) -> LlmResponse:
+    return LlmResponse(text=text, model="deepseek-flash", usage=LlmUsage())
+
+
 async def test_nudge_expression_generates_bounded_text() -> None:
     llm = FakeLlm(
         LlmResponse(text="别急，我在看你刚那句呢", model="deepseek-flash", usage=LlmUsage())
@@ -33,6 +53,7 @@ async def test_nudge_expression_generates_bounded_text() -> None:
 
 
 async def test_nudge_expression_rejects_disallowed_or_long_text() -> None:
+    """两次都不合格才落兜底；兜底必须是池子里的一句，不是固定台词。"""
     llm = FakeLlm(
         LlmResponse(
             text="这个要收费哦，先发红包再说吧，另外你刚才那句我晚点回你可以吗",
@@ -41,25 +62,72 @@ async def test_nudge_expression_rejects_disallowed_or_long_text() -> None:
         )
     )
     generator = NudgeExpressionGenerator(llm, model="deepseek-flash")
-    result = await generator.express(history="对方: 在吗", persona="鲸鱼")
+    result = await generator.express(history="对方: 在吗", persona="鲸鱼", seed="m1")
+    # 一次不合格会重试一次，所以是两次调用
+    assert len(llm.requests) == 2
     assert result.status == "validation_fallback"
-    assert result.text == "嗯，我在听。"
+    assert result.text in NUDGE_REPLIES
+    assert "嗯，我在听。" not in result.text
+
+
+async def test_nudge_expression_retries_once_and_recovers() -> None:
+    """第一次写太长被拒，第二次收紧了就采用——而不是直接发兜底句。"""
+    llm = QueueLlm(
+        _reply("对方刚才那一下拍得我有点想笑，不过我得说最近这几天我都挺忙的，可能没法一直陪你"),
+        _reply("嗯，被我逮到了"),
+    )
+    generator = NudgeExpressionGenerator(llm, model="deepseek-flash")
+
+    result = await generator.express(history="对方: 在吗", persona="鲸鱼")
+
+    assert len(llm.requests) == 2
+    assert result.status == "generated"
+    assert result.text == "嗯，被我逮到了"
 
 
 async def test_nudge_expression_handles_provider_failure() -> None:
+    """上游失败不重试（重试也大概率一样），直接落池子。"""
     llm = FakeLlm(LlmCallError("timeout", retryable=True))
     generator = NudgeExpressionGenerator(llm, model="deepseek-flash")
-    result = await generator.express(history="对方: 你在吗", persona="鲸鱼")
+    result = await generator.express(history="对方: 你在吗", persona="鲸鱼", seed="m2")
+    assert len(llm.requests) == 1
     assert result.status == "provider_fallback"
-    assert result.text == "嗯，我在听。"
+    assert result.text in NUDGE_REPLIES
+
+
+async def test_nudge_expression_decline_uses_decline_pool() -> None:
+    """被拍太多次时的兜底不能是「我在这儿呢」——那是正常回应的语气。"""
+    llm = FakeLlm(_reply("这个要收费哦，先发红包再说吧，另外你刚才那句我晚点回你可以吗"))
+    generator = NudgeExpressionGenerator(llm, model="deepseek-flash")
+
+    result = await generator.express(history="对方: 在吗", persona="鲸鱼", seed="m3", declined=True)
+
+    assert result.status == "validation_fallback"
+    assert result.text in NUDGE_DECLINES
+
+
+async def test_nudge_expression_fallback_is_stable_per_message_and_varies() -> None:
+    """同一条拍一拍永远同一句（可复现），不同消息之间会分散。"""
+    llm = FakeLlm(_reply(""))
+    generator = NudgeExpressionGenerator(llm, model="deepseek-flash")
+
+    first = await generator.express(history="对方: 在吗", persona="鲸鱼", seed="msg-a")
+    again = await generator.express(history="对方: 在吗", persona="鲸鱼", seed="msg-a")
+    others = {
+        (await generator.express(history="对方: 在吗", persona="鲸鱼", seed=f"msg-{index}")).text
+        for index in range(10)
+    }
+
+    assert first.text == again.text
+    assert len(others) > 1
 
 
 async def test_nudge_expression_uses_no_context_fallback() -> None:
-    llm = FakeLlm(LlmResponse(text="unused", model="deepseek-flash", usage=LlmUsage()))
+    llm = FakeLlm(_reply("unused"))
     generator = NudgeExpressionGenerator(llm, model="deepseek-flash")
-    result = await generator.express(history="   ", persona="鲸鱼")
+    result = await generator.express(history="   ", persona="鲸鱼", seed="m4")
     assert result.status == "no_context"
-    assert result.text == "嗯，怎么啦？"
+    assert result.text in NUDGE_REPLIES
     assert llm.requests == []
 
 
@@ -82,8 +150,22 @@ async def test_nudge_expression_redacts_persona_and_rejects_sensitive_output() -
     llm = FakeLlm(LlmResponse(text=f"你刚提到 {email}", model="deepseek-flash", usage=LlmUsage()))
     generator = NudgeExpressionGenerator(llm, model="deepseek-flash")
 
-    result = await generator.express(history="对方：在吗", persona=f"鲸鱼，邮箱 {email}")
+    result = await generator.express(history="对方：在吗", persona=f"鲸鱼，邮箱 {email}", seed="m5")
 
     assert email not in llm.requests[0].messages[0].content
     assert result.status == "validation_fallback"
     assert email not in result.text
+
+
+def test_both_fallback_pools_stay_dehumanized_and_free_of_money() -> None:
+    """兜底句会被最频繁地看到，所以模板池的两条红线在这里守一次。"""
+    banned = ("收费", "付费", "打钱", "红包", "转账", "付款", "支付", "¥", "￥", "$")
+    for pool in (NUDGE_REPLIES, NUDGE_DECLINES):
+        assert pool
+        for line in pool:
+            assert 0 < len(line) <= 32
+            assert not any(word in line for word in banned)
+            # 不许自我介绍成程序/助手
+            assert "助手" not in line
+            assert "AI" not in line
+            assert "模型" not in line

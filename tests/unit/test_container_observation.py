@@ -90,6 +90,11 @@ async def test_composition_root_observes_each_model_purpose_without_external_sdk
             claim_check_enabled=True,
             forget_gate_enabled=True,
             preference_enabled=False,
+            # 这两项默认是关的（要单独灰度）。本用例断言的是"装配后每个用途都带
+            # tracer"，所以必须显式打开它们——否则用例会跟着本地环境变量飘，
+            # 在干净环境里少两个 purpose 而在开发机上又变绿。
+            episode_memory_enabled=True,
+            contextual_nudge_enabled=True,
         ),
         llm=raw,
     )
@@ -103,6 +108,10 @@ async def test_composition_root_observes_each_model_purpose_without_external_sdk
                 "forget_intent",
                 "reflection",
                 "admin_intent",
+                # 拍一拍的模板表达（W6 引入，旧断言漏了这一条）。
+                "nudge_expression",
+                # 回复前的共情评估（默认开启）：每条消息多一次短调用。
+                "empathy",
             ]
         )
         assert container.auto_reply_worker is not None

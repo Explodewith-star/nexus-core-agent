@@ -41,7 +41,7 @@ from nexus_channel_wechat.response_preflight import (
     SourcePreflightRejectedError,
     SourcePreflightUnavailableError,
 )
-from nexus_channel_wechat.sender import OutboundSender
+from nexus_channel_wechat.sender import OutboundSender, visible_text
 
 LOGGER = logging.getLogger("nexus.channel.wechat.consumer")
 
@@ -269,6 +269,14 @@ class ResponseConsumer:
         # 文字在前、表情在后：一条"文字 + 表情"的回复里，表情是收尾的那个动作。
         jobs: list[tuple[str, str]] = [(("text"), text) for text in texts]
         jobs += [("sticker", md5) for md5 in stickers]
+        # 引用只在**第一段文字**上生效：微信的引用是"带着那张卡片发一条"，
+        # 分条时把它挂在第一条上最符合阅读顺序，后续几条就是接着说。
+        quote_text = ""
+        quote_target_id, quote_target_text = _quote_target(payload)
+        if quote_target_id:
+            quote_text = quote_target_text or self._sender.quote_target(quote_target_id)
+            if not quote_text:
+                LOGGER.info("引用目标取不到，改普通发送：message_id=%s", quote_target_id)
         for index, (kind, value) in enumerate(jobs):
             part_key = f"{response_id}#{index}" if response_id else ""
             if part_key and self._was_sent(part_key):
@@ -321,11 +329,18 @@ class ResponseConsumer:
                 self._ack(entry_id)
                 return ConsumeStats(read=1, skipped=1)
 
-            result = (
-                self._sender.send_text(str(conversation_id), value)
-                if kind == "text"
-                else self._sender.send_sticker(str(conversation_id), value)
-            )
+            if kind == "text" and index == 0 and quote_text:
+                result = self._sender.send_quote(str(conversation_id), value, quote_text)
+                if not result.ok and result.retryable and not result.skipped:
+                    # 引用是个增强项：找不到目标 / 菜单没弹出来，就老老实实普通发。
+                    # **只有"确定没发出去"才会走到这里**（_judge 把"已操作发送"
+                    # 判成不可重试），所以退回重发不会发两遍。
+                    LOGGER.warning("引用发送失败，退回普通发送：%s", result.detail)
+                    result = self._sender.send_text(str(conversation_id), value)
+            elif kind == "text":
+                result = self._sender.send_text(str(conversation_id), value)
+            else:
+                result = self._sender.send_sticker(str(conversation_id), value)
             if result.declined:
                 # 主动放弃（表情没启用 / 面板上认不准）。既不算失败也不算待重试，
                 # 但**必须留痕**：否则"她为什么没发表情"永远查不到。
@@ -534,6 +549,24 @@ def _extract_texts(payload: dict[str, Any]) -> list[str]:
 #: 不新增契约字段：契约里 ``OutboundPart.image.media_ref`` 本来就是自由字符串，
 #: 而通道要的是"哪张表情"，不是"一个上传过的媒体引用"。
 STICKER_PREFIX = "sticker:"
+
+
+def _quote_target(payload: dict[str, Any]) -> tuple[str, str]:
+    """平台要求"引用某条消息回复"时返回 ``(message_id, 原文)``；否则两个空串。
+
+    引用是**平台决定的**（它知道这句话在接哪条），通道只负责执行。
+    原文优先用平台下发的 ``ext.quote_target_text``：按 ``local_id`` 反查在跨分片
+    时会撞上同号异消息。
+    """
+    reply_to = payload.get("reply_to")
+    if not isinstance(reply_to, dict) or reply_to.get("quote") is not True:
+        return "", ""
+    message_id = reply_to.get("message_id")
+    if not isinstance(message_id, str):
+        return "", ""
+    ext = payload.get("ext")
+    raw = ext.get("quote_target_text") if isinstance(ext, dict) else None
+    return message_id, visible_text(raw) if isinstance(raw, str) else ""
 
 
 def _extract_stickers(payload: dict[str, Any]) -> list[str]:

@@ -207,14 +207,17 @@ async def test_unknown_cost_is_not_reported_as_free(db: sqlite3.Connection) -> N
 async def test_provider_costs_are_separate_and_keep_unknown_values_explicit(
     db: sqlite3.Connection,
 ) -> None:
+    # **不能用固定的 NOW**：`provider_call_stats` 按 `days` 开窗，写死成某个日期
+    # 之后用例会随真实时间流逝变成"一条都查不到"（2026-11-11 就踩到了）。
+    recent = datetime.now(UTC).replace(microsecond=0).isoformat()
     db.executemany(
         "INSERT INTO llm_calls VALUES ('t1', ?, ?, ?, ?, ?)",
         [
-            ("reply_generation", "succeeded", NOW.isoformat(), 2, 12_500),
-            ("embedding", "succeeded", NOW.isoformat(), 2, None),
-            ("rerank", "succeeded", NOW.isoformat(), 3, None),
-            ("memory_extraction", "failed", NOW.isoformat(), None, None),
-            ("reflection", "started", NOW.isoformat(), None, None),
+            ("reply_generation", "succeeded", recent, 2, 12_500),
+            ("embedding", "succeeded", recent, 2, None),
+            ("rerank", "succeeded", recent, 3, None),
+            ("memory_extraction", "failed", recent, None, None),
+            ("reflection", "started", recent, None, None),
         ],
     )
     db.commit()

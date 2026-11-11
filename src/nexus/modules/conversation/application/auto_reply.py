@@ -50,7 +50,7 @@ from nexus.modules.conversation.application.episode_memory import (
 )
 from nexus.modules.conversation.application.images import image_failure, image_refs, load_images
 from nexus.modules.conversation.application.mind import ReflectionRunner
-from nexus.modules.conversation.application.nudge import NudgeResponder
+from nexus.modules.conversation.application.nudge import NudgeResponder, NudgeVerdict
 from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
 from nexus.modules.conversation.application.ports import (
     CommitmentMemoryManager,
@@ -1971,7 +1971,12 @@ class AutoReplyWorker:
                 conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
             )
             expression = await self._nudge_expression.express(
-                history=transcript, persona=self._config.persona
+                history=transcript,
+                persona=self._config.persona,
+                # 种子只影响兜底模板的选择：同一条拍一拍永远得到同一句，
+                # 不同人的拍尽量不同（上一版两条拍一拍发出了逐字相同的句子）。
+                seed=item.message_id,
+                declined=decision.verdict is NudgeVerdict.DECLINE,
             )
             expression_text = expression.text
             structlog.get_logger(__name__).info(

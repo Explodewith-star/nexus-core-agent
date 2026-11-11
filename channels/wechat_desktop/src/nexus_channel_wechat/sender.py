@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -35,6 +36,21 @@ LOGGER = logging.getLogger("nexus.channel.wechat.sender")
 
 #: 微信「文件传输助手」没有 wxid 映射，按会话名直接搜索
 _FILE_HELPER_IDS = frozenset({"filehelper", "文件传输助手"})
+
+#: 群聊里别人的消息在库里带 ``wxid_xxx:\n`` 前缀，屏幕上显示时没有它。
+_GROUP_BODY_PREFIX = re.compile(r"^[A-Za-z0-9_.@-]{3,}:\n")
+
+
+def visible_text(content: str) -> str:
+    """把库里那条 ``content`` 还原成**屏幕上显示的字**。
+
+    取不到可靠文本就返回空串（调用方退回普通发送）：图片/表情/引用/卡片在库里
+    是 XML，屏幕上却是缩略图，拿 XML 去按文字找行只会白跑一趟。
+    """
+    text = _GROUP_BODY_PREFIX.sub("", content or "", count=1).strip()
+    if not text or text.startswith("<"):
+        return ""
+    return text[:200]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -68,6 +84,10 @@ class OutboundSender(Protocol):
 
     def send_sticker(self, conversation_id: str, md5: str) -> SendResult: ...
 
+    def send_quote(self, conversation_id: str, text: str, target_text: str) -> SendResult: ...
+
+    def quote_target(self, message_id: str) -> str: ...
+
 
 class DrySender:
     """只记录，不触碰微信。"""
@@ -79,6 +99,19 @@ class DrySender:
     def send_sticker(self, conversation_id: str, md5: str) -> SendResult:
         LOGGER.info("[dry] -> %s: [表情 %s]", conversation_id, md5[:8])
         return SendResult(ok=True, detail="dry-run", dry_run=True)
+
+    def send_quote(self, conversation_id: str, text: str, target_text: str) -> SendResult:
+        LOGGER.info(
+            "[dry] 引用 %r -> %s: %s",
+            target_text[:12],
+            conversation_id,
+            text.replace("\n", " ⏎ "),
+        )
+        return SendResult(ok=True, detail="dry-run", dry_run=True)
+
+    def quote_target(self, message_id: str) -> str:
+        # dry 模式读不到微信库，也就无法按文字定位；返回空串等于"不引用"。
+        return ""
 
 
 class UiaSender:
@@ -205,6 +238,36 @@ class UiaSender:
         with self._lock:
             return self._send_sticker(conversation_id, str(md5 or "").strip().lower())
 
+    def send_quote(self, conversation_id: str, text: str, target_text: str) -> SendResult:
+        with self._lock:
+            return self._send_quote(
+                conversation_id,
+                str(text or "").strip(),
+                str(target_text or "").strip(),
+            )
+
+    def quote_target(self, message_id: str) -> str:
+        """把一条入站消息的**屏幕上那行字**取出来，供 UIA 按文字定位。
+
+        为什么按文字而不是按消息对象：微信的引用菜单是右键某条**已渲染的**消息，
+        vendor 只能按可见文本找行（``_find_message_row_by_text``）。
+
+        取不到就返回空串，调用方退回普通发送。**安全方向是"少引一次"，
+        不是"引错人"**——群里引用错一条比不引用糟得多。
+
+        只接受纯文本：图片/表情/语音/卡片在库里的 content 是 XML 或引用结构，
+        屏幕上显示的是缩略图，拿它去匹配只会白跑一趟。
+        """
+        chat_id, _, tail = message_id.rpartition(":")
+        if not chat_id or not tail.isdigit() or self._db is None:
+            return ""
+        try:
+            row = self._db.get_message_row(chat_id, int(tail))
+        except Exception as exc:
+            LOGGER.warning("引用定位失败：%s", type(exc).__name__)
+            return ""
+        return visible_text(str((row or {}).get("content") or ""))
+
     def _send_sticker(self, chat_id: str, md5: str) -> SendResult:
         """从表情面板点一张收藏表情。
 
@@ -257,7 +320,11 @@ class UiaSender:
         match = None
         opened = False
         try:
-            if not self._gui.ensure_visible():
+            # **表情路径必须 keep_topmost=False**。``ensure_visible`` 默认把微信设成
+            # HWND_TOPMOST，而 2026-11-10 真机实测：窗口处于 TOPMOST 时右侧聊天区的
+            # 点击（哪怕走 wx_click）也不生效，取消置顶后立刻恢复正常。
+            # 文字走 UIA 不受影响，所以只有这一条路径需要放宽置顶。
+            if not self._gui.ensure_visible(keep_topmost=False):
                 return SendResult(ok=False, detail="微信窗口不可见", retryable=True)
             self._open_sticker_panel()
             opened = True
@@ -295,11 +362,17 @@ class UiaSender:
         return self._gui._grab_screen(box)
 
     def _open_sticker_panel(self) -> None:
-        from nexus_channel_wechat.sticker_panel import FAVORITES_TAB, SMILEY_BUTTON
+        from nexus_channel_wechat.sticker_panel import (
+            FAVORITES_TAB,
+            SMILEY_BUTTON,
+            panel_point,
+        )
 
-        self._click(*SMILEY_BUTTON)
+        # 坐标是按 960 高量的，实际窗口高度不同时必须换算（实测 1154）。
+        height = self._gui.render_h
+        self._click(*panel_point(SMILEY_BUTTON, height))
         time.sleep(self._jitter.uniform(0.8, 1.2))
-        self._click(*FAVORITES_TAB)
+        self._click(*panel_point(FAVORITES_TAB, height))
         time.sleep(self._jitter.uniform(0.6, 0.9))
 
     def _close_sticker_panel(self) -> None:
@@ -309,18 +382,28 @@ class UiaSender:
         那两下是**发给当前前台窗口**的——用户的微信主窗口因此被关掉。
         按钮就在我们自己刚点开的位置，再点一次即可收起，且不会波及别的窗口。
         """
-        from nexus_channel_wechat.sticker_panel import SMILEY_BUTTON
+        from nexus_channel_wechat.sticker_panel import SMILEY_BUTTON, panel_point
 
         try:
             if self._gui is None:
                 return
-            self._click(*SMILEY_BUTTON)
+            self._click(*panel_point(SMILEY_BUTTON, self._gui.render_h))
             time.sleep(0.4)
         except Exception as exc:
             LOGGER.debug("收起表情面板失败：%s", exc)
 
     def _click(self, rel_x: int, rel_y: int) -> None:
-        self._gui._input.send_input_click(self._gui.origin_x + rel_x, self._gui.origin_y + rel_y)
+        """点渲染窗口内的相对坐标。**必须走 ``wx_click``**。
+
+        微信渲染子窗口 ``MMUIRenderSubWindowHW`` 带 ``WS_EX_TRANSPARENT``，
+        ``WindowFromPoint`` 命中的是 Qt 主窗口而不是渲染层，直接用
+        ``send_input_click`` 会**穿透**过去。2026-11-10 真机实测：
+        同一套坐标点左侧会话列表、「更多」按钮（都有 UIA 元素）能生效，
+        点右侧聊天区的表情按钮完全没反应——连 hover 变色都没有，
+        8 个收藏表情全部 ``panel_not_confident``。``wx_click`` 会在点击前后
+        临时摘掉该样式，这是唯一可靠的路径。
+        """
+        self._gui.wx_click(self._gui.origin_x + rel_x, self._gui.origin_y + rel_y)
 
     def _send_text(self, chat_id: str, text: str) -> SendResult:
         started = time.time()
@@ -384,6 +467,75 @@ class UiaSender:
             LOGGER.warning("发送失败 → %s：%s（retryable=%s）", display, detail, retryable)
         return SendResult(ok=ok, detail=detail, retryable=retryable)
 
+    def _send_quote(self, chat_id: str, text: str, target_text: str) -> SendResult:
+        """引用一条已有消息再回复（微信右键 →「引用」）。
+
+        与普通文字走同一套护栏：全屏保护 / 目标会话校验 / 打字节奏 / 回读确认。
+        **失败可以退回普通发送**：除了"已操作发送但未确认"那种不确定态
+        （由 ``_judge`` 判成不可重试），其余失败都发生在回车之前。
+        """
+        started = time.time()
+        if not text or not target_text:
+            return SendResult(ok=False, detail="引用缺少正文或目标", retryable=True)
+
+        if self._config.skip_when_fullscreen:
+            safe, why = is_send_safe(skip_fullscreen=True)
+            if not safe:
+                LOGGER.info("本轮跳过发送：%s", why)
+                self.skipped += 1
+                return SendResult(ok=False, detail=why, skipped=True, retryable=True)
+
+        if self._gui is None:
+            return SendResult(ok=False, detail="发送后端未初始化", retryable=True)
+
+        display = self._resolve_display_name(chat_id)
+        if not display:
+            self.failed += 1
+            return SendResult(
+                ok=False, detail=f"无法解析会话显示名（chat_id={chat_id}）", retryable=True
+            )
+
+        if self._config.verify_target_chat:
+            ok_target, detail = self._ensure_target_chat(display)
+            if not ok_target:
+                LOGGER.error("拒绝引用发送 → %s：%s", display, detail)
+                self.failed += 1
+                return SendResult(ok=False, detail=f"目标会话校验失败：{detail}", retryable=True)
+
+        try:
+            self._type_delay(len(text))
+            if self._config.verify_target_chat:
+                ok_target, detail = self._ensure_target_chat(display)
+                if not ok_target:
+                    self.failed += 1
+                    LOGGER.error("打字等待后目标会话校验失败 → %s：%s", display, detail)
+                    return SendResult(
+                        ok=False, detail=f"目标会话校验失败：{detail}", retryable=True
+                    )
+            resp = self._gui.quote_msg_uia(
+                text,
+                who=display,
+                target_text=target_text,
+                verify=self._config.send_verify,
+            )
+        except Exception as exc:
+            LOGGER.error("引用发送异常 → %s：%s", display, exc)
+            self.failed += 1
+            # 异常时无法判断是否已点击，按"不确定"处理，绝不重试
+            return SendResult(ok=False, detail=f"异常：{exc}", retryable=False)
+        finally:
+            self._restore_foreground()
+
+        ok, detail, retryable = self._judge(resp)
+        elapsed = time.time() - started
+        if ok:
+            self.sent += 1
+            LOGGER.info("已引用发送 → %s（%.1fs）", display, elapsed)
+        else:
+            self.failed += 1
+            LOGGER.warning("引用发送失败 → %s：%s（retryable=%s）", display, detail, retryable)
+        return SendResult(ok=ok, detail=detail, retryable=retryable)
+
     # ------------------------------------------------------------------ 内部
     def _resolve_display_name(self, chat_id: str) -> str:
         """平台侧 ``conversation_id`` 是微信 ``chat_id``，发送接口要显示名。"""
@@ -424,6 +576,17 @@ class UiaSender:
             return False, f"UIA 不可用：{exc}"
         if uia is None:
             return False, "UIA 引擎不可用（无法确认目标会话）"
+
+        # **读当前会话之前必须先 ensure_window**。2026-11-10 真机日志里每次
+        # 发送都是「当前会话是「None」，切换到「X」」——于是每次都要重切会话，
+        # 而 open_chat 会去点会话列表，用户看到的就是鼠标反复戳同一行。
+        # 根因是窗口未激活时 chat_input 这个 EditControl 还没物化，Name 读不到。
+        # open_chat 内部第一步就是 ensure_window，所以"切完再读"反而读得到。
+        # 这里只激活窗口，不最小化任何窗口（那是 ensure_visible 的事）。
+        try:
+            uia.ensure_window(wake=False)
+        except Exception as exc:
+            LOGGER.debug("ensure_window 失败（继续尝试读当前会话）：%s", exc)
 
         try:
             current = uia.current_chat()

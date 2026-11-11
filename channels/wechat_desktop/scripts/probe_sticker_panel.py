@@ -29,6 +29,7 @@ from nexus_channel_wechat.sticker_panel import (
     FAVORITES_TAB,
     SMILEY_BUTTON,
     choose_cell,
+    panel_point,
 )
 from nexus_channel_wechat.stickers import build_catalog, load_labels
 
@@ -61,7 +62,10 @@ def main() -> int:
     if not uia or not uia.ensure_window(wake=True, timeout=20.0):
         print("微信窗口未就绪")
         return 2
-    if not gui.ensure_visible():
+    # **不能置顶**：窗口处于 HWND_TOPMOST 时，右侧聊天区（表情按钮所在）
+    # 的点击会失效（2026-11-10 实测，连 hover 变色都没有）；
+    # 收尾还要把被最小化的遮挡窗口还原。
+    if not gui.ensure_visible(keep_topmost=False):
         print("微信窗口不可见")
         return 2
 
@@ -86,13 +90,16 @@ def main() -> int:
     def click(rel: tuple[int, int]) -> None:
         gui._input.send_input_click(gui.origin_x + rel[0], gui.origin_y + rel[1])
 
+    # 坐标是按 960 高量的，实际窗口高度不同时必须换算（实测 1154）。
+    height = gui.render_h
     box = (gui.origin_x, gui.origin_y, gui.origin_x + gui.render_w, gui.origin_y + gui.render_h)
     marks = [(entry.md5, entry.fingerprint) for entry in catalog]
     report: list[str] = []
+    report.append(f"窗口 render={gui.render_w}x{gui.render_h}")
     try:
-        click(SMILEY_BUTTON)
+        click(panel_point(SMILEY_BUTTON, height))
         time.sleep(1.2)
-        click(FAVORITES_TAB)
+        click(panel_point(FAVORITES_TAB, height))
         time.sleep(1.0)
         shot = gui._grab_screen(box)
         if args.out is not None:
@@ -111,7 +118,9 @@ def main() -> int:
                 )
     finally:
         # 只点同一个按钮收起，绝不发全局按键（曾经那两下 Esc 关掉了用户的微信窗口）。
-        click(SMILEY_BUTTON)
+        click(panel_point(SMILEY_BUTTON, height))
+        # 还原被 ensure_visible 最小化的遮挡窗口，否则用户的前台程序会被一直吞掉。
+        gui.release_foreground()
     print("\n".join(report))
     print(f"\n目录 {len(catalog)} 个，能定位 {sum(1 for line in report if 'cell=' in line)} 个")
     return 0

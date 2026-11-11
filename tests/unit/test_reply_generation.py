@@ -531,3 +531,127 @@ async def test_suppressed_reply_never_carries_a_sticker() -> None:
 
     assert isinstance(result, Ok)
     assert result.value.sticker == ""
+
+
+# ------------------------------------------------------------------ 表情频次闸
+#
+# 2026-11-11 实测：55 条回复配了 22 张表情（40%），其中 14 张是同一张。
+# 提示词里写「十条里挑一条」完全无效，只能在代码里计数。
+
+
+def _sticker_reply(md5: str) -> str:
+    return json.dumps(
+        {"should_send": True, "reply": "行吧。", "sticker": md5[:8], "reason": "direct"}
+    )
+
+
+def gated_generator(llm: LlmProvider, *, gap: int = 3, window: int = 6) -> ReplyGenerator:
+    return ReplyGenerator(
+        llm,
+        FakeClock(),
+        ReplyGenerationConfig(
+            model="deepseek-flash",
+            sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"), ("1" * 32, "看戏")),
+            sticker_min_reply_gap=gap,
+            sticker_repeat_window=window,
+        ),
+    )
+
+
+async def test_sticker_is_not_selected_twice_in_a_row() -> None:
+    """模型连着两轮都想配同一张：第二次必须被闸掉，而不是发出去。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = gated_generator(llm)
+
+    first = await generator_instance.generate(command())
+    second = await generator_instance.generate(command())
+
+    assert isinstance(first, Ok) and first.value.sticker == STICKER_MD5
+    assert isinstance(second, Ok) and second.value.sticker == ""
+
+
+async def test_sticker_gap_opens_again_after_a_text_only_reply() -> None:
+    """间隔够了就重新允许：闸是"别刷屏"，不是"以后都别发"。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = gated_generator(llm, gap=1, window=1)
+
+    first = await generator_instance.generate(command())
+    blocked = await generator_instance.generate(command())
+    reopened = await generator_instance.generate(command())
+
+    assert isinstance(first, Ok) and first.value.sticker == STICKER_MD5
+    assert isinstance(blocked, Ok) and blocked.value.sticker == ""
+    assert isinstance(reopened, Ok) and reopened.value.sticker == STICKER_MD5
+
+
+async def test_sticker_repeat_window_blocks_the_same_one_without_a_gap_rule() -> None:
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = gated_generator(llm, gap=0, window=3)
+
+    first = await generator_instance.generate(command())
+    again = await generator_instance.generate(command())
+
+    assert isinstance(first, Ok) and first.value.sticker == STICKER_MD5
+    assert isinstance(again, Ok) and again.value.sticker == ""
+
+
+async def test_sticker_prompt_tells_her_which_ones_she_just_used() -> None:
+    """光给 id 等于没告知：提示词里要用**描述**点名"这几张别再用"。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = gated_generator(llm)
+
+    await generator_instance.generate(command())
+    await generator_instance.generate(command())
+
+    prompt = llm.requests[1].messages[-1].content
+    assert "最近配过" in prompt
+    assert "鲸鱼娘举问号" in prompt
+    assert "每三四条回复最多配一次" in prompt
+
+
+# ------------------------------------------------------------------ 引用回复
+
+
+def quote_generator(llm: LlmProvider, *, gap: int = 4) -> ReplyGenerator:
+    return ReplyGenerator(
+        llm,
+        FakeClock(),
+        ReplyGenerationConfig(model="deepseek-flash", quote_min_reply_gap=gap),
+    )
+
+
+def _quote_reply() -> str:
+    return json.dumps(
+        {"should_send": True, "reply": "那句我说错了。", "quote": True, "reason": "direct"}
+    )
+
+
+async def test_quote_flag_is_parsed_from_the_model_output() -> None:
+    result = await quote_generator(FakeLlm(_quote_reply())).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.quote is True
+
+
+async def test_quote_is_rate_limited_within_a_conversation() -> None:
+    """模型连着每条都想引用：按 gap 闸成"四条最多一次"。"""
+    generator_instance = quote_generator(FakeLlm(_quote_reply()), gap=2)
+
+    results = [await generator_instance.generate(command()) for _ in range(4)]
+    flags = [item.value.quote for item in results if isinstance(item, Ok)]
+
+    assert flags == [True, False, False, True]
+
+
+async def test_quote_instruction_is_only_offered_for_group_turns() -> None:
+    """私聊引用像在抬杠：一对一那一支根本不给这个字段。"""
+    group_llm = FakeLlm(_quote_reply())
+    direct_llm = FakeLlm(
+        json.dumps({"should_send": True, "reply": "好。", "reason": "direct_message"})
+    )
+
+    await quote_generator(group_llm).generate(command())
+    await quote_generator(direct_llm).generate(command(reason=ParticipationReason.DIRECT_MESSAGE))
+
+    assert '"quote"' in group_llm.requests[0].messages[-1].content
+    assert '"quote"' not in direct_llm.requests[0].messages[-1].content

@@ -37,6 +37,7 @@ from nexus.modules.conversation.application.claim_extraction import (
     ClaimExtractor,
     drop_claims,
 )
+from nexus.modules.conversation.application.empathy import EmpathyReader
 from nexus.modules.conversation.application.evidence import Downgrade, verify_claims
 from nexus.modules.conversation.application.mind import MindService
 from nexus.modules.conversation.application.ports import (
@@ -252,6 +253,7 @@ class ProduceResponseHandler:
         *,
         claim_extractor: ClaimExtractor | None = None,
         mind: MindService | None = None,
+        empathy: EmpathyReader | None = None,
         preferences: PreferenceService | None = None,
         access: AccessControl | None = None,
         social_enabled: bool = False,
@@ -267,6 +269,8 @@ class ProduceResponseHandler:
         self._preferences = preferences
         #: ``None`` = 没接入心智状态，回复与引入之前逐字节一致。
         self._mind = mind
+        #: ``None`` = 不做回复前的情绪评估（多一次模型调用）。
+        self._empathy = empathy
         self._access = access
         self._social_enabled = social_enabled
         self._developer_public = developer_public
@@ -540,6 +544,21 @@ class ProduceResponseHandler:
                         ),
                     )
 
+                # 回复前的共情评估（一次额外模型调用）。**失败无声**：
+                # 读不出来就不注入，主链路照常生成——宁可少一层共情，
+                # 也不能让人收不到回复。
+                empathy_text = ""
+                empathy_usage: LlmUsage | None = None
+                if self._empathy is not None and not command.forced_reply:
+                    read = await self._empathy.read(
+                        text=command.signal.text or "",
+                        context=command.recent_messages,
+                    )
+                    if read is not None:
+                        empathy_text = read.render()
+                        if read.usage.input_tokens or read.usage.output_tokens:
+                            empathy_usage = read.usage
+
                 verified = await verify_claims(
                     command.claims,
                     repository=uow.evidence,
@@ -572,7 +591,16 @@ class ProduceResponseHandler:
                     quota=command.quota,
                     addressed_to=command.addressed_to,
                     batch_size=command.batch_size,
-                    mind=snapshot.render() if snapshot is not None else "",
+                    # 「此刻的你」= 她自己的状态 + 她读到的对方情绪。两段都放在
+                    # 最前面：状态是"现在"，而记忆和历史都是"之前"。
+                    mind="\n".join(
+                        part
+                        for part in (
+                            snapshot.render() if snapshot is not None else "",
+                            empathy_text,
+                        )
+                        if part
+                    ),
                     partner=partner_context,
                     preference=command.preference,
                     extra_instruction="\n".join(
@@ -593,6 +621,16 @@ class ProduceResponseHandler:
                     return outcome
 
                 reply = outcome.value
+                # 共情评估也是一次真实模型调用，必须并进这一轮的成本：
+                # 不并的话 ``chat_actions.cost_micro_usd`` 会系统性低估。
+                if empathy_usage is not None and reply.draft is not None:
+                    reply = replace(
+                        reply,
+                        draft=replace(
+                            reply.draft,
+                            usage=_merge_usage(reply.draft.usage, empathy_usage),
+                        ),
+                    )
                 with observe_span(self._tracer, "conversation.verify"):
                     reply, extra_downgrades = await self._verify_extracted_claims(
                         command, reply, repository=uow.evidence
@@ -1260,6 +1298,9 @@ def _assemble(
             channel_type=command.channel_type,
             channel_instance_id=command.channel_instance_id,
             max_chars=command.max_chars,
+            # 引用只在群里成立：一对一发"引用"像在抬杠，而且没有歧义需要消除。
+            quote=bool(draft is not None and draft.quote and not command.signal.is_direct_message),
+            quote_target_text=command.signal.text or "",
             memory_source_fence_required=command.memory_source_fence_required,
             memory_source_refs=tuple(
                 dict.fromkeys(

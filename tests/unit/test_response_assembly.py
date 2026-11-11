@@ -103,6 +103,26 @@ def test_sendable_produces_reply_action() -> None:
     assert response.content_parts is not None
     assert response.content_parts[0].root.type == "text"
     assert response.content_parts[0].root.text == "先清日志再扩容。"
+    # 默认不引用：模型没要求时 reply_to.quote 必须是 false
+    assert response.reply_to.quote is False
+
+
+def test_quote_flag_reaches_the_contract() -> None:
+    """引用是协议里的 ``reply_to.quote``，不是正文的一部分。"""
+    response = build_response(
+        outcome=sendable_outcome(),
+        context=context(quote=True, quote_target_text="wxid_a1:\n这句是哪年说的"),
+        usage=USAGE,
+        latency_ms=42,
+    )
+
+    assert response.reply_to is not None
+    assert response.reply_to.quote is True
+    # 通道要按"屏幕上那行字"定位消息，所以原文随 ext 一起下发。
+    # 群聊前缀（wxid_xxx:\n）这里原样带着——剥掉它的是通道的 visible_text，
+    # 因为它才知道"屏幕上"到底长什么样。
+    assert response.ext is not None
+    assert response.ext["quote_target_text"] == "wxid_a1:\n这句是哪年说的"
 
 
 def test_fenced_sendable_response_marks_channel_preflight_required() -> None:

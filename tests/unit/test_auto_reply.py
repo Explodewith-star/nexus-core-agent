@@ -1502,7 +1502,9 @@ async def test_pat_merges_into_nearby_text_when_contextual_nudge_enabled() -> No
             return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
 
     class Expression:
-        async def express(self, *, history: str, persona: str) -> NudgeExpression:
+        async def express(
+            self, *, history: str, persona: str, seed: str = "", declined: bool = False
+        ) -> NudgeExpression:
             assert "你看下这个报错" in history
             return NudgeExpression(text="我看到了，接着说", status="generated")
 
@@ -1549,7 +1551,9 @@ async def test_pat_does_not_merge_text_across_another_speaker() -> None:
             return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
 
     class Expression:
-        async def express(self, *, history: str, persona: str) -> NudgeExpression:
+        async def express(
+            self, *, history: str, persona: str, seed: str = "", declined: bool = False
+        ) -> NudgeExpression:
             assert "你看下这个报错" not in history
             return NudgeExpression(text="嗯，我在听", status="generated")
 
@@ -1628,7 +1632,9 @@ async def test_contextual_nudge_only_covers_its_eligible_contiguous_turn(
             return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
 
     class Expression:
-        async def express(self, *, history: str, persona: str) -> NudgeExpression:
+        async def express(
+            self, *, history: str, persona: str, seed: str = "", declined: bool = False
+        ) -> NudgeExpression:
             return NudgeExpression(text="我听到了，接着说", status="generated")
 
     pat_at = NOW - timedelta(seconds=10)
@@ -1703,7 +1709,9 @@ async def test_pat_uses_contextual_expression_when_enabled() -> None:
             return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
 
     class Expression:
-        async def express(self, *, history: str, persona: str) -> NudgeExpression:
+        async def express(
+            self, *, history: str, persona: str, seed: str = "", declined: bool = False
+        ) -> NudgeExpression:
             assert "上一句" in history
             assert persona
             return NudgeExpression(text="看到了，我接着你刚才那句", status="generated")

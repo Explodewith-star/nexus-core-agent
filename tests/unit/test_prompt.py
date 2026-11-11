@@ -50,6 +50,26 @@ def test_direct_chat_rules_prefer_short_natural_replies() -> None:
     assert "连环追问" in DIRECT_RULES
 
 
+def test_human_texture_rules_are_present_in_both_scopes() -> None:
+    """人味纹理规则两条链路都要有。
+
+    2026-11-10 复盘 49 条真机回复：100% 是「描述 → 评价 → 反问」三段式、
+    长度几乎相等，「挺+X」出现 9 次，没有一次负面评价。用户的原话是
+    「别说我认我认的，像人机一样」——这条规则治的就是那个。
+    """
+    for rules in (GROUP_RULES, DIRECT_RULES):
+        # 长度分布必须写成次数约束；写成「可以短一点」等于没写。
+        assert "十次里至少四次只回半句或一个词" in rules
+        # 不许每条都以评价/反问收尾。
+        assert "不要每条都以评价或反问收尾" in rules
+        # 允许负面评价。
+        assert "一般就说「一般」" in rules
+        # 工程腔黑名单。
+        assert "不许说「我这边」" in rules
+        # 不许自证。
+        assert "不许解释、不许自证" in rules
+
+
 def test_rules_treat_a_transcript_as_heard_speech() -> None:
     """回归 2026-11-09 真机：转写成功了她却回「我真听不到，你打字吧」。
 

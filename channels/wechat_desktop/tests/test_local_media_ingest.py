@@ -226,7 +226,16 @@ def test_test_chat_must_also_be_in_media_allowlist(
     assert opened.call_args.kwargs["image_reader"] is None
 
 
-def test_platform_upload_http_error_has_actionable_code() -> None:
+def test_platform_upload_http_error_has_actionable_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """可操作的技术码不能丢，但也不该发给聊天对象。
+
+    2026-11-10 去人机味时把用户可见文案从
+    「图片上传被平台拒绝（HTTP 401），请检查平台媒体配置。」改成了口语——
+    那句话是写给维护者的。可操作性挪到日志：``code=image_upload_http_401``
+    必须还在，排查时照常能定位。
+    """
     response = httpx.Response(401, request=httpx.Request("POST", "http://test"))
     upload = Mock(
         side_effect=httpx.HTTPStatusError(
@@ -235,7 +244,10 @@ def test_platform_upload_http_error_has_actionable_code() -> None:
     )
     event = ImageEventMapper(config=CONFIG, read=lambda _: (b"synthetic",), upload=upload)(RAW)
 
-    assert "HTTP 401" in event["content_parts"][0]["text"]
+    text = event["content_parts"][0]["text"]
+    assert "先用文字" in text
+    assert "HTTP 401" not in text
+    assert "image_upload_http_401" in caplog.text
 
 
 def test_source_without_key_provider_never_uses_vendor_fallback(

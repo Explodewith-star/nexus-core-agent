@@ -79,10 +79,48 @@ def test_different_pictures_score_lower_than_the_threshold() -> None:
     assert panel.similarity(left, right) < panel.MATCH_THRESHOLD
 
 
+def test_panel_geometry_scales_with_window_height() -> None:
+    """面板贴底展开：窗口变高时底部元素跟着下移。
+
+    2026-11-10 真机窗口是 1320×1154，而常量是按 960 高量的——
+    写死的 ``SMILEY_BUTTON=(483, 911)`` 落在了输入框上方，点了也打不开面板，
+    日志表现为 ``sticker.panel_not_confident``（整屏匹配全部认不准）。
+    """
+    # 基准高度下原样返回。
+    assert panel.panel_point(panel.SMILEY_BUTTON, 960) == panel.SMILEY_BUTTON
+    # 高 194px 就整体下移 194px（距底距离不变）。
+    assert panel.panel_point(panel.SMILEY_BUTTON, 1154) == (483, 1105)
+    assert panel.panel_point(panel.FAVORITES_TAB, 1154) == (334, 1038)
+    # 第一格同样要跟着下移，不能留在 265——否则截到的是聊天区而不是面板。
+    first = next(item for item in panel.cell_centers(height=1154) if item[:2] == (0, 0))
+    assert first[3] == 459
+
+
+def test_favorites_grid_is_twice_the_native_grid() -> None:
+    """❤收藏 tab 的格子是「所有表情」tab 的 2 倍大。
+
+    原生表情是 10 列 × 66，收藏是 5 列 × 132（1320 宽的窗口里两者都刚好铺满）。
+    2026-11-10 之前这里用的是原生表情的几何，于是收藏面板每格都裁到了
+    半个表情加隔壁留白，8 个收藏全部认不准。
+    """
+    assert panel.GRID_COLUMNS == 5
+    assert panel.GRID_PITCH == 132
+    assert panel.CELL_BOX < panel.GRID_PITCH, "格子不能宽到碰隔壁"
+    _col, _row, left, _top = next(
+        item for item in panel.cell_centers(height=960) if item[:2] == (0, 0)
+    )
+    _col, _row, right, _top = next(
+        item for item in panel.cell_centers(height=960) if item[:2] == (4, 0)
+    )
+    assert right - left == 4 * panel.GRID_PITCH
+    # 右边不能出界（窗口宽 1320）。
+    assert right + panel.CELL_BOX // 2 <= 1320
+
+
 def test_choose_cell_finds_each_sticker_in_its_own_cell() -> None:
     shapes = {"a" * 32: checker("black"), "b" * 32: ring("red"), "c" * 32: stripes("blue")}
     screen = panel_screen(
-        {(0, 0): shapes["a" * 32], (2, 1): shapes["b" * 32], (4, 3): shapes["c" * 32]}
+        {(0, 0): shapes["a" * 32], (2, 1): shapes["b" * 32], (4, 2): shapes["c" * 32]}
     )
     catalog = [(md5, panel.fingerprint(data)) for md5, data in shapes.items()]
 
@@ -90,9 +128,9 @@ def test_choose_cell_finds_each_sticker_in_its_own_cell() -> None:
     got_b = panel.choose_cell(screen, catalog, "b" * 32)
     got_c = panel.choose_cell(screen, catalog, "c" * 32)
 
-    assert (got_a.col, got_a.row) == (0, 0)
-    assert (got_b.col, got_b.row) == (2, 1)
-    assert (got_c.col, got_c.row) == (4, 3)
+    assert got_a is not None and (got_a.col, got_a.row) == (0, 0)
+    assert got_b is not None and (got_b.col, got_b.row) == (2, 1)
+    assert got_c is not None and (got_c.col, got_c.row) == (4, 2)
     assert got_a.score > panel.MATCH_THRESHOLD
 
 

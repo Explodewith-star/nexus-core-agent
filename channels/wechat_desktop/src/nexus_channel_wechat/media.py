@@ -297,7 +297,7 @@ class ImageEventMapper:
                     event,
                     message_id=message_id,
                     code=str(exc),
-                    text="这张图片暂时没读到，请检查通道日志中的错误码。",
+                    text="这张图我没看到，再发一次？",
                     error_type=type(exc).__name__,
                     log_warning=False,
                 )
@@ -311,21 +311,20 @@ class ImageEventMapper:
             else:
                 code = "image_processing_failed"
             unavailable = (
-                "图片处理暂时不可用，请稍后再试。"
+                "图我暂时看不了，等下再发一次？"
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
-                else "图片读取尚未配置或密钥已失效，需要维护者重新初始化；可以先用文字告诉我。"
+                else "图我现在看不了，先用文字跟我说吧。"
                 if isinstance(exc, MediaKeyError)
                 else (
-                    "这张动图我这边没解开，请换成截图发我。"
+                    "这张动图我解不开，你截个图发我？"
                     if isinstance(exc, ImageDecodeError)
                     and str(exc) == "image_animation_unsupported"
                     else (
-                        f"图片上传被平台拒绝（HTTP {exc.response.status_code}），"
-                        "请检查平台媒体配置。"
+                        "图传不上来，先用文字说吧。"
                         if isinstance(exc, httpx.HTTPStatusError)
-                        else "这段视频的封面我这边没读到，可以先用文字说一句。"
+                        else "视频封面我没看到，先用文字说一句？"
                         if is_video
-                        else "这张图片暂时没读到，请检查通道日志中的错误码。"
+                        else "这张图我没看到，再发一次？"
                     )
                 )
             )

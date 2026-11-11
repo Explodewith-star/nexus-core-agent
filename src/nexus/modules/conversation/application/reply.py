@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from dataclasses import dataclass, replace
 
 from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
@@ -53,12 +54,31 @@ class ReplyGenerationConfig(ValueObject):
     #: 放这里而不是放 prompt 常量里：目录是本机私有的（它来自用户自己的收藏），
     #: 不能写进代码或文档。
     sticker_catalog: tuple[tuple[str, str], ...] = ()
+    #: 同一张表情在她最近这么多条发言里出现过，就不再重复用。
+    sticker_repeat_window: int = 6
+    #: 两次发表情之间至少隔几条她的回复（按真正发出去的算）。
+    #:
+    #: **为什么必须在代码里闸而不是只写在提示词里**：2026-11-11 全天 55 条回复
+    #: 里配了 22 张表情（40%），其中 14 张是同一张，她自己在群里都说「之前是我懒，
+    #: 一直刷同一张」。提示词写「十条里挑一条」实测无效——模型不会主动选更麻烦的
+    #: 那条路，只能由代码计数。
+    sticker_min_reply_gap: int = 3
+
+    #: 两次引用之间至少隔几条她的回复（按真正发出去的算）。
+    #:
+    #: 引用在微信里是个显式动作（右键 → 引用），连着引用像机器；真人只在
+    #: "群里同时在聊好几件事、我要接的是更早那条"时才用。
+    quote_min_reply_gap: int = 4
 
     def __post_init__(self) -> None:
         if self.max_chars <= 0:
             raise InvalidValueError("max_chars 必须为正")
         if not 0.0 <= self.temperature <= 2.0:
             raise InvalidValueError("temperature 超出范围", value=self.temperature)
+        if self.sticker_repeat_window < 0 or self.sticker_min_reply_gap < 0:
+            raise InvalidValueError("sticker window 不能为负")
+        if self.quote_min_reply_gap < 0:
+            raise InvalidValueError("quote window 不能为负")
 
 
 #: 中文按 token 计的粗略系数（DeepSeek 分词器下 1 汉字 ≈ 1~1.5 token）。
@@ -155,6 +175,12 @@ class ReplyDraft:
     一律作废。为什么让模型挑而不是随机挑：表情是"这句话的情绪"，只有写这句话的
     人知道该配哪个；随机挑等于在聊天里掷骰子。
     """
+    quote: bool = False
+    """是否要用微信\"引用某条消息\"的形式回复。
+
+    只在群里成立（一对一的引用像在抬杠），且由 :meth:`ReplyGenerator._admit_quote`
+    按频次闸放行；真正落到协议上是 ``reply_to.quote``。
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -216,6 +242,16 @@ class ReplyGenerator:
         self._llm = llm
         self._clock = clock
         self._config = config or ReplyGenerationConfig()
+        #: 每个会话最近几条回复用了哪张表情（``None`` = 没配）。
+        #:
+        #: **只放内存是刻意的**：它只影响观感，重启丢了最多再重复一次；
+        #: 为它加一张表或一次跨模块查询，代价远大于收益。单进程部署下够用。
+        self._sticker_history: dict[str, deque[str | None]] = {}
+        self._sticker_memory = max(
+            self._config.sticker_repeat_window, self._config.sticker_min_reply_gap, 1
+        )
+        #: 每个会话"距上次引用过了几条回复"。与表情同理，只影响观感。
+        self._replies_since_quote: dict[str, int] = {}
 
     async def generate(self, command: GenerateReplyCommand) -> Result[ReplyDraft, DomainError]:
         config = self._config
@@ -285,6 +321,11 @@ class ReplyGenerator:
                 )
             )
 
+        sticker = self._resolve_sticker(parsed.sticker, command.conversation_id)
+        quote = False
+        if not parsed.suppressed:
+            self._remember_reply(command.conversation_id, sticker)
+            quote = self._admit_quote(command.conversation_id, parsed.quote)
         return Ok(
             ReplyDraft(
                 text=parsed.text,
@@ -299,22 +340,80 @@ class ReplyGenerator:
                 feeling=parsed.feeling,
                 noticed=parsed.noticed,
                 image_gist=parsed.image_gist,
-                sticker=self._resolve_sticker(parsed.sticker),
+                sticker=sticker,
+                quote=quote,
             )
         )
 
-    def _resolve_sticker(self, value: str) -> str:
+    def _resolve_sticker(self, value: str, conversation_id: str) -> str:
         """把模型挑的编号/前缀换算成目录里的完整 md5；不在目录里就作废。
 
         作废而不是报错：模型偶尔会编一个不存在的编号，为它整条回复失败
         （用户看到的是"它不回我"）代价远高于这次不发表情。
+
+        除了"在不在目录里"，还要过两道**频次闸**（见 ``ReplyGenerationConfig``）。
+        闸门只拒绝、不替换：表情是"这句话的情绪"，随便换一张等于发错情绪，
+        宁可不发。
         """
+        md5 = self._catalog_match(value)
+        if not md5:
+            return ""
+        history = self._sticker_history.get(conversation_id)
+        if not history:
+            return md5
+        gap = self._config.sticker_min_reply_gap
+        if gap > 0 and any(item is not None for item in list(history)[-gap:]):
+            return ""
+        if self._config.sticker_repeat_window > 0 and md5 in history:
+            return ""
+        return md5
+
+    def _catalog_match(self, value: str) -> str:
         if not value or not self._config.sticker_catalog:
             return ""
         for md5, _label in self._config.sticker_catalog:
             if value in {md5.lower(), md5[:8].lower()}:
                 return md5
         return ""
+
+    def _remember_reply(self, conversation_id: str, sticker: str) -> None:
+        """记下这条**真正发出去**的回复用了哪张表情（空串 = 没配）。
+
+        只在未抑制时调用：模型自己判了 ``should_send=false`` 的那一轮没有发
+        任何东西，拿它占掉一个频次名额会让表情越来越少。
+        """
+        history = self._sticker_history.setdefault(
+            conversation_id, deque(maxlen=self._sticker_memory)
+        )
+        history.append(sticker or None)
+
+    def _admit_quote(self, conversation_id: str, wanted: bool) -> bool:
+        """引用频次闸：每 ``quote_min_reply_gap`` 条回复最多引用一次。
+
+        与表情同思路：模型会过度使用新能力（今天表情就是 40%），
+        而引用在微信里是个**显式动作**，连着引用像机器。
+        闸门只管"要不要用"，不管"引用哪一条"——那是模型看的上下文。
+        """
+        gap = self._config.quote_min_reply_gap
+        since = self._replies_since_quote.get(conversation_id, gap)
+        admitted = wanted and (gap == 0 or since >= gap)
+        self._replies_since_quote[conversation_id] = 0 if admitted else since + 1
+        return admitted
+
+    def _recent_sticker_labels(self, conversation_id: str) -> tuple[str, ...]:
+        """最近用过的表情**描述**（不是 id）：提示词里只给 id 等于没告知。"""
+        history = self._sticker_history.get(conversation_id)
+        if not history:
+            return ()
+        labels = {md5: label for md5, label in self._config.sticker_catalog}
+        picked: list[str] = []
+        for md5 in history:
+            if not md5:
+                continue
+            label = labels.get(md5, "")
+            if label and label not in picked:
+                picked.append(label)
+        return tuple(picked[:3])
 
     def _instruction(self, command: GenerateReplyCommand, *, max_chars: int) -> str:
         body = (command.message_text or "").strip()
@@ -385,6 +484,7 @@ class ReplyGenerator:
         if command.decision.reason is ParticipationReason.DIRECT_MESSAGE:
             lines.append(
                 "私聊日常优先用 reply 发一条一两句、目标不超过 60 字的短消息；"
+                "**十次里至少四次只回半句或一个词**，不要每条都写得完整；"
                 "技术问题先给最关键的一两步和风险，别先铺背景或罗列多个方案。"
                 "只有对方明确要求详解或缺少信息会导致误操作时才展开；"
                 "超过两句话或有多个互不相关的问题时，必须用 "
@@ -396,12 +496,20 @@ class ReplyGenerator:
                 "**超过两句话就必须分条**：改用 "
                 f"{parts_shape}，每段一到两句、最多 {MAX_REPLY_PARTS} 段。"
                 "真人在微信群里不会把五六句话打成一大坨。只有一两句能说完的才用 reply。"
+                "对方只发一个表情包或很短一句话时，通常一句反应就够，不要展开描述。"
+            )
+            lines.append(
+                '另外在 JSON 里加一个 "quote" 字段：只有当群里同时在聊好几件事、'
+                "你要回的是**更早的那一条**（而不是刚发来的最后一句）时，才填 true，"
+                "让微信把你回的那条一起带出来；其余情况一律 false。"
+                "**每四五条回复最多引用一次**；拿不准就 false——引用错了比不引用更尴尬。"
             )
         if command.decision.reason.is_directed:
             lines.append(
                 "这条消息是直接对你说的（私聊 / 被 @ / 引用了你的话），必须给出回复，"
                 "不要用 should_send=false 回避；寒暄、试探、确认你在不在都算正常对话。"
                 "不知道答案也必须如实说明不知道或请求澄清，不能把不会回答当成不回复的理由。"
+                "如果对方只是 @ 了你、没说什么事，那是喊你一声，回一句「在，啥事」就行。"
             )
         else:
             lines.append(
@@ -421,10 +529,12 @@ class ReplyGenerator:
                 "绝对不要猜图里没有的东西、也不要写你的感受。"
             )
         if self._config.sticker_catalog:
-            lines.append(self._sticker_instruction())
+            lines.append(
+                self._sticker_instruction(self._recent_sticker_labels(command.conversation_id))
+            )
         return "\n".join(lines)
 
-    def _sticker_instruction(self) -> str:
+    def _sticker_instruction(self, recent_labels: tuple[str, ...] = ()) -> str:
         """表情目录。**写成约束不是可能性**（"可以配"实测等于不会用）。
 
         目录里只给短 id 与描述：完整 md5 是噪音，模型只需要"挑哪个"。
@@ -432,12 +542,19 @@ class ReplyGenerator:
         options = "；".join(
             f"{md5[:8]}＝{label or '（没描述）'}" for md5, label in self._config.sticker_catalog
         )
+        recent = (
+            f"你最近配过：{'、'.join(recent_labels)}——这几张这次不要选。" if recent_labels else ""
+        )
         return (
             '在 JSON 里加一个 "sticker" 字段：当这一轮**情绪到位**时——真的想笑、想无语、'
             "想卖个萌、想表示「我懂了」，或者光靠文字说不清那个语气——就从下面的表情目录里"
             "挑**一个**填它的编号，**不要攒着不用**；其余情况填空字符串。"
             f"目录：{options}。"
-            "频率大概十条里挑一条：不挑是常态，但整场对话一次都不挑也不像人。"
+            "**每三四条回复最多配一次**：你自己上一条如果已经配过表情，这一轮必须填空字符串；"
+            "同一张表情在你最近几句里用过的，也不要再用。"
+            f"{recent}"
+            "**心情不对就别挑**：你正烦着、刚被冒犯，或者对方在说难过、生病、正经求助的事，"
+            "这一轮必须填空字符串——那种时候发表情只会显得你没在听。"
             "不许填目录以外的值，也不许一轮挑两个。"
         )
 
@@ -454,6 +571,7 @@ class _ParsedReply:
     noticed: str = ""
     image_gist: str = ""
     sticker: str = ""
+    quote: bool = False
 
 
 def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _ParsedReply | None:
@@ -502,6 +620,21 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
     sticker_text = raw_sticker.strip().lower() if isinstance(raw_sticker, str) else ""
     if sticker_text and not re.fullmatch(r"[0-9a-z]{4,32}", sticker_text):
         sticker_text = ""
+    # 引用只是个布尔：模型偶尔会写成 "true"/1，容忍这两种。
+    raw_quote = payload.get("quote", False)
+    quote_flag = (
+        raw_quote is True
+        or (isinstance(raw_quote, str) and raw_quote.strip().lower() == "true")
+        or raw_quote == 1
+    )
+
+    # 模型偶尔把 parts 写进 reply（``['第一段', '第二段']``），原样发出去就是
+    # 一句带方括号和引号的话。只在没有 parts 时还原。
+    if not parts:
+        shell = _unwrap_array_shell(reply)
+        if shell:
+            parts = shell[:MAX_REPLY_PARTS]
+            reply = "\n".join(parts)
 
     # 分条时以 parts 为准，reply 只是兜底；两者都不给就等于空回复。
     text = _normalize(reply or "\n".join(parts))
@@ -527,6 +660,18 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
             noticed=noticed_text,
             image_gist=gist_text,
         )
+
+    # 出站整形见 :func:`_deslop` 的说明。**parts 与正文必须一起整形**：
+    # 只洗 text 的话，实际发送用的是 parts，那句工程腔还是原样发出去。
+    raw_text = text
+    if parts:
+        scrubbed = [_deslop(part) for part in parts]
+        parts = tuple(item for item in scrubbed if item)
+    text = _deslop(text)
+    if not text:
+        # 整条都是元评论时会被整句删空。退回原文比哑火好：对方看到一句
+        # 别扭的话，也好过"问了半天它不回"。
+        text = "\n".join(parts) if parts else raw_text
 
     # 模型被 token 上限截断时，最后一句往往是半截（实测出现过只剩一个 "5."）。
     # 这种残句发到真人那里看起来就是"消息没发完"，必须剪掉。
@@ -554,7 +699,118 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
         noticed=noticed_text,
         image_gist=gist_text,
         sticker=sticker_text,
+        quote=quote_flag,
     )
+
+
+#: 出站整形：把**工程腔**换成口语。
+#:
+#: 为什么放在代码里而不是只写进 Prompt：2026-11-10 翻了两天 49 条真机回复，
+#: 「我这边」出现 7 次、「挺+X」9 次；而「这总不像人机了吧」出现在用户当场
+#: 吐槽之后——Prompt 里已经写了「不要解释」，模型换个说法照样犯。
+#: **能用确定性规则兜住的，就不要指望模型自觉。**
+#:
+#: 只做两件事：把工程腔换成口语（替换），把纯元评论整句删掉（删除）。
+#: 不做"改写风格"——那会动到意思，也会让分条边界失真。
+_DESLOP_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    # 通道 / 平台视角泄漏成角色视角。真人说的是「我这」，不是「我这边」。
+    ("我这边", "我这"),
+    ("我这儿", "我这"),
+    # 「加载」「识别」「通道」是工程词。保留语义，换成人话。
+    ("没加载出来", "没显示出来"),
+    ("加载不出来", "没显示出来"),
+    ("没收到内容", "没看到内容"),
+    ("没读到", "没看到"),
+    ("没声儿", "没声音"),
+    ("图片读取失败", "图没显示"),
+    ("内置表情", "表情"),
+)
+
+#: 纯元评论：对"我是不是像人机"的自我解释。**按标点切成小句，丢掉命中的那一句**。
+#: 为什么不是整句正则：一段话里通常只有最后半句在自证，
+#: 「这牛双拳一举火都烧起来了，我服，这总不像人机了吧」——整段匹配会把前面的
+#: 正经内容一起删掉（第一版就这么写的，测试当场抓到）。
+_META_KEYWORD = re.compile(r"像人机|人机味|人机吧|被你抓到|被你看出|被你看穿")
+
+#: 切小句用的分隔符。逗号也算：元评论几乎总跟在逗号后面。
+_CLAUSE_SPLIT = re.compile(r"([，,。！？!?…\n])")
+
+
+def _drop_meta_clauses(text: str) -> str:
+    """丢掉含元评论关键词的小句，保留其余部分与它们自己的标点。
+
+    丢弃时把该句后面的分隔符一起丢掉，避免留下「，。」这种空标点。
+    """
+    pieces = _CLAUSE_SPLIT.split(text)
+    kept: list[str] = []
+    for index in range(0, len(pieces), 2):
+        body = pieces[index]
+        punct = pieces[index + 1] if index + 1 < len(pieces) else ""
+        if body and _META_KEYWORD.search(body):
+            continue
+        if body or punct:
+            kept.append(body + punct)
+    return "".join(kept)
+
+
+#: 顿号后面接分句连接词时该是逗号：真人不会写「我喜欢这个、但是……」
+_PAUSE_BEFORE_CONJUNCTION = re.compile(r"、(?=(?:也|就|但|所以|或者|而且|还))")
+
+#: 删句之后残留的悬空标点。**不去句尾句号**：那条已经写在 Prompt 的
+#: ``_CHAT_ENDING_RULE`` 里，而且代码层硬改会波及所有既有回复的形状。
+#: 这里只收拾“删了半句之后剩下一个逗号”这种残缺。
+_TRAILING_PUNCT = re.compile(r"[，,、;；:：\s]+$")
+
+#: 删句之后留下的「，。」这种双标点。
+_DANGLING_COMMA_PERIOD = re.compile(r"([，,])\s*[。.]")
+
+#: 连续逗号。
+_REPEATED_COMMA = re.compile(r"[，,]{2,}")
+
+#: 模型偶尔把 parts 写成 reply 的数组壳：`['第一段', '第二段']`。
+_ARRAY_SHELL = re.compile(r"^\s*\[(.*)]\s*$", re.S)
+_ARRAY_SHELL_ITEM = re.compile(r"""['"]([^'"]+)['"]""")
+
+
+def _unwrap_array_shell(reply: str) -> tuple[str, ...]:
+    """把 ``['a', 'b']`` / ``["a"]`` 还原成分段。
+
+    这不是"更聪明"，是修一个形状：模型把 parts 写进了 reply，原样发出去
+    就是一句带方括号和引号的话。只在没有 ``parts`` 时调用——两边都有时
+    以 ``parts`` 为准，不猜哪个更可信。
+    """
+    match = _ARRAY_SHELL.match(reply)
+    if not match:
+        return ()
+    body = match.group(1)
+    items = _ARRAY_SHELL_ITEM.findall(body)
+    if not items:
+        return ()
+    # 整个 body 必须都是被引号包住的项；剩下还有实义字符就说明这不是数组壳。
+    if _ARRAY_SHELL_ITEM.sub("", body).strip(" \t\r\n,"):
+        return ()
+    return tuple(item.strip() for item in items if item.strip())
+
+
+def _deslop(text: str) -> str:
+    """去掉一眼是机器的表达。**不改意思，只改说法。**
+
+    顺序不能反：先删元评论整句，再替换词。反过来的话，替换会改动元评论的
+    字面（例如「我这边」→「我这」），后面的整句匹配就落空了。
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return cleaned
+    cleaned = _drop_meta_clauses(cleaned)
+    for old, new in _DESLOP_REPLACEMENTS:
+        cleaned = cleaned.replace(old, new)
+    # 中文聊天里几乎不用书名号式引号，双引号更像人。
+    cleaned = cleaned.replace("「", '"').replace("」", '"')
+    cleaned = _PAUSE_BEFORE_CONJUNCTION.sub("，", cleaned)
+    cleaned = _DANGLING_COMMA_PERIOD.sub(r"\1", cleaned)
+    cleaned = _REPEATED_COMMA.sub("，", cleaned)
+    cleaned = _TRAILING_PUNCT.sub("", cleaned).strip()
+    return cleaned
 
 
 #: 只由序号/标点构成的行，例如 "5." "5、" "-" "•"。被砍断时它没有任何信息量。

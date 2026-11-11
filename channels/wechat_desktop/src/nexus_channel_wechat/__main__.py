@@ -53,6 +53,32 @@ LOGGER = logging.getLogger("nexus.channel.wechat")
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
+def _env_file_conflicts(path: Path) -> list[str]:
+    """``.env`` 里写了、但进程环境里已有且取值不同的键。
+
+    ``load_dotenv(override=False)`` 的设计意图是"命令行可临时覆盖"，
+    但一个残留的 shell 变量会让 ``.env`` **静默**失效。2026-11-10 实测：
+    终端里留着 ``NEXUS_CHANNEL_STICKER_DRY_RUN=true``（而 ``.env`` 写的是
+    ``false``），通道因此一直在 dry-run，现象却是"表情发不出去"——
+    日志里只有一行 dry 的 warning，完全看不出是配置被压住了。
+
+    这里只报告冲突、不改变优先级：显式覆盖仍然有效，但必须留下痕迹。
+    """
+    try:
+        from dotenv import dotenv_values
+
+        values = dotenv_values(path)
+    except Exception as exc:  # 读不出来不影响启动，只是少了这层提示
+        LOGGER.debug("读取 .env 失败（忽略）：%s", exc)
+        return []
+    conflicts: list[str] = []
+    for key, value in values.items():
+        current = os.environ.get(key)
+        if current is not None and value is not None and current.strip() != value.strip():
+            conflicts.append(key)
+    return conflicts
+
+
 def _load_env_file() -> Path | None:
     """加载 ``.env``，让两个进程看到同一份配置。
 
@@ -71,7 +97,13 @@ def _load_env_file() -> Path | None:
 
     for path in candidates:
         if path.is_file():
+            conflicts = _env_file_conflicts(path)
             load_dotenv(path, override=False)
+            if conflicts:
+                LOGGER.warning(
+                    "环境变量压过了 .env 里的同名配置：%s（shell 里残留的 set 会让 .env 失效）",
+                    ", ".join(sorted(conflicts)),
+                )
             return path
     return None
 
@@ -274,6 +306,17 @@ def main() -> int:
     LOGGER.info("配置文件：%s", env_path or "（未找到 .env，只用进程环境变量）")
 
     config = ChannelConfig.from_env()
+    # **必须把表情开关的生效值打出来**。``_load_env_file`` 用的是
+    # ``override=False``（真实环境变量优先，方便命令行临时覆盖），于是一个
+    # 残留的 shell 变量会让 ``.env`` 里的值被静默忽略——2026-11-10 实测：
+    # 终端里留着 ``NEXUS_CHANNEL_STICKER_DRY_RUN=true``，而 ``.env`` 写的是
+    # ``false``，通道一直 dry-run，用户看到的却是"表情发不出去"，
+    # 日志里只有一行 dry 的 warning，看不出是配置被压住了。
+    LOGGER.info(
+        "表情开关：send_enabled=%s dry_run=%s（环境变量优先于 .env）",
+        config.sticker_send_enabled,
+        config.sticker_dry_run,
+    )
     if config.send_backend == "uia" or os.environ.get("NEXUS_CHANNEL_PREFLIGHT", "") in {
         "1",
         "true",

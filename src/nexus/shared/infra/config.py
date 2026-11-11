@@ -132,6 +132,12 @@ class Settings(BaseSettings):
         description="判定「现在是深夜还是下午」用的本地时区偏移。"
         "领域层只接受朴素算术，时区在这里算好传进去",
     )
+    empathy_enabled: bool = Field(
+        default=True,
+        description="回复前是否先读一次对方情绪（多一次模型调用）。"
+        "它只影响「怎么说」，不参与「发不发」。关掉之后与引入之前逐字一致，"
+        "留这个开关是为了「回复变怪」时能一次变量隔离。",
+    )
     auto_reply_interval_seconds: float = Field(
         default=3.0,
         gt=0,

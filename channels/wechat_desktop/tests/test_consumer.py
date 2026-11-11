@@ -40,6 +40,11 @@ class RecordingSender:
     ) -> None:
         self.calls: list[tuple[str, str]] = []
         self.sticker_calls: list[tuple[str, str]] = []
+        self.quote_calls: list[tuple[str, str, str]] = []
+        self.quote_targets: list[str] = []
+        self.quote_target_text = ""
+        self.quote_ok = True
+        self.quote_retryable = True
         self.declined = False
         self.ok = ok
         self.detail = detail
@@ -57,6 +62,18 @@ class RecordingSender:
         if self.declined:
             return SendResult(ok=False, detail="panel_match_uncertain", declined=True)
         return SendResult(ok=self.ok, detail=self.detail, dry_run=True, retryable=self.retryable)
+
+    def send_quote(self, conversation_id: str, text: str, target_text: str) -> SendResult:
+        self.quote_calls.append((conversation_id, text, target_text))
+        if self.skipped:
+            return SendResult(ok=False, detail="前台是全屏应用", skipped=True, retryable=True)
+        return SendResult(
+            ok=self.quote_ok, detail="fake-quote", dry_run=True, retryable=self.quote_retryable
+        )
+
+    def quote_target(self, message_id: str) -> str:
+        self.quote_targets.append(message_id)
+        return self.quote_target_text
 
 
 @pytest.fixture
@@ -97,6 +114,8 @@ def payload(
     expires_at: str | None = None,
     conversation_id: str = "chat-1",
     source_fence_required: bool = False,
+    quote: bool = False,
+    quote_text: str = "",
 ) -> dict[str, Any]:
     # response_id 默认随机：幂等键是 instance+response_id，固定值会让用例互相干扰
     resolved_id = response_id or f"resp-{uuid.uuid4().hex[:8]}"
@@ -111,9 +130,11 @@ def payload(
         "action": action,
     }
     if action == "reply":
+        body["reply_to"] = {"message_id": "source-1", "quote": quote}
+        if quote_text:
+            body["ext"] = {"quote_target_text": quote_text}
         if source_fence_required:
-            body["reply_to"] = {"message_id": "source-1", "quote": False}
-            body["ext"] = {"memory_source_fence_required": True}
+            body.setdefault("ext", {})["memory_source_fence_required"] = True
         body["content_parts"] = [{"type": "text", "text": text}]
         body["delivery"] = {
             "mode": "immediate",
@@ -174,6 +195,73 @@ def test_reply_is_sent_and_acked(client, names) -> None:  # type: ignore[no-unty
     # ACK 掉之后 pending 应为空
     pending = client.xpending(names[0], names[1])
     assert pending["pending"] == 0
+
+
+# ------------------------------------------------------------------ 引用回复
+
+
+def test_quote_reply_is_used_when_the_target_resolves(client, names) -> None:  # type: ignore[no-untyped-def]
+    """平台要求引用、且通道能按 message_id 取回原文时，走引用发送。"""
+    sender = RecordingSender()
+    sender.quote_target_text = "说的是哪一条"
+    push(client, names[0], payload(quote=True))
+
+    consumer(client, sender, names).run_once()
+
+    assert sender.quote_targets == ["source-1"]
+    assert sender.quote_calls == [("chat-1", "先看 df -h 确认分区", "说的是哪一条")]
+    assert sender.calls == []
+
+
+def test_quote_reply_prefers_the_text_sent_by_the_platform(client, names) -> None:  # type: ignore[no-untyped-def]
+    """平台下发的原文优先：不去库里按 local_id 反查（跨分片会撞同号）。"""
+    sender = RecordingSender()
+    push(client, names[0], payload(quote=True, quote_text="wxid_abc123:\n说的是哪一条"))
+
+    consumer(client, sender, names).run_once()
+
+    assert sender.quote_targets == []
+    assert sender.quote_calls == [("chat-1", "先看 df -h 确认分区", "说的是哪一条")]
+
+
+def test_quote_falls_back_to_plain_text_when_the_target_is_missing(client, names) -> None:  # type: ignore[no-untyped-def]
+    """取不回原文（图片/已滚走/查库失败）就普通发——**绝不丢回复**。"""
+    sender = RecordingSender()
+    push(client, names[0], payload(quote=True))
+
+    stats = consumer(client, sender, names).run_once()
+
+    assert sender.quote_calls == []
+    assert sender.calls == [("chat-1", "先看 df -h 确认分区")]
+    assert stats.sent == 1
+
+
+def test_failed_quote_falls_back_to_plain_send(client, names) -> None:  # type: ignore[no-untyped-def]
+    """引用失败且**确定没发出去**时，退回普通发送。"""
+    sender = RecordingSender()
+    sender.quote_target_text = "说的是哪一条"
+    sender.quote_ok = False
+    sender.quote_retryable = True
+    push(client, names[0], payload(quote=True))
+
+    consumer(client, sender, names).run_once()
+
+    assert len(sender.quote_calls) == 1
+    assert sender.calls == [("chat-1", "先看 df -h 确认分区")]
+
+
+def test_uncertain_quote_result_is_never_resent(client, names) -> None:  # type: ignore[no-untyped-def]
+    """「已操作发送但未确认」时不能再发一遍——那会变成两条。"""
+    sender = RecordingSender()
+    sender.quote_target_text = "说的是哪一条"
+    sender.quote_ok = False
+    sender.quote_retryable = False
+    push(client, names[0], payload(quote=True))
+
+    consumer(client, sender, names).run_once()
+
+    assert len(sender.quote_calls) == 1
+    assert sender.calls == []
 
 
 def test_fenced_reply_requires_successful_source_preflight(client, names) -> None:  # type: ignore[no-untyped-def]

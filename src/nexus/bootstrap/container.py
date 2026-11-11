@@ -35,6 +35,7 @@ from nexus.modules.conversation.application.auto_reply import (
     ResponseProducer,
 )
 from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
+from nexus.modules.conversation.application.empathy import EmpathyReader
 from nexus.modules.conversation.application.episode_memory import EpisodeMemory
 from nexus.modules.conversation.application.mind import (
     MindConfig,
@@ -692,6 +693,12 @@ def build_container(
             else None
         ),
         preferences=preference_service,
+        # 回复前先读一次对方情绪（多一次模型调用）。失败无声：读不出就不注入。
+        empathy=(
+            EmpathyReader(traced_llm("empathy"), model=settings.llm_model)
+            if settings.empathy_enabled and (bool(configured) or llm is not None)
+            else None
+        ),
         access=access_service if settings.internal_api_token else None,
         social_enabled=settings.social_memory_enabled,
         developer_public=settings.developer_public,
@@ -825,7 +832,6 @@ def build_container(
         auto_reply_worker = build_auto_reply_worker(
             SqlPendingMessageQuery(session_factory), produce_handler
         )
-
     task_scheduler: PersistentTaskScheduler | None = None
     task_queue: TaskQueue | None = None
     if settings.conversation_tasks_enabled:
