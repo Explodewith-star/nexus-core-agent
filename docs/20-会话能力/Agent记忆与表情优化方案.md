@@ -260,19 +260,30 @@ score(sticker) = 模型选择(0/1) × exp(-同张近 2h 次数) × exp(-同张�
 
 ## 8. 任务编号
 
-| 编号 | 任务 | 依赖 | 预估 |
+| 编号 | 任务 | 依赖 | 状态 |
 |---|---|---|---|
-| P7-R1 | 抽取支持 `subject` / `mentions`，第三方主体进候选 | — | 2h |
-| P7-R2 | 校验改降级重指派；省略主语默认自述 | R1 | 1h |
-| P7-R3 | `identity_aliases` 写入与解析（含 `_NAME` 放宽 + 质量门槛） | — | 3h |
-| P7-R4 | 召回按人聚合（发言人 + 被提及者），带"是谁"抬头 | R3 | 2h |
-| P7-R5 | 观测：日志 + `probe_memory.py` + `/admin/memory/stats` | — | 2h |
-| P7-R6 | `/admin/memory/review` 复核队列 | R2 | 2h |
-| P8-R1 | 目录补全与启动校验 | — | 0.5h |
-| P8-R2 | 表情使用史改为查 `outbox`（去掉内存态） | — | 1.5h |
-| P8-R3 | 时间窗 + 日配额的打分式选择 | R2 | 2h |
-| P8-R4 | 元信息黑名单（库存/表情/图片能力） | — | 1h |
-| P8-R5 | 拦下后的文字兜底 | R3 | 0.5h |
+| P7-R1 | 抽取支持 `subject` / `mentions`，第三方主体进候选 | — | **未做**：第三方事实只能进 `needs_review`，而复核入口（R6）还没有，做了也不改变可见行为。先靠 R3 的"称呼"解决"认不认识人" |
+| P7-R2 | 校验改降级重指派；省略主语默认自述 | R1 | ✅ 已完成（2026-11-12） |
+| P7-R3 | 称呼写入与解析（含 `_NAME` 放宽 + 质量门槛 + **介绍别人**） | — | ✅ 已完成 |
+| P7-R4 | 召回按人聚合（发言人 + 被提及者），带"是谁"抬头 | R3 | ✅ 已完成 |
+| P7-R5 | 观测：日志 + `probe_memory.py` + `/admin/memory/stats` | — | 未做 |
+| P7-R6 | `/admin/memory/review` 复核队列 | R1 | 未做（R1 的前置） |
+| P8-R1 | 目录补全与启动校验 | — | 未做 |
+| P8-R2 | 表情使用史改为查 `outbox`（去掉内存态） | — | ✅ 已完成 |
+| P8-R3 | 时间窗 + 日配额的打分式选择 | R2 | ✅ 已完成（口径：同一张 1 小时 ≤2 次、间隔 ≥5 分钟） |
+| P8-R4 | 元信息黑名单（库存/表情/图片能力） | — | ✅ 已完成 |
+| P8-R5 | 拦下后的文字兜底 | R3 | 未做（点单已放行，优先级降） |
+
+### 7.1 已完成部分的落地位置（2026-11-12）
+
+| 改动 | 位置 |
+|---|---|
+| 同一张表情频率（纯函数 + 点单识别） | `domain/sticker_policy.py`、`application/reply.py` |
+| 使用史落库 | `infrastructure/repositories.py::SqlStickerUsageQuery` |
+| 名字质量门槛 + 带主语的自报 + 介绍别人 | `domain/social.py`（`_SELF_INTRO`、`_INTRODUCTION`、`_valid_name`） |
+| 介绍→给被 @ 的人记称呼 | `infrastructure/social.py::_observe_introduction` |
+| 按名字补画像 | `infrastructure/social.py::SqlNamedPeopleQuery` + `auto_reply._describe_named_people` |
+| 省略主语按自述 / 指向别人降级待审 | `knowledge/domain/validation.py` |
 
 ---
 

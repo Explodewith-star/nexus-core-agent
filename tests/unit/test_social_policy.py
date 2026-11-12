@@ -12,6 +12,7 @@ from nexus.modules.conversation.domain.mind import Appraisal, Relationship
 from nexus.modules.conversation.domain.social import (
     confirmed_relationship,
     developer_context,
+    introduction_name,
     name_directive,
     proposed_name,
 )
@@ -78,6 +79,42 @@ def test_bad_names_are_not_stored(name: str) -> None:
     else:
         with pytest.raises(InvalidValueError):
             name_directive("叫我" + name)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["以后大家叫我老鹅", "以后你们都叫我老鹅", "你们叫我老鹅吧", "大家叫我老鹅就行"],
+)
+def test_self_introduction_with_a_subject_is_learned(text: str) -> None:
+    """「以后大家叫我老鹅」必须学会。
+
+    上一版 `_NAME` 要求整句基本就是「叫我XX」，中间多一个「大家」就匹配不上，
+    于是群里明明自报过昵称，她还是不认识人（2026-11-12 实测）。
+    """
+    directive = name_directive(text)
+    assert directive is not None and directive.accepted and directive.name == "老鹅"
+
+
+@pytest.mark.parametrize("text", ["叫我呢", "叫我吧", "叫我啊"])
+def test_particles_are_not_names(text: str) -> None:
+    """`social_names` 里出现过一条名字叫「呢」的垃圾数据——名字要有质量门槛。"""
+    assert name_directive(text) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("给你介绍一下 以后叫他洋哥 @李孬蛋", "洋哥"),
+        ("这位是洋哥", "洋哥"),
+        ("这是你洋哥", "洋哥"),
+        ("他叫老王", ""),
+        ("叫我老鹅", ""),
+        ("", ""),
+    ],
+)
+def test_introduction_name(text: str, expected: str) -> None:
+    """介绍**别人**：只认"命名"这件事，不猜关系、不吞单字/语气词。"""
+    assert introduction_name(text) == expected
 
 
 def test_burst_and_replay_do_not_farm_familiarity() -> None:

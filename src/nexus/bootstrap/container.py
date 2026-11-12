@@ -89,7 +89,7 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlSendLedgerQuery,
     SqlStickerUsageQuery,
 )
-from nexus.modules.conversation.infrastructure.social import SqlSocialForgetter
+from nexus.modules.conversation.infrastructure.social import SqlNamedPeopleQuery, SqlSocialForgetter
 from nexus.modules.conversation.infrastructure.task_queue import SqlTaskQueue
 from nexus.modules.conversation.infrastructure.task_source import SqlClaimSource
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
@@ -825,6 +825,8 @@ def build_container(
             nudge=nudge_responder,
             config=auto_reply_config,
             defer_observations=defer_observations,
+            # 群里被问「洋哥是谁」时，按称呼把那个人的画像也带上（P7-R4）。
+            named_people=SqlNamedPeopleQuery(session_factory),
             nudge_expression=(
                 NudgeExpressionGenerator(traced_llm("nudge_expression"), model=settings.llm_model)
                 if settings.contextual_nudge_enabled

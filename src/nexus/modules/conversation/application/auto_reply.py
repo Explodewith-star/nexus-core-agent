@@ -62,6 +62,7 @@ from nexus.modules.conversation.application.ports import (
     HistoryMessage,
     MemoryForgetGate,
     MemorySourceCorrector,
+    NamedPeopleQuery,
     PendingMessage,
     PendingMessageQuery,
     RecalledMessage,
@@ -1094,6 +1095,7 @@ class AutoReplyWorker:
         image_store: ImageStore | None = None,
         tracer: Tracer | None = None,
         nudge_expression: NudgeExpressionGenerator | None = None,
+        named_people: NamedPeopleQuery | None = None,
         defer_observations: bool = False,
     ) -> None:
         self._source = source
@@ -1119,6 +1121,8 @@ class AutoReplyWorker:
         #: ``None`` = 拍一拍走普通决策（不特殊处理）。
         self._nudge = nudge
         self._nudge_expression = nudge_expression
+        #: ``None`` = 不按名字补画像（群里被问"X 是谁"就只能说不知道）。
+        self._named_people = named_people
         self._defer_observations = defer_observations
         #: ``None`` = 她没有偏好（不主动插话）。
         self._preferences = preferences
@@ -2461,11 +2465,16 @@ class AutoReplyWorker:
         ``channel_user_id`` 存、跨群跨私聊共享，所以"她在私聊里知道的"
         默认会流到群里。``include_sensitive`` 是唯一的闸门，见
         ``knowledge.GROUP_VISIBLE_PREDICATES``。
+
+        **除了发言人，还会按名字补上"被提到的那个人"**（P7-R4）。
+        真实事故：用户在群里介绍过「以后叫他洋哥 @李孬蛋」，隔天问「洋哥是谁」
+        她答不出来——因为画像只按发言人取，而那一轮发言的不是洋哥。
+        现在只要这句话里出现了本会话记录过的称呼，就把那个人的画像一起带上。
         """
         if self._memory is None:
             return ""
         try:
-            return await self._memory.describe(
+            own = await self._memory.describe(
                 tenant_id=item.tenant_id,
                 channel_type=item.channel_type,
                 channel_instance_id=item.channel_instance_id,
@@ -2478,6 +2487,54 @@ class AutoReplyWorker:
                 "auto_reply.memory_describe_failed", error=str(exc)
             )
             return ""
+        return "\n".join(part for part in (own, await self._describe_named_people(item)) if part)
+
+    async def _describe_named_people(self, item: PendingMessage) -> str:
+        """这句话里提到的**别人**，把他们"是谁"补进画像。
+
+        只做两件事：把称呼映射到具体的人、把他**群内可见**的画像带一句。
+        刻意不查隐私类事实（``include_sensitive=False``），也刻意只取前 2 个——
+        群聊里一屏能带的信息量有限，多了会把当前对话挤掉。
+        """
+        if self._named_people is None:
+            return ""
+        text = _text_of(item.content)
+        if not text:
+            return ""
+        try:
+            named = await self._named_people.people_named_in(
+                conversation_id=item.conversation_id, text=text
+            )
+        except Exception as exc:  # pragma: no cover - 只读查询兜底
+            structlog.get_logger(__name__).warning(
+                "auto_reply.named_people_failed", error_type=type(exc).__name__
+            )
+            return ""
+        blocks: list[str] = []
+        for name, channel_user_id in named[:2]:
+            if not channel_user_id or channel_user_id == item.sender_channel_user_id:
+                continue
+            try:
+                profile = await self._memory.describe(  # type: ignore[union-attr]
+                    tenant_id=item.tenant_id,
+                    channel_type=item.channel_type,
+                    channel_instance_id=item.channel_instance_id,
+                    channel_user_id=channel_user_id,
+                    seen_at=item.occurred_at,
+                    include_sensitive=False,
+                )
+            except Exception as exc:  # pragma: no cover - 单个人失败不影响其他人
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.named_person_describe_failed",
+                    channel_user_id=channel_user_id,
+                    error_type=type(exc).__name__,
+                )
+                continue
+            if profile:
+                blocks.append(f"【{name}】就是你说的这个人：{profile}")
+            else:
+                blocks.append(f"【{name}】是你在这个群里认识的人，但你只知道名字。")
+        return "\n".join(blocks)
 
     async def _memory_source_refs(self, item: PendingMessage) -> tuple[str, ...]:
         corrector = self._memory_corrector

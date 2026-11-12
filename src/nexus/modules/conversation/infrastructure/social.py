@@ -37,6 +37,7 @@ from nexus.modules.conversation.domain.social import (
     SOCIAL_RULES,
     SocialScope,
     confirmed_relationship,
+    introduction_name,
     name_directive,
     proposed_name,
 )
@@ -452,6 +453,7 @@ class SqlSocialRepository:
             )
             return
         if directive is None:
+            await self._observe_introduction(scope, message, text=text)
             return
         if redact_memory_text(directive.name) != directive.name:
             LOGGER.warning(
@@ -473,6 +475,61 @@ class SqlSocialRepository:
             )
             .on_conflict_do_nothing()
         )
+
+    async def _observe_introduction(
+        self, scope: SocialScope, message: MessageRow, *, text: str
+    ) -> None:
+        """「这位是洋哥 @李孬蛋」「以后叫他洋哥」→ 给**被 @ 的那个人**记一个称呼。
+
+        **为什么必须单独一条**：``name_directive`` 只处理"给自己起名"。
+        真实事故（2026-11-11）：用户在群里说「给你介绍一下 以后叫他洋哥 @李孬蛋」，
+        她当场应上了，**隔天被问「洋哥是谁」就完全不认识**——因为那句话里
+        没有任何一条路径把它变成"洋哥 = 李孬蛋"的持久记录
+        （`social_names`、`fact_records`、`memory_candidates` 搜"洋"全是 0）。
+
+        信任口径：介绍是**公开场合的命名**，按可接受处理（``accepted=True``），
+        但只在群里、且必须能落到具体的被 @ 对象；落不到人就不写——
+        宁可少记一个昵称，也不要把名字挂到错的人头上。
+        """
+        alias = introduction_name(text)
+        if not alias:
+            return
+        if redact_memory_text(alias) != alias:
+            LOGGER.warning(
+                "social.name_rejected",
+                message_id=message.message_id,
+                reason_code="private_identifier",
+            )
+            return
+        mentioned = {
+            str(mention.get("channel_user_id"))
+            for mention in (message.content.get("mentions") or ())
+            if isinstance(mention, dict) and mention.get("channel_user_id")
+        }
+        targets = [item for item in mentioned if item not in {scope.user_id, scope.agent_id}]
+        if not targets:
+            # 只有名字没有对象：「洋哥」可能是任何一个人。不猜。
+            LOGGER.info(
+                "social.introduction_unresolved",
+                message_id=message.message_id,
+                name=alias,
+            )
+            return
+        for target in targets:
+            await self._session.execute(
+                pg_insert(SocialNameRow)
+                .values(
+                    source_message_id=message.message_id,
+                    **_key(scope),
+                    user_id=target,
+                    conversation_id=scope.conversation_id,
+                    name=alias,
+                    accepted=True,
+                    private=False,
+                    occurred_at=message.occurred_at,
+                )
+                .on_conflict_do_nothing()
+            )
 
     async def queue(
         self,
@@ -678,6 +735,50 @@ class SqlSocialRepository:
                     .where(ConversationRow.conversation_id == conversation_id)
                     .values(state=ConversationRow.state.op("||")(snapshot))
                 )
+
+
+class SqlNamedPeopleQuery:
+    """「这句话里提到了这个群认识的谁」（P7-R4）。
+
+    只做**名字 → 渠道身份**的映射，不碰画像：画像属于知识模块，
+    这里去读它的表就是跨模块耦合。
+
+    匹配规则刻意朴素：名字归一化（去空格）后做**子串包含**。
+    不做分词/模糊匹配——昵称往往两三个字，模糊匹配会把「老王」和「老王家」
+    混在一起，而认错人的代价比少认一次高得多（真实事故：被问「洋哥是谁」
+    答「真没想起来，我确实没见过这人」）。
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def people_named_in(
+        self, *, conversation_id: str, text: str
+    ) -> Sequence[tuple[str, str]]:
+        haystack = (text or "").replace(" ", "")
+        if not haystack:
+            return ()
+        stmt = (
+            select(SocialNameRow.name, SocialNameRow.user_id)
+            .where(SocialNameRow.conversation_id == conversation_id)
+            .where(SocialNameRow.accepted.is_(True))
+            .order_by(SocialNameRow.occurred_at.desc(), SocialNameRow.source_message_id.desc())
+            .limit(200)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        picked: dict[str, str] = {}
+        for name, user_id in rows:
+            cleaned = (name or "").strip()
+            if not cleaned or not user_id or user_id in picked:
+                continue
+            if cleaned in haystack:
+                picked[user_id] = cleaned
+        # 长名字优先：同时出现「洋哥」和「松洋师傅」时，先按更具体的那个认人。
+        return tuple(
+            sorted(((name, uid) for uid, name in picked.items()), key=lambda item: -len(item[0]))
+        )
 
 
 class SqlSocialForgetter:

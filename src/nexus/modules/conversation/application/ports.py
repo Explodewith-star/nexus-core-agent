@@ -245,6 +245,25 @@ class StickerUsageQuery(Protocol):
     ) -> Sequence[StickerUse]: ...
 
 
+class NamedPeopleQuery(Protocol):
+    """回答"这句话里提到了哪些**本会话认识的人**"。
+
+    **为什么在会话模块而不是知识模块**：称呼（``social_names``）属于会话模块，
+    人本身与画像属于知识/身份模块。让知识模块去读会话的表是跨模块数据耦合，
+    所以这里只做"名字 → 渠道身份"的映射，画像仍由调用方按身份去查。
+
+    用途（P7-R4）：群里有人问「洋哥是谁」时，把洋哥的画像一起带进 Prompt。
+    在此之前画像只按**当前发言人**取，所以"被介绍过的人"在被别人提起时
+    完全不可见——真实事故里她答「真没想起来，我确实没见过这人」。
+    """
+
+    async def people_named_in(
+        self, *, conversation_id: str, text: str
+    ) -> Sequence[tuple[str, str]]:
+        """返回 ``[(称呼, channel_user_id)]``，按称呼长度降序（长名字优先匹配）。"""
+        ...
+
+
 class ConversationStateRepository(Protocol):
     """World State 快照的读写。
 
