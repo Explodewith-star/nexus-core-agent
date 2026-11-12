@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
 from nexus.modules.conversation.application.prompt import StableBlocks
@@ -15,7 +15,9 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
     ParticipationReason,
 )
+from nexus.modules.conversation.domain.sticker_policy import StickerRule, StickerUse, admits
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.shared.application.clock import Clock
 from nexus.shared.application.llm import (
     LlmCallError,
     LlmImage,
@@ -65,6 +67,7 @@ def command(
     reason: ParticipationReason | None = None,
     batch_size: int = 1,
     images: tuple[LlmImage, ...] = (),
+    text: str | None = None,
 ) -> GenerateReplyCommand:
     return GenerateReplyCommand(
         conversation_id="c1",
@@ -85,7 +88,7 @@ def command(
         stable=STABLE,
         memory=memory,
         recent_messages="小明：在吗",
-        message_text="第一条\n第二条" if batch_size > 1 else None,
+        message_text=(text if text is not None else ("第一条\n第二条" if batch_size > 1 else None)),
         batch_size=batch_size,
     )
 
@@ -545,58 +548,131 @@ def _sticker_reply(md5: str) -> str:
     )
 
 
-def gated_generator(llm: LlmProvider, *, gap: int = 3, window: int = 6) -> ReplyGenerator:
+def gated_generator(
+    llm: LlmProvider,
+    clock: Clock | None = None,
+    *,
+    gap: int = 0,
+    per_hour: int = 2,
+    min_gap_minutes: int = 5,
+) -> ReplyGenerator:
     return ReplyGenerator(
         llm,
-        FakeClock(),
+        clock or FakeClock(),
         ReplyGenerationConfig(
             model="deepseek-flash",
             sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"), ("1" * 32, "看戏")),
             sticker_min_reply_gap=gap,
-            sticker_repeat_window=window,
+            sticker_same_per_hour=per_hour,
+            sticker_same_min_gap_minutes=min_gap_minutes,
         ),
     )
 
 
-async def test_sticker_is_not_selected_twice_in_a_row() -> None:
-    """模型连着两轮都想配同一张：第二次必须被闸掉，而不是发出去。"""
+class MutableClock:
+    """能往前走的时间。同一张表情的口径是"1 小时几次 / 间隔几分钟"，
+    用固定时钟测不出来。"""
+
+    def __init__(self, start: datetime = NOW) -> None:
+        self._now = start
+
+    def now(self) -> datetime:
+        return self._now
+
+    def advance(self, **kwargs: int) -> None:
+        self._now = self._now + timedelta(**kwargs)
+
+
+async def test_same_sticker_is_blocked_inside_the_min_gap() -> None:
+    """同一张隔 2 分钟又来：拦掉（口径是 5 分钟）。"""
     llm = FakeLlm(_sticker_reply(STICKER_MD5))
-    generator_instance = gated_generator(llm)
+    clock = MutableClock()
+    generator_instance = gated_generator(llm, clock)
 
     first = await generator_instance.generate(command())
+    clock.advance(minutes=2)
+    too_soon = await generator_instance.generate(command())
+
+    assert isinstance(first, Ok) and first.value.sticker == STICKER_MD5
+    assert isinstance(too_soon, Ok) and too_soon.value.sticker == ""
+
+
+async def test_same_sticker_opens_again_after_the_min_gap() -> None:
+    """隔够 5 分钟就允许——闸是"别连着刷同一张"，不是"以后别用"。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    clock = MutableClock()
+    generator_instance = gated_generator(llm, clock)
+
+    first = await generator_instance.generate(command())
+    clock.advance(minutes=6)
     second = await generator_instance.generate(command())
 
     assert isinstance(first, Ok) and first.value.sticker == STICKER_MD5
-    assert isinstance(second, Ok) and second.value.sticker == ""
+    assert isinstance(second, Ok) and second.value.sticker == STICKER_MD5
 
 
-async def test_sticker_gap_opens_again_after_a_text_only_reply() -> None:
-    """间隔够了就重新允许：闸是"别刷屏"，不是"以后都别发"。"""
+async def test_same_sticker_is_blocked_after_two_in_an_hour() -> None:
+    """1 小时内第 3 次：拦掉（口径是 1 小时最多 2 次）。"""
     llm = FakeLlm(_sticker_reply(STICKER_MD5))
-    generator_instance = gated_generator(llm, gap=1, window=1)
+    clock = MutableClock()
+    generator_instance = gated_generator(llm, clock)
 
-    first = await generator_instance.generate(command())
-    blocked = await generator_instance.generate(command())
-    reopened = await generator_instance.generate(command())
+    await generator_instance.generate(command())
+    clock.advance(minutes=6)
+    await generator_instance.generate(command())
+    clock.advance(minutes=6)
+    third = await generator_instance.generate(command())
 
-    assert isinstance(first, Ok) and first.value.sticker == STICKER_MD5
-    assert isinstance(blocked, Ok) and blocked.value.sticker == ""
-    assert isinstance(reopened, Ok) and reopened.value.sticker == STICKER_MD5
+    assert isinstance(third, Ok) and third.value.sticker == ""
 
 
-async def test_sticker_repeat_window_blocks_the_same_one_without_a_gap_rule() -> None:
+def test_another_sticker_is_not_blocked_by_the_same_one() -> None:
+    """口径是**按同一张**：换成另一张不受影响，否则等于限制她的情绪表达。"""
+    rule = StickerRule(same_per_hour=2, same_min_gap=timedelta(minutes=5))
+    uses = (
+        StickerUse(md5=STICKER_MD5, at=NOW),
+        StickerUse(md5=STICKER_MD5, at=NOW + timedelta(minutes=6)),
+    )
+
+    blocked = admits(uses, md5=STICKER_MD5, now=NOW + timedelta(minutes=7), rule=rule)
+    other = admits(uses, md5="1" * 32, now=NOW + timedelta(minutes=7), rule=rule)
+
+    assert blocked is False
+    assert other is True
+
+
+async def test_explicit_request_bypasses_the_gate() -> None:
+    """**对方点单时不受频率限制**。
+
+    真实事故（2026-11-12）：用户连说两遍「发张别的表情包」「发一张吧 求你了」，
+    她两次都只回文字，还说「我这就这点库存」「发了发了」——
+    闸门静默清空了 sticker 字段，模型不知道自己被拦，替拦截编了个理由。
+    """
     llm = FakeLlm(_sticker_reply(STICKER_MD5))
-    generator_instance = gated_generator(llm, gap=0, window=3)
+    clock = MutableClock()
+    generator_instance = gated_generator(llm, clock)
 
-    first = await generator_instance.generate(command())
-    again = await generator_instance.generate(command())
+    await generator_instance.generate(command())
+    clock.advance(seconds=30)
+    requested = await generator_instance.generate(command(text="发张别的表情包吧"))
 
-    assert isinstance(first, Ok) and first.value.sticker == STICKER_MD5
-    assert isinstance(again, Ok) and again.value.sticker == ""
+    assert isinstance(requested, Ok) and requested.value.sticker == STICKER_MD5
+
+
+async def test_requested_prompt_demands_a_sticker_and_forbids_inventory_talk() -> None:
+    """点单轮次的提示词：必须配、可以用今天用过的、不许提自己有几个表情。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = gated_generator(llm)
+
+    await generator_instance.generate(command(text="来一张表情包"))
+
+    prompt = llm.requests[0].messages[-1].content
+    assert "必须配" in prompt
+    assert "不要提自己有几个表情" in prompt
 
 
 async def test_sticker_prompt_tells_her_which_ones_she_just_used() -> None:
-    """光给 id 等于没告知：提示词里要用**描述**点名"这几张别再用"。"""
+    """光给 id 等于没告知：提示词里要用**描述**点名"这几张刚用过"。"""
     llm = FakeLlm(_sticker_reply(STICKER_MD5))
     generator_instance = gated_generator(llm)
 

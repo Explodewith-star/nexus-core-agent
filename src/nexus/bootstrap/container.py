@@ -87,6 +87,7 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlPendingMessageQuery,
     SqlPersonMessageQuery,
     SqlSendLedgerQuery,
+    SqlStickerUsageQuery,
 )
 from nexus.modules.conversation.infrastructure.social import SqlSocialForgetter
 from nexus.modules.conversation.infrastructure.task_queue import SqlTaskQueue
@@ -493,6 +494,9 @@ def build_container(
                 model=settings.llm_model,
                 sticker_catalog=load_sticker_catalog(settings.sticker_catalog_file),
             ),
+            # 同一张表情的频率要按**真正发出去的时间**算，所以查 outbox。
+            # 不传的话会退化成进程内缓存（重启即丢），实测那样同一张会占 4/7。
+            sticker_usage=SqlStickerUsageQuery(session_factory),
         ),
         output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
     )

@@ -41,6 +41,7 @@ from nexus.modules.conversation.domain.preference import (
     PreferenceState,
 )
 from nexus.modules.conversation.domain.send_quota import SendKind, SendRecord
+from nexus.modules.conversation.domain.sticker_policy import StickerUse
 from nexus.modules.conversation.domain.value_objects import (
     ConversationKind,
     ConversationScope,
@@ -216,9 +217,46 @@ class SqlMessageRepository:
         await self._session.execute(stmt, {"obs": observation, "message_id": message_id})
 
 
+class SqlStickerUsageQuery:
+    """从 ``outbox`` 读"这个会话真正发出过哪些表情、什么时候发的"。
+
+    **为什么不建新表**：``outbox.payload.content_parts`` 里已经有
+    ``media_ref = sticker:<md5>``，而那张表是"真正发出去过什么"的唯一事实来源。
+    为频率统计再建一张表，等于让同一件事有两个真相（发失败/重发时会不一致）。
+
+    只取 ``response.ready``：``MessageReceived`` 与回复无关。
+    ``created_at`` 而不是 ``published_at``——后者是投递时间，
+    通道重试会让它偏离"对方看到的时间"。
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def recent_sticker_uses(
+        self, *, conversation_id: str, since: datetime
+    ) -> Sequence[StickerUse]:
+        stmt = (
+            select(OutboxRow.created_at, OutboxRow.payload)
+            .where(OutboxRow.event_type == "response.ready")
+            .where(OutboxRow.aggregate_id == conversation_id)
+            .where(OutboxRow.created_at >= since)
+            .order_by(OutboxRow.created_at)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        uses: list[StickerUse] = []
+        for created_at, payload in rows:
+            parts = (payload or {}).get("content_parts") or ()
+            for part in parts:
+                ref = part.get("media_ref") if isinstance(part, Mapping) else None
+                if isinstance(ref, str) and ref.startswith("sticker:"):
+                    uses.append(StickerUse(md5=ref.removeprefix("sticker:"), at=created_at))
+        return uses
+
+
 class SqlConversationHistoryQuery:
     """取会话最近若干条消息，供 Prompt 的「最近对话」段。
-
     为什么必须按 ``occurred_at`` 而不是 ``channel_sequence`` 排序：
     后者是渠道侧序号，跨渠道不可比（一个通道给 local_id，另一个给毫秒
     时间戳），而 ``occurred_at`` 是归一后的语义时间。

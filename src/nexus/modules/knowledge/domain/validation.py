@@ -118,8 +118,22 @@ class MemoryValidator:
             return self._reject(ValidationReason.NEGATION_DETECTED)
 
         speaker_statement = candidate.trust_level is TrustLevel.L2_SELF_STATEMENT
-        if speaker_statement and not _explicitly_refers_to_speaker(candidate.text_snippet):
-            return self._reject(ValidationReason.SELF_REFERENCE_MISSING)
+        if speaker_statement and _refers_to_third_party(candidate.text_snippet):
+            # **不丢弃，降级成待审的第三方信息。**
+            #
+            # 这条规则的原始写法是"必须出现『我』且后面不能跟亲属词"，命中就 reject。
+            # 2026-11-12 全量体检发现两处后果：
+            # ① 67 条候选里 36 条（54%）被拒，原文是「打桌游」「早11到晚9」「想玩GTA6」——
+            #    中文口语普遍省略主语，这条等于要求每句都写「我」；
+            # ② 「给你介绍一下 以后叫他洋哥」这类介绍别人的句子含「我同事/我朋友」，
+            #    被判成"不是自述"后整条扔掉，于是"介绍过的人"永远进不了记忆。
+            #
+            # 现在的口径：抽取器本来就已经把主语限制成说话人，所以**省略主语按自述处理**；
+            # 只有句子显式指向别人时，才把它降级成第三方（needs_review），而不是丢弃。
+            return ValidationResult(
+                status=ValidationStatus.NEEDS_REVIEW,
+                reasons=(ValidationReason.THIRD_PARTY_NEEDS_REVIEW,),
+            )
 
         if is_dislike:
             if not any(marker in candidate.text_snippet for marker in _EXPLICIT_DISLIKE_MARKERS):
@@ -150,32 +164,24 @@ class MemoryValidator:
         return ValidationResult(status=ValidationStatus.REJECTED, reasons=(reason,))
 
 
-def _explicitly_refers_to_speaker(text: str) -> bool:
-    if re.search(
-        r"(?:听说|据说|朋友|同事|家人|爸爸|妈妈|哥哥|姐姐|弟弟|妹妹|室友|同学)"
-        r".{0,8}(?:说|觉得|认为|告诉|提醒).{0,4}我",
-        text,
-    ):
-        return False
-    for marker in ("我", "咱们", "本人"):
-        start = 0
-        while (index := text.find(marker, start)) >= 0:
-            following = text[index + len(marker) :]
-            if not following.startswith(
-                (
-                    "朋友",
-                    "同事",
-                    "家人",
-                    "爸爸",
-                    "妈妈",
-                    "哥哥",
-                    "姐姐",
-                    "弟弟",
-                    "妹妹",
-                    "室友",
-                    "同学",
-                )
-            ):
-                return True
-            start = index + len(marker)
-    return False
+def _refers_to_third_party(text: str) -> bool:
+    """这句话是不是在说**别人**。
+
+    命中即"降级成第三方待审"，不再当自述落库。两类标志：
+
+    * 转述：「听说…说…我」「据说…」——主语是传话的人；
+    * 自己带出亲属/同伴：「我朋友」「我同事」——主语可能是对方。
+
+    **刻意不做语义理解**（和本模块其它规则一致）：只认这几个明确的词，
+    认不出来就按自述处理——抽取器已经把主语限制成说话人了，
+    这里多拦一次只会把真实自述挡在门外（2026-11-12 实测 54% 被挡）。
+    """
+    pattern = (
+        r"(?:听说|据说).{0,8}(?:说|觉得|认为|告诉|提醒).{0,4}我"
+        r"|我(?:朋友|同事|家人|爸爸|妈妈|哥哥|姐姐|弟弟|妹妹|室友|同学|对象|老婆|老公)"
+        # 第三人称代词直接当主语：「他养的狗」「她说周末去」
+        r"|(?:^|[，。,.;；！？\s])(?:他|她|他们|她们)(?:说|觉得|认为|的|家|养|在)"
+        # 常见的中文外号/称谓：「老王养的狗」「小李说」「阿强家」
+        r"|(?:老|小|阿)[\u4e00-\u9fff]{1,2}(?:的|说|觉得|认为|养|家)"
+    )
+    return re.search(pattern, text) is not None

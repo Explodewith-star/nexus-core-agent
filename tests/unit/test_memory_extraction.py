@@ -711,7 +711,9 @@ async def test_third_person_statement_is_not_extracted_as_own_fact() -> None:
 
     stored = candidates.rows[0].candidate
     assert stored.stated_by_identity_id == stored.subject_identity_id == IDENTITY
-    assert candidates.rows[0].validation.status.value == "rejected"
+    # 2026-11-12 起：指向别人**不再直接丢弃**，而是降级成待审的第三方信息。
+    # 丢弃的后果是「介绍过的人」永远进不了记忆（实测 fact_records 搜"洋" 0 条）。
+    assert candidates.rows[0].validation.status.value == "needs_review"
     assert active(facts, "pet") is None
 
 
@@ -762,7 +764,12 @@ async def test_quoted_words_in_current_message_are_not_self_evidence() -> None:
     assert active(facts, "favorite_food") is None
 
 
-async def test_implicit_preference_without_first_person_is_not_persisted() -> None:
+async def test_implicit_preference_without_explicit_marker_is_not_persisted() -> None:
+    """没有「喜欢/爱吃」这类明确措辞，即使有主语也不落库。
+
+    **注意与上一版的区别**：省略主语不再直接判死（中文口语普遍省略，
+    2026-11-12 实测 54% 候选因此被误杀），挡在门外的是"没明确说自己偏好"。
+    """
     facts, candidates = FakeFacts(), FakeCandidates()
     llm = FakeLlm(
         llm_json(
@@ -777,8 +784,31 @@ async def test_implicit_preference_without_first_person_is_not_persisted() -> No
     outcome = await extractor(llm, facts, candidates).observe(observation(text="鸳鸯锅比较有力气"))
 
     assert outcome.rejected == 1
-    assert candidates.rows[0].validation.reasons == (ValidationReason.SELF_REFERENCE_MISSING,)
+    assert candidates.rows[0].validation.reasons == (ValidationReason.EXPLICIT_PREFERENCE_MISSING,)
     assert active(facts, "favorite_food") is None
+
+
+async def test_omitted_subject_is_treated_as_self_statement() -> None:
+    """中文省略主语很常见（「起码周末双休」「早11到晚9」），按自述处理。
+
+    旧规则要求句子里出现「我」，于是 67 条候选里 36 条被 self_reference_missing 拒掉。
+    抽取器本来就把主语限制成说话人，这里再要求一次只是丢掉真实信息。
+    """
+    facts, candidates = FakeFacts(), FakeCandidates()
+    llm = FakeLlm(
+        llm_json(
+            {
+                "predicate": "daily_routine",
+                "value": "早11到晚9",
+                "snippet": "早11到晚9",
+            }
+        )
+    )
+
+    await extractor(llm, facts, candidates).observe(observation(text="早11到晚9"))
+
+    assert candidates.rows[0].validation.accepted is True
+    assert active(facts, "daily_routine") is not None
 
 
 async def test_opinion_about_food_is_not_stored_as_a_food_preference() -> None:
@@ -817,8 +847,9 @@ async def test_hearsay_about_speaker_is_not_self_evidence() -> None:
 
     outcome = await extractor(llm, facts, candidates).observe(observation(text=text))
 
-    assert outcome.rejected == 1
-    assert candidates.rows[0].validation.reasons == (ValidationReason.SELF_REFERENCE_MISSING,)
+    # 转述别人的话 → 降级待审，不再直接丢弃（否则第三方信息永远进不了库）。
+    assert outcome.needs_review == 1
+    assert candidates.rows[0].validation.status.value == "needs_review"
     assert active(facts, "favorite_food") is None
 
 

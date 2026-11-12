@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import json
 import re
-from collections import deque
 from dataclasses import dataclass, replace
+from datetime import timedelta
+
+import structlog
 
 from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
+from nexus.modules.conversation.application.ports import StickerUsageQuery
 from nexus.modules.conversation.application.prompt import (
     DynamicBlocks,
     StableBlocks,
@@ -26,6 +29,12 @@ from nexus.modules.conversation.application.prompt import (
 from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
     ParticipationReason,
+)
+from nexus.modules.conversation.domain.sticker_policy import (
+    StickerRule,
+    StickerUse,
+    admits,
+    is_sticker_request,
 )
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.shared.application.clock import Clock
@@ -54,8 +63,15 @@ class ReplyGenerationConfig(ValueObject):
     #: 放这里而不是放 prompt 常量里：目录是本机私有的（它来自用户自己的收藏），
     #: 不能写进代码或文档。
     sticker_catalog: tuple[tuple[str, str], ...] = ()
-    #: 同一张表情在她最近这么多条发言里出现过，就不再重复用。
-    sticker_repeat_window: int = 6
+    #: 同一张表情 1 小时内最多发几次。
+    #:
+    #: **按"同一张"计，不按总量计**：用户要的是多样性，不是"少发表情"。
+    #: 第一版写的是"最近 6 条回复里出现过就不再用"，2026-11-12 实测失效：
+    #: 活跃群里 6 条回复只覆盖 6 分钟，冷会话里 6 条跨 3 小时；计入的还是
+    #: "生成次数"（含重生成），进程一重启就清零。结果同一张占当天表情的 4/7。
+    sticker_same_per_hour: int = 2
+    #: 同一张表情两次之间至少隔几分钟。连着发同一张是最明显的"库存告急"信号。
+    sticker_same_min_gap_minutes: int = 5
     #: 两次发表情之间至少隔几条她的回复（按真正发出去的算）。
     #:
     #: **为什么必须在代码里闸而不是只写在提示词里**：2026-11-11 全天 55 条回复
@@ -75,8 +91,10 @@ class ReplyGenerationConfig(ValueObject):
             raise InvalidValueError("max_chars 必须为正")
         if not 0.0 <= self.temperature <= 2.0:
             raise InvalidValueError("temperature 超出范围", value=self.temperature)
-        if self.sticker_repeat_window < 0 or self.sticker_min_reply_gap < 0:
+        if self.sticker_same_per_hour < 0 or self.sticker_min_reply_gap < 0:
             raise InvalidValueError("sticker window 不能为负")
+        if self.sticker_same_min_gap_minutes < 0:
+            raise InvalidValueError("sticker gap 不能为负")
         if self.quote_min_reply_gap < 0:
             raise InvalidValueError("quote window 不能为负")
 
@@ -238,17 +256,23 @@ class ReplyGenerator:
         llm: LlmProvider,
         clock: Clock,
         config: ReplyGenerationConfig | None = None,
+        *,
+        sticker_usage: StickerUsageQuery | None = None,
     ) -> None:
         self._llm = llm
         self._clock = clock
         self._config = config or ReplyGenerationConfig()
-        #: 每个会话最近几条回复用了哪张表情（``None`` = 没配）。
-        #:
-        #: **只放内存是刻意的**：它只影响观感，重启丢了最多再重复一次；
-        #: 为它加一张表或一次跨模块查询，代价远大于收益。单进程部署下够用。
-        self._sticker_history: dict[str, deque[str | None]] = {}
-        self._sticker_memory = max(
-            self._config.sticker_repeat_window, self._config.sticker_min_reply_gap, 1
+        #: 同一个会话里"距上次发表情过了几条回复"（只管**总量**频率）。
+        #: 它按"条"算且只在本进程内，但用途是"别每条都配"，
+        #: 本来就是会话内即时性的判断，重启丢了不影响观感。
+        self._replies_since_sticker: dict[str, int] = {}
+        #: 同一张表情的"1 小时几次 / 间隔几分钟"必须按**真正发出去的时间**算，
+        #: 所以走 Port 查 ``outbox``；``None`` 时退化成进程内缓存（测试与调试入口）。
+        self._sticker_usage = sticker_usage
+        self._sticker_uses: dict[str, list[StickerUse]] = {}
+        self._sticker_rule = StickerRule(
+            same_per_hour=self._config.sticker_same_per_hour,
+            same_min_gap=timedelta(minutes=self._config.sticker_same_min_gap_minutes),
         )
         #: 每个会话"距上次引用过了几条回复"。与表情同理，只影响观感。
         self._replies_since_quote: dict[str, int] = {}
@@ -321,7 +345,11 @@ class ReplyGenerator:
                 )
             )
 
-        sticker = self._resolve_sticker(parsed.sticker, command.conversation_id)
+        sticker = await self._resolve_sticker(
+            parsed.sticker,
+            command.conversation_id,
+            requested=is_sticker_request(command.message_text),
+        )
         quote = False
         if not parsed.suppressed:
             self._remember_reply(command.conversation_id, sticker)
@@ -345,28 +373,62 @@ class ReplyGenerator:
             )
         )
 
-    def _resolve_sticker(self, value: str, conversation_id: str) -> str:
+    async def _resolve_sticker(
+        self, value: str, conversation_id: str, *, requested: bool = False
+    ) -> str:
         """把模型挑的编号/前缀换算成目录里的完整 md5；不在目录里就作废。
 
         作废而不是报错：模型偶尔会编一个不存在的编号，为它整条回复失败
         （用户看到的是"它不回我"）代价远高于这次不发表情。
 
-        除了"在不在目录里"，还要过两道**频次闸**（见 ``ReplyGenerationConfig``）。
+        除了"在不在目录里"，还要过两道**频次闸**（见 ``ReplyGenerationConfig``）：
+
+        * ``sticker_min_reply_gap``：总量频率，按"距上次发表情过了几条回复"算；
+        * ``sticker_policy.admits``：**同一张** 1 小时几次、间隔几分钟，
+          按真正发出去的时间算（查 ``outbox``，重启不丢）。
+
+        ``requested=True`` 表示**对方明确点单**（"发张别的表情包"）：这时两道闸都不生效。
+        真实事故：用户连说两遍「发张别的表情包」「发一张吧 求你了」，
+        她两次都只回文字，还说「我这就这点库存」「发了发了」——
+        闸门静默清空了 sticker 字段，模型不知道自己被拦，于是替拦截编了理由。
+
         闸门只拒绝、不替换：表情是"这句话的情绪"，随便换一张等于发错情绪，
         宁可不发。
         """
         md5 = self._catalog_match(value)
-        if not md5:
-            return ""
-        history = self._sticker_history.get(conversation_id)
-        if not history:
+        if not md5 or requested:
             return md5
         gap = self._config.sticker_min_reply_gap
-        if gap > 0 and any(item is not None for item in list(history)[-gap:]):
-            return ""
-        if self._config.sticker_repeat_window > 0 and md5 in history:
+        if gap > 0:
+            since = self._replies_since_sticker.get(conversation_id, gap)
+            if since < gap:
+                return ""
+        uses = await self._recent_sticker_uses(conversation_id)
+        if not admits(uses, md5=md5, now=self._clock.now(), rule=self._sticker_rule):
             return ""
         return md5
+
+    async def _recent_sticker_uses(self, conversation_id: str) -> tuple[StickerUse, ...]:
+        """最近 24 小时这个会话发过哪些表情。
+
+        有 Port 就查 ``outbox``（唯一事实来源，重启不丢）；
+        没有就用进程内缓存（测试与调试入口）。
+        """
+        window = self._clock.now() - timedelta(hours=24)
+        if self._sticker_usage is not None:
+            try:
+                return tuple(
+                    await self._sticker_usage.recent_sticker_uses(
+                        conversation_id=conversation_id, since=window
+                    )
+                )
+            except Exception as exc:  # pragma: no cover - 只读查询兜底
+                structlog.get_logger(__name__).warning(
+                    "reply.sticker_usage_failed", error_type=type(exc).__name__
+                )
+        return tuple(
+            item for item in self._sticker_uses.get(conversation_id, ()) if item.at >= window
+        )
 
     def _catalog_match(self, value: str) -> str:
         if not value or not self._config.sticker_catalog:
@@ -377,15 +439,29 @@ class ReplyGenerator:
         return ""
 
     def _remember_reply(self, conversation_id: str, sticker: str) -> None:
-        """记下这条**真正发出去**的回复用了哪张表情（空串 = 没配）。
+        """记下这条回复配没配表情。
+
+        * 总量频率：``_replies_since_sticker`` 自增/清零（会话内即时判断）；
+        * 同一张频率：把它记进进程内缓存，``Port`` 缺席时当数据源。
 
         只在未抑制时调用：模型自己判了 ``should_send=false`` 的那一轮没有发
         任何东西，拿它占掉一个频次名额会让表情越来越少。
         """
-        history = self._sticker_history.setdefault(
-            conversation_id, deque(maxlen=self._sticker_memory)
-        )
-        history.append(sticker or None)
+        gap = self._config.sticker_min_reply_gap
+        if sticker:
+            self._replies_since_sticker[conversation_id] = 0
+            self._sticker_uses.setdefault(conversation_id, []).append(
+                StickerUse(md5=sticker, at=self._clock.now())
+            )
+            # 只留 24 小时，避免长跑进程把内存吃掉。
+            cutoff = self._clock.now() - timedelta(hours=24)
+            self._sticker_uses[conversation_id] = [
+                item for item in self._sticker_uses[conversation_id] if item.at >= cutoff
+            ]
+        else:
+            self._replies_since_sticker[conversation_id] = (
+                self._replies_since_sticker.get(conversation_id, gap) + 1
+            )
 
     def _admit_quote(self, conversation_id: str, wanted: bool) -> bool:
         """引用频次闸：每 ``quote_min_reply_gap`` 条回复最多引用一次。
@@ -401,16 +477,19 @@ class ReplyGenerator:
         return admitted
 
     def _recent_sticker_labels(self, conversation_id: str) -> tuple[str, ...]:
-        """最近用过的表情**描述**（不是 id）：提示词里只给 id 等于没告知。"""
-        history = self._sticker_history.get(conversation_id)
-        if not history:
+        """最近用过的表情**描述**（不是 id）：提示词里只给 id 等于没告知。
+
+        数据源是进程内缓存（同一张的持久判断走 ``Port`` 查 outbox）。
+        提示词的用途只有一个——**让它知道哪些刚用过、最好换一张**；
+        精确次数由代码闸负责，不指望模型自觉。
+        """
+        uses = self._sticker_uses.get(conversation_id) or []
+        if not uses:
             return ()
         labels = {md5: label for md5, label in self._config.sticker_catalog}
         picked: list[str] = []
-        for md5 in history:
-            if not md5:
-                continue
-            label = labels.get(md5, "")
+        for use in reversed(uses):
+            label = labels.get(use.md5, "")
             if label and label not in picked:
                 picked.append(label)
         return tuple(picked[:3])
@@ -530,11 +609,16 @@ class ReplyGenerator:
             )
         if self._config.sticker_catalog:
             lines.append(
-                self._sticker_instruction(self._recent_sticker_labels(command.conversation_id))
+                self._sticker_instruction(
+                    self._recent_sticker_labels(command.conversation_id),
+                    requested=is_sticker_request(command.message_text),
+                )
             )
         return "\n".join(lines)
 
-    def _sticker_instruction(self, recent_labels: tuple[str, ...] = ()) -> str:
+    def _sticker_instruction(
+        self, recent_labels: tuple[str, ...] = (), *, requested: bool = False
+    ) -> str:
         """表情目录。**写成约束不是可能性**（"可以配"实测等于不会用）。
 
         目录里只给短 id 与描述：完整 md5 是噪音，模型只需要"挑哪个"。
@@ -542,19 +626,29 @@ class ReplyGenerator:
         options = "；".join(
             f"{md5[:8]}＝{label or '（没描述）'}" for md5, label in self._config.sticker_catalog
         )
-        recent = (
-            f"你最近配过：{'、'.join(recent_labels)}——这几张这次不要选。" if recent_labels else ""
-        )
+        if requested:
+            # 对方点名要表情：这时必须真的配一张，而且允许用今天用过的。
+            # 真实事故：用户连说两遍「发张别的表情包」，她两次都只回文字，
+            # 还编了「我这就这点库存」「发了发了」——用户看到的是"它做不到"。
+            return (
+                '**对方这一轮点名要表情**。在 JSON 里把 "sticker" 填一个目录里的编号，'
+                "**这一轮必须配**，不能空着，也不能只用文字打发。"
+                f"目录：{options}。"
+                "哪张都行——**包括你今天用过的**，不要再挑一张的话就换一个编号。"
+                "**不要提自己有几个表情、能不能发图**：那是你手机上的事，不是跟他聊的话题。"
+                "也不许说自己发了而实际没配。"
+            )
+        recent = f"你最近配过：{'、'.join(recent_labels)}——能换一张就换。" if recent_labels else ""
         return (
             '在 JSON 里加一个 "sticker" 字段：当这一轮**情绪到位**时——真的想笑、想无语、'
             "想卖个萌、想表示「我懂了」，或者光靠文字说不清那个语气——就从下面的表情目录里"
             "挑**一个**填它的编号，**不要攒着不用**；其余情况填空字符串。"
             f"目录：{options}。"
-            "**每三四条回复最多配一次**：你自己上一条如果已经配过表情，这一轮必须填空字符串；"
-            "同一张表情在你最近几句里用过的，也不要再用。"
+            "**每三四条回复最多配一次**：你自己上一条如果已经配过表情，这一轮必须填空字符串。"
             f"{recent}"
             "**心情不对就别挑**：你正烦着、刚被冒犯，或者对方在说难过、生病、正经求助的事，"
             "这一轮必须填空字符串——那种时候发表情只会显得你没在听。"
+            "**不要提自己有几个表情、能不能发图**：那是你手机上的事，不是话题。"
             "不许填目录以外的值，也不许一轮挑两个。"
         )
 
@@ -730,7 +824,16 @@ _DESLOP_REPLACEMENTS: tuple[tuple[str, str], ...] = (
 #: 为什么不是整句正则：一段话里通常只有最后半句在自证，
 #: 「这牛双拳一举火都烧起来了，我服，这总不像人机了吧」——整段匹配会把前面的
 #: 正经内容一起删掉（第一版就这么写的，测试当场抓到）。
-_META_KEYWORD = re.compile(r"像人机|人机味|人机吧|被你抓到|被你看出|被你看穿")
+#:
+#: 2026-11-12 扩了一类：**把自己的界面细节当话题**。
+#: 真实事故：用户说「发张别的表情包」，她回「表情包还得按你们口味现挑是吧，
+#: 我这就这点库存」——目录里明明有 8 张，挡住她的是频次闸，而她替拦截编了个理由。
+#: 这和「我@不了」「token」是同一类泄漏：用户不需要知道她手机里有什么。
+_META_KEYWORD = re.compile(
+    r"像人机|人机味|人机吧|被你抓到|被你看出|被你看穿"
+    r"|库存|就这几张|就这点|没有别的表情|表情包不够|没有其他表情"
+    r"|我发不了图|发不了表情|我@不了|没法@"
+)
 
 #: 切小句用的分隔符。逗号也算：元评论几乎总跟在逗号后面。
 _CLAUSE_SPLIT = re.compile(r"([，,。！？!?…\n])")

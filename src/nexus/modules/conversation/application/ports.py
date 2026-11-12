@@ -23,6 +23,7 @@ from nexus.modules.conversation.domain.mind import (
 )
 from nexus.modules.conversation.domain.preference import LearnedPreference
 from nexus.modules.conversation.domain.send_quota import SendRecord
+from nexus.modules.conversation.domain.sticker_policy import StickerUse
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.uow import UnitOfWork
@@ -225,6 +226,23 @@ class PendingMessageQuery(Protocol):
         让"什么会话能被主动开口"只有一个事实来源。
         """
         ...
+
+
+class StickerUsageQuery(Protocol):
+    """回答"这个会话最近发过哪些表情、什么时候发的"。
+
+    **为什么要有它**：表情的使用频率必须按**真正发出去的时间**算。
+    第一版把它放在 ``ReplyGenerator`` 的内存 deque 里，计入的是"生成次数"
+    （含被门禁打回后重生成），窗口按"条数"（活跃群里 6 条 ≈ 6 分钟），
+    进程一重启就清零——三处都让闸门形同虚设，真机表现为"老是同一张"。
+
+    数据来源是 ``outbox`` 的 ``content_parts``（``media_ref = sticker:<md5>``），
+    不需要新表：那张表本来就是"真正发出去过什么"的唯一事实来源。
+    """
+
+    async def recent_sticker_uses(
+        self, *, conversation_id: str, since: datetime
+    ) -> Sequence[StickerUse]: ...
 
 
 class ConversationStateRepository(Protocol):
