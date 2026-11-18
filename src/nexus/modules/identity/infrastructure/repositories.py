@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 
 from sqlalchemy import select
@@ -99,3 +100,36 @@ class SqlChannelIdentityRepository:
             first_seen_at=row.first_seen_at,
             last_seen_at=row.last_seen_at,
         )
+
+
+class SqlChannelDisplayNames:
+    """按渠道坐标批量取显示名（跨会话记忆渲染用）。
+
+    **为什么单独一个查询**：C1「最近认识谁」一次要渲染 10 个人，逐个人去查
+    ``channel_identities`` 就是 10 次往返；这里一条 ``IN`` 拿全。
+
+    **为什么在 identity 模块**：显示名属于身份，会话模块读它就是跨模块
+    读别人的表。组合根把它当可调用对象注入会话模块，边界保持不变。
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def names(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        channel_user_ids: Sequence[str],
+    ) -> dict[str, str]:
+        wanted = [item for item in dict.fromkeys(channel_user_ids) if item]
+        if not wanted:
+            return {}
+        stmt = select(ChannelIdentityRow.channel_user_id, ChannelIdentityRow.display_name).where(
+            ChannelIdentityRow.tenant_id == tenant_id,
+            ChannelIdentityRow.channel_instance_id == channel_instance_id,
+            ChannelIdentityRow.channel_user_id.in_(wanted),
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return {str(row.channel_user_id): str(row.display_name) for row in rows if row.display_name}

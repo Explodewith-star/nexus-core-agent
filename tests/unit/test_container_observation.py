@@ -162,6 +162,46 @@ async def test_container_wires_transactional_forget_source_fence() -> None:
         await container.aclose()
 
 
+async def test_memory_tools_assemble_only_when_explicitly_enabled() -> None:
+    """G1 工具的装配开关。
+
+    默认关——关掉时她走纯注入路径，回复与引入前逐字一致（这是回滚开关）。
+    打开时必须有循环 + 执行器，否则开关就是个装饰。
+    """
+    enabled = build_container(
+        Settings(
+            _env_file=None,
+            agent_channel_user_id="agent",
+            auto_reply_enabled=True,
+            memory_tools_enabled=True,
+            preference_enabled=False,
+        ),
+        llm=Llm(),
+    )
+    disabled = build_container(
+        Settings(
+            _env_file=None,
+            agent_channel_user_id="agent",
+            auto_reply_enabled=True,
+            memory_tools_enabled=False,
+            preference_enabled=False,
+        ),
+        llm=Llm(),
+    )
+    try:
+        loop = enabled.memory_agent_loop
+        assert loop is not None
+        assert loop.enabled is True
+        assert disabled.memory_agent_loop is None
+        assert enabled.auto_reply_config is not None
+        assert enabled.auto_reply_config.memory_tools_enabled is True
+        assert disabled.auto_reply_config is not None
+        assert disabled.auto_reply_config.memory_tools_enabled is False
+    finally:
+        await enabled.aclose()
+        await disabled.aclose()
+
+
 async def test_container_traces_cached_embedding_and_rerank_providers() -> None:
     container = build_container(
         Settings(

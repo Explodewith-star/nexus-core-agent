@@ -167,6 +167,7 @@ class ForgetExecutor:
         clock: Clock,
         episodes: EpisodeForgetter | None = None,
         social: SubjectForgetter | None = None,
+        encounters: SubjectForgetter | None = None,
     ) -> None:
         self._store = store
         self._vectors = vectors
@@ -175,6 +176,9 @@ class ForgetExecutor:
         self._clock = clock
         self._episodes = episodes
         self._social = social
+        #: 跨会话记忆的接触时间线（C1）。漏了它，"忘掉这个人"之后
+        #: 「最近认识谁」还是能把他说出来。
+        self._encounters = encounters
 
     async def execute(
         self,
@@ -380,6 +384,12 @@ class ForgetExecutor:
                 )
                 progress.deleted_episodes += episodes
                 progress.deleted_vectors += vectors
+            if self._encounters is not None:
+                progress.deleted_episodes += await self._encounters.forget(
+                    tenant_id=tenant_id,
+                    subject_identity_id=request.subject_identity_id,
+                    predicates=request.predicates,
+                )
             return
 
         # 结构化事实与历史版本由同一条 DELETE 一起清掉（按主体+谓词，不按状态筛）。

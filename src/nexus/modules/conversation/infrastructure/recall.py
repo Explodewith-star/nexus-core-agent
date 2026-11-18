@@ -148,6 +148,29 @@ _EXISTING_SQL = text(
     "AND object_id = ANY(CAST(:ids AS text[]))"
 )
 
+#: 跨会话近邻查询（C3）。与 ``_NEIGHBOURS_SQL`` 的差别只有两条：
+#: ``m.conversation_id <> :c``（不看当前这条）和 ``sender`` 收窄（**只看他自己说的**）。
+#:
+#: 为什么必须收窄到"他自己"：把 A 群别人说的话搬进私聊，等于让第三方的话
+#: 进入证据池——模型会把别人的处境安到他头上，核验还会误判通过（R2）。
+#: 为什么只在私聊用：群里每多一句别处的内容就是把第三方摊开给一屋子人（R1）。
+_CROSS_NEIGHBOURS_SQL = text(
+    "SELECT m.message_id, m.sender_channel_user_id, m.occurred_at, "
+    "m.content, e.embedding <=> CAST(:q AS vector) AS distance, "
+    "c.display_name, c.title "
+    "FROM embeddings e "
+    "JOIN messages m ON m.message_id = e.object_id "
+    "JOIN conversations c ON c.conversation_id = m.conversation_id "
+    "WHERE e.tenant_id = :t AND e.object_type = :o "
+    "AND e.model_id = :mi AND e.model_revision = :mr "
+    "AND m.conversation_id <> :c "
+    "AND m.sender_channel_user_id = :sender "
+    "AND NOT EXISTS (SELECT 1 FROM episode_source_blocks b WHERE b.message_id=m.message_id) "
+    "AND NOT (m.message_id = ANY(CAST(:exclude AS text[]))) "
+    "ORDER BY e.embedding <=> CAST(:q AS vector) "
+    "LIMIT :k"
+)
+
 _FORGET_MESSAGES_SQL = text(
     "SELECT m.conversation_id, m.message_id FROM messages m "
     "JOIN conversations c ON c.conversation_id=m.conversation_id "
@@ -398,6 +421,67 @@ class SqlEpisodicRecall:
                 text=_plain_text(row[3]),
                 score=1.0 - float(row[4]),
                 source_message_ids=tuple(row[5] or ()),
+            )
+            for row in rows
+        ]
+        hits = [hit for hit in hits if hit.text]
+        if not hits:
+            return ()
+        return await self._maybe_rerank(query=query, hits=hits, limit=limit)
+
+    async def recall_across(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        query: str,
+        sender: str,
+        exclude_message_ids: Sequence[str] = (),
+        limit: int = 5,
+    ) -> Sequence[RecalledMessage]:
+        """在**别的会话**里找这个人自己说过的话（C3）。
+
+        只由私聊触发、只收窄到 ``sender`` 本人，理由见 ``_CROSS_NEIGHBOURS_SQL``。
+        结果带 ``conversation_name``（会话显示名），渲染时要说清"这话是在哪儿说的"。
+        """
+        if self._embedding is None or limit <= 0 or not query.strip() or not sender:
+            return ()
+        try:
+            response = await self._embedding.embed(EmbeddingRequest(inputs=(query.strip(),)))
+        except EmbeddingCallError as exc:
+            LOGGER.warning("recall.cross_embed_query_failed", error=str(exc))
+            return ()
+        if not response.vectors:
+            return ()
+        try:
+            async with self._session_factory() as session:
+                rows = (
+                    await session.execute(
+                        _CROSS_NEIGHBOURS_SQL,
+                        {
+                            "t": tenant_id,
+                            "o": OBJECT_TYPE,
+                            "c": conversation_id,
+                            "sender": sender,
+                            "mi": response.model_id,
+                            "mr": response.model_revision,
+                            "q": _vector_literal(response.vectors[0]),
+                            "k": max(limit * 2, limit),
+                            "exclude": list(exclude_message_ids),
+                        },
+                    )
+                ).all()
+        except Exception as exc:
+            LOGGER.warning("recall.cross_query_failed", error=str(exc))
+            return ()
+        hits = [
+            RecalledMessage(
+                message_id=str(row[0]),
+                sender_channel_user_id=str(row[1]),
+                occurred_at=row[2],
+                text=_plain_text(row[3]),
+                score=1.0 - float(row[4]),
+                conversation_name=str(row[5] or row[6] or ""),
             )
             for row in rows
         ]

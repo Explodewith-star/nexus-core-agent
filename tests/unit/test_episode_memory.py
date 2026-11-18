@@ -304,9 +304,17 @@ async def test_third_party_only_gets_public_events_for_unambiguous_mentioned_sub
             "mentions": [{"kind": "user", "channel_user_id": "u1"}],
         },
     )
+    # R1（2026-11-16 收紧）：他在**私聊**说的"今晚吃火锅"，不能在群里被复述给
+    # 第三方听。即便这句话当时判成了 PUBLIC，可公开也 ≠ 可以跨群转述别人的话。
     result = await service.recall(requester, now=requester.occurred_at)
-    assert result.evidence
+    assert not result.evidence
     assert store.scopes[-1] == ("u2", "u1")
+
+    # 同一句话如果是在**这个群**里说的，就可以（第三方在场，本来就在场听到了）。
+    store.items = [replace(item, conversation_id="group") for item in store.items]
+    assert (await service.recall(requester, now=requester.occurred_at)).evidence
+
+    # PRIVATE 连本群都不能提。
     store.items = [replace(item, visibility=EpisodeVisibility.PRIVATE) for item in store.items]
     assert not (await service.recall(requester, now=requester.occurred_at)).evidence
 

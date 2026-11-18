@@ -86,6 +86,7 @@ def _to_domain(row: ConversationRow) -> Conversation:
         ),
         kind=ConversationKind(row.kind),
         title=row.title,
+        display_name=row.display_name,
         message_count=row.message_count,
         last_sequence=row.last_sequence,
         last_activity_at=row.last_activity_at,
@@ -146,6 +147,7 @@ class SqlConversationRepository:
                     channel_instance_id=conversation.scope.channel_instance_id,
                     kind=conversation.kind.value,
                     title=conversation.title,
+                    display_name=conversation.display_name,
                     message_count=conversation.message_count,
                     last_sequence=conversation.last_sequence,
                     last_activity_at=conversation.last_activity_at,
@@ -163,6 +165,7 @@ class SqlConversationRepository:
             )
             .values(
                 title=conversation.title,
+                display_name=conversation.display_name,
                 message_count=conversation.message_count,
                 last_sequence=conversation.last_sequence,
                 last_activity_at=conversation.last_activity_at,

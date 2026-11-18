@@ -308,9 +308,15 @@ class SqlTaskRepository:
         for row in rows:
             if row.task_id == first.task_id:
                 continue
+            # ``available_at`` 不参与判定：它只是 claim 的调度提示（**接收**时刻
+            # + 静默窗），而 worker 聚合时用的是**消息自己**的时钟
+            # （``occurred_at`` + 同一个静默窗）。两个时钟差一个投递延迟，
+            # 于是批量里后到的那条常常"还没到点"，一旦据此拒批，
+            # 整批（含已经生成好回复的批首）会被当 ``task_lease_lost``
+            # 永久丢掉——2026-11-16 实测一天 12 条消息这样消失，用户看到的是
+            # "它没回我"。真正的准入条件只有两项：还没被别人领走、还没过期。
             if (
                 row.state not in (TaskState.PENDING, TaskState.RETRY_WAIT)
-                or row.available_at > now
                 or row.deadline_at <= now
                 or row.attempt >= row.max_attempts
             ):

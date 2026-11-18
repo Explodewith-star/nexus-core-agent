@@ -351,6 +351,45 @@ def test_quota_on_ambient_message_is_audited_differently() -> None:
     assert decision.reason is ParticipationReason.PROACTIVE_SUPPRESSED
 
 
+def test_proactive_quota_does_not_block_a_message_aimed_at_her() -> None:
+    """主动额度只该管"没人点她时要不要开口"。
+
+    实操里 ``produce_response`` 会把"她在等对方答案"的消息补成
+    ``addressed_to_agent``，而配额在前一步按"没人点她"记成了主动账。
+    若照单全收，回答她的问题会被判 ``quota_exceeded`` 整条丢掉。
+    """
+    used_up = SendQuotaDecision(
+        allowed=False,
+        reason=QuotaReason.PROACTIVE_DAILY_LIMIT,
+        used_hourly=1,
+        used_daily=1,
+        limit=1,
+    )
+    sig = signal(text="最近在和朋友一起健身房锻炼", addressed_to_agent=True)
+
+    decision = ParticipationPolicy().decide(sig, EMPTY, RICH, T0, quota=used_up)
+
+    assert decision.should_reply is True
+    assert decision.reason is ParticipationReason.DIRECT_QUESTION
+
+
+def test_passive_quota_still_blocks_a_message_aimed_at_her() -> None:
+    """被动上限是回复风暴的硬闸，主动额度放行不能顺带把它也放了。"""
+    hourly_full = SendQuotaDecision(
+        allowed=False,
+        reason=QuotaReason.HOURLY_LIMIT,
+        used_hourly=300,
+        used_daily=300,
+        limit=300,
+    )
+    sig = signal(text="最近在和朋友一起健身房锻炼", addressed_to_agent=True)
+
+    decision = ParticipationPolicy().decide(sig, EMPTY, RICH, T0, quota=hourly_full)
+
+    assert decision.should_reply is False
+    assert decision.reason is ParticipationReason.QUOTA_EXCEEDED
+
+
 def test_allowed_quota_does_not_change_behaviour() -> None:
     allowed = SendQuotaDecision(
         allowed=True, reason=QuotaReason.OK, used_hourly=1, used_daily=1, limit=3

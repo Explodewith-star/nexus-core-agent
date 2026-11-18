@@ -21,6 +21,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     Text,
     UniqueConstraint,
     func,
@@ -75,6 +76,10 @@ class ConversationRow(Base):
     channel_instance_id: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     title: Mapped[str | None] = mapped_column(Text)
+    #: 人看得懂的名字（群名/备注）。``title`` 是渠道每次报上来的原始值，
+    #: 首次创建时常常就是 ``xxx@chatroom``；这一列只在拿到**真名字**时才写。
+    #: 没有它，"在哪里认识的"这类回忆根本渲染不出来。
+    display_name: Mapped[str | None] = mapped_column(Text)
     message_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     last_sequence: Mapped[int | None] = mapped_column(BigInteger)
     last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -109,6 +114,190 @@ class MessageRow(Base):
         Index("ix_messages_conversation_sequence", "conversation_id", "channel_sequence"),
         # 自动回复桥接按 occurred_at 扫"最近未决策的消息"，没有它每轮都是全表扫。
         Index("ix_messages_occurred_at", "occurred_at"),
+        # 跨会话记忆（C1–C4）：按"这个人"跨会话取他自己说过的话。
+        # 没有它，一条"上次你说…"的召回就是全表扫。
+        Index("ix_messages_sender_time", "sender_channel_user_id", "occurred_at"),
+    )
+
+
+class PersonEncounterRow(Base):
+    """她和某个人的**接触时间线**：谁、什么时候第一次见、在哪个会话、怎么认识的。
+
+    **为什么单独成表，不现算**：``first_seen_at`` 必须是稳定值。从 ``messages``
+    现算会被遗忘/回采影响（消息删掉，"第一次见"就漂移），而且消息表一年后就是
+    几十万行、每次问"最近认识谁"都全表扫。这张表是 C1 的**唯一事实来源**，
+    增量维护成本只有一次 upsert。
+    """
+
+    __tablename__ = "person_encounters"
+
+    tenant_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    channel_instance_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject_channel_user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("conversations.conversation_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    message_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    first_message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    #: 第一次见面时他说的那句话（≤200 字），回答"怎么认识的"用。
+    first_quote: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    #: ``self_intro`` 自报家门 / ``introduced_by`` 被别人介绍 / ``appeared`` 就是出现了
+    intro_kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'appeared'"))
+
+    __table_args__ = (
+        CheckConstraint("message_count > 0", name="ck_encounter_count_positive"),
+        CheckConstraint("first_seen_at <= last_seen_at", name="ck_encounter_clock_order"),
+        CheckConstraint(
+            "intro_kind IN ('self_intro', 'introduced_by', 'appeared')",
+            name="ck_encounter_intro_kind",
+        ),
+        Index("ix_encounters_recent", "tenant_id", "first_seen_at"),
+        Index(
+            "ix_encounters_person",
+            "tenant_id",
+            "channel_instance_id",
+            "subject_channel_user_id",
+        ),
+    )
+
+
+class AgentKnowledgeRow(Base):
+    """她自己学到的东西（D1）：教给她的语录、设定、约定。
+
+    独立于 ``fact_records``（那人是什么样）与 ``episode_records``（那次聊了什么），
+    因为"背下一段话"既不受 13 个闭集谓词约束，也不该被"同谓词只留一条 ACTIVE"合并。
+    """
+
+    __tablename__ = "agent_knowledge"
+
+    knowledge_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_instance_id: Mapped[str] = mapped_column(Text, nullable=False)
+    agent_id: Mapped[str] = mapped_column(Text, nullable=False)
+    topic: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    sensitivity: Mapped[str] = mapped_column(Text, nullable=False)
+    sensitivity_source: Mapped[str] = mapped_column(Text, nullable=False)
+    lock_state: Mapped[str] = mapped_column(Text, nullable=False)
+    consent: Mapped[str] = mapped_column(Text, nullable=False)
+    taught_by: Mapped[str] = mapped_column(Text, nullable=False)
+    source_message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    #: 自引用且 DEFERRABLE：supersede 与插入要在同一事务里完成。
+    superseded_by_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey(
+            "agent_knowledge.knowledge_id",
+            ondelete="SET NULL",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+    )
+    valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("length(body) BETWEEN 1 AND 4000", name="ck_knowledge_body_length"),
+        CheckConstraint(
+            "kind IN ('quote', 'setting', 'rule', 'promise', 'definition', 'fact')",
+            name="ck_knowledge_kind",
+        ),
+        CheckConstraint(
+            "sensitivity IN ('public', 'internal', 'private', 'secret')",
+            name="ck_knowledge_sensitivity",
+        ),
+        CheckConstraint(
+            "sensitivity_source IN ('rule', 'model', 'user')",
+            name="ck_knowledge_sensitivity_source",
+        ),
+        CheckConstraint(
+            "lock_state IN ('open', 'confirm', 'locked')", name="ck_knowledge_lock_state"
+        ),
+        CheckConstraint("consent IN ('granted', 'pending', 'denied')", name="ck_knowledge_consent"),
+        CheckConstraint("version >= 1", name="ck_knowledge_version_positive"),
+        CheckConstraint(
+            "valid_to IS NULL OR valid_to > valid_from", name="ck_knowledge_valid_interval"
+        ),
+        Index(
+            "uq_agent_knowledge_active",
+            "tenant_id",
+            "channel_instance_id",
+            "agent_id",
+            "topic",
+            unique=True,
+            postgresql_where=text("valid_to IS NULL"),
+        ),
+        Index(
+            "ix_agent_knowledge_taught_by",
+            "tenant_id",
+            "taught_by",
+            postgresql_where=text("valid_to IS NULL"),
+        ),
+        Index("ix_agent_knowledge_source", "source_message_id"),
+    )
+
+
+class PersonAliasRow(Base):
+    """她听到过的一个称呼，以及它指向谁（G4）。
+
+    真机证据（2026-11-18）：群里说「这位就是松洋师傅，可以叫他孪蛋」→ 当轮认得；
+    换个会话问「李孪蛋是谁」→ 「没听过这号人」。因为这件事没有任何落点。
+
+    挂 ``channel_user_id`` 而不是 ``person_id``：``persons`` 目前是 1:1 回填，
+    跨渠道合并尚未发生；直接挂 ``person_id`` 会把一个未决定的问题提前固化。
+    """
+
+    __tablename__ = "person_aliases"
+
+    tenant_id: Mapped[str] = mapped_column(Text)
+    channel_instance_id: Mapped[str] = mapped_column(Text)
+    alias: Mapped[str] = mapped_column(Text)
+    channel_user_id: Mapped[str] = mapped_column(Text)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("1.0"))
+    source_message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        # 主键必须**显式命名**：``bind`` 用 ``ON CONFLICT ON CONSTRAINT
+        # pk_person_aliases`` 做幂等写入，而隐式主键在 ``create_all``
+        # 建出来的库里叫 ``person_aliases_pkey``——两边不一致就是
+        # "离线测试全绿、真库上一跑就炸"。
+        PrimaryKeyConstraint(
+            "tenant_id",
+            "channel_instance_id",
+            "alias",
+            "channel_user_id",
+            name="pk_person_aliases",
+        ),
+        CheckConstraint("length(alias) BETWEEN 1 AND 12", name="ck_alias_length"),
+        CheckConstraint("confidence BETWEEN 0 AND 1", name="ck_alias_confidence"),
+        CheckConstraint(
+            "valid_to IS NULL OR valid_to > valid_from", name="ck_alias_valid_interval"
+        ),
+        Index(
+            "ix_aliases_lookup",
+            "tenant_id",
+            "channel_instance_id",
+            "alias",
+            postgresql_where=text("valid_to IS NULL"),
+        ),
+        Index(
+            "ix_aliases_person",
+            "tenant_id",
+            "channel_instance_id",
+            "channel_user_id",
+            postgresql_where=text("valid_to IS NULL"),
+        ),
     )
 
 

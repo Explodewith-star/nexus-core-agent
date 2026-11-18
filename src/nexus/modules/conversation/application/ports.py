@@ -15,6 +15,7 @@ from nexus.modules.conversation.application.tasks import TaskRepository
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceRef
+from nexus.modules.conversation.domain.knowledge import Consent, KnowledgeEntry, LockState
 from nexus.modules.conversation.domain.mind import (
     Habituation,
     Mood,
@@ -786,6 +787,11 @@ class RecalledMessage:
     text: str
     score: float = 0.0
     source_message_ids: tuple[str, ...] = ()
+    conversation_name: str = ""
+    """跨会话召回时这条话**是在哪个会话**说的（C3/D5）。
+
+    空 = 当前会话。渲染时必须写出来：不带来源的回忆，模型编一句用户也没法校验。
+    """
 
 
 class ForgetIntercept(Protocol):
@@ -897,3 +903,120 @@ class EpisodicRecall(Protocol):
         私聊不需要收窄：会话里本来就只有两个发言人。
         """
         ...
+
+    async def recall_across(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        query: str,
+        sender: str,
+        exclude_message_ids: Sequence[str] = (),
+        limit: int = 5,
+    ) -> Sequence[RecalledMessage]:
+        """在**别的会话**里找这个人自己说过的话（C3）。
+
+        只由私聊触发、只收窄到 ``sender`` 本人：把别人说的话搬进私聊等于让
+        第三方的话进入证据池（R2）；群里更是红线（R1）。实现缺这个方法时
+        调用方按"没有跨会话记忆"处理，不能因此拒绝回复。
+        """
+        ...
+
+
+class AgentKnowledgeStore(Protocol):
+    """授知库仓储（D1）。**按主题去重**：
+
+    键是 ``(tenant, channel_instance, agent, topic)``：同一个主题只能有一条生效版本，
+    否则她会把同一段话用两个版本同时背出来。
+    """
+
+    async def supersede_and_add(self, entry: KnowledgeEntry) -> None:
+        """新版本写入：同 topic 的 ACTIVE 先被 superseded。
+
+        必须**同一事务**里做完 supersede，否则会出现"两条 ACTIVE"
+        的中间态；自引用外键因此要求 DEFERRABLE，不能改成普通外键。
+        """
+        ...
+
+    async def active(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        agent_id: str,
+        limit: int = 20,
+    ) -> Sequence[KnowledgeEntry]:
+        """按 ``valid_from`` 降序取 ACTIVE 条目。"""
+        ...
+
+    async def matching(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        agent_id: str,
+        text: str,
+        limit: int = 5,
+    ) -> Sequence[KnowledgeEntry]:
+        """按 ``text`` 匹配 ACTIVE 条目（共享的也算）。
+
+        这里只做召回，不判分寸——能不能说出去由 ``visible()`` 判，
+        因为那一层才知道私聊还是群聊、谁是授知人。
+        """
+        ...
+
+    async def set_lock(
+        self,
+        *,
+        knowledge_id: str,
+        lock_state: LockState,
+        consent: Consent,
+    ) -> None: ...
+
+    async def forget_by_source(self, *, tenant_id: str, source_message_id: str) -> int: ...
+
+
+class FactRecorder(Protocol):
+    """把一条已判定的事务事实写进画像（F4）。
+
+    为什么要单独开一个 Port：事实属于 knowledge 模块，会话模块不能直接写它的表。
+    实现由组合根从 ``ConversationMemory`` 注入。
+    """
+
+    async def record_fact(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str,
+        predicate: str,
+        scope: str,
+        value: str,
+        at: datetime,
+        source_message_id: str,
+    ) -> bool: ...
+
+
+class PersonAliasStore(Protocol):
+    """人物称呼的持久化。
+
+    只有两件事：把一个称呼绑到人身上、把称呼反查回人。
+    不提供"猜这两个名字像不像"——那是语义推断，猜错会一直错下去。
+    """
+
+    async def bind(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        aliases: Sequence[str],
+        channel_user_id: str,
+        source_message_id: str,
+        at: datetime,
+    ) -> int: ...
+
+    async def resolve(
+        self, *, tenant_id: str, channel_instance_id: str, alias: str
+    ) -> tuple[str, ...]: ...

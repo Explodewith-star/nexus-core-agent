@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -55,7 +56,18 @@ def test_safety_rules_override_model_public_label(body: str) -> None:
 
 def test_ordinary_meal_is_shareable_without_manual_authorization() -> None:
     assert public_candidate(EpisodeCategory.MEAL, "今晚吃火锅")
-    assert disclosure(episode(), requester="u2", direct=False, conversation_id="group", now=NOW)
+    # R1（2026-11-16）：群里只说**本会话**里的事。同一句话换到别的群同样不能提
+    # ——可公开是"可以对当事人之外的人说"，不是"可以跨群复述"。
+    assert disclosure(episode(), requester="u2", direct=False, conversation_id="c1", now=NOW)
+    assert not disclosure(episode(), requester="u2", direct=False, conversation_id="group", now=NOW)
+
+
+def test_third_party_detail_in_direct_chat_only_reaches_ordinary_life() -> None:
+    """R2：私聊里提别人，只到"日常"这一档。"""
+    ordinary = episode()
+    sensitive = replace(ordinary, category=EpisodeCategory.SIGNIFICANT)
+    assert disclosure(ordinary, requester="u2", direct=True, conversation_id="c9", now=NOW)
+    assert not disclosure(sensitive, requester="u2", direct=True, conversation_id="c9", now=NOW)
 
 
 def test_private_memory_is_only_visible_in_owners_direct_chat() -> None:

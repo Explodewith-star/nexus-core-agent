@@ -521,33 +521,6 @@ async def test_unknown_predicate_from_model_is_ignored() -> None:
     assert candidates.rows == []
 
 
-async def test_set_predicate_merges_instead_of_replacing() -> None:
-    """集合型谓词不能把已有爱好冲掉——这是分 scalar/set 的全部意义。"""
-    facts, candidates = FakeFacts(), FakeCandidates()
-    existing = FactRecord(
-        fact_id="fact_existing",
-        subject_identity_id=IDENTITY,
-        predicate="interest",
-        value="骑行、养猫",
-        status=FactStatus.ACTIVE,
-        valid_from=NOW,
-        source_candidate_id="cand_old",
-        source_message_id="old-message",
-    )
-    facts.ledger = FactLedger(facts=(existing,))
-    llm = FakeLlm(llm_json({"predicate": "interest", "value": "摄影", "snippet": "我最近在学摄影"}))
-
-    await extractor(llm, facts, candidates).observe(observation())
-
-    merged = active(facts, "interest")
-    assert merged is not None
-    assert merged.value == "骑行、养猫、摄影"
-    # 旧版本必须保留并标 SUPERSEDED，不能物理覆盖
-    superseded = [f for f in facts.ledger.facts if f.fact_id == "fact_existing"]
-    assert superseded and superseded[0].status is FactStatus.SUPERSEDED
-    assert superseded[0].superseded_by_id == merged.fact_id
-
-
 async def test_scalar_predicate_supersedes_on_change() -> None:
     facts, candidates = FakeFacts(), FakeCandidates()
     existing = FactRecord(
@@ -660,34 +633,6 @@ async def test_conflicting_scalar_candidates_in_one_message_keep_highest_confide
     assert current is not None
     assert current.value == "重庆"
     assert len([f for f in facts.ledger.facts if f.predicate == "city"]) == 1
-
-
-async def test_multiple_values_for_set_predicate_are_all_merged() -> None:
-    """集合谓词的多个值不能像标量那样只留一个，要全部并进同一行。"""
-    facts, candidates = FakeFacts(), FakeCandidates()
-    llm = FakeLlm(
-        llm_json(
-            {
-                "predicate": "interest",
-                "value": "摄影",
-                "confidence": 0.9,
-                "snippet": "我最近在学摄影",
-            },
-            {
-                "predicate": "interest",
-                "value": "骑行",
-                "confidence": 0.5,
-                "snippet": "我爱骑行",
-            },
-        )
-    )
-
-    await extractor(llm, facts, candidates).observe(observation(text="我最近在学摄影，也爱骑行"))
-
-    current = active(facts, "interest")
-    assert current is not None
-    assert set(current.value.split("、")) == {"摄影", "骑行"}
-    assert len([f for f in facts.ledger.facts if f.predicate == "interest"]) == 1
 
 
 async def test_third_person_statement_is_not_extracted_as_own_fact() -> None:
@@ -951,41 +896,6 @@ async def test_prompt_omits_legacy_facts_without_message_provenance() -> None:
     assert "interest: 摄影" not in user.content
 
 
-async def test_new_verified_fact_replaces_legacy_unverified_set_value() -> None:
-    facts, candidates = FakeFacts(), FakeCandidates()
-    legacy = FactRecord(
-        fact_id="legacy_food",
-        subject_identity_id=IDENTITY,
-        predicate="favorite_food",
-        value="偏爱鸳鸯锅",
-        status=FactStatus.ACTIVE,
-        valid_from=NOW,
-        source_candidate_id="legacy_candidate",
-    )
-    facts.ledger = FactLedger(facts=(legacy,))
-    llm = FakeLlm(
-        llm_json(
-            {
-                "predicate": "favorite_food",
-                "value": "喜欢火锅",
-                "snippet": "我喜欢火锅",
-            }
-        )
-    )
-
-    await extractor(llm, facts, candidates).observe(observation(text="我喜欢火锅"))
-
-    current = active(facts, "favorite_food")
-    assert current is not None
-    assert current.value == "喜欢火锅"
-    assert current.source_message_id == "wxid_friend:1"
-    replaced = next(item for item in facts.ledger.facts if item.fact_id == "legacy_food")
-    assert replaced.status is FactStatus.SUPERSEDED
-
-
-# ------------------------------------------------------------------ 渲染
-
-
 def fact(predicate: str, value: str, status: FactStatus = FactStatus.ACTIVE) -> FactRecord:
     return FactRecord(
         fact_id=f"f-{predicate}-{value}",
@@ -1031,6 +941,35 @@ def test_render_excludes_superseded_facts() -> None:
 def test_render_uses_human_labels() -> None:
     rendered = render_facts((fact("mbti", "INFP"),))
     assert "MBTI：INFP" in rendered
+
+
+def test_render_drops_shadowed_values_in_the_same_group() -> None:
+    """同一（谓词 + scope）下只留更长的那个说法。
+
+    真机上同一件事存了四条：「胡辣汤配油饼」「小油条」「油条泡胡辣汤」+「油条」，
+    渲染出来像她在数清单。写侧（G6）已经会退役被包含的旧值，但**已有数据**
+    不会自己变干净，所以渲染侧再挡一次。
+    """
+    rendered = render_facts(
+        (
+            fact("food_preference", "油条"),
+            fact("food_preference", "油条泡胡辣汤"),
+            fact("food_preference", "小油条"),
+        )
+    )
+    lines = [line for line in rendered.splitlines() if line.startswith("- 口味：")]
+    values = {line.split("：", 1)[1] for line in lines}
+    assert "油条泡胡辣汤" in values
+    assert "油条" not in values
+    # "小油条"不被"油条泡胡辣汤"包含，它是另一种说法，不能一起吞掉。
+    assert "小油条" in values
+
+
+def test_render_keeps_same_value_under_different_predicates() -> None:
+    """跨谓词不能互相吞：`pet_attitude=猫` 与 `interest=猫` 是两件事。"""
+    rendered = render_facts((fact("pet_attitude", "猫"), fact("interest", "猫坐我腿上")))
+    assert "猫" in rendered
+    assert "猫坐我腿上" in rendered
 
 
 # ------------------------------------------------------------------ 端口契约

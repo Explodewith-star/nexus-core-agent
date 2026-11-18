@@ -19,7 +19,14 @@ from datetime import timedelta
 
 import structlog
 
+from nexus.modules.conversation.application.agent_loop import MemoryAgentLoop, ToolOutcome
 from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
+from nexus.modules.conversation.application.knowledge import asks_to_recite
+from nexus.modules.conversation.application.memory_tools import ToolContext
+from nexus.modules.conversation.application.outbound_guard import (
+    guard_outbound,
+    recite_char_budget,
+)
 from nexus.modules.conversation.application.ports import StickerUsageQuery
 from nexus.modules.conversation.application.prompt import (
     DynamicBlocks,
@@ -233,6 +240,19 @@ class GenerateReplyCommand:
     "当成一次请求、只回一条"——按 W3 的经验，给模型的选项要写成**约束**，
     写成可能性它不会遵守（分条指令第一版"可以用 parts"只触发 1/100）。
     """
+    tool_context: ToolContext | None = None
+    """非 ``None`` 且生成器配了工具时，走**有界工具循环**（G1）。
+
+    它携带这一轮的可见范围（私聊/群聊、发言人、会话）——
+    工具的越权保护在执行器里，不在提示词里。
+    """
+    quoted: str = ""
+    """他这次**引用**的那段内容（被引用的纯文本）。
+
+    只进 Prompt，不参与任何决策：``message_text`` 才是"他这次说的话"。
+    引用内容单独成段，并明确告诉模型"这是旧话、不是他这次说的"——
+    否则模型会把引用当成新消息，出现"对方重复强调"的错觉（同 W5 的批尾游标教训）。
+    """
     collect_thought: bool = True
     """是否要求模型额外产出 ``thought`` / ``feeling``（M5）。
 
@@ -258,9 +278,11 @@ class ReplyGenerator:
         config: ReplyGenerationConfig | None = None,
         *,
         sticker_usage: StickerUsageQuery | None = None,
+        agent_loop: MemoryAgentLoop | None = None,
     ) -> None:
         self._llm = llm
         self._clock = clock
+        self._agent_loop = agent_loop
         self._config = config or ReplyGenerationConfig()
         #: 同一个会话里"距上次发表情过了几条回复"（只管**总量**频率）。
         #: 它按"条"算且只在本进程内，但用途是"别每条都配"，
@@ -282,6 +304,9 @@ class ReplyGenerator:
         # 逐条覆盖优先：命令带的上限是调用方对本场景的判断，
         # 生成器 config 只是兜底默认值。
         max_chars = command.max_chars if command.max_chars is not None else config.max_chars
+        # 背诵场景单独放宽：群聊 200 字装不下要背的段落，
+        # 而装不下的结果是"背到一半被剪断"（实测两次）。
+        max_chars = recite_char_budget(max_chars, asks=asks_to_recite(command.message_text or ""))
         prompt = assemble_prompt(
             command.stable,
             DynamicBlocks(
@@ -319,8 +344,25 @@ class ReplyGenerator:
             json_mode=True,
         )
 
+        outcomes: tuple[ToolOutcome, ...] = ()
         try:
-            response = await self._llm.complete(request)
+            if self._agent_loop is not None and command.tool_context is not None:
+                # 工具轮的 token **必须并账**：不并进去，
+                # ``cost_micro_usd`` 会系统性少算整趟调用（P4-R8 的训诫）。
+                looped = await self._agent_loop.complete(request, command.tool_context)
+                response = looped.response
+                outcomes = looped.outcomes
+                if looped.usage != response.usage:
+                    response = replace(
+                        response,
+                        usage=LlmUsage(
+                            input_tokens=looped.usage.input_tokens,
+                            cached_tokens=looped.usage.cached_tokens,
+                            output_tokens=looped.usage.output_tokens,
+                        ),
+                    )
+            else:
+                response = await self._llm.complete(request)
         except LlmCallError as exc:
             return Err(
                 LlmUnavailableError("模型调用失败", detail=str(exc), retryable=exc.retryable)
@@ -350,20 +392,27 @@ class ReplyGenerator:
             command.conversation_id,
             requested=is_sticker_request(command.message_text),
         )
+        text, parts = parsed.text, parsed.parts
+        if not parsed.suppressed:
+            # G3：工具查到了就必须对得上。改动会留 WARNING，
+            # 否则"她突然改口"会变成无法追查的黑箱。
+            guarded = guard_outbound(parsed.text, outcomes)
+            if guarded.changed:
+                text, parts = guarded.text, guarded.apply_to_parts(parsed.parts)
         quote = False
         if not parsed.suppressed:
             self._remember_reply(command.conversation_id, sticker)
             quote = self._admit_quote(command.conversation_id, parsed.quote)
         return Ok(
             ReplyDraft(
-                text=parsed.text,
+                text=text,
                 model=response.model,
                 usage=response.usage,
                 latency_ms=response.latency_ms,
                 suppressed=parsed.suppressed,
                 reason=parsed.reason,
                 truncated=parsed.truncated,
-                parts=parsed.parts,
+                parts=parts,
                 thought=parsed.thought,
                 feeling=parsed.feeling,
                 noticed=parsed.noticed,
@@ -527,6 +576,15 @@ class ReplyGenerator:
             opener,
             body if body else "（无文本内容，可能是图片、语音或表情）",
         ]
+        if command.quoted.strip():
+            # 引用块放在正文**之前**：它是这句话的上下文。
+            # 必须点明"这是旧话"——否则模型会把它当成对方的新发言，
+            # 出现"对方在重复强调"的错觉（W5 批尾游标踩过同一个坑）。
+            lines.insert(
+                1,
+                "他这次引用了这段内容（**被引用的旧话，不是他这次说的**；"
+                "他下面这句话是对它作出的反应）：\n" + command.quoted.strip(),
+            )
         if batch_line:
             lines.append(batch_line)
         lines += [
@@ -807,6 +865,16 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
 #: 只做两件事：把工程腔换成口语（替换），把纯元评论整句删掉（删除）。
 #: 不做"改写风格"——那会动到意思，也会让分条边界失真。
 _DESLOP_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    # 先修整句：这几句是"解释自己记不记得"的固定说法，词级替换修不动。
+    # 2026-11-17 真实原话：「没原话没时间戳」「不是长期记忆，就在当前上下文里」
+    # 「不是永久存档」。
+    ("没原话没时间戳", "具体哪天我记不清了"),
+    ("没有原话也没有时间戳", "具体怎么说的我记不清了"),
+    ("就在当前上下文里", "就是刚说的这些"),
+    ("不是长期记忆", "记不太牢"),
+    ("不是永久存档", "记不太牢"),
+    # 书面直译。真机上她说「正版我认的是九十四劫那段」，"认"是判卷子的词。
+    ("我认的是", "我记的是"),
     # 通道 / 平台视角泄漏成角色视角。真人说的是「我这」，不是「我这边」。
     ("我这边", "我这"),
     ("我这儿", "我这"),
@@ -835,6 +903,24 @@ _META_KEYWORD = re.compile(
     r"|我发不了图|发不了表情|我@不了|没法@"
 )
 
+#: 「我」+ 记忆机制词（或反过来的顺序），**必须落在同一小句内**才删。
+#:
+#: 单独拿"上下文/数据库/索引"当关键词是不行的：用户是开发者，正经讨论
+#: "这个数据库要加索引"的句子会被整句删掉。所以要求它和第一人称挨在一起——
+#: "我这边只有上下文"删，"数据库要加个索引"留。
+#: 2026-11-17 实测这类话占了 8/97 条，是最强的机器指纹。
+_MECHANISM_KEYWORD = re.compile(
+    r"(?:我|自己)[^，,。！？!?…\n]{0,6}"
+    r"(?:上下文|存档|记忆库|记忆里|时间戳|数据库|这一轮|本轮|系统里|检索|索引"
+    r"|永久保存|长期记忆)"
+    r"|(?:上下文|存档|记忆库|时间戳|数据库|检索|索引|永久保存|长期记忆)"
+    r"[^，,。！？!?…\n]{0,4}(?:我|自己)"
+)
+
+#: 「不是 A，是 B」。模型解释自己行为时的默认句式，97 条真实回复里 5 次。
+#: 只保留第一处，后面的塌成陈述句（"不是怕了，是懂了" → "懂了"）。
+_NOT_BUT_IS = re.compile(r"不是[^，,。！？!?…\n]{1,20}[，,]\s*是([^，,。！？!?…\n]{1,30})")
+
 #: 切小句用的分隔符。逗号也算：元评论几乎总跟在逗号后面。
 _CLAUSE_SPLIT = re.compile(r"([，,。！？!?…\n])")
 
@@ -849,11 +935,27 @@ def _drop_meta_clauses(text: str) -> str:
     for index in range(0, len(pieces), 2):
         body = pieces[index]
         punct = pieces[index + 1] if index + 1 < len(pieces) else ""
-        if body and _META_KEYWORD.search(body):
+        if body and (_META_KEYWORD.search(body) or _MECHANISM_KEYWORD.search(body)):
             continue
         if body or punct:
             kept.append(body + punct)
     return "".join(kept)
+
+
+def _limit_not_but_is(text: str, keep: int = 1) -> str:
+    """「不是 A，是 B」只留第一处，后面的塌成陈述句。
+
+    为什么不是删整句：语义在 B 上，A 只是被否定的对照。塌成 B 之后意思完全一样，
+    读起来也更像人在说话（"不是怕了，是懂了" → "懂了"）。
+    """
+    seen = 0
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal seen
+        seen += 1
+        return match.group(0) if seen <= keep else match.group(1)
+
+    return _NOT_BUT_IS.sub(replace, text)
 
 
 #: 顿号后面接分句连接词时该是逗号：真人不会写「我喜欢这个、但是……」
@@ -905,6 +1007,7 @@ def _deslop(text: str) -> str:
     if not cleaned:
         return cleaned
     cleaned = _drop_meta_clauses(cleaned)
+    cleaned = _limit_not_but_is(cleaned)
     for old, new in _DESLOP_REPLACEMENTS:
         cleaned = cleaned.replace(old, new)
     # 中文聊天里几乎不用书名号式引号，双引号更像人。

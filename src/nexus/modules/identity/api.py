@@ -17,13 +17,17 @@ from nexus.modules.identity.application.resolve_identity import (
     ResolveIdentityCommand,
 )
 from nexus.modules.identity.domain.identity import ChannelIdentity, derive_identity_id
-from nexus.modules.identity.infrastructure.repositories import SqlChannelIdentityRepository
+from nexus.modules.identity.infrastructure.repositories import (
+    SqlChannelDisplayNames,
+    SqlChannelIdentityRepository,
+)
 
 __all__ = [
     "ChannelIdentity",
     "ChannelIdentityRepository",
     "ResolveIdentity",
     "ResolveIdentityCommand",
+    "build_lookup_display_names",
     "build_resolve_identity",
     "derive_identity_id",
 ]
@@ -34,3 +38,10 @@ def build_resolve_identity(
 ) -> ResolveIdentity:
     """组合根用：装配一个可用的身份解析器。"""
     return ResolveIdentity(SqlChannelIdentityRepository(session_factory))
+
+
+def build_lookup_display_names(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> SqlChannelDisplayNames:
+    """组合根用：批量取渠道显示名（跨会话记忆渲染人要用到）。"""
+    return SqlChannelDisplayNames(session_factory)

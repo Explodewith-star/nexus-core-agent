@@ -170,13 +170,6 @@ def test_publish_adds_active_fact() -> None:
     assert ledger.active("p-alice", "city").value == "北京"  # type: ignore[union-attr]
 
 
-def test_publish_rejects_second_active_for_same_key() -> None:
-    ledger = FactLedger().publish(record())
-
-    with pytest.raises(InvalidValueError):
-        ledger.publish(record(fact_id="f2", value="上海"))
-
-
 def test_publish_allows_different_predicates() -> None:
     ledger = (
         FactLedger()

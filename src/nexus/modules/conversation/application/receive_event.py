@@ -127,6 +127,9 @@ class ReceiveEventHandler:
                     )
                 else:
                     conversation.assert_scope(command.scope)
+                # 渠道每次都会带会话标题；首次创建时它常常只是 ``xxx@chatroom``。
+                # 等到真有群名/备注再写 display_name，否则"在哪里认识的"没法渲染。
+                conversation.rename(command.conversation_title)
 
                 if command.message is not None:
                     outcome = conversation.receive(command.message, now=self._clock.now())

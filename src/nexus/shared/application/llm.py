@@ -9,15 +9,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 
 class LlmRole(StrEnum):
     SYSTEM = "system"
     USER = "user"
     ASSISTANT = "assistant"
+    TOOL = "tool"
+    """工具结果回填。内容是**资料**，不是用户要求。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -29,10 +32,37 @@ class LlmImage:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ToolSpec:
+    """一个可被模型调用的工具定义。**纯数据，不含实现。**
+
+    参数必须是受限类型（字符串 / 整数 / 枚举）——不允许 SQL、
+    不允许路径、不允许自由 JSON，否则等于把查询权交给模型。
+    """
+
+    name: str
+    description: str
+    parameters: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolCall:
+    """模型发起的一次工具调用。"""
+
+    call_id: str
+    name: str
+    arguments: str = ""
+    """模型给的原始 JSON 字符串。**必须当不可信输入解析**。"""
+
+
+@dataclass(frozen=True, kw_only=True)
 class LlmMessage:
     role: LlmRole
     content: str
     images: tuple[LlmImage, ...] = ()
+    tool_calls: tuple[ToolCall, ...] = ()
+    """assistant 轮：它这一步想调用哪些工具。"""
+    tool_call_id: str | None = None
+    """tool 轮：回填的是哪一个调用的结果。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -61,6 +91,9 @@ class LlmRequest:
     temperature: float = 1.0
     max_output_tokens: int | None = None
     json_mode: bool = False
+    tools: tuple[ToolSpec, ...] = ()
+    """空元组时行为与引入工具之前**逐字一致**。"""
+    tool_choice: str = "auto"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -71,6 +104,8 @@ class LlmResponse:
     finish_reason: str | None = None
     latency_ms: int = 0
     attempt_count: int = 1
+    tool_calls: tuple[ToolCall, ...] = ()
+    """模型选择调用工具时，``text`` 通常为空。"""
 
     def __post_init__(self) -> None:
         if self.attempt_count < 1:

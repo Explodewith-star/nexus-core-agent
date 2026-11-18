@@ -838,6 +838,35 @@ class WeChatUIA:
                 return box
         return None
 
+    def _focus_search_box(self, box) -> bool:
+        """确保搜索输入框拿到键盘焦点。
+
+        微信 4.2 的搜索结果下拉框（``search_list``）**只在输入框有键盘焦点时**
+        才物化进 UIA 树。``ValuePattern.SetValue`` 只写文本、不给焦点，于是
+        「框里有词 → 树里没有 search_list → ``_collect_results`` 恒空 →
+        ``open_chat`` 报「打不开目标会话」」。更糟的是失败会把词留在框里，
+        下次 ``_search_box_present`` 直接命中这个展开着的框、连点都不点，
+        从此再也搜不出结果（2026-11-13 真机：框里留着 ``fishTest``、
+        ``HasKeyboardFocus=False``、``search_list`` 不存在；手点一下框，
+        ``search_list`` 立刻带着 ``search_item_fishTest`` 出现）。
+        """
+        for _ in range(2):
+            try:
+                if box.HasKeyboardFocus:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            if not self._click_ctrl(box):
+                return False
+            rhythm.nap(0.2)
+        try:
+            focused = bool(box.HasKeyboardFocus)
+        except Exception:  # noqa: BLE001
+            focused = False
+        if not focused:
+            wxlog.warning("搜索框点击后仍未获得键盘焦点，搜索结果不会出现")
+        return focused
+
     def _chat_input(self, win=None):
         win = win or self._win
         if win is None:
@@ -1095,6 +1124,10 @@ class WeChatUIA:
         for kw in keywords:
             got = False
             for attempt in range(max(1, retries)):
+                # 每次尝试都重新确认焦点：下拉框没有焦点就不存在，
+                # 而焦点会被用户点别处、也会被 SetValue 之后的界面重绘带走。
+                if not self._focus_search_box(box):
+                    return False
                 # 搜索框优先 SetValue：点击一旦没抢到焦点，Ctrl+V 就会把词打进
                 # 当时聚焦的别的控件里（实测落进过聊天输入框）。
                 if not self._set_text(box, kw):
@@ -1111,6 +1144,9 @@ class WeChatUIA:
                 break
 
         if not results:
+            # 静默返回 False 会让"搜索没出结果"和"点了但没打开"在日志里长得一样。
+            wxlog.warning("搜索「%s」没有任何候选（试过 %s），会话打不开",
+                          keyword, "/".join(k for k in keywords))
             return False
 
         if section:
@@ -1135,6 +1171,8 @@ class WeChatUIA:
         name = self.current_chat()
         if name and (name == chosen["name"] or name == used_kw):
             return True
+        wxlog.warning("点了搜索结果「%s」，当前会话却是「%s」，按打不开处理",
+                      chosen["name"], name)
         return False
 
     def send_text(self, text: str, clear: bool = True,

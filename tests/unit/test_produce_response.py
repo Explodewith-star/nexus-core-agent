@@ -54,6 +54,7 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationReason,
     ParticipationSignal,
 )
+from nexus.modules.conversation.domain.send_quota import QuotaReason, SendQuotaDecision
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import (
     AgentActed,
@@ -1361,6 +1362,69 @@ async def test_multi_part_reply_becomes_multiple_content_parts() -> None:
 
     payload = uow.outbox.rows[0].payload
     assert [p["text"] for p in payload["content_parts"]] == ["先清日志。", "再扩容。"]
+
+
+async def test_stale_low_energy_budget_refills_before_deciding() -> None:
+    """能量只在 ``spend`` 里回血，而 ``spend`` 只有发得出去才执行。
+
+    读数时若不回血，能量一旦掉到 ``base_cost`` 以下就永久闭麦：
+    ``can_afford`` 恒 False → 进不了 ``spend`` → 永远不回血。
+    2026-11-16 真机实测私聊卡在 energy=2，之后每条消息都是 ``budget_exhausted``。
+    """
+    uow = FakeUnitOfWork()
+    uow.budgets.rows["conv-1"] = AutonomyBudget(
+        energy=2, last_refill_at=NOW - timedelta(minutes=30)
+    )
+
+    result = value_of(await handler(uow, FakeLlm(ok_reply())).handle(command()))
+
+    assert result.sendable is True
+    # 30 分钟回血 30 点（上限 100），扣掉本条的成本
+    assert uow.budgets.rows["conv-1"].energy == (32 - result.outcome.decision.estimated_cost)
+
+
+async def test_answer_to_her_own_question_is_not_blocked_by_proactive_quota() -> None:
+    """「她在等对方答案」这条消息不能栽在主动额度上。
+
+    这条链路有两步各自为政：`auto_reply` 先用 `_is_directed`（私聊/@/引用）
+    算配额，`produce_response` 才在"这是她问的问题的答案"时补
+    `addressed_to_agent`。补上之后才变 directed，可主动额度早就按"没人点她"
+    扣了——单群主动 1 次/天，于是回答被记成 `quota_exceeded` 整条丢掉
+    （2026-11-16 真机 7 条）。本用例钉住整条链路，不只是领域判定。
+    """
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState(
+        pending_questions=(
+            PendingQuestion(
+                message_id="a0", channel_user_id="u1", asked_at=NOW - timedelta(minutes=1)
+            ),
+        )
+    )
+    proactive_used_up = SendQuotaDecision(
+        allowed=False,
+        reason=QuotaReason.PROACTIVE_DAILY_LIMIT,
+        used_hourly=1,
+        used_daily=1,
+        limit=1,
+    )
+
+    result = value_of(
+        await handler(uow, FakeLlm(ok_reply())).handle(
+            command(
+                conversation_segments_enabled=True,
+                quota=proactive_used_up,
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    sender_id="u1",
+                    text="最近在和朋友一起健身房锻炼",
+                ),
+            )
+        )
+    )
+
+    assert result.sendable is True
+    assert result.outcome.decision.reason is ParticipationReason.DIRECT_QUESTION
 
 
 async def test_first_call_initialises_budget_and_second_reuses_it() -> None:

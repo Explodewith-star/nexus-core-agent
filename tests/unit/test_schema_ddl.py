@@ -40,6 +40,12 @@ EXPECTED_TABLES = {
     "social_delivery_sources",
     "conversation_task_lanes",
     "conversation_tasks",
+    # conversation · 跨会话记忆（C1）
+    "person_encounters",
+    # conversation · 人物称呼（G4）
+    "person_aliases",
+    # conversation · 授知与分寸（D1/D2）
+    "agent_knowledge",
     # conversation · 心智状态（M1-M6）
     "agent_moods",
     "agent_preferences",

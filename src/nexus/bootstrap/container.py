@@ -28,6 +28,7 @@ from nexus.bootstrap.preferences import load_preferences
 from nexus.modules.access.api import AccessAdminGate
 from nexus.modules.access.application.service import AccessService
 from nexus.modules.access.infrastructure.uow import SqlAccessUnitOfWork
+from nexus.modules.conversation.application.agent_loop import AgentLoopConfig, MemoryAgentLoop
 from nexus.modules.conversation.application.auto_reply import (
     AutoReplyConfig,
     AutoReplyWorker,
@@ -36,7 +37,12 @@ from nexus.modules.conversation.application.auto_reply import (
 )
 from nexus.modules.conversation.application.claim_extraction import ClaimExtractor
 from nexus.modules.conversation.application.empathy import EmpathyReader
+from nexus.modules.conversation.application.encounters import EncounterTracker
 from nexus.modules.conversation.application.episode_memory import EpisodeMemory
+from nexus.modules.conversation.application.knowledge import (
+    KnowledgeConfig,
+    KnowledgeService,
+)
 from nexus.modules.conversation.application.mind import (
     MindConfig,
     MindService,
@@ -73,7 +79,16 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
 from nexus.modules.conversation.domain.send_quota import SendQuotaConfig
+from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepository
+from nexus.modules.conversation.infrastructure.encounters import (
+    SqlPersonEncounterForgetter,
+    SqlPersonEncounterRepository,
+)
 from nexus.modules.conversation.infrastructure.episode_memory import SqlEpisodeStore
+from nexus.modules.conversation.infrastructure.knowledge import (
+    SqlAgentKnowledgeRepository,
+)
+from nexus.modules.conversation.infrastructure.memory_tools import SqlMemoryToolRunner
 from nexus.modules.conversation.infrastructure.models import (
     ConversationRow,
     EpisodeRow,
@@ -94,7 +109,7 @@ from nexus.modules.conversation.infrastructure.task_queue import SqlTaskQueue
 from nexus.modules.conversation.infrastructure.task_source import SqlClaimSource
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
 from nexus.modules.conversation.interface.http import EnsureConversation, ResponseSourceValidity
-from nexus.modules.identity.api import build_resolve_identity
+from nexus.modules.identity.api import build_lookup_display_names, build_resolve_identity
 from nexus.modules.knowledge.api import (
     ConversationMemory,
     ForgetExecutor,
@@ -103,6 +118,7 @@ from nexus.modules.knowledge.api import (
     build_conversation_memory,
     build_forget_executor,
     build_forget_gate,
+    contains_forbidden_text,
 )
 from nexus.modules.knowledge.infrastructure.models import (
     CommitmentRow,
@@ -171,6 +187,10 @@ class Container:
     task_queue: TaskQueue | None = None
     access_service: AccessService | None = None
     image_store: ImageStore | None = None
+    memory_agent_loop: MemoryAgentLoop | None = None
+    """``None`` = 记忆查询工具未开启（G1）。关掉时回复路径与引入前一致。"""
+    auto_reply_config: AutoReplyConfig | None = None
+    """``None`` = 自动回复未启用。开关都在这里，便于排查"到底哪一项没开"。"""
 
     async def aclose(self) -> None:
         """释放连接。重复调用安全。"""
@@ -475,32 +495,6 @@ def build_container(
             resolved_llm, tracer, resolved_clock, purpose=purpose, ledger=call_ledger
         )
 
-    pipeline = ReplyPipeline(
-        participation=ParticipationPolicy(
-            ParticipationConfig(
-                quiet_hours=QuietHours(
-                    start_hour=settings.quiet_hours_start,
-                    end_hour=settings.quiet_hours_end,
-                ),
-                # W4 兴趣阈值：来自 scripts/calibrate_interest.py 的实测分布，
-                # 不是拍脑袋。真实画像攒起来之后要重新测一次。
-                group_interest_threshold=settings.interest_threshold,
-            )
-        ),
-        generator=ReplyGenerator(
-            traced_llm("reply_generation"),
-            resolved_clock,
-            ReplyGenerationConfig(
-                model=settings.llm_model,
-                sticker_catalog=load_sticker_catalog(settings.sticker_catalog_file),
-            ),
-            # 同一张表情的频率要按**真正发出去的时间**算，所以查 outbox。
-            # 不传的话会退化成进程内缓存（重启即丢），实测那样同一张会占 4/7。
-            sticker_usage=SqlStickerUsageQuery(session_factory),
-        ),
-        output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
-    )
-
     def uow_factory() -> Any:
         return SqlAlchemyUnitOfWork(session_factory)
 
@@ -619,6 +613,57 @@ def build_container(
         agent_channel_user_id=settings.agent_channel_user_id,
     )
 
+    # G1：记忆查询工具。开关关掉时循环不生效（``enabled`` 为 False），
+    # 回复路径与引入前逐字一致。
+    person_encounters = SqlPersonEncounterRepository(
+        session_factory,
+        display_names=build_lookup_display_names(session_factory),
+    )
+    person_aliases = SqlPersonAliasRepository(session_factory)
+    memory_agent_loop: MemoryAgentLoop | None = None
+    if settings.memory_tools_enabled and settings.agent_channel_user_id:
+        memory_agent_loop = MemoryAgentLoop(
+            llm=traced_llm("reply_generation_tools"),
+            runner=SqlMemoryToolRunner(
+                encounters=person_encounters,
+                aliases=person_aliases,
+                knowledge=SqlAgentKnowledgeRepository(session_factory),
+                memory=conversation_memory,
+                recall=episodic_recall,
+                commitments=commitment_memory,
+                agent_id=settings.agent_channel_user_id or "",
+            ),
+            config=AgentLoopConfig(enabled=True),
+            tracer=tracer,
+        )
+
+    pipeline = ReplyPipeline(
+        participation=ParticipationPolicy(
+            ParticipationConfig(
+                quiet_hours=QuietHours(
+                    start_hour=settings.quiet_hours_start,
+                    end_hour=settings.quiet_hours_end,
+                ),
+                # W4 兴趣阈值：来自 scripts/calibrate_interest.py 的实测分布，
+                # 不是拍脑袋。真实画像攒起来之后要重新测一次。
+                group_interest_threshold=settings.interest_threshold,
+            )
+        ),
+        generator=ReplyGenerator(
+            traced_llm("reply_generation"),
+            resolved_clock,
+            ReplyGenerationConfig(
+                model=settings.llm_model,
+                sticker_catalog=load_sticker_catalog(settings.sticker_catalog_file),
+            ),
+            # 同一张表情的频率要按**真正发出去的时间**算，所以查 outbox。
+            # 不传的话会退化成进程内缓存（重启即丢），实测那样同一张会占 4/7。
+            sticker_usage=SqlStickerUsageQuery(session_factory),
+            agent_loop=memory_agent_loop,
+        ),
+        output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
+    )
+
     # 遗忘执行器：向量清理复用情节召回仓储（它拥有 embeddings 的写路径）。
     # 知识模块只按结构调用，不 import 会话模块——
     # 所以这里能注入，而它俩互不相识。
@@ -630,6 +675,9 @@ def build_container(
         source_fence=SqlEpisodicRecall.fence_forgotten_sources,
         episodes=episode_memory,
         social=SqlSocialForgetter(session_factory, forget_identity_lookup),
+        # 接触时间线（C1）也要一起清：只删事实/情节的话，"最近认识谁"
+        # 仍然会把这个人报出来。
+        encounters=SqlPersonEncounterForgetter(session_factory, forget_identity_lookup),
     )
 
     # 会话内遗忘门：先问、后删。模型误判一次就永久丢数据，所以不自动执行。
@@ -757,6 +805,33 @@ def build_container(
     )
     auto_reply_config: AutoReplyConfig | None = None
     if settings.auto_reply_enabled and settings.agent_channel_user_id:
+        # 跨会话记忆（C1）：接触时间线。关掉开关时整条链路不装配，
+        # 行为与引入前逐字一致（不登记、不渲染）。
+        encounter_tracker = (
+            EncounterTracker(
+                person_encounters,
+                agent_channel_user_id=settings.agent_channel_user_id or "",
+            )
+            if settings.cross_session_memory_enabled and settings.agent_channel_user_id
+            else None
+        )
+        # D1/D2：授知库。开关关掉时整条链路不装配，行为与引入前一致。
+        knowledge_service = (
+            KnowledgeService(
+                SqlAgentKnowledgeRepository(session_factory),
+                agent_id=settings.agent_channel_user_id or "",
+                forbidden=contains_forbidden_text,
+                # F4：教学内容能映射成事务事实时，一并写进画像。
+                facts=conversation_memory,
+                config=KnowledgeConfig(
+                    enabled=True,
+                    match_limit=settings.agent_knowledge_match_limit,
+                    render_limit=settings.agent_knowledge_render_limit,
+                ),
+            )
+            if settings.agent_knowledge_enabled and settings.agent_channel_user_id
+            else None
+        )
         auto_reply_config = AutoReplyConfig(
             agent_channel_user_id=settings.agent_channel_user_id,
             contextual_nudge_enabled=settings.contextual_nudge_enabled,
@@ -770,8 +845,11 @@ def build_container(
             recall_limit=settings.recall_limit,
             max_chars=settings.auto_reply_max_chars,
             group_max_chars=settings.auto_reply_group_max_chars,
+            cross_session_days=settings.cross_session_days,
+            cross_session_limit=settings.cross_session_limit,
             interest_open=settings.interest_open,
             group_controls_enabled=settings.group_controls_enabled,
+            memory_tools_enabled=settings.memory_tools_enabled,
             interest_shadow=settings.interest_shadow,
             interest_alive_window=timedelta(minutes=settings.interest_alive_minutes),
             interest_alive_min_messages=settings.interest_alive_min_messages,
@@ -812,6 +890,9 @@ def build_container(
             tracer=tracer,
             memory=conversation_memory,
             memory_corrector=conversation_memory,
+            encounters=encounter_tracker,
+            aliases=person_aliases,
+            knowledge=knowledge_service,
             image_store=image_store,
             commitments=commitment_memory,
             episodes=episode_memory if settings.episode_memory_enabled else None,
@@ -925,4 +1006,6 @@ def build_container(
         task_queue=task_queue,
         access_service=access_service,
         image_store=image_store,
+        memory_agent_loop=memory_agent_loop,
+        auto_reply_config=auto_reply_config,
     )

@@ -25,6 +25,7 @@ from nexus.shared.application.llm import (
     LlmResponse,
     LlmRole,
     LlmUsage,
+    ToolCall,
 )
 from nexus.shared.application.tracing import Tracer, observe_span
 
@@ -188,7 +189,23 @@ class DeepSeekProvider:
                             },
                         ]
                     )
-            messages.append({"role": message.role.value, "content": content})
+            wire: dict[str, Any] = {"role": message.role.value, "content": content}
+            if message.tool_calls:
+                # assistant 轮：把它想调用的工具原样回传，否则下一轮无法对齐
+                # tool_call_id，模型会报 "tool_call_id not found"。
+                wire["tool_calls"] = [
+                    {
+                        "id": call.call_id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments or "{}"},
+                    }
+                    for call in message.tool_calls
+                ]
+                if not wire["content"]:
+                    wire["content"] = None
+            if message.tool_call_id:
+                wire["tool_call_id"] = message.tool_call_id
+            messages.append(wire)
         payload: dict[str, Any] = {
             "model": request.model or self._default_model,
             "messages": messages,
@@ -199,6 +216,19 @@ class DeepSeekProvider:
             payload["max_tokens"] = request.max_output_tokens
         if request.json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": dict(spec.parameters) or {"type": "object", "properties": {}},
+                    },
+                }
+                for spec in request.tools
+            ]
+            payload["tool_choice"] = request.tool_choice
         return payload
 
     def _parse(
@@ -207,7 +237,10 @@ class DeepSeekProvider:
         try:
             body: Any = response.json()
             choice = body["choices"][0]
-            text = str(choice["message"]["content"])
+            raw_message = choice["message"]
+            # 模型选择调用工具时 content 是 null，str(None) 会变成字符串 "None"
+            # 并被上层当成真实回复发出去。
+            text = "" if raw_message.get("content") is None else str(raw_message["content"])
             finish_reason = choice.get("finish_reason")
             usage_raw: Any = body.get("usage") or {}
         except (KeyError, IndexError, TypeError, ValueError) as exc:
@@ -220,6 +253,20 @@ class DeepSeekProvider:
             cached_tokens=int(usage_raw.get("prompt_cache_hit_tokens") or 0),
             output_tokens=int(usage_raw.get("completion_tokens") or 0),
         )
+        calls: list[ToolCall] = []
+        for raw in raw_message.get("tool_calls") or ():
+            try:
+                function = raw.get("function") or {}
+                calls.append(
+                    ToolCall(
+                        call_id=str(raw.get("id") or ""),
+                        name=str(function.get("name") or ""),
+                        arguments=str(function.get("arguments") or ""),
+                    )
+                )
+            except (AttributeError, TypeError):
+                # 形状不对就丢弃这一条，不猜。
+                continue
         return LlmResponse(
             text=text,
             model=str(body.get("model") or self._default_model),
@@ -227,6 +274,7 @@ class DeepSeekProvider:
             finish_reason=None if finish_reason is None else str(finish_reason),
             latency_ms=latency_ms,
             attempt_count=attempt_count,
+            tool_calls=tuple(call for call in calls if call.call_id and call.name),
         )
 
     async def _backoff(self, attempt: int) -> None:

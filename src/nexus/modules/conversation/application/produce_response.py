@@ -39,6 +39,7 @@ from nexus.modules.conversation.application.claim_extraction import (
 )
 from nexus.modules.conversation.application.empathy import EmpathyReader
 from nexus.modules.conversation.application.evidence import Downgrade, verify_claims
+from nexus.modules.conversation.application.memory_tools import ToolContext
 from nexus.modules.conversation.application.mind import MindService
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
@@ -169,6 +170,19 @@ class ProduceResponseCommand:
     """Source IDs for structured memory inserted into this response prompt."""
     preference_source_messages: tuple[tuple[str, str], ...] = ()
     """Transient original-message text used to attach learned preferences to exact sources."""
+    tool_context: ToolContext | None = None
+    """非 ``None`` 时这一轮开放记忆查询工具（G1）。
+
+    它携带可见范围（私聊/群聊、发言人、会话）；越权保护在执行器里，不在提示词里。
+    """
+    quoted: str = ""
+    """这条消息**引用的那段内容**（被引用的纯文本；图片与语音由通道另外附加）。
+
+    必须与 ``signal.text`` 分开：后者是"他这次说的话"，参与决策、敌意计数、
+    群控判定、记忆抽取全按它算。把引用内容混进去，"他引用了别人骂人的话"
+    会被算成他自己在骂。但模型又必须看得到——引用后追问"你什么意思"、
+    "这段你记住"，答不了就是因为这一项缺失。
+    """
     quota: SendQuotaDecision | None = None
     """发送配额结论。``None`` 表示这一轮没配配额（不检查）。
 
@@ -591,6 +605,8 @@ class ProduceResponseHandler:
                     quota=command.quota,
                     addressed_to=command.addressed_to,
                     batch_size=command.batch_size,
+                    quoted=command.quoted,
+                    tool_context=command.tool_context,
                     # 「此刻的你」= 她自己的状态 + 她读到的对方情绪。两段都放在
                     # 最前面：状态是"现在"，而记忆和历史都是"之前"。
                     mind="\n".join(
@@ -1217,7 +1233,13 @@ async def _load_state_and_budget(
 
     loaded_budget = await uow.budgets.get(command.conversation_id)
     if loaded_budget is not None:
-        return state, False, loaded_budget
+        # 读出来就要回血。``spend`` 是唯一调 ``refill`` 的地方，而 ``spend``
+        # 只在"真发出去"之后才执行：能量一旦掉到 ``base_cost`` 以下，
+        # ``can_afford`` 恒为 False → 永远走不到 ``spend`` → 永远不回血，
+        # 这个会话就此永久闭麦。2026-11-16 真机实测私聊卡在 energy=2，
+        # 之后每条消息都是 ``budget_exhausted``，连图都不回。
+        # 回血是纯函数，这里算完不回写：真发出去时 ``spend`` 会把完整状态落库。
+        return state, False, loaded_budget.refill(now)
     return state, True, AutonomyBudget.full(now, command.budget_rules)
 
 

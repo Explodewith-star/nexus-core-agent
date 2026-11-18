@@ -109,11 +109,34 @@ def retention(episode: Episode, *, now: datetime) -> float:
 def disclosure(
     episode: Episode, *, requester: str, direct: bool, conversation_id: str, now: datetime
 ) -> bool:
+    """一条情节能不能出现在**这一次**对话里（C2 / P5-R7 §3）。
+
+    四条判定，顺序即优先级：
+
+    1. 衰减到阈值以下的一律不可用（本就会过期）；
+    2. **R1 群里不复述"别人在别处"说的话**——群里有第三方在场，把 A 群/私聊里
+       第三方的事搬进来就是替别人做披露。当事人**自己**说过的、且已判为可公开的
+       情节仍然可以（P5-R7 §3：私聊本人可召回、群里本人可召回）；
+    3. **R3 PRIVATE 只见本人**（私聊，且 requester 就是当事人）；
+    4. **R2 私聊里提第三方只到"日常"这一档**——吃饭、休闲可以说，健康状况、
+       财务、关系、位置这些即便是 PUBLIC 也不给，因为你没有替第三方授权。
+
+    这是纯函数：``now`` 显式传入，不读时钟、不查库——灰度对比与故障回放的前提。
+    """
     if retention(episode, now=now) < 0.05:
         return False
-    if episode.visibility is EpisodeVisibility.PUBLIC:
+    about_requester = requester == episode.subject_channel_user_id
+    if not direct:
+        if episode.visibility is not EpisodeVisibility.PUBLIC:
+            return False
+        if about_requester:
+            return True
+        return episode.conversation_id == conversation_id
+    if episode.visibility is EpisodeVisibility.PRIVATE:
+        return about_requester
+    if about_requester:
         return True
-    return direct and requester == episode.subject_channel_user_id
+    return episode.category in (EpisodeCategory.MEAL, EpisodeCategory.LEISURE)
 
 
 def lexical_relevance(query: str, episode: Episode) -> float:

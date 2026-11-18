@@ -46,6 +46,12 @@ class FactRecordRow(Base):
         Text, ForeignKey("channel_identities.identity_id", ondelete="CASCADE"), nullable=False
     )
     predicate: Mapped[str] = mapped_column(Text, nullable=False)
+    #: 领域内的**具体对象**（游戏名 / 生活领域 / 项目名）。``''`` = 没有下级对象的单值属性。
+    #:
+    #: 为什么必须是独立一列而不是塞进 value：用户要的是"他英雄联盟王者、永劫无间会钩锁百裂"，
+    #: 二维键 ``(subject, predicate)`` 表达不了这一层，只能把多个游戏的段位并集进一个字符串
+    #: ——真机上就长成了 ``fandom = 永劫无间·刘练、玩CF…``，从此**改不掉也读不准**。
+    scope: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     value: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     confidence: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("1.0"))
@@ -87,16 +93,23 @@ class FactRecordRow(Base):
             "status <> 'superseded' OR (valid_to IS NOT NULL AND superseded_by_id IS NOT NULL)",
             name="ck_fact_superseded_complete",
         ),
-        # 部分唯一索引：同一 (tenant, subject, predicate) 至多一条 active
+        # 部分唯一索引：同一 (tenant, subject, predicate, **scope**, value) 至多一条 active。
+        #
+        # 加 scope 是为了能分开"英雄联盟的段位"和"永劫无间的段位"；
+        # 加 value（取 md5 摘要，避免长文本进索引）是为了让**集合型谓词能有多行**——
+        # 以前"同谓词只能一条"逼出了自由文本并集，`刘练` 因此焊死在画像里改不掉。
         Index(
             "uq_fact_records_active",
             "tenant_id",
             "subject_identity_id",
             "predicate",
+            "scope",
+            text("(md5(lower(value)))"),
             unique=True,
             postgresql_where=text("status = 'active'"),
         ),
         Index("ix_fact_records_subject", "tenant_id", "subject_identity_id"),
+        Index("ix_fact_records_scope", "tenant_id", "subject_identity_id", "predicate", "scope"),
     )
 
 

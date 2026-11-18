@@ -205,6 +205,9 @@ class WechatDbSource:
         self._message_limit = message_limit
         self._cursors: dict[str, int] = {}
         self._self_names: tuple[str, ...] | None = None
+        # 会话显示名兜底解析（session 表里常缺群名）+ 缓存：否则每个 poll
+        # 都要为每个会话打开一次 contact.db。
+        self._chat_names: dict[str, str] = {}
         self._image_reader = image_reader
         self._sticker_reader = sticker_reader
         self._video_reader = video_reader
@@ -385,7 +388,7 @@ class WechatDbSource:
 
             cursor = self._cursors.get(chat_id)
             rows = self._read_messages(chat_id)
-            chat_name = str(session.get("nick_name") or session.get("remark") or chat_id)
+            chat_name = self._chat_name(session, chat_id)
             is_group = chat_id.endswith("@chatroom")
             emitted_for_test_chat = 0
 
@@ -431,6 +434,30 @@ class WechatDbSource:
             self._policy_refresher.close()
 
     # ------------------------------------------------------------------ 内部
+    def _chat_name(self, session: dict[str, Any], chat_id: str) -> str:
+        """会话显示名：session 表 → contact 表兜底 → 退回 chat_id。
+
+        **为什么需要兜底**：群聊的 ``nick_name`` 在 session 表里经常是空的，
+        于是事件里的 ``conversation.title`` 一直是 ``xxx@chatroom``，
+        平台侧就永远拿不到群名——而"在哪里认识的"这类回忆完全依赖它。
+        """
+        cached = self._chat_names.get(chat_id)
+        if cached:
+            return cached
+        name = str(session.get("nick_name") or session.get("remark") or "").strip()
+        if not name:
+            getter = getattr(self._db, "get_nickname", None)
+            if callable(getter):
+                try:
+                    name = str(getter(chat_id) or "").strip()
+                except Exception as exc:  # 渠道库读不到只是没有名字，不该影响采集
+                    LOGGER.debug("读取会话名失败 %s: %s", chat_id, exc)
+                    name = ""
+        if not name or name == chat_id:
+            return chat_id
+        self._chat_names[chat_id] = name
+        return name
+
     def _read_messages(self, chat_id: str) -> list[dict[str, Any]]:
         try:
             rows: Any = self._db.get_messages(chat_id, limit=self._message_limit)

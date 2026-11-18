@@ -426,3 +426,73 @@ def test_safe_gui_refusal_propagates_confirmed_no_send_attempt() -> None:
     result = gui.send_msg("reply", "+", verify=True, uia_only=True)
     assert result["data"]["send_attempted"] is False
     assert uia.keys == []
+
+
+def open_chat_driver(*, click_can_focus: bool = True) -> Any:
+    instance_class = load_methods(
+        "uia_driver.py",
+        "WeChatUIA",
+        {"open_chat", "_focus_search_box"},
+        rhythm=SimpleNamespace(nap=lambda _: None),
+        time=SimpleNamespace(sleep=lambda _: None),
+        wxlog=Mock(),
+    )
+    instance = instance_class()
+    instance.focus = None
+    instance.opened = None
+    instance.search_clicks = 0
+    search = Control(instance, name="搜索", aid="search")
+    group = Control(instance, name="fishTest", aid="search_item_fishTest")
+    instance._win = SimpleNamespace()
+
+    def click(ctrl: Control) -> bool:
+        if ctrl is search:
+            instance.search_clicks += 1
+            if click_can_focus:
+                instance.focus = search
+            return True
+        instance.focus = None
+        instance.opened = ctrl.Name
+        return True
+
+    def collect(keyword: str) -> list[dict[str, Any]]:
+        # 微信只在搜索框有键盘焦点时才物化结果下拉框
+        if instance.focus is not search:
+            return []
+        return [
+            {"cell": group, "name": keyword, "section": None, "aid": group.AutomationId, "index": 0}
+        ]
+
+    def set_text(ctrl: Control, text: str) -> bool:
+        ctrl.value = text
+        return True
+
+    instance.ensure_window = lambda: True
+    instance.back_to_chat_tab = lambda: True
+    instance._search_box = lambda win, expand=False: search
+    instance._resolve_search_keyword = lambda keyword: [keyword]
+    instance._set_text = set_text
+    instance._collect_results = collect
+    instance._click_ctrl = click
+    instance.current_chat = lambda: instance.opened
+    return instance
+
+
+def test_open_chat_focuses_unfocused_search_box_before_reading_results() -> None:
+    uia = open_chat_driver()
+    assert uia.open_chat("fishTest") is True
+    assert uia.search_clicks == 1
+    assert uia.opened == "fishTest"
+
+
+def test_open_chat_does_not_click_search_box_that_already_has_focus() -> None:
+    uia = open_chat_driver()
+    uia.focus = uia._search_box(None)
+    assert uia.open_chat("fishTest") is True
+    assert uia.search_clicks == 0
+
+
+def test_open_chat_fails_when_search_box_never_takes_focus() -> None:
+    uia = open_chat_driver(click_can_focus=False)
+    assert uia.open_chat("fishTest") is False
+    assert uia.opened is None

@@ -45,10 +45,12 @@ from nexus.modules.knowledge.domain.taxonomy import (
     Predicate,
     ValueKind,
     contains_forbidden,
-    merge_values,
+    normalize_scope,
     parse_predicate,
     predicate_menu,
     redact,
+    require_predicate,
+    scope_required,
     value_kind,
 )
 from nexus.modules.knowledge.domain.validation import (
@@ -138,6 +140,8 @@ class _RawCandidate:
     value: str
     snippet: str
     confidence: float
+    #: 领域内的具体对象（游戏名 / 生活领域）。游戏类谓词必填。
+    scope: str = ""
 
 
 class MemoryExtractor:
@@ -228,6 +232,104 @@ class MemoryExtractor:
 
         return await self._persist(request, identity_id, ledger, dedupe_for_apply(raw))
 
+    async def record_fact(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str,
+        predicate: str,
+        scope: str,
+        value: str,
+        at: datetime,
+        source_message_id: str,
+    ) -> bool:
+        """把一条**已经判定好的**事务事实写进账本（F4）。
+
+        为什么不走模型抽取："需要你记住我永劫无间的段位" + "我是高贵的龙王大人"
+        是两条消息，抽取器看任一条都抽不出完整事实（2026-11-17 14:12 就这么丢的）。
+        教学路径拿到成对的（指令 + 正文）之后，就应该把结果交给这里落库。
+
+        仍然走全部现有闸门：受控词表、L2 信任等级、敏感度、来源防复活。
+        任何一步不通过就返回 ``False``，不报错——授知是增强项。
+        """
+        try:
+            predicate_value = require_predicate(predicate)
+            identity_id = await self._identity.resolve(
+                tenant_id=tenant_id,
+                channel_type=channel_type,
+                channel_instance_id=channel_instance_id,
+                channel_user_id=channel_user_id,
+                seen_at=at,
+                display_name=None,
+            )
+            ledger = await self._facts.load_ledger(
+                tenant_id=tenant_id, subject_identity_id=identity_id
+            )
+            candidate = MemoryCandidate(
+                candidate_id=_candidate_id(
+                    identity_id,
+                    predicate_value,
+                    source_message_id,
+                    value,
+                    f"{scope}\u0000{value}",
+                ),
+                subject_identity_id=identity_id,
+                predicate=predicate_value.value,
+                scope=scope,
+                value=value,
+                source_kind=SourceKind.MESSAGE,
+                trust_level=TrustLevel.L2_SELF_STATEMENT,
+                occurred_at=at,
+                source_message_id=source_message_id,
+                source_ref=conversation_id,
+                stated_by_identity_id=identity_id,
+            )
+            validation = self._validator.validate(candidate)
+            if not validation.accepted:
+                LOGGER.info(
+                    "memory.taught_fact_rejected",
+                    predicate=predicate_value.value,
+                    reasons=len(validation.reasons),
+                )
+                return False
+            updated, changed = _apply(
+                ledger,
+                identity_id=identity_id,
+                candidate=candidate,
+                confidence=1.0,
+                at=at,
+            )
+            if not changed:
+                return False
+            status = await self._candidates.commit_observation(
+                tenant_id=tenant_id,
+                workspace_id=None,
+                subject_identity_id=identity_id,
+                source_message_id=source_message_id,
+                expected_ledger=ledger,
+                records=tuple(record for record in changed),
+                candidates=(
+                    MemoryCandidateWrite(
+                        candidate=candidate,
+                        validation=validation,
+                        resulting_fact_id=_fresh_fact_id(
+                            updated, changed, identity_id, candidate.predicate, candidate.scope
+                        ),
+                    ),
+                ),
+                validated_at=at,
+            )
+            if status is not ObservationCommitStatus.COMMITTED:
+                LOGGER.warning("memory.taught_fact_not_committed", status=str(status))
+                return False
+            return True
+        except Exception as exc:  # pragma: no cover - 授知不得拖垮回复
+            LOGGER.warning("memory.taught_fact_failed", error_type=type(exc).__name__)
+            return False
+
     async def invalidate_source(
         self,
         *,
@@ -312,10 +414,16 @@ class MemoryExtractor:
             fact_id: str | None = None
             if validation.accepted:
                 ledger, changed = _apply(
-                    ledger, identity_id, candidate, item.confidence, request.occurred_at
+                    ledger,
+                    identity_id=identity_id,
+                    candidate=candidate,
+                    confidence=item.confidence,
+                    at=request.occurred_at,
                 )
                 dirty.update({record.fact_id: record for record in changed})
-                fact_id = _active_fact_id(ledger, identity_id, candidate.predicate)
+                fact_id = _fresh_fact_id(
+                    ledger, changed, identity_id, candidate.predicate, candidate.scope
+                )
                 accepted += 1
             elif validation.status is ValidationStatus.NEEDS_REVIEW:
                 needs_review += 1
@@ -377,6 +485,7 @@ class MemoryExtractor:
 
 def _apply(
     ledger: FactLedger,
+    *,
     identity_id: str,
     candidate: MemoryCandidate,
     confidence: float,
@@ -384,21 +493,67 @@ def _apply(
 ) -> tuple[FactLedger, Sequence[FactRecord]]:
     """把一条通过验证的候选落到账本上，返回（新账本，需要写库的行）。
 
-    标量谓词：值变了就 supersede，没变就什么都不做。
-    集合谓词：并集变了才 supersede 成新并集。
+    **两种语义，键都是三级的（主语 → 谓词 → scope）**：
 
-    "没变就什么都不做"很重要：否则同一条消息被重复抽取会堆出一串内容相同的
-    版本链，历史视图变成噪音。
+    * **标量**（段位、城市）：值变了就 supersede，没变什么都不做；
+    * **集合**（招式、爱好）：**每个值各自一行**。同值已存在就什么都不做，
+      异值则 **直接 publish 新行**，不碰兄弟行。以前这里是"并集成一个字符串再
+      supersede"，拼起来就拆不开；现在删一个值只需给那一行打 `valid_to`。
+
+    "没变就什么都不做"很重要：否则同一条消息被重复抽取会堆出一串内容
+    相同的版本链，历史视图变成噪音。
     """
     predicate = candidate.predicate
-    current = ledger.active(identity_id, predicate)
-    new_fact_id = _fact_id(identity_id, predicate, at, candidate.value)
+    scope = candidate.scope
+    is_set = value_kind(Predicate(predicate)) is ValueKind.SET
 
-    if current is None:
+    if is_set:
+        existing = ledger.active_all(identity_id, predicate, scope)
+        wanted = candidate.value.strip().lower()
+        if any(fact.value.strip().lower() == wanted for fact in existing):
+            return ledger, ()
+        # G6：同一（谓词 + scope）下，**新值包含旧值**时把旧行退役。
+        #
+        # "油条" 与 "油条泡胡辣汤" 在真机上是同一件事的两个说法，同时 ACTIVE
+        # 会让画像看起来像在数清单（实测同一件事存了四条）。
+        # 只在新值更具体时才退役：反过来（新值是旧值的子串）不能把信息弄少。
+        redundant = [
+            fact
+            for fact in existing
+            if fact.value.strip()
+            and fact.value.strip().lower() in wanted
+            and fact.value.strip().lower() != wanted
+        ]
+        fresh_id = _fact_id(identity_id, predicate, at, f"{scope}\u0000{candidate.value}")
+        retired: tuple[FactRecord, ...] = ()
+        if redundant:
+            retired_ids = {fact.fact_id for fact in redundant}
+            ledger = ledger.retire(list(retired_ids), at=at, superseded_by=fresh_id)
+            # 退役行也必须返回给调用方——只返回新行的话，
+            # 旧行在内存里已经被标记，库里还是 ACTIVE。
+            retired = tuple(fact for fact in ledger.facts if fact.fact_id in retired_ids)
         fresh = FactRecord(
-            fact_id=new_fact_id,
+            fact_id=_fact_id(identity_id, predicate, at, f"{scope}\u0000{candidate.value}"),
             subject_identity_id=identity_id,
             predicate=predicate,
+            scope=scope,
+            value=candidate.value,
+            status=FactStatus.ACTIVE,
+            valid_from=at,
+            source_candidate_id=candidate.candidate_id,
+            source_message_id=candidate.source_message_id,
+            sensitivity=candidate.sensitivity,
+            confidence=confidence,
+        )
+        return ledger.publish(fresh), (*retired, fresh)
+
+    current = ledger.active(identity_id, predicate, scope)
+    if current is None:
+        fresh = FactRecord(
+            fact_id=_fact_id(identity_id, predicate, at, f"{scope}\u0000{candidate.value}"),
+            subject_identity_id=identity_id,
+            predicate=predicate,
+            scope=scope,
             value=candidate.value,
             status=FactStatus.ACTIVE,
             valid_from=at,
@@ -409,26 +564,19 @@ def _apply(
         )
         return ledger.publish(fresh), (fresh,)
 
-    value = candidate.value
-    if current.source_message_id is not None and value_kind(Predicate(predicate)) is ValueKind.SET:
-        merged = merge_values(current.value, value)
-        if merged == current.value:
-            return ledger, ()
-        value = merged
-    elif current.source_message_id is not None and current.value == value:
+    if current.value == candidate.value:
         return ledger, ()
 
-    # 微信 create_time 只到秒，同一条消息里的两条候选、或同一秒内的两条消息，
-    # 会让新旧事实的 valid_from 相同，领域层按"有效期不得为零长"直接拒绝。
-    # 往后挪 1 秒已在源数据噪声底噪之上，既保住不变量又保住更新（不能丢"我搬到杭州了"）。
+    # 微信 create_time 只到秒，同一秒内改口很常见；不推 1 秒会被"有效期不得为零长"拒绝。
     effective_at = max(at, current.valid_from + timedelta(seconds=1))
-    new_fact_id = _fact_id(identity_id, predicate, effective_at, value)
+    new_fact_id = _fact_id(identity_id, predicate, effective_at, f"{scope}\u0000{candidate.value}")
 
     updated = ledger.supersede(
         new_fact_id=new_fact_id,
         subject_identity_id=identity_id,
         predicate=predicate,
-        value=value,
+        scope=scope,
+        value=candidate.value,
         effective_at=effective_at,
         source_candidate_id=candidate.candidate_id,
         source_message_id=candidate.source_message_id,
@@ -441,52 +589,66 @@ def _apply(
     return updated, changed
 
 
-def _active_fact_id(ledger: FactLedger, identity_id: str, predicate: str) -> str | None:
-    record = ledger.active(identity_id, predicate)
-    return None if record is None else record.fact_id
+def _fresh_fact_id(
+    ledger: FactLedger,
+    changed: Sequence[FactRecord],
+    identity_id: str,
+    predicate: str,
+    scope: str,
+) -> str | None:
+    """刚落库的那一行的 id。
+
+    必须从 ``changed`` 里取：集合型谓词现在可以有多行 ACTIVE，
+    用 ``ledger.active(...)`` 取的是"第一行"，很可能不是刚写进去的那一行。
+    """
+    for record in changed:
+        if record.is_active and record.predicate == predicate and record.scope == scope:
+            return record.fact_id
+    fallback = ledger.active(identity_id, predicate, scope)
+    return None if fallback is None else fallback.fact_id
 
 
 # ---------------------------------------------------------------------- 内部
 
 
 def dedupe_for_apply(items: Sequence[_RawCandidate]) -> list[_RawCandidate]:
-    """把一次观察里同一谓词的多条候选先收敛成一条。
+    """把一次观察里同一（谓词 + scope）的候选先收敛。
 
-    两条理由，一正一反：
+    **两种语义必须分开，这是 `刘练` 能被删掉的前提**：
 
-    * **标量谓词**（城市、称呼）两条冲突值本身就有歧义，取置信度最高的那条；
-      全留着会让第二次 supersede 撞上"新旧 valid_from 相同"而抛错
-      （同一条消息里所有事实的时间戳完全一致）；
-    * **集合谓词**（爱好）多条值的语义是并集，先在这里合并，才能落成一行事实——
-      否则同一条消息会产出"被取代的旧并集 + 新并集"两条记录，历史视图里
-      出现一条内容只是前缀的无意义版本。
+    * **标量谓词**（城市、段位）：两个值本身有歧义，取置信度最高的那条，
+      第二条走 supersede；
+    * **集合谓词**（招式、爱好）：各自**独立成行**，不合并。以前这里用
+      ``merge_values`` 拼成一个字符串，拼起来就再也拆不开——用户说三次"不是刘练"
+      也删不掉。去重只按（键 + 值），不按键。
 
     保持模型给出的首次出现顺序，让结果可预期、可复现。
     """
-    order: list[Predicate] = []
-    scalars: dict[Predicate, _RawCandidate] = {}
-    sets: dict[Predicate, _RawCandidate] = {}
+    order: list[tuple[Predicate, str]] = []
+    scalars: dict[tuple[Predicate, str], _RawCandidate] = {}
+    sets: dict[tuple[Predicate, str], list[_RawCandidate]] = {}
 
     for item in items:
-        if item.predicate not in order:
-            order.append(item.predicate)
+        key = (item.predicate, item.scope)
+        if key not in order:
+            order.append(key)
         if value_kind(item.predicate) is ValueKind.SET:
-            previous = sets.get(item.predicate)
-            if previous is None:
-                sets[item.predicate] = item
-            else:
-                sets[item.predicate] = replace(
-                    previous,
-                    value=merge_values(previous.value, item.value),
-                    confidence=max(previous.confidence, item.confidence),
-                )
+            bucket = sets.setdefault(key, [])
+            seen = {candidate.value.strip().lower() for candidate in bucket}
+            if item.value.strip().lower() not in seen:
+                bucket.append(item)
             continue
-        current = scalars.get(item.predicate)
+        current = scalars.get(key)
         if current is None or item.confidence > current.confidence:
-            scalars[item.predicate] = item
+            scalars[key] = item
 
-    merged = {**scalars, **sets}
-    return [merged[predicate] for predicate in order]
+    result: list[_RawCandidate] = []
+    for key in order:
+        if key in scalars:
+            result.append(scalars[key])
+        else:
+            result.extend(sets.get(key, []))
+    return result
 
 
 def _user_message(request: ObservationRequest, known: Sequence[FactRecord]) -> str:
@@ -498,8 +660,21 @@ def _user_message(request: ObservationRequest, known: Sequence[FactRecord]) -> s
         lines.append("")
     if request.history:
         lines.append("背景历史（仅用于理解上下文，不是事实证据，不得从中抽取）：")
+
         lines.append(request.history)
         lines.append("")
+    # scope（F1）：游戏类事实脱离“哪个游戏”就没意义，没给 scope 的候选会被直接丢弃。
+    lines.append("")
+    lines.append(
+        "输出要求：游戏类谓词（game_identity / game_rank / game_skill / "
+        "game_preference）**必须**带 scope，scope 就是那个游戏的名字"
+        "（如 英雄联盟、永劫无间）；"
+        "生活类（pet_attitude / food_preference / lifestyle_habit）可选 scope"
+        "（如 宠物、口味）。没有 scope 的游戏类候选会被丢弃，"
+        "因为“王者”不说哪个游戏会被安到别的游戏头上。"
+        "同一个游戏的多个招式，拆成多条候选，不要拼成一句。"
+    )
+
     lines.append("当前说话人的原文（唯一允许作为事实证据的来源）：")
     lines.append("<source_message>")
     lines.append(request.text)
@@ -551,6 +726,12 @@ def _parse_candidates(raw: str) -> list[_RawCandidate]:
         value = str(item.get("value", "")).strip()
         if not value or len(value) > 120:
             continue
+        scope = normalize_scope(str(item.get("scope", "")))
+        # 游戏类事实脱离对象就没意义："王者"不说哪个游戏会被安到别的游戏头上。
+        # 模型没给 scope 就丢弃整条，不猜。
+        if scope_required(predicate) and not scope:
+            LOGGER.debug("memory.scope_missing", predicate=predicate.value)
+            continue
         confidence = item.get("confidence", 0.8)
         if not isinstance(confidence, (int, float)):
             confidence = 0.8
@@ -560,6 +741,7 @@ def _parse_candidates(raw: str) -> list[_RawCandidate]:
                 value=value,
                 snippet=str(item.get("snippet", "")).strip()[:200],
                 confidence=min(1.0, max(0.0, float(confidence))),
+                scope=scope,
             )
         )
     return parsed
@@ -588,10 +770,11 @@ def _to_candidate(
             item.predicate,
             request.source_message_id,
             request.text,
-            item.value,
+            f"{item.scope}\u0000{item.value}",
         ),
         subject_identity_id=identity_id,
         predicate=item.predicate.value,
+        scope=item.scope,
         value=item.value,
         # 只抽自述，所以来源固定 MESSAGE、信任等级固定 L2。
         source_kind=SourceKind.MESSAGE,

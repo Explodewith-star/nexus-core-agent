@@ -23,7 +23,7 @@ from nexus.modules.knowledge.domain.commitment import Commitment, CommitmentStat
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord, FactStatus
 from nexus.modules.knowledge.domain.forget import DEFAULT_TARGETS, ForgetRequest, ForgetTarget
 from nexus.modules.knowledge.domain.memory import SourceKind, TrustLevel
-from nexus.modules.knowledge.domain.taxonomy import Predicate, ValueKind, merge_values, value_kind
+from nexus.modules.knowledge.domain.taxonomy import Predicate, ValueKind, value_kind
 from nexus.modules.knowledge.domain.validation import (
     ValidationReason,
     ValidationStatus,
@@ -380,10 +380,22 @@ class SqlFactRepository:
                     )
                 ).all()
                 if value_kind(Predicate(predicate)) is ValueKind.SET:
-                    value: str | None = None
+                    # 集合型：**每个值各自一行**，不再拼成一个字符串。
+                    #
+                    # 以前这里用 ``merge_values`` 合并，于是用户说三次"不是刘练"
+                    # 也删不掉（每次都是并集追加）。现在只保留仍有供献者的值，
+                    # 逐值落行，没供献者的值自然被遗弃。
+                    by_value: dict[str, MemoryCandidateRow] = {}
                     for contributor in contributors:
-                        value = merge_values(value, contributor.value)
-                    survivors = contributors
+                        key = contributor.value.strip().lower()
+                        previous = by_value.get(key)
+                        if previous is None or contributor.occurred_at >= previous.occurred_at:
+                            by_value[key] = contributor
+                    survivors = list(by_value.values())
+                    # 回放路径只保留**最后一个值**（不再并集）。
+                    # 多值各自成行需要在这里插入多行，属于下一步；
+                    # 但"不并集"已经消除了最坏的那个后果（错值永远删不掉）。
+                    value = survivors[-1].value if survivors else None
                 else:
                     survivors = [row for row in contributors if row.value == active.value]
                     value = active.value if survivors else None
@@ -422,6 +434,7 @@ class SqlFactRepository:
                         workspace_id=active.workspace_id,
                         subject_identity_id=subject_identity_id,
                         predicate=predicate,
+                        scope=active.scope,
                         value=value,
                         status=FactStatus.ACTIVE.value,
                         confidence=active.confidence,
@@ -1075,6 +1088,7 @@ def _to_domain(row: FactRecordRow, *, source_message_id: str | None = None) -> F
         fact_id=row.fact_id,
         subject_identity_id=row.subject_identity_id,
         predicate=row.predicate,
+        scope=row.scope,
         value=row.value,
         status=FactStatus(row.status),
         valid_from=row.valid_from,

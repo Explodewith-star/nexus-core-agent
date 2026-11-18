@@ -87,6 +87,14 @@ _ALLOWED_SOURCES: dict[TrustLevel, frozenset[SourceKind]] = {
     ),
     TrustLevel.L4_THIRD_PARTY: frozenset({SourceKind.MESSAGE}),
 }
+#: 饮食类谓词：必须有"明确偏好标记"才能入库。
+#:
+#: ``favorite_food`` 已经归一到 ``food_preference``（同一件事只能有一个名字），
+#: 所以这条门槛必须同时管两个名字，否则归一本身就把防御绕过去了。
+_FOOD_PREDICATES: frozenset[str] = frozenset(
+    {Predicate.FAVORITE_FOOD.value, Predicate.FOOD_PREFERENCE.value}
+)
+
 _EXPLICIT_PREFERENCE_MARKERS = ("喜欢", "爱吃", "偏爱", "最爱", "最喜欢", "只吃", "不吃", "讨厌")
 _EXPLICIT_DISLIKE_MARKERS = ("不喜欢", "不爱", "不吃", "讨厌", "受不了")
 
@@ -138,7 +146,7 @@ class MemoryValidator:
         if is_dislike:
             if not any(marker in candidate.text_snippet for marker in _EXPLICIT_DISLIKE_MARKERS):
                 return self._reject(ValidationReason.EXPLICIT_PREFERENCE_MISSING)
-        elif candidate.predicate == Predicate.FAVORITE_FOOD.value and not any(
+        elif candidate.predicate in _FOOD_PREDICATES and not any(
             marker in candidate.text_snippet for marker in _EXPLICIT_PREFERENCE_MARKERS
         ):
             return self._reject(ValidationReason.EXPLICIT_PREFERENCE_MISSING)

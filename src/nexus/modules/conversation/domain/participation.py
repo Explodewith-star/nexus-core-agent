@@ -26,10 +26,20 @@ from enum import StrEnum
 
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
-from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
+from nexus.modules.conversation.domain.send_quota import QuotaReason, SendQuotaDecision
 from nexus.modules.conversation.domain.world_state import TURN_OBLIGATION_WINDOW, ConversationState
 from nexus.shared.domain.base import ValueObject
 from nexus.shared.domain.errors import InvalidValueError
+
+#: 只属于"主动开口"这一侧的配额理由。被动上限（``HOURLY_LIMIT`` /
+#: ``DAILY_LIMIT``）不在其中——那是回复风暴的硬闸，什么消息都得让路。
+_PROACTIVE_QUOTA_REASONS = frozenset(
+    {
+        QuotaReason.PROACTIVE_DAILY_LIMIT,
+        QuotaReason.PROACTIVE_TOO_SOON,
+        QuotaReason.PROACTIVE_GLOBAL_LIMIT,
+    }
+)
 
 _NON_WORD = re.compile(r"[\W_]+", re.UNICODE)
 
@@ -353,7 +363,17 @@ class ParticipationPolicy:
 
         # 配额是硬上限，排在最前：回复风暴（模型抽风、重试循环）不分
         # "对方有没有 @ 我"，一律拦。
-        if quota is not None and not quota.allowed:
+        #
+        # 但主动额度只管"没人点她时她要不要开口"。**一条其实是在跟她说话的消息
+        # 不能栽在主动额度上**：``produce_response`` 会在"这是她在等对方的答案"
+        # 时补上 ``addressed_to_agent``，而配额更早一步按"没人点她"记成了主动账。
+        # 实测这条错账把「回答她的问题」判成 ``quota_exceeded`` 整条丢掉
+        # （2026-11-16 一天 7 条），用户看到的是"我问了它不回"。
+        # 放行的只是主动额度：被动上限照旧生效，刷屏仍然拦。
+        proactive_axis_mismatch = (
+            signal.is_directed and quota is not None and (quota.reason in _PROACTIVE_QUOTA_REASONS)
+        )
+        if quota is not None and not quota.allowed and not proactive_axis_mismatch:
             reason = (
                 ParticipationReason.QUOTA_EXCEEDED
                 if signal.is_directed

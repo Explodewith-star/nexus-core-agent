@@ -65,6 +65,9 @@ class MemoryCandidate(ValueObject):
     candidate_id: str
     subject_identity_id: str
     predicate: str
+    #: 领域内的具体对象（游戏名 / 生活领域）。``""`` = 无下级对象。
+    #: F1 之后它和 predicate 一起构成事实的键，见 `FactRecord.key`。
+    scope: str = ""
     value: str
     source_kind: SourceKind
     trust_level: TrustLevel

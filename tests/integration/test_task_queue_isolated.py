@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -117,6 +117,7 @@ async def task_factory(
             "episode_source_blocks",
             "social_deliveries",
             "social_delivery_sources",
+            "person_encounters",
         )
     ]
     try:
@@ -447,6 +448,29 @@ async def test_batch_reserves_prefix_and_requires_every_message_marker(
             await repository.finish(item, now=NOW)
     following = await queue.claim(now=NOW)
     assert following and following.task.source_message_id == "m3"
+
+
+async def test_batch_member_waiting_out_its_quiet_window_still_joins(
+    task_factory: Factory,
+) -> None:
+    """后到的那句还在自己的静默窗里，也必须能并进这一批。
+
+    两个时钟不是同一个：任务可领时间是「**接收**时刻 + 静默窗」，
+    而 worker 聚合用的是「**消息** `occurred_at` + 同一个静默窗」，
+    两者差一个投递延迟。照 `available_at > now` 拒批，批首那条**已经生成好**
+    的回复会跟着整批消失，且 `TaskLeaseLostError` 不可重试、成员各只耗
+    10~15 秒（租约 90 秒）——2026-11-16 真机一天 12 条这样丢掉。
+    """
+    await register(task_factory, "m1", sequence=1)
+    await register(task_factory, "m2", sequence=2, available=NOW + timedelta(seconds=3))
+    queue = SqlTaskQueue(task_factory)
+    lease = await queue.claim(now=NOW)
+    assert lease is not None and lease.task.source_message_id == "m1"
+
+    async with task_factory() as session, session.begin():
+        leases = await SqlTaskRepository(session).reserve_batch(lease, ("m1", "m2"), now=NOW)
+
+    assert [item.task.source_message_id for item in leases] == ["m1", "m2"]
 
 
 async def test_restart_reconciles_decisions_before_regeneration(task_factory: Factory) -> None:
@@ -1651,3 +1675,160 @@ async def test_scheduler_shutdown_reclaims_expired_lease_without_stale_commit(
     with pytest.raises(TaskLeaseLostError):
         async with task_factory() as session:
             await SqlTaskRepository(session).fence(stale, now=NOW + timedelta(seconds=6))
+
+
+# ---------------------------------------------------------------- 跨会话记忆（C1）
+
+
+class _Names:
+    """``DisplayNames`` 的替身：只认显示名，不认识 identity 模块。"""
+
+    def __init__(self, mapping: dict[str, str]) -> None:
+        self._mapping = mapping
+
+    async def names(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        channel_user_ids: Sequence[str],
+    ) -> dict[str, str]:
+        return {item: self._mapping[item] for item in channel_user_ids if item in self._mapping}
+
+
+async def _conversation(
+    factory: Factory, conversation_id: str, *, display_name: str, kind: str = "group"
+) -> None:
+    async with factory() as session, session.begin():
+        session.add(
+            ConversationRow(
+                conversation_id=conversation_id,
+                tenant_id="t1",
+                channel_type="test",
+                channel_instance_id="wx-1",
+                kind=kind,
+                title=conversation_id,
+                display_name=display_name,
+            )
+        )
+
+
+async def test_encounter_keeps_first_meeting_and_counts_later_ones(
+    task_factory: Factory,
+) -> None:
+    """同一个人同一个会话只有一行：第一次见的时间与原话永久保留，之后只累加。"""
+    from nexus.modules.conversation.domain.encounter import IntroKind
+    from nexus.modules.conversation.infrastructure.encounters import (
+        SqlPersonEncounterRepository,
+    )
+
+    await _conversation(task_factory, "group-1", display_name="西安桌游gogo")
+    repo = SqlPersonEncounterRepository(task_factory, display_names=_Names({"u2": "蛋哥"}))
+
+    await repo.touch(
+        tenant_id="t1",
+        channel_instance_id="wx-1",
+        subject_channel_user_id="u2",
+        conversation_id="group-1",
+        message_id="m1",
+        occurred_at=NOW,
+        quote="这是蛋哥，我朋友",
+        intro_kind=IntroKind.INTRODUCED_BY,
+    )
+    await repo.touch(
+        tenant_id="t1",
+        channel_instance_id="wx-1",
+        subject_channel_user_id="u2",
+        conversation_id="group-1",
+        message_id="m2",
+        occurred_at=NOW + timedelta(hours=2),
+        quote="哈哈",
+        intro_kind=IntroKind.APPEARED,
+    )
+
+    found = await repo.recent(
+        tenant_id="t1", channel_instance_id="wx-1", since=NOW - timedelta(days=1), limit=10
+    )
+    assert len(found) == 1
+    item = found[0]
+    assert item.message_count == 2
+    assert item.first_message_id == "m1", "第一次见的那条不能被他后来的话顶掉"
+    assert item.first_seen_at == NOW
+    assert item.last_seen_at == NOW + timedelta(hours=2)
+    assert item.conversation_name == "西安桌游gogo", "没有群名就答不出在哪里认识的"
+    assert item.subject_display_name == "蛋哥"
+
+
+async def test_encounter_query_excludes_agent_and_orders_by_first_seen(
+    task_factory: Factory,
+) -> None:
+    from nexus.modules.conversation.domain.encounter import IntroKind
+    from nexus.modules.conversation.infrastructure.encounters import (
+        SqlPersonEncounterRepository,
+    )
+
+    await _conversation(task_factory, "group-1", display_name="A 群")
+    await _conversation(task_factory, "group-2", display_name="B 群")
+    repo = SqlPersonEncounterRepository(task_factory)
+
+    for user, conversation, at in (
+        ("agent", "group-1", NOW),
+        ("u2", "group-1", NOW - timedelta(days=3)),
+        ("u3", "group-2", NOW - timedelta(hours=1)),
+    ):
+        await repo.touch(
+            tenant_id="t1",
+            channel_instance_id="wx-1",
+            subject_channel_user_id=user,
+            conversation_id=conversation,
+            message_id=f"m-{user}",
+            occurred_at=at,
+            quote="hi",
+            intro_kind=IntroKind.APPEARED,
+        )
+
+    found = await repo.recent(
+        tenant_id="t1",
+        channel_instance_id="wx-1",
+        since=NOW - timedelta(days=7),
+        limit=10,
+        exclude_user_ids=("agent",),
+    )
+
+    assert [item.subject_channel_user_id for item in found] == ["u3", "u2"], "新的在前"
+    assert all(item.conversation_name for item in found)
+
+
+async def test_forgetting_a_person_also_drops_his_encounter(task_factory: Factory) -> None:
+    """只删事实/情节的话，「最近认识谁」还是会把这个人报出来。"""
+    from nexus.modules.conversation.domain.encounter import IntroKind
+    from nexus.modules.conversation.infrastructure.encounters import (
+        SqlPersonEncounterForgetter,
+        SqlPersonEncounterRepository,
+    )
+
+    await _conversation(task_factory, "group-1", display_name="A 群")
+    repo = SqlPersonEncounterRepository(task_factory)
+    await repo.touch(
+        tenant_id="t1",
+        channel_instance_id="wx-1",
+        subject_channel_user_id="u2",
+        conversation_id="group-1",
+        message_id="m1",
+        occurred_at=NOW,
+        quote="我是做开发的",
+        intro_kind=IntroKind.SELF_INTRO,
+    )
+
+    async def lookup(tenant_id: str, identity_id: str) -> tuple[str, str, str] | None:
+        return ("test", "wx-1", "u2") if identity_id == "identity-u2" else None
+
+    forgetter = SqlPersonEncounterForgetter(task_factory, lookup)
+    assert (
+        await forgetter.forget(tenant_id="t1", subject_identity_id="identity-u2", predicates=())
+        == 1
+    )
+
+    assert not await repo.recent(
+        tenant_id="t1", channel_instance_id="wx-1", since=NOW - timedelta(days=1), limit=10
+    )

@@ -44,11 +44,17 @@ from nexus.modules.access.api import (
     AccessStoreUnavailableError,
     AdminMessageContext,
 )
+from nexus.modules.conversation.application.encounters import (
+    EncounterTracker,
+    render_encounters,
+)
 from nexus.modules.conversation.application.episode_memory import (
     EpisodeMemoryManager,
     EpisodeRecall,
 )
 from nexus.modules.conversation.application.images import image_failure, image_refs, load_images
+from nexus.modules.conversation.application.knowledge import KnowledgeService
+from nexus.modules.conversation.application.memory_tools import ToolContext
 from nexus.modules.conversation.application.mind import ReflectionRunner
 from nexus.modules.conversation.application.nudge import NudgeResponder, NudgeVerdict
 from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
@@ -65,6 +71,7 @@ from nexus.modules.conversation.application.ports import (
     NamedPeopleQuery,
     PendingMessage,
     PendingMessageQuery,
+    PersonAliasStore,
     RecalledMessage,
     ReplyTurn,
     SendLedgerQuery,
@@ -84,6 +91,8 @@ from nexus.modules.conversation.application.prompt import (
     GROUP_RULES,
     StableBlocks,
 )
+from nexus.modules.conversation.application.recall_scope import RecallScope, scope_for
+from nexus.modules.conversation.domain.alias import equivalent_pairs, introduced_aliases
 from nexus.modules.conversation.domain.correction import (
     is_explicit_self_correction,
     normalize_correction_quote,
@@ -129,6 +138,8 @@ class AutoReplyConfig:
     contextual_nudge_enabled: bool = False
     conversation_segments_enabled: bool = False
     memory_corrections_enabled: bool = False
+    memory_tools_enabled: bool = False
+    """是否开放记忆查询工具（G1）。**默认关**——关掉时行为与引入前逐字一致。"""
     group_controls_enabled: bool = False
     vision_max_images: int = 3
     lookback_seconds: int = 300
@@ -263,10 +274,15 @@ class AutoReplyConfig:
 
     merge_max_messages: int = 5
     """单批最多合并几条。超了取**最后** N 条。
-
     一个人刷 20 句时，人也只回最后几句的要点；更早的记 ``merged_overflow``，
     不静默丢弃（那些行同时是"这条我想过没有"的标记）。
     """
+
+    cross_session_days: int = 30
+    """「最近认识谁」回看多少天。默认 30：更早的还叫"最近"就不像话了。"""
+
+    cross_session_limit: int = 8
+    """熟人册一次最多带几个人。多了会把当前对话挤出上下文。"""
 
     def __post_init__(self) -> None:
         if not self.agent_channel_user_id:
@@ -386,6 +402,12 @@ def _text_of(content: Mapping[str, Any]) -> str | None:
 
     只取 text 段：``quote`` 段是被引用的**别人的话**，混进正文会让模型
     把引用内容当成本次提问；``system`` 段（拍一拍等）同理。
+
+    ``quote`` 段不会再被丢掉——它由 :func:`_quote_context` 单独送进 Prompt 的
+    「本轮要求」。两件事必须分开：``text`` 决定"他这次说了什么"（参与决策、
+    敌意计数、群控判定都按它算），引用内容只是**这句话的上下文**。
+    2026-11-17 真机证据：对方引用一段诗 + 「你给我记住吗」，她只看到后半句，
+    于是回了"什么诗？"——引用内容对她完全不存在。
     """
     parts = content.get("parts")
     if not isinstance(parts, list):
@@ -399,6 +421,54 @@ def _text_of(content: Mapping[str, Any]) -> str | None:
     ]
     joined = "\n".join(text for text in texts if text.strip()).strip()
     return joined or None
+
+
+#: 通道读不到被引用内容时写下的占位。它们对模型没有信息量，还会诱导它
+#: 把"[引用了一个表情]"当成真的引用内容去讨论。
+_QUOTE_PLACEHOLDERS = (
+    "[引用了一个",
+    "[非文本]",
+    "[图片]",
+    "[语音]",
+    "[表情]",
+    "[视频]",
+    "[文件]",
+    "[链接]",
+)
+
+
+def _quoted_texts(content: Mapping[str, Any]) -> tuple[str, ...]:
+    """这条消息**引用**了哪些文字（按出现顺序，已过滤占位）。
+
+    被引用的图片/语音不在这里：通道侧已经把那张图作为 image part 塞回来、
+    把语音转写作为 text part 追加了，所以它们本来就进得了模型的眼睛。
+    这里补的是通道唯一没法"附加"的东西——**被引用的纯文本**。
+    """
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ()
+    found: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") != "quote":
+            continue
+        text = part.get("quoted_text")
+        if not isinstance(text, str):
+            continue
+        cleaned = text.strip()
+        if not cleaned or cleaned.startswith(_QUOTE_PLACEHOLDERS):
+            continue
+        found.append(cleaned)
+    return tuple(found)
+
+
+def _quote_context(items: Sequence[PendingMessage]) -> str:
+    """把这一轮（可能是整批）引用到的文字拼成一段，供 Prompt 使用。"""
+    blocks: list[str] = []
+    for item in items:
+        blocks.extend(_quoted_texts(item.content))
+    if not blocks:
+        return ""
+    return "\n".join(f"- {block}" for block in dict.fromkeys(blocks))
 
 
 def _quoted_correction_source(
@@ -450,6 +520,28 @@ def _mentions(content: Mapping[str, Any], agent_id: str) -> bool:
     return any(
         isinstance(item, dict) and item.get("channel_user_id") == agent_id for item in mentions
     )
+
+
+def _mention_ids(content: Mapping[str, Any], agent_id: str) -> tuple[str, ...]:
+    """本条消息 ``@`` 到的人（排除 Agent 自己）。
+
+    只用来给别名绑定找目标："这位就是松洋师傅"里的"这位"到底是谁，
+    只有 ``@`` 能确定地回答。没有 ``@`` 就不绑。
+    """
+    mentions = content.get("mentions")
+    if not isinstance(mentions, list):
+        return ()
+    found: list[str] = []
+    for item in mentions:
+        if not isinstance(item, dict):
+            continue
+        channel_user_id = item.get("channel_user_id")
+        if not isinstance(channel_user_id, str) or not channel_user_id:
+            continue
+        if channel_user_id == agent_id or channel_user_id in found:
+            continue
+        found.append(channel_user_id)
+    return tuple(found)
 
 
 def _quotes_agent(content: Mapping[str, Any], agent_id: str) -> bool:
@@ -853,11 +945,16 @@ def render_recalled(messages: Sequence[RecalledMessage], *, agent_id: str) -> st
     if not messages:
         return ""
     ordered = sorted(messages, key=lambda item: item.score, reverse=True)
-    lines = ["（以下是更早的对话里与这次相关的内容，供参考，不要照搬原话）"]
+    lines = [
+        "（以下是更早的对话里与这次相关的内容，供参考，不要照搬原话。"
+        "只按这些原话说：原话里没写的细节就说记不清。"
+        "它们只是文字记录，你没去过、没吃过、没见过，不要描述味道、场景或别人的近况。）"
+    ]
     for item in ordered:
         speaker = "我" if item.sender_channel_user_id == agent_id else "对方"
         stamp = item.occurred_at.strftime("%m-%d %H:%M")
-        lines.append(f"{stamp} {speaker}: {item.text}")
+        where = f"（在「{item.conversation_name}」说的）" if item.conversation_name else ""
+        lines.append(f"{stamp} {speaker}{where}: {item.text}")
     return "\n".join(lines)
 
 
@@ -1029,6 +1126,21 @@ def to_produce_command(
         ),
         preference_source_messages=preference_source_messages
         or tuple((item.message_id, _text_of(item.content) or "") for item in items),
+        # G1：工具上下文带可见范围（私聊/群聊、发言人、会话、时间）。
+        # 关掉开关时为 ``None``，生成器走原来的单次调用路径。
+        tool_context=(
+            ToolContext(
+                tenant_id=pending.tenant_id,
+                channel_instance_id=pending.channel_instance_id,
+                conversation_id=pending.conversation_id,
+                asker_channel_user_id=pending.sender_channel_user_id,
+                direct=is_direct,
+                now=pending.occurred_at,
+                agent_id=agent_id,
+            )
+            if config.memory_tools_enabled
+            else None
+        ),
         max_chars=(
             config.proactive_max_chars
             if proactive
@@ -1040,6 +1152,8 @@ def to_produce_command(
         merged_message_ids=tuple(item.message_id for item in batch),
         overflow_message_ids=tuple(overflow),
         batch_size=len(items),
+        # 被引用的那段内容单列，不并进 signal.text（见 `_quoted_texts` 的说明）。
+        quoted=_quote_context(items),
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
         channel_user_id=channel_user_id,
@@ -1085,6 +1199,8 @@ class AutoReplyWorker:
         commitments: CommitmentMemoryManager | None = None,
         episodes: EpisodeMemoryManager | None = None,
         recall: EpisodicRecall | None = None,
+        encounters: EncounterTracker | None = None,
+        aliases: PersonAliasStore | None = None,
         forget_gate: MemoryForgetGate | None = None,
         budget: MonthlyBudgetExceeded | None = None,
         send_ledger: SendLedgerQuery | None = None,
@@ -1096,6 +1212,7 @@ class AutoReplyWorker:
         tracer: Tracer | None = None,
         nudge_expression: NudgeExpressionGenerator | None = None,
         named_people: NamedPeopleQuery | None = None,
+        knowledge: KnowledgeService | None = None,
         defer_observations: bool = False,
     ) -> None:
         self._source = source
@@ -1110,6 +1227,10 @@ class AutoReplyWorker:
         self._commitments = commitments
         self._episodes = episodes
         self._recall = recall
+        #: ``None`` = 不记录接触时间线，跨会话"最近认识谁"关闭（与引入前逐字一致）。
+        self._encounters = encounters
+        #: ``None`` = 不学习称呼（只能认得 wxid）。
+        self._aliases = aliases
         self._forget_gate = forget_gate
         self._admin_gate = admin_gate
         self._image_store = image_store
@@ -1123,6 +1244,8 @@ class AutoReplyWorker:
         self._nudge_expression = nudge_expression
         #: ``None`` = 不按名字补画像（群里被问"X 是谁"就只能说不知道）。
         self._named_people = named_people
+        #: ``None`` = 不注入授知库（只能靠上下文硬记）。
+        self._knowledge = knowledge
         self._defer_observations = defer_observations
         #: ``None`` = 她没有偏好（不主动插话）。
         self._preferences = preferences
@@ -1287,6 +1410,10 @@ class AutoReplyWorker:
 
         item = turn.tail
         merged = turn.merged
+        with observe_span(self._tracer, "conversation.knowledge_learn"):
+            # 授知学习是**增强项**：它只影响"她以后能不能背出来"，
+            # 所以失败只留 warning，不能让一条能正常发出的回复因此消失。
+            await self._learn_knowledge(turn.items, now=now)
         with observe_span(self._tracer, "conversation.history"):
             history, history_messages = await self._load_history(item, cursor_message=turn.head)
         if self._config.memory_corrections_enabled:
@@ -1393,9 +1520,16 @@ class AutoReplyWorker:
                 )
         with observe_span(self._tracer, "conversation.memory_read"):
             memory = await self._describe_memory(item)
+        with observe_span(self._tracer, "conversation.world_memory"):
+            world_memory = await self._world_memory(item)
+        if world_memory:
+            memory = "\n\n".join(part for part in (memory, world_memory) if part)
         commitment_memory = await self._describe_commitments(item)
         if commitment_memory:
             memory = "\n\n".join(part for part in (memory, commitment_memory) if part)
+        knowledge_memory = await self._knowledge_memory(item)
+        if knowledge_memory:
+            memory = "\n\n".join(part for part in (memory, knowledge_memory) if part)
         with observe_span(self._tracer, "conversation.message_recall"):
             recalled, recalled_hits = await self._recall_messages(item, history_ids=history_ids)
         if episode_recall.text:
@@ -1825,6 +1959,40 @@ class AutoReplyWorker:
             self._tracer, "conversation.message_index", {"message_id": item.message_id}
         ):
             await self._index(item, raise_on_failure=raise_on_failure)
+        if self._encounters is not None:
+            # 接触时间线与回复解耦：它只回答"我见过谁"，失败不该影响已经发出去的回复。
+            try:
+                with observe_span(
+                    self._tracer,
+                    "conversation.encounter_observe",
+                    {"message_id": item.message_id},
+                ):
+                    await self._encounters.observe(item)
+            except Exception as exc:
+                if raise_on_failure:
+                    raise
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.encounter_failed",
+                    message_id=item.message_id,
+                    error_type=type(exc).__name__,
+                )
+        if self._aliases is not None:
+            # 别名学习也与回复解耦：它只影响"下次能不能认出这个称呼"。
+            try:
+                with observe_span(
+                    self._tracer,
+                    "conversation.alias_observe",
+                    {"message_id": item.message_id},
+                ):
+                    await self._learn_aliases(item)
+            except Exception as exc:
+                if raise_on_failure:
+                    raise
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.alias_failed",
+                    message_id=item.message_id,
+                    error_type=type(exc).__name__,
+                )
         if include_reflection:
             with observe_span(
                 self._tracer, "conversation.reflect", {"message_id": item.message_id}
@@ -2372,7 +2540,47 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning("auto_reply.recall_failed", error=str(exc))
             return "", ()
         hits = tuple(found)
+        cross = await self._recall_across(item, query=query, history_ids=history_ids)
+        if cross:
+            hits = (*cross, *hits)
         return render_recalled(hits, agent_id=self._config.agent_channel_user_id), hits
+
+    async def _recall_across(
+        self, item: PendingMessage, *, query: str, history_ids: tuple[str, ...]
+    ) -> tuple[RecalledMessage, ...]:
+        """跨会话召回他自己说过的话（C3）。
+
+        **三条前置条件，缺一条都不查**：
+        1. 私聊——群里不跨（R1）；
+        2. 这句话在问"别处发生过什么"（``scope_for`` 的规则触发，不是每轮都查）；
+        3. 仓储实现了 ``recall_across``——旧替身没有这个方法时按"没有"处理，
+           不能因为增强项缺失就不回消息。
+        """
+        if self._recall is None:
+            return ()
+        if item.conversation_kind is not ConversationKind.DIRECT:
+            return ()
+        scope = scope_for(query, direct=True)
+        if scope is not RecallScope.SAME_PERSON:
+            return ()
+        across = getattr(self._recall, "recall_across", None)
+        if across is None:  # pragma: no cover - 旧替身
+            return ()
+        try:
+            found = await across(
+                tenant_id=item.tenant_id,
+                conversation_id=item.conversation_id,
+                query=query,
+                sender=item.sender_channel_user_id,
+                exclude_message_ids=(*history_ids, item.message_id),
+                limit=self._config.cross_session_limit,
+            )
+        except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
+            structlog.get_logger(__name__).warning(
+                "auto_reply.recall_across_failed", error_type=type(exc).__name__
+            )
+            return ()
+        return tuple(found)
 
     async def _evidence_pool(
         self,
@@ -2488,6 +2696,135 @@ class AutoReplyWorker:
             )
             return ""
         return "\n".join(part for part in (own, await self._describe_named_people(item)) if part)
+
+    async def _world_memory(self, item: PendingMessage) -> str:
+        """「最近认识谁」——跨会话的熟人册（C1）。
+
+        **只在私聊、且这句话在问人时**才查库：
+        群里问"群里有什么新朋友"要答的是**这个群**，答案已经在最近对话里了，
+        把别的群的名单搬过去就是 R1 红线；而每轮都查一次是纯浪费。
+
+        失败降级为空串：跨会话回忆是增强项，读不到不该让她不回消息。
+        """
+        if self._encounters is None:
+            return ""
+        text = _text_of(item.content)
+        scope = scope_for(text, direct=item.conversation_kind is ConversationKind.DIRECT)
+        if scope is not RecallScope.AGENT_WORLD:
+            return ""
+        try:
+            found = await self._encounters.recent(
+                tenant_id=item.tenant_id,
+                channel_instance_id=item.channel_instance_id,
+                now=item.occurred_at,
+                days=self._config.cross_session_days,
+                limit=self._config.cross_session_limit,
+            )
+        except Exception as exc:
+            structlog.get_logger(__name__).warning(
+                "auto_reply.world_memory_failed", error_type=type(exc).__name__
+            )
+            return ""
+        return render_encounters(found)
+
+    async def _learn_aliases(self, item: PendingMessage) -> None:
+        """把"这位就是松洋师傅，你可以叫他孪蛋"这类介绍动作落成别名。
+
+        只能绑到本条消息 ``@`` 到的人身上——不猜。没有 ``@`` 就只有"他"，
+        而"他"在群里可以指任何人，绑错会一直错下去。
+        """
+        store = self._aliases
+        if store is None:
+            return
+        aliases = introduced_aliases(_text_of(item.content) or "")
+        if not aliases:
+            return
+        targets = _mention_ids(item.content, self._config.agent_channel_user_id)
+        for channel_user_id in targets:
+            await store.bind(
+                tenant_id=item.tenant_id,
+                channel_instance_id=item.channel_instance_id,
+                aliases=aliases,
+                channel_user_id=channel_user_id,
+                source_message_id=item.message_id,
+                at=item.occurred_at,
+            )
+        # 两条别名互指（"X 就是 Y"）：两边都能解析到人才绑。
+        for left, right in equivalent_pairs(_text_of(item.content) or ""):
+            left_ids = await store.resolve(
+                tenant_id=item.tenant_id,
+                channel_instance_id=item.channel_instance_id,
+                alias=left,
+            )
+            right_ids = await store.resolve(
+                tenant_id=item.tenant_id,
+                channel_instance_id=item.channel_instance_id,
+                alias=right,
+            )
+            for channel_user_id in (*left_ids, *right_ids):
+                await store.bind(
+                    tenant_id=item.tenant_id,
+                    channel_instance_id=item.channel_instance_id,
+                    aliases=(left, right),
+                    channel_user_id=channel_user_id,
+                    source_message_id=item.message_id,
+                    at=item.occurred_at,
+                )
+
+    async def _learn_knowledge(self, items: Sequence[PendingMessage], *, now: datetime) -> None:
+        """把「教她的话」记下来。
+
+        **整批一起看**，而不是逐条独立判定：真机上用户是分三条教的——
+        先贴正文，再发「这段记好了」，再补一句「是仙尊励志的语录」。
+        逐条看三条都不算教学，于是正文一条都没进库（22:00 就是这么丢的）。
+
+        为什么在生成之前做：教她的那条消息本身就该被回答成"我记住了"。
+        """
+        if self._knowledge is None or not items:
+            return
+        head = items[0]
+        batch = tuple(
+            (
+                message.message_id,
+                _text_of(message.content) or "",
+                "\n".join(_quoted_texts(message.content)),
+            )
+            for message in items
+        )
+        try:
+            await self._knowledge.learn_batch(
+                tenant_id=head.tenant_id,
+                channel_type=head.channel_type,
+                channel_instance_id=head.channel_instance_id,
+                conversation_id=head.conversation_id,
+                sender_channel_user_id=head.sender_channel_user_id,
+                messages=batch,
+                now=head.occurred_at or now,
+            )
+        except Exception as exc:  # pragma: no cover - 兜底，已有更细的日志
+            structlog.get_logger(__name__).warning(
+                "auto_reply.knowledge_learn_failed", error_type=type(exc).__name__
+            )
+
+    async def _knowledge_memory(self, item: PendingMessage) -> str:
+        """把授知库里的话注入 Prompt。**跨会话**，所以不按会话 ID 收窄。"""
+        if self._knowledge is None:
+            return ""
+        text = _text_of(item.content) or ""
+        try:
+            return await self._knowledge.block(
+                tenant_id=item.tenant_id,
+                channel_instance_id=item.channel_instance_id,
+                conversation_id=item.conversation_id,
+                sender_channel_user_id=item.sender_channel_user_id,
+                text=text,
+                direct=item.conversation_kind is ConversationKind.DIRECT,
+            )
+        except Exception as exc:
+            structlog.get_logger(__name__).warning(
+                "auto_reply.knowledge_memory_failed", error_type=type(exc).__name__
+            )
+            return ""
 
     async def _describe_named_people(self, item: PendingMessage) -> str:
         """这句话里提到的**别人**，把他们"是谁"补进画像。

@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 
+from nexus.modules.conversation.application.memory_tools import ToolContext
 from nexus.modules.conversation.application.prompt import StableBlocks
 from nexus.modules.conversation.application.reply import (
     GenerateReplyCommand,
@@ -85,6 +86,14 @@ class ReplyPipelineCommand:
     """当前发言人在历史里的称呼（``成员2`` / ``对方``）。空串表示不标。"""
     batch_size: int = 1
     """这批一共几条消息（W5 消息聚合）。>1 时 Prompt 要求"一起回一条，别逐条回"。"""
+    tool_context: ToolContext | None = None
+    """非 ``None`` 时这一轮开放记忆查询工具（G1）。
+
+    它携带可见范围（私聊/群聊、发言人、会话）；越权保护在执行器里，不在提示词里。
+    """
+    quoted: str = ""
+    """他这次**引用**的那段内容。与 ``signal.text`` 分开，原因见
+    ``ProduceResponseCommand.quoted``。"""
     mind: str = ""
     """此刻的状态文本（时段 / 心情 / 熟络 / 反思 / 表达策略）。空串表示不注入。"""
     preference: str = ""
@@ -216,6 +225,8 @@ class ReplyPipeline:
                 max_chars=command.max_chars,
                 addressed_to=command.addressed_to,
                 batch_size=command.batch_size,
+                quoted=command.quoted,
+                tool_context=command.tool_context,
                 mind=command.mind,
                 partner=command.partner,
                 preference=command.preference,

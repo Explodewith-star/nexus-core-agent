@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 import structlog
 
@@ -43,9 +45,21 @@ _RENDER_ORDER: tuple[Predicate, ...] = (
     Predicate.PET,
     Predicate.DAILY_ROUTINE,
     Predicate.PLAN,
+    Predicate.FOOD_PREFERENCE,
+    Predicate.PET_ATTITUDE,
+    Predicate.LIFESTYLE_HABIT,
+    Predicate.PERSON_TRAIT,
+    Predicate.GAME_IDENTITY,
+    Predicate.GAME_RANK,
+    Predicate.GAME_SKILL,
+    Predicate.GAME_PREFERENCE,
 )
 
 #: 中文标签。给模型看的是人话，不是 predicate 名——后者容易被误解。
+#:
+#: **新增谓词必须同步补标签**：``label_of`` 以前用 ``_LABELS[...]`` 取值，
+#: F1 加了八个谓词却没补标签，于是**只要库里有一条新谓词事实**，
+#: 渲染就 KeyError——表现是"有这个记忆就不回复"，而且难以联想到标签上去。
 _LABELS: dict[Predicate, str] = {
     Predicate.NICKNAME: "称呼",
     Predicate.OCCUPATION: "职业/身份",
@@ -61,6 +75,14 @@ _LABELS: dict[Predicate, str] = {
     Predicate.PET: "宠物",
     Predicate.DAILY_ROUTINE: "作息",
     Predicate.PLAN: "近期计划",
+    Predicate.FOOD_PREFERENCE: "口味",
+    Predicate.PET_ATTITUDE: "对宠物的态度",
+    Predicate.LIFESTYLE_HABIT: "生活习惯",
+    Predicate.PERSON_TRAIT: "性子",
+    Predicate.GAME_IDENTITY: "玩什么",
+    Predicate.GAME_RANK: "段位",
+    Predicate.GAME_SKILL: "会的招式",
+    Predicate.GAME_PREFERENCE: "偏好",
 }
 
 _ORDER_INDEX: Mapping[str, int] = {p.value: i for i, p in enumerate(_RENDER_ORDER)}
@@ -88,8 +110,16 @@ GROUP_VISIBLE_PREDICATES: frozenset[Predicate] = frozenset(
         Predicate.INTEREST,
         Predicate.FANDOM,
         Predicate.FAVORITE_FOOD,
+        Predicate.FOOD_PREFERENCE,
+        Predicate.PET_ATTITUDE,
         Predicate.DISLIKE,
         Predicate.PET,
+        # 玩什么游戏、什么段位，是饭桌上会自己讲的事；
+        # 她在群里认不出理人的游戏反而更像机器。
+        Predicate.GAME_IDENTITY,
+        Predicate.GAME_RANK,
+        Predicate.GAME_SKILL,
+        Predicate.GAME_PREFERENCE,
     }
 )
 
@@ -108,9 +138,11 @@ _INTEREST_PREDICATES: frozenset[str] = frozenset(
     {
         Predicate.INTEREST.value,
         Predicate.FANDOM.value,
-        Predicate.FAVORITE_FOOD.value,
+        Predicate.FOOD_PREFERENCE.value,
         Predicate.DISLIKE.value,
-        Predicate.PET.value,
+        Predicate.PET_ATTITUDE.value,
+        Predicate.GAME_PREFERENCE.value,
+        Predicate.GAME_SKILL.value,
     }
 )
 
@@ -127,8 +159,38 @@ def label_of(predicate: str) -> str:
         return "说过的经历/情节"
     try:
         return _LABELS[Predicate(predicate)]
-    except ValueError:
+    except (ValueError, KeyError):
+        # 未知谓词宁可显示英文名，也不能让整段渲染炸掉。
         return predicate
+
+
+def _drop_shadowed(records: Sequence[Any]) -> list[Any]:
+    """同一（谓词 + scope）下，只留最长的那个说法。
+
+    写入侧已经会退役被包含的旧值（G6），但**已有数据**里还可能并存：
+    同一件事写成四条（胡辣汤配油饼 / 小油条 / 油条泡胡辣汤）。
+    渲染时再挡一次，因为数据库里的行不会自己变得干净。
+
+    只删"被别人包含"的那一条，且不跨谓词——"嗜好：猫"与"情绪：猫很好玩"是两件事。
+    """
+    kept: list[Any] = []
+    for record in records:
+        value = str(getattr(record, "value", "") or "").strip().lower()
+        shadowed = False
+        for other in records:
+            if other is record:
+                continue
+            if getattr(other, "predicate", None) != getattr(record, "predicate", None) or getattr(
+                other, "scope", ""
+            ) != getattr(record, "scope", ""):
+                continue
+            other_value = str(getattr(other, "value", "") or "").strip().lower()
+            if value and other_value != value and value in other_value:
+                shadowed = True
+                break
+        if not shadowed:
+            kept.append(record)
+    return kept
 
 
 def render_facts(facts: tuple[FactRecord, ...], *, group_visible_only: bool = False) -> str:
@@ -139,6 +201,12 @@ def render_facts(facts: tuple[FactRecord, ...], *, group_visible_only: bool = Fa
     ``group_visible_only``：在有第三方的地方（群聊）只灌能公开的那几类。
     跨会话记忆的隐私边界就在这一个参数上——事实本来就按人跨会话共享，
     所以"她在私聊里知道的"会自然流到群里；这张白名单是唯一闸门。
+
+    **F3（2026-11-17）：带 scope 的事实按"对象"分组渲染。**
+    之前每条各占一行（``game_rank: 王者`` / ``game_rank: 无痕``），
+    模型得自己推断哪个属于哪个游戏——真机上她就把 A 游戏的段位安到了 B 游戏头上
+    （「刘炼在你手里都得喊声哥」）。分组后每个对象一行，属性写在同一行里，
+    就没有"它们是不是一回事"的推断空间了。
     """
     active = [
         fact
@@ -149,11 +217,45 @@ def render_facts(facts: tuple[FactRecord, ...], *, group_visible_only: bool = Fa
         active = [fact for fact in active if is_group_visible(fact.predicate)]
     if not active:
         return ""
+
+    active = _drop_shadowed(active)
     ordered = sorted(active, key=lambda f: _ORDER_INDEX.get(f.predicate, len(_ORDER_INDEX)))
     lines = ["已知的关于对方的信息（来自他本人以前说过的话）："]
+
+    # 先输出没有下级对象的单值属性（城市/职业这类），再按 scope 分组。
+    plain = [fact for fact in ordered if not fact.scope]
+    scoped: dict[str, list[FactRecord]] = {}
     for fact in ordered:
+        if fact.scope:
+            scoped.setdefault(fact.scope, []).append(fact)
+
+    for fact in plain:
         lines.append(f"- {label_of(fact.predicate)}：{fact.value}")
+    for scope, group in scoped.items():
+        parts = "；".join(f"{label_of(fact.predicate)} {fact.value}" for fact in group)
+        lines.append(f"- {scope}：{parts}")
+    if scoped:
+        # "没有就不写"——不写这句，她会把某个游戏的段位当成"这个人的段位"
+        # 并自己补齐另一个游戏（真机上就编过"刘炼在你手里都得喊声哥"）。
+        lines.append(
+            "上面没写到的游戏/对象就是不知道：不要把一个游戏的段位、"
+            "招式安到另一个游戏头上，也不要自己补一个名字。"
+        )
     return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class FactView:
+    """一条可以告诉模型的事实（G2 工具用）。
+
+    比 ``describe()`` 多一层结构：工具要按 ``scope`` 分组渲染（"永劫无间：段位 X"），
+    而字符串拼好的段落拿不回来。
+    """
+
+    predicate: str
+    scope: str
+    value: str
+    label: str
 
 
 class ConversationMemory:
@@ -244,6 +346,95 @@ class ConversationMemory:
             reason_code="corrected",
             at=at,
         )
+
+    async def record_fact(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str,
+        predicate: str,
+        scope: str,
+        value: str,
+        at: datetime,
+        source_message_id: str,
+    ) -> bool:
+        """把一条已判定的事务事实写进画像（F4）。
+
+        委托给抽取器完成：它才有事实账本、候选表与校验器，且那套写法已经过来源防复活与
+        敏感度闸门。未启用抽取器（无模型/关闭）时返回 ``False``：
+        宁可不记，也不写一条没人审过的事实。
+        """
+        if self._extractor is None:
+            return False
+        return await self._extractor.record_fact(
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
+            channel_user_id=channel_user_id,
+            conversation_id=conversation_id,
+            predicate=predicate,
+            scope=scope,
+            value=value,
+            at=at,
+            source_message_id=source_message_id,
+        )
+
+    async def facts_for(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        include_sensitive: bool = True,
+        display_name: str | None = None,
+    ) -> tuple[FactView, ...]:
+        """按结构返回当前有效事实（G2）。
+
+        只返回 ACTIVE 且有来源的；``include_sensitive=False`` 时按
+        ``is_group_visible`` 白名单收窄——与 ``describe()`` 同一套口径，不另立标准。
+        """
+        try:
+            identity_id = await self._identity.resolve(
+                tenant_id=tenant_id,
+                channel_type=channel_type,
+                channel_instance_id=channel_instance_id,
+                channel_user_id=channel_user_id,
+                seen_at=seen_at,
+                display_name=display_name,
+            )
+            ledger = await self._facts.load_ledger(
+                tenant_id=tenant_id, subject_identity_id=identity_id
+            )
+        except Exception as exc:
+            LOGGER.warning("memory.facts_for_failed", error=str(exc))
+            return ()
+        views: list[FactView] = []
+        visible = [
+            fact
+            for fact in ledger.facts
+            if fact.status is FactStatus.ACTIVE and fact.source_message_id is not None
+        ]
+        for fact in _drop_shadowed(visible):
+            if fact.status is not FactStatus.ACTIVE or fact.source_message_id is None:
+                continue
+            if self._scoped_names and fact.predicate == Predicate.NICKNAME:
+                continue
+            if not include_sensitive and not is_group_visible(fact.predicate):
+                continue
+            views.append(
+                FactView(
+                    predicate=fact.predicate,
+                    scope=fact.scope,
+                    value=fact.value,
+                    label=label_of(fact.predicate),
+                )
+            )
+        return tuple(views)
 
     async def describe(
         self,

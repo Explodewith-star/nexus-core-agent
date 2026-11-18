@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from dataclasses import replace
@@ -250,3 +251,97 @@ async def test_missing_cache_fields_default_to_zero() -> None:
 async def test_empty_api_key_is_rejected() -> None:
     with pytest.raises(ValueError):
         DeepSeekProvider("")
+
+
+# ---------------------------------------------------------------- 工具调用
+#
+# 2026-11-18 引入。两件事必须钉住：
+# 1. `tools=()` 时请求体与引入之前**逐字一致**（否则无法回滚）；
+# 2. 模型选择调用工具时 `content` 是 null，不能变成字符串 "None" 发出去。
+
+from nexus.shared.application.llm import ToolCall, ToolSpec  # noqa: E402
+
+TOOL_SPEC = ToolSpec(
+    name="who_is",
+    description="查一个人是谁",
+    parameters={
+        "type": "object",
+        "properties": {"alias": {"type": "string"}},
+        "required": ["alias"],
+    },
+)
+
+
+def test_no_tools_keeps_the_payload_unchanged() -> None:
+    provider, _, captured = provider_with(respond)
+
+    asyncio.run(provider.complete(REQUEST))
+
+    body = json.loads(captured[0].content)
+    assert "tools" not in body
+    assert "tool_choice" not in body
+
+
+def test_tools_are_sent_and_tool_choice_defaults_to_auto() -> None:
+    provider, _, captured = provider_with(respond)
+    request = replace(REQUEST, tools=(TOOL_SPEC,))
+
+    asyncio.run(provider.complete(request))
+
+    body = json.loads(captured[0].content)
+    assert body["tools"][0]["function"]["name"] == "who_is"
+    assert body["tool_choice"] == "auto"
+    assert body["tools"][0]["type"] == "function"
+
+
+def test_tool_calls_are_parsed_and_text_is_empty_not_none_string() -> None:
+    body = {
+        "model": "deepseek-flash",
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "who_is", "arguments": '{"alias": "孪蛋"}'},
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+    }
+    provider, _, _ = provider_with(lambda request, _call: httpx.Response(200, json=body))
+
+    response = asyncio.run(provider.complete(replace(REQUEST, tools=(TOOL_SPEC,))))
+
+    assert response.text == ""
+    assert response.tool_calls == (
+        ToolCall(call_id="call_1", name="who_is", arguments='{"alias": "孪蛋"}'),
+    )
+
+
+def test_tool_round_trip_sends_back_call_id_and_assistant_tool_calls() -> None:
+    provider, _, captured = provider_with(respond)
+    call = ToolCall(call_id="call_1", name="who_is", arguments="{}")
+    request = replace(
+        REQUEST,
+        tools=(TOOL_SPEC,),
+        messages=(
+            LlmMessage(role=LlmRole.USER, content="孪蛋是谁"),
+            LlmMessage(role=LlmRole.ASSISTANT, content="", tool_calls=(call,)),
+            LlmMessage(role=LlmRole.TOOL, content="张三", tool_call_id="call_1"),
+        ),
+    )
+
+    asyncio.run(provider.complete(request))
+
+    sent = json.loads(captured[0].content)["messages"]
+    assert sent[1]["tool_calls"][0]["id"] == "call_1"
+    assert sent[1]["content"] is None
+    assert sent[2]["role"] == "tool"
+    assert sent[2]["tool_call_id"] == "call_1"

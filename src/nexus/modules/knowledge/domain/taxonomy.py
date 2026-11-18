@@ -50,13 +50,30 @@ class Predicate(StrEnum):
     MBTI = "mbti"
     ZODIAC = "zodiac"
 
+    # —— 事务事实：**带具体对象**（F1，2026-11-17）
+    #
+    # 用户要的是「他英雄联盟王者、永劫无间会钩锁百裂、喜欢猫不喜欢狗、吃辣」。
+    # 这些事实的键是三维的：人 → 谓词 → **对象（scope）**。老谓词是二维的，
+    # 塞不下这一层，只能并集进自由文本——那正是
+    # `fandom = 永劫无间·刘练、玩CF、喜欢古月方源` 这条改不掉的 blob 的成因。
+    GAME_IDENTITY = "game_identity"
+    GAME_RANK = "game_rank"
+    GAME_SKILL = "game_skill"
+    GAME_PREFERENCE = "game_preference"
+    PET_ATTITUDE = "pet_attitude"
+    FOOD_PREFERENCE = "food_preference"
+    LIFESTYLE_HABIT = "lifestyle_habit"
+    PERSON_TRAIT = "person_trait"
+
 
 class ValueKind(StrEnum):
     SCALAR = "scalar"
     SET = "set"
 
 
-#: 集合型谓词：新值需要与已有值合并，而不是替换。
+#: 集合型谓词：新值与已有值**各自成行**，而不是拼进同一个字符串。
+#:
+#: 并集只会越滚越长，用户说三次"不是刘练"也删不掉——那是 `刘练` 焊死在画像里的直接原因。
 SET_PREDICATES: frozenset[Predicate] = frozenset(
     {
         Predicate.INTEREST,
@@ -65,6 +82,24 @@ SET_PREDICATES: frozenset[Predicate] = frozenset(
         Predicate.DISLIKE,
         Predicate.PET,
         Predicate.PLAN,
+        Predicate.GAME_SKILL,
+        Predicate.GAME_PREFERENCE,
+        Predicate.PET_ATTITUDE,
+        Predicate.FOOD_PREFERENCE,
+        Predicate.LIFESTYLE_HABIT,
+    }
+)
+
+#: **必须有 scope** 的谓词：事实脱离对象就没有意义。
+#:
+#: "会钩锁百裂"不说是哪个游戏等于没说；"王者"不说是哪个游戏就会被安到别的游戏头上
+#: （真机上她说过「刘炼在你手里都得喊声哥」）。
+SCOPED_PREDICATES: frozenset[Predicate] = frozenset(
+    {
+        Predicate.GAME_IDENTITY,
+        Predicate.GAME_RANK,
+        Predicate.GAME_SKILL,
+        Predicate.GAME_PREFERENCE,
     }
 )
 
@@ -84,7 +119,21 @@ PREDICATE_HINTS: dict[Predicate, str] = {
     Predicate.PLAN: "近期计划，如「下个月去日本」",
     Predicate.MBTI: "MBTI 类型，如「我是 INFP」",
     Predicate.ZODIAC: "星座，如「我是天蝎座」",
+    # —— 事务事实（必须带 scope：哪个游戏 / 哪个生活领域）
+    Predicate.GAME_IDENTITY: "在某个游戏里的身份（昵称/ID/区服），如「我永劫里叫榴莲」",
+    Predicate.GAME_RANK: "某个游戏的段位，如「我英雄联盟王者」",
+    Predicate.GAME_SKILL: "某个游戏里会的招式/技巧，如「永劫刚学会钩锁百裂」",
+    Predicate.GAME_PREFERENCE: "爱玩/不爱玩哪个游戏，如「我不玩原神」",
+    Predicate.PET_ATTITUDE: "对某种动物的态度，如「喜欢猫不喜欢狗」",
+    Predicate.FOOD_PREFERENCE: "口味偏好，如「无辣不欢」「不吃香菜」",
+    Predicate.LIFESTYLE_HABIT: "生活习惯，如「早上跑步」「晚上打游戏」",
+    Predicate.PERSON_TRAIT: "性格自述，如「我比较内向」",
 }
+
+
+def scope_required(predicate: Predicate) -> bool:
+    """这条事实必须带 scope 吗（"哪个游戏"）。"""
+    return predicate in SCOPED_PREDICATES
 
 
 def value_kind(predicate: Predicate) -> ValueKind:
@@ -160,10 +209,25 @@ def redact(text: str) -> str:
     return _BIRTH_DATE.sub(_REDACTED, text)
 
 
+#: 旧谓词 → 现行谓词。**同一件事只能有一个名字**。
+#:
+#: ``favorite_food`` 与 ``food_preference`` 在词表里并存过一段时间，于是真机上同一件事
+#: 存成了四条（胡辣汤配油饼 / 小油条 / 油条泡胡辣汤 + ``favorite_food=油条``），
+#: 渲染出来就像她在数清单。写入侧统一归一，读取侧仍能读到旧行。
+LEGACY_PREDICATES: dict[str, Predicate] = {
+    "favorite_food": Predicate.FOOD_PREFERENCE,
+    "favorite_drink": Predicate.FOOD_PREFERENCE,
+}
+
+
 def parse_predicate(raw: str) -> Predicate | None:
     """把模型输出的谓词字符串映射到受控词表。未知值返回 None（丢弃整条候选）。"""
+    needle = raw.strip().lower()
+    legacy = LEGACY_PREDICATES.get(needle)
+    if legacy is not None:
+        return legacy
     try:
-        return Predicate(raw.strip().lower())
+        return Predicate(needle)
     except ValueError:
         return None
 
@@ -182,3 +246,38 @@ def predicate_menu() -> str:
         for predicate in Predicate
     ]
     return "\n".join(lines)
+
+
+#: scope 的同义词表（代码常量，**不由模型生成**）。
+#:
+#: scope 是**查询键**：让模型决定"英雄联盟和 LOL 是不是同一个"，就会出现
+#: 库里存的是"LOL 王者"、而用户问"英雄联盟什么段位"查不出来自己。
+_SCOPE_SYNONYMS: dict[str, str] = {
+    "lol": "英雄联盟",
+    "leagueoflegends": "英雄联盟",
+    "撸啊撸": "英雄联盟",
+    "naraka": "永劫无间",
+    "narakabladepoint": "永劫无间",
+    "永劫": "永劫无间",
+    "csgo": "CS2",
+    "cs2": "CS2",
+    "genshin": "原神",
+    "honkai": "崩坏",
+}
+
+_SCOPE_STRIP = re.compile(r"[\s\u3000]+")
+
+
+def normalize_scope(raw: str) -> str:
+    """scope 归一化：去空白、转小写查同义表、**未命中保留原写法**。
+
+    未命中时不猜：保留原写法并落库，下次遇到近义写法由人工补表。
+    让模型自己合并同义字，等于把查询键交给概率。
+    """
+    cleaned = _SCOPE_STRIP.sub("", (raw or "").strip())
+    if not cleaned:
+        return ""
+    key = cleaned.lower()
+    if key in _SCOPE_SYNONYMS:
+        return _SCOPE_SYNONYMS[key]
+    return cleaned[:24]

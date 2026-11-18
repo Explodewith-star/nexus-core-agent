@@ -52,6 +52,7 @@ class Conversation(AggregateRoot[str]):
         scope: ConversationScope,
         kind: ConversationKind,
         title: str | None = None,
+        display_name: str | None = None,
         message_count: int = 0,
         last_sequence: int | None = None,
         last_activity_at: datetime | None = None,
@@ -66,6 +67,7 @@ class Conversation(AggregateRoot[str]):
         self._scope = scope
         self._kind = kind
         self._title = title
+        self._display_name = display_name
         self._message_count = message_count
         self._last_sequence = last_sequence
         self._last_activity_at = last_activity_at
@@ -82,6 +84,24 @@ class Conversation(AggregateRoot[str]):
     @property
     def title(self) -> str | None:
         return self._title
+
+    @property
+    def display_name(self) -> str | None:
+        """人看得懂的名字。空 = 还不知道。"""
+        return self._display_name
+
+    def rename(self, candidate: str | None) -> bool:
+        """渠道报来一个名字，值得记就记下，返回是否变化。
+
+        **判据只有一条：它得像名字。** 首次创建会话时渠道常常只能给出
+        ``xxx@chatroom``，写进去等于没名字（"在哪里认识的"就渲染成 id）；
+        所以要等到真有群名/备注再来。这是纯函数：不读时钟、不查库。
+        """
+        name = (candidate or "").strip()
+        if not name or name == self.id or name == self._display_name:
+            return False
+        self._display_name = name
+        return True
 
     @property
     def message_count(self) -> int:

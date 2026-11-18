@@ -68,6 +68,7 @@ def command(
     batch_size: int = 1,
     images: tuple[LlmImage, ...] = (),
     text: str | None = None,
+    quoted: str = "",
 ) -> GenerateReplyCommand:
     return GenerateReplyCommand(
         conversation_id="c1",
@@ -90,6 +91,7 @@ def command(
         recent_messages="小明：在吗",
         message_text=(text if text is not None else ("第一条\n第二条" if batch_size > 1 else None)),
         batch_size=batch_size,
+        quoted=quoted,
     )
 
 
@@ -393,6 +395,30 @@ async def test_instruction_carries_budget_and_reason() -> None:
     assert "direct_mention" in user_content
     assert "should_send" in user_content
     assert "超过两句话就必须分条" in user_content
+
+
+async def test_quoted_content_reaches_the_prompt_as_old_words() -> None:
+    """被引用的那段话必须进 Prompt，且必须标明“是旧话”。
+
+    2026-11-17 真机：对方引用一段诗 + 「你给我记住吗」，她只看到后半句，
+    回了一句“什么诗？”——引用内容对她完全不存在。
+    """
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+
+    await generator(llm).generate(command(text="你给我记住吗", quoted="- 床前明月光，疑是地上霜"))
+
+    user_content = llm.requests[0].messages[1].content
+    assert "床前明月光" in user_content
+    assert "被引用的旧话" in user_content
+    assert "你给我记住吗" in user_content
+
+
+async def test_no_quote_block_when_nothing_is_quoted() -> None:
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "好"}))
+
+    await generator(llm).generate(command(text="在吗"))
+
+    assert "被引用的旧话" not in llm.requests[0].messages[1].content
 
 
 async def test_feeling_instruction_requires_a_sincere_apology_to_deescalate() -> None:

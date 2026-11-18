@@ -10,7 +10,7 @@ from __future__ import annotations
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.knowledge.application.commitment_memory import CommitmentMemory
-from nexus.modules.knowledge.application.conversation_memory import ConversationMemory
+from nexus.modules.knowledge.application.conversation_memory import ConversationMemory, FactView
 from nexus.modules.knowledge.application.extract_memory import (
     ExtractionOutcome,
     MemoryExtractor,
@@ -30,6 +30,7 @@ from nexus.modules.knowledge.application.ports import (
     ForgetStore,
     IdentityResolver,
 )
+from nexus.modules.knowledge.domain.taxonomy import contains_forbidden as contains_forbidden_text
 from nexus.modules.knowledge.domain.taxonomy import redact as redact_memory_text
 from nexus.modules.knowledge.infrastructure.repositories import (
     ForgetSourceFence,
@@ -48,6 +49,7 @@ __all__ = [
     "CommitmentMemory",
     "ConversationMemory",
     "ExtractionOutcome",
+    "FactView",
     "ForgetExecutor",
     "ForgetIntentGate",
     "ForgetOutcome",
@@ -55,6 +57,7 @@ __all__ = [
     "build_conversation_memory",
     "build_forget_executor",
     "build_forget_gate",
+    "contains_forbidden_text",
     "redact_memory_text",
 ]
 
@@ -111,6 +114,7 @@ def build_forget_executor(
     source_fence: ForgetSourceFence,
     episodes: EpisodeForgetter | None = None,
     social: SubjectForgetter | None = None,
+    encounters: SubjectForgetter | None = None,
 ) -> ForgetExecutor:
     """装配遗忘执行器。
 
@@ -128,6 +132,7 @@ def build_forget_executor(
         clock=clock,
         episodes=episodes,
         social=social,
+        encounters=encounters,
     )
 
 

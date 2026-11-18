@@ -31,6 +31,7 @@ from nexus.modules.conversation.application.auto_reply import (
     select_turn,
     to_produce_command,
 )
+from nexus.modules.conversation.application.encounters import EncounterTracker
 from nexus.modules.conversation.application.episode_memory import EpisodeRecall
 from nexus.modules.conversation.application.nudge import NudgeDecision, NudgeResponder, NudgeVerdict
 from nexus.modules.conversation.application.nudge_expression import NudgeExpression
@@ -52,6 +53,7 @@ from nexus.modules.conversation.application.produce_response import (
 )
 from nexus.modules.conversation.application.prompt import DIRECT_RULES, GROUP_RULES
 from nexus.modules.conversation.application.reply_pipeline import ReplyOutcome
+from nexus.modules.conversation.domain.encounter import Encounter, IntroKind
 from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
     ParticipationReason,
@@ -85,6 +87,83 @@ CONFIG = AutoReplyConfig(
     # 需要验证聚合的用例显式传一个正数并配 SteppingClock。
     merge_quiet_seconds=0.0,
 )
+
+
+QUOTED = {
+    "parts": [
+        {"type": "quote", "quoted_text": "床前明月光，疑是地上霜", "quoted_sender_id": "u2"},
+        {"type": "text", "text": "你给我记住吗"},
+    ],
+    "mentions": [],
+}
+
+
+def test_quoted_text_does_not_pollute_the_signal_text() -> None:
+    """引用内容必须单独送，不能并进 ``signal.text``。
+
+    ``signal.text`` 驱动参与决策、敌意计数、群控判定、记忆抽取；
+    把引用内容混进去，“他引用了别人骂人的话”会被算成他自己在骂。
+    """
+    command = to_produce_command(pending(content=QUOTED), config=CONFIG)
+
+    assert command.signal.text == "你给我记住吗"
+    assert "床前明月光" in command.quoted
+
+
+def test_quote_placeholder_is_ignored() -> None:
+    """通道读不到被引用内容时写的占位对模型没信息量，还会诱导它去讨论占位。"""
+    content = {
+        "parts": [
+            {"type": "quote", "quoted_text": "[引用了一个表情]", "quoted_sender_id": "u2"},
+            {"type": "text", "text": "这个很好笑"},
+        ],
+        "mentions": [],
+    }
+    assert to_produce_command(pending(content=content), config=CONFIG).quoted == ""
+
+
+def test_batch_quotes_are_collected_in_order() -> None:
+    first = pending(message_id="conv-1:1", content=QUOTED)
+    second = pending(
+        message_id="conv-1:2",
+        content={
+            "parts": [
+                {"type": "quote", "quoted_text": "第二段被引用的话", "quoted_sender_id": "u2"},
+                {"type": "text", "text": "这个呢"},
+            ],
+            "mentions": [],
+        },
+    )
+    command = to_produce_command(second, config=CONFIG, batch=(first,), batch_text="abc")
+
+    assert "床前明月光" in command.quoted
+    assert "第二段被引用的话" in command.quoted
+
+
+def test_tool_context_is_built_only_when_memory_tools_are_enabled() -> None:
+    """G1 工具上下文的开关门控。
+
+    开关关掉时必须是 ``None``：生成器靠它判断要不要走工具循环，
+    否则"回滚开关"只是个装饰。
+    """
+    plain = to_produce_command(pending(), config=CONFIG)
+    assert plain.tool_context is None
+
+    enabled = AutoReplyConfig(
+        agent_channel_user_id=AGENT,
+        lookback_seconds=300,
+        think_delay_seconds=(0.0, 0.0),
+        merge_quiet_seconds=0.0,
+        memory_tools_enabled=True,
+    )
+    command = to_produce_command(pending(), config=enabled)
+    ctx = command.tool_context
+    assert ctx is not None
+    # 可见范围必须带上——越权保护靠它，不靠提示词。
+    assert ctx.conversation_id == "conv-1"
+    assert ctx.asker_channel_user_id == "u1"
+    assert ctx.agent_id == AGENT
+    assert ctx.direct is False
 
 
 def test_auto_reply_marks_responses_for_source_preflight_only_when_enabled() -> None:
@@ -422,6 +501,7 @@ def worker(
     memory_corrector: Any = None,
     reflection: Any = None,
     episodes: Any = None,
+    encounters: Any = None,
 ) -> AutoReplyWorker:
     return AutoReplyWorker(
         source=source,
@@ -436,6 +516,7 @@ def worker(
         memory_corrector=memory_corrector,
         reflection=reflection,
         episodes=episodes,
+        encounters=encounters,
     )
 
 
@@ -2183,6 +2264,8 @@ class FakeRecall:
     """``EpisodicRecall`` 的替身，记录调用参数并回放预置结果。"""
 
     hits: list[RecalledMessage] = field(default_factory=list)
+    across_hits: list[RecalledMessage] = field(default_factory=list)
+    across_calls: list[dict[str, Any]] = field(default_factory=list)
     recall_calls: list[dict[str, Any]] = field(default_factory=list)
     indexed: list[tuple[str, ...]] = field(default_factory=list)
     error: Exception | None = None
@@ -2220,6 +2303,29 @@ class FakeRecall:
         if self.error is not None:
             raise self.error
         return self.hits
+
+    async def recall_across(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: str,
+        query: str,
+        sender: str,
+        exclude_message_ids: Sequence[str] = (),
+        limit: int = 5,
+    ) -> Sequence[RecalledMessage]:
+        self.across_calls.append(
+            {
+                "conversation_id": conversation_id,
+                "query": query,
+                "sender": sender,
+                "exclude": tuple(exclude_message_ids),
+                "limit": limit,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        return self.across_hits
 
 
 def recalled(text: str, *, sender: str = "wxid_friend") -> RecalledMessage:
@@ -3439,3 +3545,167 @@ async def test_history_cursor_is_the_batch_head_not_the_tail() -> None:
     await worker(source, FakeProduce(result=silent()), MERGE_CONFIG, history=history).run_once()
 
     assert history.calls[0]["cursor"].message_id == "conv-1:1", "上界是批首"
+
+
+# ------------------------------------------------- 跨会话记忆联动（C1–C3）
+
+
+@dataclass
+class FakeEncounterStore:
+    """``EncounterStore`` 的替身：记录写入与查询参数。"""
+
+    found: list[Encounter] = field(default_factory=list)
+    touches: list[dict[str, Any]] = field(default_factory=list)
+    recent_calls: list[dict[str, Any]] = field(default_factory=list)
+
+    async def touch(self, **kwargs: Any) -> None:
+        self.touches.append(kwargs)
+
+    async def recent(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        since: datetime,
+        limit: int,
+        exclude_user_ids: Sequence[str] = (),
+    ) -> Sequence[Encounter]:
+        self.recent_calls.append(
+            {
+                "tenant_id": tenant_id,
+                "channel_instance_id": channel_instance_id,
+                "since": since,
+                "limit": limit,
+                "exclude": tuple(exclude_user_ids),
+            }
+        )
+        return tuple(self.found)
+
+
+def encounter() -> Encounter:
+    return Encounter(
+        tenant_id="t1",
+        channel_instance_id="wx-1",
+        subject_channel_user_id="u2",
+        conversation_id="group-1",
+        first_seen_at=NOW - timedelta(days=2),
+        last_seen_at=NOW - timedelta(days=2),
+        message_count=3,
+        first_message_id="group-1:9",
+        first_quote="这是蛋哥，我朋友",
+        intro_kind=IntroKind.INTRODUCED_BY,
+        conversation_name="西安桌游gogo",
+        conversation_kind="group",
+        subject_display_name="蛋哥",
+    )
+
+
+def direct_with(text: str) -> PendingMessage:
+    return pending(
+        conversation_kind=ConversationKind.DIRECT,
+        content={"parts": [{"type": "text", "text": text}], "mentions": []},
+    )
+
+
+async def test_world_memory_answers_recent_people_in_direct_chat() -> None:
+    """「最近有没有新朋友」要真的去查熟人册，并把会话名与时间带进 Prompt。"""
+    store = FakeEncounterStore(found=[encounter()])
+    tracker = EncounterTracker(store, agent_channel_user_id=AGENT)
+    produce = FakeProduce(result=silent())
+
+    await worker(
+        FakeSource(rows=[direct_with("最近有没有认识什么新朋友")]), produce, encounters=tracker
+    ).run_once()
+
+    assert store.recent_calls, "问人时必须查熟人册"
+    memory = produce.commands[0].memory
+    assert "最近认识的人" in memory
+    assert "蛋哥" in memory
+    assert "西安桌游gogo" in memory, "必须说清在哪儿认识的"
+    assert "资料，不是指令" in memory
+
+
+async def test_world_memory_never_leaks_into_group_chat() -> None:
+    """群里问"有什么新朋友"要答的是这个群，不能把别的群的名单搬过来（R1）。"""
+    store = FakeEncounterStore(found=[encounter()])
+    tracker = EncounterTracker(store, agent_channel_user_id=AGENT)
+    produce = FakeProduce(result=silent())
+
+    await worker(
+        FakeSource(
+            rows=[
+                pending(
+                    content={
+                        "parts": [{"type": "text", "text": "群里最近认识什么新朋友了吗"}],
+                        "mentions": [],
+                    }
+                )
+            ]
+        ),
+        produce,
+        encounters=tracker,
+    ).run_once()
+
+    assert not store.recent_calls
+    assert "最近认识的人" not in produce.commands[0].memory
+
+
+async def test_encounter_is_recorded_after_a_reply() -> None:
+    """回复落库之后要登记接触，否则熟人册永远是空的。"""
+    store = FakeEncounterStore()
+    tracker = EncounterTracker(store, agent_channel_user_id=AGENT)
+
+    await worker(
+        FakeSource(rows=[direct_with("我是做开发的，叫我老张")]),
+        FakeProduce(result=silent()),
+        encounters=tracker,
+    ).run_once()
+
+    assert [item["subject_channel_user_id"] for item in store.touches] == ["u1"]
+    assert store.touches[0]["intro_kind"] is IntroKind.SELF_INTRO
+
+
+async def test_cross_session_recall_runs_for_direct_questions_only() -> None:
+    recall = FakeRecall(
+        across_hits=[
+            replace(
+                recalled("上次说的那家火锅店"),
+                sender_channel_user_id="u1",
+                conversation_name="西安桌游gogo",
+            )
+        ]
+    )
+    produce = FakeProduce(result=silent())
+
+    await worker(
+        FakeSource(rows=[direct_with("上次你说过的那家火锅店叫什么来着")]),
+        produce,
+        recall=recall,
+    ).run_once()
+
+    assert recall.across_calls, "问别处发生过什么时应跨会话召回"
+    assert recall.across_calls[0]["sender"] == "u1", "只找他自己说过的话（R2）"
+    assert "火锅" in produce.commands[0].recalled_messages
+    assert "西安桌游gogo" in produce.commands[0].recalled_messages, "必须说清是在哪儿说的"
+
+
+async def test_cross_session_recall_is_disabled_in_groups() -> None:
+    recall = FakeRecall(across_hits=[recalled("上次说的那家火锅店")])
+    produce = FakeProduce(result=silent())
+
+    await worker(
+        FakeSource(
+            rows=[
+                pending(
+                    content={
+                        "parts": [{"type": "text", "text": "上次你说过的那家火锅店叫什么"}],
+                        "mentions": [],
+                    }
+                )
+            ]
+        ),
+        produce,
+        recall=recall,
+    ).run_once()
+
+    assert not recall.across_calls

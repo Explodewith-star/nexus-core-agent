@@ -190,6 +190,26 @@ class Settings(BaseSettings):
         gt=0,
         description="群聊单条回复字数上限。必须比私聊短：群里的长段落在字数和打字时延上都露馅",
     )
+    cross_session_memory_enabled: bool = Field(
+        default=True,
+        description="跨会话记忆（C1 熟人册 / C2 情节跨会话 / C3 消息跨会话）。"
+        "关掉后与引入前逐字一致：不登记接触、不跨会话召回",
+    )
+    cross_session_days: int = Field(default=30, gt=0, description="「最近认识谁」回看多少天")
+    cross_session_limit: int = Field(
+        default=8, ge=1, description="熟人册一次最多渲染几个人（多了会把当前对话挤掉）"
+    )
+    agent_knowledge_enabled: bool = Field(
+        default=True,
+        description="授知链路（D1/D2）：把「教她的话」存成跨会话知识，并按分寸上锁。"
+        "关掉后她只认得当前上下文，与引入前逐字一致",
+    )
+    agent_knowledge_render_limit: int = Field(
+        default=3, ge=1, description="一次最多渲染几条知识进 Prompt（多了会把当前对话挤掉）"
+    )
+    agent_knowledge_match_limit: int = Field(
+        default=5, ge=1, description="召回候选上限，先多取再由可见性过滤"
+    )
     quiet_hours_start: int = Field(
         default=23, ge=0, le=23, description="静默时段起点（整点）。深夜不主动搭话"
     )
@@ -264,6 +284,11 @@ class Settings(BaseSettings):
     interest_open: bool = Field(
         default=False,
         description="是否允许「主动接话」（W4）。默认关：阈值未校准前放开等于让它在群里乱插嘴",
+    )
+    memory_tools_enabled: bool = Field(
+        default=False,
+        description="G1：开放只读记忆查询工具（见 memory_tools）。"
+        "默认关：关掉时回复与引入前逐字一致，且不产生额外模型调用",
     )
     group_controls_enabled: bool = Field(
         default=False,
