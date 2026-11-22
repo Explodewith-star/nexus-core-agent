@@ -896,6 +896,7 @@ def build_container(
             merge_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
             merge_max_wait_seconds=settings.auto_reply_merge_max_wait_seconds,
             merge_max_messages=settings.auto_reply_merge_max_messages,
+            reconcile_shadow=settings.reconcile_shadow,
         )
 
     def build_auto_reply_worker(

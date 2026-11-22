@@ -113,6 +113,7 @@ from nexus.modules.conversation.domain.send_quota import (
     SendQuotaPolicy,
     SendScope,
 )
+from nexus.modules.conversation.domain.turn_plan import TurnCandidate, plan_turn
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.content import semantic_text
@@ -282,6 +283,19 @@ class AutoReplyConfig:
     """单批最多合并几条。超了取**最后** N 条。
     一个人刷 20 句时，人也只回最后几句的要点；更早的记 ``merged_overflow``，
     不静默丢弃（那些行同时是"这条我想过没有"的标记）。
+    """
+
+    reconcile_shadow: bool = True
+    """**会话级合并的影子模式**：只记录"如果按水平触发会怎么选"，不改变发送。
+
+    2026-11-20 事故的根因是任务模型本身：每条消息一个任务、按时间升序串行，
+    入站一快就无界积压（46 分钟 262 条消息、决策延迟从 13 秒涨到 593 秒）。
+    修法是改成"关心会话当前状态"（level-triggered + conflation），但那是
+    架构级改动，必须先看清"新规则会选哪条、会作废哪些"再切。
+
+    影子期间每次决策多一次 ``_pending_snapshot()`` 查询（按会话+时间索引的
+    ``SELECT``），除一行结构化日志外不产生任何副作用。切真跑前要求：
+    硬指向消息的漏回率 = 0，且被 supersede 的消息里没有一条是 @ 她的。
     """
 
     cross_session_days: int = 30
@@ -1399,6 +1413,8 @@ class AutoReplyWorker:
         with observe_span(self._tracer, "conversation.aggregate"):
             turn = await self._resolve_turn(head)
         now = self._clock.now()
+        if self._config.reconcile_shadow:
+            await self._log_reconcile_shadow(head, turn, now=now)
         if turn.tail.message_id != head.message_id:
             tail_intercept = await self._intercept_forget(turn.tail)
             if tail_intercept is not None:
@@ -2318,6 +2334,68 @@ class AutoReplyWorker:
         if not newer:
             return False
         return all(item.sender_channel_user_id != head.sender_channel_user_id for item in newer)
+
+    async def _log_reconcile_shadow(
+        self,
+        head: PendingMessage,
+        turn: PendingTurn,
+        *,
+        now: datetime,
+    ) -> None:
+        """影子模式：只记录"按会话级合并会怎么选"，**不改任何实际行为**。
+
+        要回答的两个问题，切真跑前必须都是 0：
+
+        * 新规则会不会漏掉硬指向消息（``would_supersede_directed``）；
+        * 它与当前实际选择差多少（``same_target`` / ``superseded``）。
+
+        多一次 ``_pending_snapshot()`` 是无害的：它按 ``(conversation_id, occurred_at)``
+        走索引，且读的正是下一秒要做决策的同一批行。
+        """
+        try:
+            snapshot = await self._pending_snapshot()
+        except Exception as exc:  # 影子是观测，永远不该影响主流程
+            structlog.get_logger(__name__).warning(
+                "reply.reconcile_shadow_failed",
+                conversation_id=head.conversation_id,
+                error_type=type(exc).__name__,
+            )
+            return
+
+        candidates = tuple(
+            TurnCandidate(
+                message_id=item.message_id,
+                sender_id=item.sender_channel_user_id,
+                occurred_at=item.occurred_at,
+                directed=_is_directed(item, self._config.agent_channel_user_id),
+                channel_sequence=item.channel_sequence,
+            )
+            for item in snapshot
+            if item.conversation_id == head.conversation_id
+        )
+        plan = plan_turn(
+            candidates,
+            at=now,
+            max_batch=self._config.merge_max_messages,
+        )
+        superseded = set(plan.supersede_ids)
+        superseded_directed = sum(
+            1 for item in candidates if item.directed and item.message_id in superseded
+        )
+        structlog.get_logger(__name__).info(
+            "reply.reconcile_shadow",
+            conversation_id=head.conversation_id,
+            actual_target=turn.tail.message_id,
+            plan_reason=plan.reason.value,
+            plan_target=plan.target_message_id or "",
+            same_target=plan.target_message_id == turn.tail.message_id,
+            candidates=len(candidates),
+            superseded=len(superseded),
+            superseded_directed=superseded_directed,
+            would_supersede_actual=turn.tail.message_id in superseded,
+            actual_target_age_seconds=round((now - turn.tail.occurred_at).total_seconds(), 1),
+            plan_target_age_seconds=plan.details.get("target_age_seconds", ""),
+        )
 
     def _select_turn(self, pending: Sequence[PendingMessage], head: PendingMessage) -> PendingTurn:
         if self._config.group_controls_enabled and head.conversation_kind is ConversationKind.GROUP:

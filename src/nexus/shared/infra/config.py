@@ -166,6 +166,12 @@ class Settings(BaseSettings):
         ge=0,
         description="Prompt 里装配多少条历史消息。0 关闭（模型看不到上文）。",
     )
+    reconcile_shadow: bool = Field(
+        default=True,
+        description="会话级合并（level-triggered + conflation）的影子模式：只记录"
+        "「按新规则会回哪条、会作废哪些」，不改变实际发送。切真跑前要看"
+        "硬指向漏回率与 supersede 清单。",
+    )
     auto_reply_merge_quiet_seconds: float = Field(
         default=6.0,
         ge=0,

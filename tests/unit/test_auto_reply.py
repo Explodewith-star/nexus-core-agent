@@ -409,6 +409,37 @@ async def test_worker_traces_delays_reads_and_post_commit_enhancements_separatel
     assert tracer.named("conversation.reflect")
 
 
+async def test_reconcile_shadow_failure_never_breaks_the_tick() -> None:
+    """影子只是观测：快照查询炸了也必须照常回复。
+
+    真接上之后，这条路径会在每次决策里多读一次 ``_pending_snapshot``；
+    它要是有任何机会把主流程带崩，"观测"就成了新的故障源。
+    """
+
+    class ExplodingSource(FakeSource):
+        async def find_pending(self, *, since, exclude_sender, limit):  # type: ignore[no-untyped-def]
+            self.calls.append({"since": since, "exclude_sender": exclude_sender, "limit": limit})
+            # 第 1 次是 run_once 的扫描，第 2 次是 ``_resolve_turn`` 的快照，
+            # 第 3 次才是影子里的那一读——只让最后一次炸。
+            if len(self.calls) > 2:
+                raise RuntimeError("快照查询炸了")
+            return self.rows[:limit]
+
+    produce = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=ExplodingSource(rows=[pending()]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, produce),
+        clock=FixedClock(),
+        config=replace(CONFIG, reconcile_shadow=True),
+    )
+
+    tick = await subject.run_once()
+
+    assert tick.replied is True
+    assert len(produce.commands) == 1
+
+
 def pending(**overrides: object) -> PendingMessage:
     base: dict[str, object] = {
         "message_id": "conv-1:1",
