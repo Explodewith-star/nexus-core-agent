@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -67,6 +68,7 @@ def pipeline(
     *,
     interest_threshold: float = 0.6,
     allow_partially_supported: bool = False,
+    think_delay: Callable[[], Awaitable[None]] | None = None,
 ) -> ReplyPipeline:
     return ReplyPipeline(
         participation=ParticipationPolicy(
@@ -74,6 +76,7 @@ def pipeline(
         ),
         generator=ReplyGenerator(llm, FixedClock(), ReplyGenerationConfig(max_chars=100)),
         output_policy=OutputPolicy(allow_partially_supported=allow_partially_supported),
+        think_delay=think_delay,
     )
 
 
@@ -311,3 +314,63 @@ async def test_llm_failure_propagates_as_error() -> None:
     error = assert_err(await pipeline(FakeLlm(LlmCallError("down", retryable=True))).run(command()))
 
     assert error.code == "llm_unavailable"
+
+
+# ------------------------------------------------------------ 拟人延迟的落点
+#
+# 2026-11-20 事故：延迟被放在"所有判定之前"，于是每条最终"决定不接"的消息
+# 也要白等 2~8 秒，占着单会话串行 lane。它的观察者是"收到回复的人"——
+# 不说话的路径上根本没有人能看到它。
+
+
+class RecordingLlm(FakeLlm):
+    """把"模型被调用"记进同一个事件序列，用来断言延迟发生在生成之前。"""
+
+    def __init__(self, outcome: str | Exception, events: list[str]) -> None:
+        super().__init__(outcome)
+        self._events = events
+
+    async def complete(self, request: LlmRequest) -> LlmResponse:
+        self._events.append("generate")
+        return await super().complete(request)
+
+
+async def test_think_delay_runs_before_generating_when_she_speaks() -> None:
+    events: list[str] = []
+
+    async def delay() -> None:
+        events.append("delay")
+
+    outcome = expect_ok(
+        await pipeline(RecordingLlm(ok_reply(), events), think_delay=delay).run(command())
+    )
+
+    assert outcome.sendable is True
+    assert events == ["delay", "generate"], "拟人延迟必须在生成之前，且只付一次"
+
+
+async def test_think_delay_is_skipped_when_she_stays_silent() -> None:
+    """判为"不接"时不付延迟，也不调模型。"""
+    events: list[str] = []
+
+    async def delay() -> None:
+        events.append("delay")
+
+    llm = RecordingLlm(ok_reply(), events)
+    outcome = expect_ok(
+        await pipeline(llm, think_delay=delay).run(
+            command(
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    text="嗯",
+                    mentioned=False,
+                )
+            )
+        )
+    )
+
+    assert outcome.sendable is False
+    assert outcome.decision.reason.value == "low_information"
+    assert events == []
+    assert llm.requests == []

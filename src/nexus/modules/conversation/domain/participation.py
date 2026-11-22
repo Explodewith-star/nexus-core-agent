@@ -320,6 +320,26 @@ class ParticipationConfig(ValueObject):
             raise InvalidValueError("continuation_max_turns 不能为负")
 
 
+#: ``ParticipationPolicy.early_reject`` 可能返回的理由码（闭集）。
+#:
+#: 单独列出来是为了让"离线统计"与"运行时判定"引用同一份事实：探针按它从
+#: ``chat_actions.reason_code`` 数出"本来可以不等延迟就收尾"的决策，而
+#: 运行时按同一份清单提前收尾。**两边各写一份清单，一定会漂。**
+FAST_REJECT_REASONS: frozenset[ParticipationReason] = frozenset(
+    {
+        ParticipationReason.GROUP_PAUSED,
+        ParticipationReason.ADDRESSED_TO_OTHER,
+        ParticipationReason.QUOTA_EXCEEDED,
+        ParticipationReason.PROACTIVE_SUPPRESSED,
+        ParticipationReason.STONEWALLED,
+        ParticipationReason.CONTINUATION_LIMIT,
+        ParticipationReason.COOLDOWN,
+        ParticipationReason.QUIET_HOURS,
+        ParticipationReason.LOW_INFORMATION,
+    }
+)
+
+
 class ParticipationPolicy:
     """无状态策略对象：同一输入永远得到同一输出。"""
 
@@ -352,34 +372,17 @@ class ParticipationPolicy:
         config = self._config
         cost = self.estimate_cost(signal.text)
 
-        if (
-            state.group_paused_until is not None
-            and now < state.group_paused_until
-            and not signal.is_hard_directed
-        ):
-            return self._deny(signal, ParticipationReason.GROUP_PAUSED, cost)
-        if signal.mentions_other and not signal.is_hard_directed:
-            return self._deny(signal, ParticipationReason.ADDRESSED_TO_OTHER, cost)
-
-        # 配额是硬上限，排在最前：回复风暴（模型抽风、重试循环）不分
-        # "对方有没有 @ 我"，一律拦。
-        #
-        # 但主动额度只管"没人点她时她要不要开口"。**一条其实是在跟她说话的消息
-        # 不能栽在主动额度上**：``produce_response`` 会在"这是她在等对方的答案"
-        # 时补上 ``addressed_to_agent``，而配额更早一步按"没人点她"记成了主动账。
-        # 实测这条错账把「回答她的问题」判成 ``quota_exceeded`` 整条丢掉
-        # （2026-11-16 一天 7 条），用户看到的是"我问了它不回"。
-        # 放行的只是主动额度：被动上限照旧生效，刷屏仍然拦。
-        proactive_axis_mismatch = (
-            signal.is_directed and quota is not None and (quota.reason in _PROACTIVE_QUOTA_REASONS)
+        early = self.early_reject(
+            signal,
+            state,
+            now=now,
+            quota=quota,
+            turn=turn,
+            stonewalled=stonewalled,
+            hostility=hostility,
         )
-        if quota is not None and not quota.allowed and not proactive_axis_mismatch:
-            reason = (
-                ParticipationReason.QUOTA_EXCEEDED
-                if signal.is_directed
-                else ParticipationReason.PROACTIVE_SUPPRESSED
-            )
-            return self._deny(signal, reason, cost)
+        if early is not None:
+            return self._deny(signal, early, cost)
 
         # 她自己接起悬着的话头（P5）。**配额与冷落照常生效**——
         # 主动开口是最容易被判"机器"的行为，这里不能有特例。
@@ -400,27 +403,7 @@ class ParticipationPolicy:
                 confidence=0.7,
             )
 
-        # 极端言行触发的暂时冷落。**只拦非硬指向的消息**：
-        # @ 她、引用她、私聊仍然要回——冷落不等于装死。
-        if (stonewalled or hostility >= 2) and not signal.is_hard_directed:
-            return self._deny(signal, ParticipationReason.STONEWALLED, cost)
-
-        # 对话延续：她刚回过这个人，他接着说。**归入 directed**，
-        # 理由见 ``ParticipationReason.CONTINUATION`` 的说明。
-        #
-        # 但 ``mentions_other`` 时必须失效：他转头 @ 了别人，那是在跟别人说话。
-        continuation = (
-            turn is not None
-            and not signal.is_directed
-            and not signal.mentions_other
-            and is_continuation(
-                speaker_id=signal.sender_id or "",
-                now=now,
-                context=turn,
-                window=config.continuation_window,
-                max_turns=config.continuation_max_turns,
-            )
-        )
+        continuation = self._continuation(signal, turn, now)
 
         if signal.is_directed or continuation:
             if not budget.can_afford(cost):
@@ -437,24 +420,6 @@ class ParticipationPolicy:
                 confidence=1.0 if not continuation else 0.8,
             )
 
-        if (
-            turn is not None
-            and signal.sender_id == turn.partner_id
-            and turn.consecutive_agent_replies >= config.continuation_max_turns
-            and turn.last_agent_reply_at is not None
-            and timedelta(0) <= now - turn.last_agent_reply_at <= config.continuation_window
-        ):
-            return self._deny(signal, ParticipationReason.CONTINUATION_LIMIT, cost)
-
-        if self._in_cooldown(state, now):
-            return self._deny(signal, ParticipationReason.COOLDOWN, cost)
-
-        if self._is_quiet(now):
-            return self._deny(signal, ParticipationReason.QUIET_HOURS, cost)
-
-        if is_low_information(signal.text):
-            return self._deny(signal, ParticipationReason.LOW_INFORMATION, cost)
-
         if signal.interest_score >= config.group_interest_threshold:
             if not budget.can_afford(cost):
                 return self._deny(signal, ParticipationReason.BUDGET_EXHAUSTED, cost)
@@ -468,7 +433,123 @@ class ParticipationPolicy:
 
         return self._deny(signal, ParticipationReason.NO_SIGNAL, cost)
 
+    def early_reject(
+        self,
+        signal: ParticipationSignal,
+        state: ConversationState,
+        *,
+        now: datetime,
+        quota: SendQuotaDecision | None = None,
+        turn: TurnContext | None = None,
+        stonewalled: bool = False,
+        hostility: int = 0,
+    ) -> ParticipationReason | None:
+        """**不需要等待、也不需要聚合**就能定论的"不接"。
+
+        :meth:`decide` 做的就是"先调它，命中就返回"，所以两者不可能漂移——
+        想改判定顺序只需要改这一处。
+
+        **为什么需要它**：``think_delay`` 模拟的是"看到消息、想一下再回"，而一条
+        最终判为"不接"的消息**没有任何观察者**能看到那段延迟。2026-11-20 实测：
+        40 分钟里 239 次决策中有 122 条是明确不讲话的，每条仍占着单会话 lane
+        平均 11.3 秒，把后面 @ 她的消息压到 4~9 分钟后才轮到——那才是
+        "一直往上回历史消息"的真正成因，而不是"她回了太多"。
+
+        这里只收**只看这一条消息自身与会话状态**就能判的拒绝；任何依赖
+        "对方接下来还会说什么"（聚合）或"她对这句话有没有兴趣"（embedding）
+        的判定都不在这里，它们必须走完整流程。
+        """
+        if (
+            state.group_paused_until is not None
+            and now < state.group_paused_until
+            and not signal.is_hard_directed
+        ):
+            return ParticipationReason.GROUP_PAUSED
+        if signal.mentions_other and not signal.is_hard_directed:
+            return ParticipationReason.ADDRESSED_TO_OTHER
+
+        # 配额是硬上限，排在最前：回复风暴（模型抽风、重试循环）不分
+        # "对方有没有 @ 我"，一律拦。
+        #
+        # 但主动额度只管"没人点她时她要不要开口"。**一条其实是在跟她说话的消息
+        # 不能栽在主动额度上**：``produce_response`` 会在"这是她在等对方的答案"
+        # 时补上 ``addressed_to_agent``，而配额更早一步按"没人点她"记成了主动账。
+        # 实测这条错账把「回答她的问题」判成 ``quota_exceeded`` 整条丢掉
+        # （2026-11-16 一天 7 条），用户看到的是"我问了它不回"。
+        # 放行的只是主动额度：被动上限照旧生效，刷屏仍然拦。
+        proactive_axis_mismatch = (
+            signal.is_directed and quota is not None and (quota.reason in _PROACTIVE_QUOTA_REASONS)
+        )
+        if quota is not None and not quota.allowed and not proactive_axis_mismatch:
+            return (
+                ParticipationReason.QUOTA_EXCEEDED
+                if signal.is_directed
+                else ParticipationReason.PROACTIVE_SUPPRESSED
+            )
+
+        # 主动开口是"没有消息在等"的路径，它的静默/冷落/预算有自己的顺序，
+        # 交给 ``decide`` 的 proactive 分支，不在这里判。
+        if signal.proactive:
+            return None
+
+        # 极端言行触发的暂时冷落。**只拦非硬指向的消息**：
+        # @ 她、引用她、私聊仍然要回——冷落不等于装死。
+        if (stonewalled or hostility >= 2) and not signal.is_hard_directed:
+            return ParticipationReason.STONEWALLED
+
+        if signal.is_directed or self._continuation(signal, turn, now):
+            return None
+
+        if self._continuation_limit(signal, turn, now):
+            return ParticipationReason.CONTINUATION_LIMIT
+        if self._in_cooldown(state, now):
+            return ParticipationReason.COOLDOWN
+        if self._is_quiet(now):
+            return ParticipationReason.QUIET_HOURS
+        if is_low_information(signal.text):
+            return ParticipationReason.LOW_INFORMATION
+        return None
+
     # ------------------------------------------------------------------ 内部
+    def _continuation(
+        self,
+        signal: ParticipationSignal,
+        turn: TurnContext | None,
+        now: datetime,
+    ) -> bool:
+        """对话延续：她刚回过这个人，他接着说。**归入 directed**。
+
+        ``mentions_other`` 时必须失效：他转头 @ 了别人，那是在跟别人说话。
+        """
+        return (
+            turn is not None
+            and not signal.is_directed
+            and not signal.mentions_other
+            and is_continuation(
+                speaker_id=signal.sender_id or "",
+                now=now,
+                context=turn,
+                window=self._config.continuation_window,
+                max_turns=self._config.continuation_max_turns,
+            )
+        )
+
+    def _continuation_limit(
+        self,
+        signal: ParticipationSignal,
+        turn: TurnContext | None,
+        now: datetime,
+    ) -> bool:
+        """她连着说了太多轮，这一句该沉默了。"""
+        config = self._config
+        return (
+            turn is not None
+            and signal.sender_id == turn.partner_id
+            and turn.consecutive_agent_replies >= config.continuation_max_turns
+            and turn.last_agent_reply_at is not None
+            and timedelta(0) <= now - turn.last_agent_reply_at <= config.continuation_window
+        )
+
     def estimate_cost(self, text: str | None) -> int:
         """按字数估算发言成本。空文本（图片/语音）取基础成本。"""
         config = self._config

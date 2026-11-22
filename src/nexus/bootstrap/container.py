@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -130,6 +132,7 @@ from nexus.shared.application.clock import Clock
 from nexus.shared.application.embedding_cache import CachingEmbeddingProvider
 from nexus.shared.application.llm import LlmCallError, LlmProvider, LlmRequest, LlmResponse
 from nexus.shared.application.media import ImageStore
+from nexus.shared.application.tracing import observe_span
 from nexus.shared.infra.audit import SqlAuditTrail
 from nexus.shared.infra.clock import SystemClock
 from nexus.shared.infra.config import Settings, get_settings
@@ -637,6 +640,29 @@ def build_container(
             tracer=tracer,
         )
 
+    # 拟人延迟的区间：**只在这里读一次**，然后同时喂给
+    # ① ``ReplyPipeline``（真正执行 sleep，且只在"确定要说话"之后）
+    # ② ``AutoReplyConfig``（做 0 <= low <= high 的校验）。
+    # 两处各读一份 settings 是最容易漂的那种"两个真相"。
+    think_delay_range = (
+        settings.auto_reply_think_delay_min_seconds,
+        settings.auto_reply_think_delay_max_seconds,
+    )
+
+    async def think_delay() -> None:
+        """看到消息、读一下、想一下——**只在确定要开口时**付这段延迟。
+
+        模拟的是"回应时机的不均匀"，而机器在这件事上稳定得可怕（每次 2~3 秒）。
+        放在"决定不接"的路径上毫无意义：没有人能看到那段延迟，它只是占着
+        单会话串行 lane（2026-11-20 事故的直接成因）。
+        """
+        low, high = think_delay_range
+        seconds = random.uniform(low, high)  # noqa: S311 - 拟人抖动不需要密码学随机
+        if seconds <= 0:
+            return
+        with observe_span(tracer, "conversation.think_delay"):
+            await asyncio.sleep(seconds)
+
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(
             ParticipationConfig(
@@ -662,6 +688,7 @@ def build_container(
             agent_loop=memory_agent_loop,
         ),
         output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
+        think_delay=think_delay,
     )
 
     # 遗忘执行器：向量清理复用情节召回仓储（它拥有 embeddings 的写路径）。
@@ -865,10 +892,7 @@ def build_container(
                 proactive_min_gap_minutes=settings.send_quota_proactive_gap_minutes,
                 proactive_global_daily=settings.send_quota_proactive_global_daily,
             ),
-            think_delay_seconds=(
-                settings.auto_reply_think_delay_min_seconds,
-                settings.auto_reply_think_delay_max_seconds,
-            ),
+            think_delay_seconds=think_delay_range,
             merge_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
             merge_max_wait_seconds=settings.auto_reply_merge_max_wait_seconds,
             merge_max_messages=settings.auto_reply_merge_max_messages,

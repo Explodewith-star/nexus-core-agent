@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
@@ -154,10 +155,20 @@ class ReplyPipeline:
         participation: ParticipationPolicy,
         generator: ReplyGenerator,
         output_policy: OutputPolicy,
+        think_delay: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._participation = participation
         self._generator = generator
         self._output_policy = output_policy
+        #: 拟人延迟，**只在"确定要说话"之后才付**。
+        #:
+        #: 它模拟的是"看到消息、读一下、想一想再回"，只有真的要开口时才有观察者。
+        #: 2026-11-20 实测：群聊 46 分钟里 239 次决策有 122 条是明确不讲话的，
+        #: 每条仍在拟人延迟上白等 2~8 秒、占着单会话串行 lane，把后面 @ 她的
+        #: 消息压到 4~9 分钟之后才轮到——"一直往上回历史消息"就是这么来的。
+        #: 放在 worker 开头（旧位置）意味着"决定不接"也要等延迟，而那段延迟
+        #: 在用户侧完全不可见。
+        self._think_delay = think_delay
 
     def evaluate_claims(
         self,
@@ -190,6 +201,10 @@ class ReplyPipeline:
         )
         if not decision.should_reply:
             return Ok(ReplyOutcome(decision=decision))
+
+        # 只有真的要开口时才付拟人延迟：这一轮没人在等那句"不回复"。
+        if self._think_delay is not None:
+            await self._think_delay()
 
         # 只有"整轮一张都读不到"才跳过模型。部分失败已降级成 media_note
         # （见 load_images），同批里读成功的图必须照常交给模型。

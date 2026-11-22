@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -226,11 +225,15 @@ class AutoReplyConfig:
     """
 
     think_delay_seconds: tuple[float, float] = (4.0, 18.0)
-    """看到消息到开始生成之间的随机等待。
+    """拟人延迟的**区间声明**（真正执行 sleep 的是 ``ReplyPipeline``）。
 
     这不是仪式感，是风控。实测真人回复延迟在 5~30 秒之间且**每次都不同**，
-    而机器是稳定的 2~3 秒——"稳定"本身就是最强的指纹。真实微信通道若以
-    固定短延迟回应，等于把"我是程序"写在每条消息的元数据里。
+    而机器是稳定的 2~3 秒——"稳定"本身就是最强的指纹。
+
+    **落点在"确定要开口之后"**：延迟的观察者是收到回复的人，"决定不接"
+    的路径上没有人能看到它（2026-11-20 事故：把它放在所有判定之前，
+    每条不讲话的决策也白占单会话 lane 11.3 秒）。容器从同一份 settings
+    读出这个区间，一份喂给流水线执行、一份喂给这里做范围校验。
 
     ``(0.0, 0.0)`` 关闭（测试用）。
     """
@@ -256,8 +259,11 @@ class AutoReplyConfig:
     3~6 秒，而当时的 1.5 秒窗口只能合并相邻两条——第一版把 1.5 秒当成"够快了"，
     实际是所有参考实现里最小的（OpenClaw 默认 2 秒、WhatsApp 5 秒）。
 
-    代价是单条消息最多多等 ``quiet - 已过时间``：``think_delay``（2~8 秒）会吸收
-    大部分，实测平均只多约 1 秒。**宁可多等 1 秒，也不要半合并。**
+    代价是单条消息最多多等 ``quiet - 已过时间``，而且**只在"这个人可能还在打字"
+    时才等**：批尾之后若全是别人在说话，合并本来也合不进来，立即结束等待
+    （2026-11-22 修正；原逻辑等的是"整个会话安静"，忙碌群里 tail 永不安静，
+    每个决策都耗到 ``merge_max_wait``，那是那次事故的主因）。
+    **宁可多等 1 秒，也不要半合并。**
 
     ``0`` 关闭聚合（总开关），退回"一条消息一条回复"。
     """
@@ -1249,9 +1255,6 @@ class AutoReplyWorker:
         self._defer_observations = defer_observations
         #: ``None`` = 她没有偏好（不主动插话）。
         self._preferences = preferences
-        # 非加密随机是刻意的：拟人延迟需要"可复现的不均匀"，密码学安全的
-        # 随机数分布过于均匀，反而不像人。S311 在此不适用。
-        self._random = random.Random(config.random_seed)  # noqa: S311
 
     async def run_once(self) -> AutoReplyTick:
         now = self._clock.now()
@@ -1310,11 +1313,9 @@ class AutoReplyWorker:
                 head, scanned=len(pending), budget_allowed=budget_allowed
             )
 
-        # 拟人延迟必须在**决定之前**：真人看到消息先读完再想，不是立刻回复。
-        # 这条延迟比打字延迟更能消除机器指纹——因为它打散的是"回应时机"，
-        # 而机器在这个维度上是稳定的 2~3 秒。
-        with observe_span(self._tracer, "conversation.think_delay"):
-            await self._think_delay()
+        # 拟人延迟**不在这里**了：它只在"确定要说话"之后才付（见 ``ReplyPipeline``）。
+        # 放在这里会让每条"决定不接"的消息也白等 2~8 秒，而那段时间在用户侧
+        # 完全不可见，只是占着单会话串行 lane。
 
         if self._admin_gate is not None:
             try:
@@ -2283,12 +2284,40 @@ class AutoReplyWorker:
             tail_age = (now - turn.tail.occurred_at).total_seconds()
             if tail_age >= quiet:
                 break
+            # **别人还在说就不必等**：合并只发生在同一发言人之间（定向补充与
+            # 兴趣连发两条路径都是），别人说话时等下去一秒都合不进来。
+            # 2026-11-20 实测：忙碌群里 tail 永远不安静，每个决策都等到
+            # ``merge_max_wait`` 上限（20 秒），把后面 @ 她的消息压到 4~9 分钟
+            # 之后才轮到——那次事故的主因是"每件事都占 lane 11 秒"，不是
+            # "她想回太多"。等"这一批说完"从来就该是等**这个人**说完。
+            if self._same_speaker_stopped(await self._pending_snapshot(), head, turn):
+                break
             wait = min(quiet - tail_age, (deadline - now).total_seconds())
             if wait <= 0:
                 break
             await self._sleep(wait)
             turn = self._select_turn(await self._pending_snapshot(), head)
         return turn
+
+    def _same_speaker_stopped(
+        self,
+        pending: Sequence[PendingMessage],
+        head: PendingMessage,
+        turn: PendingTurn,
+    ) -> bool:
+        """同会话里在 ``turn.tail`` 之后发言的全是**别人** → 这条发言人的批次已结束。
+
+        没人再说话时返回 ``False``：对方可能正在打字，那正该继续等。
+        """
+        tail_at = turn.tail.occurred_at
+        newer = [
+            item
+            for item in pending
+            if item.conversation_id == head.conversation_id and item.occurred_at > tail_at
+        ]
+        if not newer:
+            return False
+        return all(item.sender_channel_user_id != head.sender_channel_user_id for item in newer)
 
     def _select_turn(self, pending: Sequence[PendingMessage], head: PendingMessage) -> PendingTurn:
         if self._config.group_controls_enabled and head.conversation_kind is ConversationKind.GROUP:
@@ -3177,14 +3206,6 @@ class AutoReplyWorker:
                 "auto_reply.memory_observe_failed", error=str(exc)
             )
             return False
-
-    async def _think_delay(self) -> None:
-        low, high = self._config.think_delay_seconds
-        if high <= 0:
-            return
-        seconds = self._random.uniform(low, high)
-        if seconds > 0:
-            await self._sleep(seconds)
 
     async def run_forever(
         self,

@@ -12,6 +12,7 @@ import pytest
 
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.participation import (
+    FAST_REJECT_REASONS,
     GroupControl,
     ParticipationConfig,
     ParticipationPolicy,
@@ -400,3 +401,79 @@ def test_allowed_quota_does_not_change_behaviour() -> None:
 
     assert decision.should_reply is True
     assert decision.reason is ParticipationReason.DIRECT_MENTION
+
+
+# ------------------------------------------------------- 提前收尾（fast path）
+#
+# ``early_reject`` 是"不等待、不聚合就能定论的不接"，运行时会把它的结论放在
+# 拟人延迟之前。这里守两件事：① 它绝不与 decide 冲突；② 它只返回闭集里的理由。
+
+
+def test_early_reject_agrees_with_decide_on_every_matrix_case() -> None:
+    """命中 early_reject 时，decide 必须给出同一个拒绝理由。
+
+    两边顺序若漂移，症状会是"日志说这件事不值得接，实际上她还是回了"，
+    极难追——所以用一整张矩阵把它们钉在一起。
+    """
+    policy = ParticipationPolicy(
+        ParticipationConfig(quiet_hours=QuietHours(start_hour=1, end_hour=6))
+    )
+    turn = TurnContext(last_agent_reply_at=T0, partner_id="u1", consecutive_agent_replies=3)
+    paused = ConversationState(group_paused_until=T0 + timedelta(minutes=30))
+    quiet_now = T0.replace(hour=3)
+    quota_full = SendQuotaDecision(
+        allowed=False,
+        reason=QuotaReason.HOURLY_LIMIT,
+        used_hourly=3,
+        used_daily=3,
+        limit=3,
+    )
+
+    cases = [
+        (signal(mentions_other=True), EMPTY, T0, None, None, False),
+        (signal(), paused, T0, None, None, False),
+        (signal(mentioned=True), paused, T0, None, None, False),
+        (signal(text="嗯"), EMPTY, T0, None, None, False),
+        (signal(text="嗯", mentioned=True), EMPTY, T0, None, None, False),
+        (signal(), EMPTY, quiet_now, None, None, False),
+        (signal(), EMPTY, T0, quota_full, None, False),
+        (signal(), EMPTY, T0, None, turn, False),
+        (signal(sender_id="u1"), EMPTY, T0, None, turn, True),
+        (signal(), EMPTY, T0, None, None, True),
+    ]
+    for sig, state, now, quota, ctx, stonewalled in cases:
+        early = policy.early_reject(
+            sig, state, now=now, quota=quota, turn=ctx, stonewalled=stonewalled
+        )
+        decision = policy.decide(
+            sig, state, RICH, now, quota=quota, turn=ctx, stonewalled=stonewalled
+        )
+        if early is not None:
+            assert decision.should_reply is False
+            assert decision.reason is early
+
+
+def test_early_reject_only_returns_closed_set_reasons() -> None:
+    policy = ParticipationPolicy()
+    turn = TurnContext(last_agent_reply_at=T0, partner_id="u1", consecutive_agent_replies=3)
+    samples = [
+        (signal(mentions_other=True), EMPTY, T0, None, None, False),
+        (signal(), EMPTY, T0, None, turn, False),
+        (signal(text="？"), EMPTY, T0, None, None, False),
+        (signal(), EMPTY, T0, None, None, True),
+        (signal(mentioned=True), EMPTY, T0, None, None, True),
+    ]
+    for sig, state, now, quota, ctx, stonewalled in samples:
+        early = policy.early_reject(
+            sig, state, now=now, quota=quota, turn=ctx, stonewalled=stonewalled
+        )
+        if early is not None:
+            assert early in FAST_REJECT_REASONS
+
+
+def test_early_reject_leaves_interest_and_directed_to_the_full_path() -> None:
+    """兴趣与"看起来像在跟她说话"的判定必须留给完整流程（要聚合、要 embedding）。"""
+    policy = ParticipationPolicy()
+    assert policy.early_reject(signal(interest_score=1.0), EMPTY, now=T0) is None
+    assert policy.early_reject(signal(mentioned=True), EMPTY, now=T0) is None
+    assert policy.early_reject(signal(), EMPTY, now=T0) is None

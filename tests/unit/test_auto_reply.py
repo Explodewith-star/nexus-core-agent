@@ -398,7 +398,10 @@ async def test_worker_traces_delays_reads_and_post_commit_enhancements_separatel
     assert root.attributes["message_id"] == pending().message_id
     assert root.attributes["replied"] is True
     names = [span.name for span in tracer.spans]
-    assert names.index("conversation.think_delay") < names.index("conversation.aggregate")
+    # 拟人延迟已经搬到 ``ReplyPipeline``（只在"确定要说话"之后付），所以这里
+    # 不再有 ``conversation.think_delay``；它的顺序由 ``test_reply_pipeline``
+    # 那组用例守着。
+    assert names.index("conversation.aggregate") < names.index("conversation.history")
     assert names.index("conversation.history") < names.index("conversation.episode_observe")
     assert names.index("conversation.memory_read") < names.index("conversation.memory_observe")
     assert tracer.named("conversation.message_recall")
@@ -2903,9 +2906,14 @@ async def test_non_retryable_failure_is_abandoned_to_stop_retry_storm() -> None:
     assert produce.abandoned == ["generation_failed:invalid_value"]
 
 
-async def test_think_delay_is_applied_before_deciding() -> None:
-    """看到消息要"读一下想一想"再回。真人延迟 5~30 秒且每次都不同，
-    机器稳定的 2~3 秒秒回是最强指纹。"""
+async def test_worker_no_longer_pays_think_delay_before_deciding() -> None:
+    """拟人延迟只属于"确实要开口"的那条路，worker 不再为空转等它。
+
+    2026-11-20 事故：延迟放在所有判定之前，于是每条"决定不接"的消息也白等
+    2~8 秒、占着单会话串行 lane（实测每条 11.3 秒，其中 122/239 条最终没说话），
+    把后面 @ 她的消息压到 4~9 分钟之后才轮到。真正执行延迟的是
+    ``ReplyPipeline``——只有 ``should_reply`` 为真时才会调用。
+    """
     slept: list[float] = []
     source = FakeSource(rows=[pending()])
     produce = FakeProduce(result=sendable())
@@ -2913,14 +2921,13 @@ async def test_think_delay_is_applied_before_deciding() -> None:
         agent_channel_user_id=AGENT,
         think_delay_seconds=(4.0, 18.0),
         random_seed=7,
-        # 聚合窗口关掉：这条用例只测拟人延迟，多出来的聚合等待会混进 slept
+        # 聚合窗口关掉：这条用例只关心"worker 还会不会自己睡"
         merge_quiet_seconds=0.0,
     )
 
     await worker_with_sleep(source, produce, slept, config).run_once()
 
-    assert len(slept) == 1
-    assert 4.0 <= slept[0] <= 18.0
+    assert slept == []
 
 
 async def test_think_delay_is_zero_when_disabled() -> None:
