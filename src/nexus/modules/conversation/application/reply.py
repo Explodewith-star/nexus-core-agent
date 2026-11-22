@@ -38,10 +38,12 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationReason,
 )
 from nexus.modules.conversation.domain.sticker_policy import (
+    StickerAsk,
     StickerRule,
     StickerUse,
-    admits,
-    is_sticker_request,
+    blocked_ids,
+    least_recently_used,
+    sticker_ask,
 )
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.shared.application.clock import Clock
@@ -58,6 +60,7 @@ from nexus.shared.domain.errors import DomainError, InvalidValueError, LlmUnavai
 
 _SENTENCE_END = re.compile(r"[。！？!?\.…]")
 _MULTI_NEWLINE = re.compile(r"\n{3,}")
+_log = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -307,6 +310,16 @@ class ReplyGenerator:
         # 背诵场景单独放宽：群聊 200 字装不下要背的段落，
         # 而装不下的结果是"背到一半被剪断"（实测两次）。
         max_chars = recite_char_budget(max_chars, asks=asks_to_recite(command.message_text or ""))
+        # 表情的"这一轮能不能挑、能挑哪些"必须在**拼 Prompt 之前**算出来：
+        # 待冷却的编号要从候选里剔除，否则模型会挑一个注定被丢掉的值，
+        # 然后替这次拦截编理由（实测："我这就这点库存"「发了发了」）。
+        asked = sticker_ask(command.message_text) if config.sticker_catalog else StickerAsk.NONE
+        sticker_uses = (
+            await self._recent_sticker_uses(command.conversation_id)
+            if config.sticker_catalog
+            else ()
+        )
+        blocked = self._blocked_stickers(sticker_uses, asked=asked)
         prompt = assemble_prompt(
             command.stable,
             DynamicBlocks(
@@ -316,7 +329,13 @@ class ReplyGenerator:
                 memory=command.memory,
                 recent_messages=command.recent_messages,
                 recalled_messages=command.recalled_messages,
-                instruction=self._instruction(command, max_chars=max_chars),
+                instruction=self._instruction(
+                    command,
+                    max_chars=max_chars,
+                    sticker_asked=asked,
+                    sticker_blocked=blocked,
+                    sticker_uses=sticker_uses,
+                ),
             ),
         )
 
@@ -390,7 +409,9 @@ class ReplyGenerator:
         sticker = await self._resolve_sticker(
             parsed.sticker,
             command.conversation_id,
-            requested=is_sticker_request(command.message_text),
+            asked=asked,
+            uses=sticker_uses,
+            blocked=blocked,
         )
         text, parts = parsed.text, parsed.parts
         if not parsed.suppressed:
@@ -423,7 +444,13 @@ class ReplyGenerator:
         )
 
     async def _resolve_sticker(
-        self, value: str, conversation_id: str, *, requested: bool = False
+        self,
+        value: str,
+        conversation_id: str,
+        *,
+        asked: StickerAsk = StickerAsk.NONE,
+        uses: tuple[StickerUse, ...] | None = None,
+        blocked: frozenset[str] | None = None,
     ) -> str:
         """把模型挑的编号/前缀换算成目录里的完整 md5；不在目录里就作废。
 
@@ -433,29 +460,90 @@ class ReplyGenerator:
         除了"在不在目录里"，还要过两道**频次闸**（见 ``ReplyGenerationConfig``）：
 
         * ``sticker_min_reply_gap``：总量频率，按"距上次发表情过了几条回复"算；
-        * ``sticker_policy.admits``：**同一张** 1 小时几次、间隔几分钟，
+        * ``sticker_policy.blocked_ids``：**同一张** 1 小时几次、间隔几分钟，
           按真正发出去的时间算（查 ``outbox``，重启不丢）。
 
-        ``requested=True`` 表示**对方明确点单**（"发张别的表情包"）：这时两道闸都不生效。
-        真实事故：用户连说两遍「发张别的表情包」「发一张吧 求你了」，
-        她两次都只回文字，还说「我这就这点库存」「发了发了」——
-        闸门静默清空了 sticker 字段，模型不知道自己被拦，于是替拦截编了理由。
+        ``asked`` 决定这一轮怎么处置（见 :class:`StickerAsk`）：
 
-        闸门只拒绝、不替换：表情是"这句话的情绪"，随便换一张等于发错情绪，
-        宁可不发。
+        * ``ORDER`` / ``COMPLAINT``：**必须真的发出去**。模型挑到被排掉的编号
+          （或干脆没挑）时换成 :func:`least_recently_used` 那张，并记
+          ``reply.sticker_substituted``。真实事故：用户连说两遍「发张别的表情包」
+          「发一张吧 求你了」，她两次都只回文字，还说「我这就这点库存」
+          「发了发了」——闸门静默清空 sticker，模型不知道自己被拦，于是替拦截编了理由。
+        * ``NONE``：照旧只拒绝、不替换——那一次的表情是"这句话的情绪"，
+          随便换一张等于发错情绪，宁可不发；但**要留痕**（``reply.sticker_dropped``），
+          否则"这次为什么没表情"永远查不到。
         """
+        config = self._config
+        catalog = tuple(md5 for md5, _label in config.sticker_catalog)
+        if not catalog:
+            return ""
+        if uses is None:
+            uses = await self._recent_sticker_uses(conversation_id)
+        if blocked is None:
+            blocked = self._blocked_stickers(uses, asked=asked)
         md5 = self._catalog_match(value)
-        if not md5 or requested:
-            return md5
-        gap = self._config.sticker_min_reply_gap
+
+        if asked is not StickerAsk.NONE:
+            if md5 and md5 not in blocked:
+                return md5
+            substitute = least_recently_used(catalog, uses, exclude=blocked) or (
+                least_recently_used(catalog, uses)
+            )
+            if substitute:
+                _log.info(
+                    "reply.sticker_substituted",
+                    conversation_id=conversation_id,
+                    asked=str(asked),
+                    picked=md5,
+                    replaced_with=substitute,
+                )
+            return substitute
+
+        if not md5:
+            return ""
+        gap = config.sticker_min_reply_gap
         if gap > 0:
             since = self._replies_since_sticker.get(conversation_id, gap)
             if since < gap:
+                _log.info(
+                    "reply.sticker_dropped",
+                    conversation_id=conversation_id,
+                    md5=md5,
+                    reason="min_reply_gap",
+                )
                 return ""
-        uses = await self._recent_sticker_uses(conversation_id)
-        if not admits(uses, md5=md5, now=self._clock.now(), rule=self._sticker_rule):
+        if md5 in blocked:
+            _log.info(
+                "reply.sticker_dropped",
+                conversation_id=conversation_id,
+                md5=md5,
+                reason="same_sticker_frequency",
+            )
             return ""
         return md5
+
+    def _blocked_stickers(
+        self, uses: tuple[StickerUse, ...], *, asked: StickerAsk
+    ) -> frozenset[str]:
+        """现在挑不到的编号：过不了同张频次闸的，外加（被嫌重复时）刚发那张。
+
+        被嫌重复必须**排除上一张**：隔了 6 分钟（超过 5 分钟闸）再发同一张，
+        闸门是放行的，但用户刚说过"这张你发太多了"。
+        """
+        catalog = tuple(md5 for md5, _label in self._config.sticker_catalog)
+        if not catalog:
+            return frozenset()
+        exclude: set[str] = set()
+        if asked is StickerAsk.COMPLAINT and uses:
+            exclude.add(max(uses, key=lambda item: item.at).md5)
+        return blocked_ids(
+            uses,
+            catalog=catalog,
+            now=self._clock.now(),
+            rule=self._sticker_rule,
+            exclude=exclude,
+        )
 
     async def _recent_sticker_uses(self, conversation_id: str) -> tuple[StickerUse, ...]:
         """最近 24 小时这个会话发过哪些表情。
@@ -525,25 +613,34 @@ class ReplyGenerator:
         self._replies_since_quote[conversation_id] = 0 if admitted else since + 1
         return admitted
 
-    def _recent_sticker_labels(self, conversation_id: str) -> tuple[str, ...]:
+    def _sticker_labels(self, uses: tuple[StickerUse, ...]) -> tuple[str, ...]:
         """最近用过的表情**描述**（不是 id）：提示词里只给 id 等于没告知。
 
-        数据源是进程内缓存（同一张的持久判断走 ``Port`` 查 outbox）。
+        数据源与频次闸是同一份（``Port`` 查 outbox），不再是进程内缓存——
+        旧实现提示词看内存、闸门查 outbox，两边的"最近"不一致：提示词以为
+        这张没用过，闸门却把它拦了，于是模型对着一个"看起来可选"的目录被静默丢弃。
         提示词的用途只有一个——**让它知道哪些刚用过、最好换一张**；
         精确次数由代码闸负责，不指望模型自觉。
         """
-        uses = self._sticker_uses.get(conversation_id) or []
         if not uses:
             return ()
         labels = {md5: label for md5, label in self._config.sticker_catalog}
         picked: list[str] = []
-        for use in reversed(uses):
+        for use in sorted(uses, key=lambda item: item.at, reverse=True):
             label = labels.get(use.md5, "")
             if label and label not in picked:
                 picked.append(label)
         return tuple(picked[:3])
 
-    def _instruction(self, command: GenerateReplyCommand, *, max_chars: int) -> str:
+    def _instruction(
+        self,
+        command: GenerateReplyCommand,
+        *,
+        max_chars: int,
+        sticker_asked: StickerAsk = StickerAsk.NONE,
+        sticker_blocked: frozenset[str] = frozenset(),
+        sticker_uses: tuple[StickerUse, ...] = (),
+    ) -> str:
         body = (command.message_text or "").strip()
         who = command.addressed_to.strip()
         size = command.batch_size
@@ -668,31 +765,56 @@ class ReplyGenerator:
         if self._config.sticker_catalog:
             lines.append(
                 self._sticker_instruction(
-                    self._recent_sticker_labels(command.conversation_id),
-                    requested=is_sticker_request(command.message_text),
+                    self._sticker_labels(sticker_uses),
+                    asked=sticker_asked,
+                    blocked=sticker_blocked,
                 )
             )
         return "\n".join(lines)
 
     def _sticker_instruction(
-        self, recent_labels: tuple[str, ...] = (), *, requested: bool = False
+        self,
+        recent_labels: tuple[str, ...] = (),
+        *,
+        asked: StickerAsk = StickerAsk.NONE,
+        blocked: frozenset[str] = frozenset(),
     ) -> str:
         """表情目录。**写成约束不是可能性**（"可以配"实测等于不会用）。
 
         目录里只给短 id 与描述：完整 md5 是噪音，模型只需要"挑哪个"。
+        **冷却中的编号直接不出现在候选里**——让模型挑一个注定被丢弃的编号，
+        它只会替这次拦截编个理由。
         """
+        catalog = self._config.sticker_catalog
+        eligible = [(md5, label) for md5, label in catalog if md5 not in blocked]
         options = "；".join(
-            f"{md5[:8]}＝{label or '（没描述）'}" for md5, label in self._config.sticker_catalog
+            f"{md5[:8]}＝{label or '（没描述）'}" for md5, label in (eligible or list(catalog))
         )
-        if requested:
-            # 对方点名要表情：这时必须真的配一张，而且允许用今天用过的。
+        if not eligible and asked is StickerAsk.NONE:
+            # 目录里的全在冷却：这一轮根本给不出候选，就别问它挑哪一个。
+            return (
+                "这一轮**不要**在 JSON 里挑表情：sticker 必须填空字符串"
+                "（你刚连着发过，再发就是重复）。"
+            )
+        if asked is StickerAsk.COMPLAINT:
+            # 对方在嫌重复。旧实现把这句话判成"点单"，反而放开了同张限制，
+            # 于是用户说「换一张 这张你发的太多了」之后 2 分钟又收到同一张。
+            return (
+                '**对方在嫌你的表情重复**。这一轮必须在 JSON 里把 "sticker" 填成下面'
+                "**另一个**编号——不能是刚才那张，也不能空着。"
+                f"现在能挑的：{options}。"
+                "**只许从这个列表里挑一个**；换掉之后照常接话，不要解释自己的表情库存，"
+                "也不许说自己发了而实际没配。"
+            )
+        if asked is StickerAsk.ORDER:
+            # 对方点名要表情：这时必须真的配一张。
             # 真实事故：用户连说两遍「发张别的表情包」，她两次都只回文字，
             # 还编了「我这就这点库存」「发了发了」——用户看到的是"它做不到"。
             return (
-                '**对方这一轮点名要表情**。在 JSON 里把 "sticker" 填一个目录里的编号，'
+                '**对方这一轮点名要表情**。在 JSON 里把 "sticker" 填一个下面目录里的编号，'
                 "**这一轮必须配**，不能空着，也不能只用文字打发。"
-                f"目录：{options}。"
-                "哪张都行——**包括你今天用过的**，不要再挑一张的话就换一个编号。"
+                f"现在能挑的：{options}。"
+                "**只许从这个列表里挑一个**。"
                 "**不要提自己有几个表情、能不能发图**：那是你手机上的事，不是跟他聊的话题。"
                 "也不许说自己发了而实际没配。"
             )
@@ -701,7 +823,7 @@ class ReplyGenerator:
             '在 JSON 里加一个 "sticker" 字段：当这一轮**情绪到位**时——真的想笑、想无语、'
             "想卖个萌、想表示「我懂了」，或者光靠文字说不清那个语气——就从下面的表情目录里"
             "挑**一个**填它的编号，**不要攒着不用**；其余情况填空字符串。"
-            f"目录：{options}。"
+            f"现在能挑的：{options}。"
             "**每三四条回复最多配一次**：你自己上一条如果已经配过表情，这一轮必须填空字符串。"
             f"{recent}"
             "**心情不对就别挑**：你正烦着、刚被冒犯，或者对方在说难过、生病、正经求助的事，"

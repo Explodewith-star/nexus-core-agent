@@ -667,26 +667,74 @@ def test_another_sticker_is_not_blocked_by_the_same_one() -> None:
     assert other is True
 
 
-async def test_explicit_request_bypasses_the_gate() -> None:
-    """**对方点单时不受频率限制**。
+async def test_order_replaces_a_sticker_that_is_still_cooling() -> None:
+    """**点单轮次必须发出去，但不能还是那一张**。
 
-    真实事故（2026-11-12）：用户连说两遍「发张别的表情包」「发一张吧 求你了」，
-    她两次都只回文字，还说「我这就这点库存」「发了发了」——
-    闸门静默清空了 sticker 字段，模型不知道自己被拦，替拦截编了个理由。
+    真实事故（2026-11-20）：用户说「换一张 这张你发的太多了」，2 分钟后又收到
+    同一张。根因是点单分支整体跳过了同张闸——用户要的是"别的"，系统却因为
+    "被点单"放行了同一张。现在点单轮次从冷却之外的挑一张最久没用过的。
     """
     llm = FakeLlm(_sticker_reply(STICKER_MD5))
     clock = MutableClock()
     generator_instance = gated_generator(llm, clock)
 
-    await generator_instance.generate(command())
+    first = await generator_instance.generate(command())
     clock.advance(seconds=30)
-    requested = await generator_instance.generate(command(text="发张别的表情包吧"))
+    ordered = await generator_instance.generate(command(text="发张别的表情包吧"))
 
-    assert isinstance(requested, Ok) and requested.value.sticker == STICKER_MD5
+    assert isinstance(first, Ok) and first.value.sticker == STICKER_MD5
+    assert isinstance(ordered, Ok)
+    assert ordered.value.sticker == "1" * 32
+
+
+async def test_complaint_never_repeats_even_after_the_min_gap() -> None:
+    """隔了 6 分钟（闸本身已放行）也不能再发同一张：对方刚说"这张你发的太多了"。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    clock = MutableClock()
+    generator_instance = gated_generator(llm, clock)
+
+    await generator_instance.generate(command())
+    clock.advance(minutes=6)
+    complained = await generator_instance.generate(command(text="换一张 这张你发的太多了"))
+
+    assert isinstance(complained, Ok)
+    assert complained.value.sticker == "1" * 32
+
+
+async def test_prompt_hides_the_sticker_that_is_still_cooling() -> None:
+    """不可用的编号不能出现在候选里。
+
+    让模型挑一个注定被丢掉的值，它只会替这次拦截编个理由
+    （实测："我这就这点库存"「发了发了」）。
+    """
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = gated_generator(llm)
+
+    await generator_instance.generate(command())
+    await generator_instance.generate(command())
+
+    prompt = llm.requests[1].messages[-1].content
+    assert STICKER_MD5[:8] not in prompt
+    assert ("1" * 32)[:8] in prompt
+
+
+async def test_everything_cooling_turns_the_sticker_slot_off() -> None:
+    """目录全在冷却时干脆不问它挑：提示词说"必须填空"，闸门也真的返回空。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    clock = MutableClock()
+    generator_instance = gated_generator(llm, clock)
+
+    await generator_instance.generate(command())
+    await generator_instance.generate(command(text="再发一张吧"))
+    silent = await generator_instance.generate(command())
+
+    prompt = llm.requests[2].messages[-1].content
+    assert "sticker 必须填空字符串" in prompt
+    assert isinstance(silent, Ok) and silent.value.sticker == ""
 
 
 async def test_requested_prompt_demands_a_sticker_and_forbids_inventory_talk() -> None:
-    """点单轮次的提示词：必须配、可以用今天用过的、不许提自己有几个表情。"""
+    """点单轮次的提示词：必须配、只从可用的里挑、不许提自己有几个表情。"""
     llm = FakeLlm(_sticker_reply(STICKER_MD5))
     generator_instance = gated_generator(llm)
 
