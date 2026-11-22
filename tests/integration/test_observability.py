@@ -21,7 +21,11 @@ from nexus.shared.infra.db import create_engine, create_session_factory
 
 pytestmark = pytest.mark.integration
 
-NOW = datetime(2026, 10, 31, 22, 0, tzinfo=UTC)
+#: 用「现在」而不是写死的日期：本文件测的都是**时间窗**（7 天 / 24 小时），
+#: 写死日期会在窗口滑过去之后自动失效——2026-11 实测两条 ``stats`` 用例因此
+#: 静默变红（写死的 2026-10-31 已经落在 7 天窗口之外），而失败信息只显示
+#: ``assert []``，完全看不出是日期造成的。
+NOW = datetime.now(UTC).replace(microsecond=0)
 TENANT = "t1"
 CONVERSATION = "conv-observability"
 MESSAGE_ID = f"{CONVERSATION}:1"
@@ -198,3 +202,115 @@ async def test_stats_only_counts_the_requested_window(factory) -> None:  # type:
     stats = await ObservabilityService(session_factory=factory).stats(tenant_id=TENANT, days=7)
 
     assert all(item["cost_micro_usd"] < 9999 for item in stats["by_reason_code"])
+
+
+# ---------------------------------------------------------------- reply_health
+#
+# 2026-11-20 的事故复盘没有能直接回答"她是不是在补几分钟前的消息"的数字，
+# 只能手工 join 四张表。这组用例守的就是那三个口径本身。
+
+
+async def _insert_late_decision(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    suffix: str,
+    lag_seconds: int,
+    reason: str = "no_signal",
+) -> str:
+    message_id = f"{CONVERSATION}:{suffix}"
+    async with factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO messages (message_id, conversation_id, channel_sequence, "
+                "sender_channel_user_id, content, occurred_at) "
+                "VALUES (:m, :c, 1, 'wxid_x', '{\"parts\": []}'::jsonb, :o)"
+            ),
+            {"m": message_id, "c": CONVERSATION, "o": NOW - timedelta(seconds=lag_seconds)},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO chat_actions (tenant_id, conversation_id, kind, occurred_at, "
+                "target_message_id, reason_code, cost_micro_usd) VALUES "
+                "(:t, :c, 'no_reply', :o, :m, :r, 0)"
+            ),
+            {"t": TENANT, "c": CONVERSATION, "m": message_id, "o": NOW, "r": reason},
+        )
+        await session.commit()
+    return message_id
+
+
+async def test_reply_health_measures_decision_lag(factory) -> None:  # type: ignore[no-untyped-def]
+    """延迟必须按「消息时间 → 决策时间」算，而不是按任务完成时间。"""
+    await _insert_late_decision(factory, suffix="late", lag_seconds=600)
+
+    health = await ObservabilityService(session_factory=factory).reply_health(
+        tenant_id=TENANT, hours=24, now=NOW
+    )
+
+    assert health["decision_lag_seconds"]["max"] >= 600
+    assert health["decisions"]["stale"] >= 1
+    assert health["decisions"]["stale_ratio"] > 0
+    assert any(item["reason_code"] == "no_signal" for item in health["by_reason_code"])
+
+
+async def test_reply_health_ignores_merged_members(factory) -> None:  # type: ignore[no-untyped-def]
+    """合并成员与批尾同时决策；把它们算进分布会掩盖真正的陈旧比例。"""
+    await _insert_late_decision(
+        factory,
+        suffix="merged",
+        lag_seconds=6_000,
+        reason=f"merged_into:{CONVERSATION}:tail",
+    )
+
+    health = await ObservabilityService(session_factory=factory).reply_health(
+        tenant_id=TENANT, hours=24, now=NOW
+    )
+
+    assert health["decision_lag_seconds"]["max"] < 6_000
+    assert all(
+        not item["reason_code"].startswith("merged_into:") for item in health["by_reason_code"]
+    )
+
+
+async def test_reply_health_counts_sticker_repeats(factory) -> None:  # type: ignore[no-untyped-def]
+    """同一张 1 小时内第 3 次、或间隔不足 5 分钟，都必须被数出来。
+
+    这是"闸门到底有没有生效"的证据：事故当天同一张发了 3 次、间隔 2 分钟，
+    而库里没有任何一处能直接看出来。
+    """
+    repeated = "sticker:" + "a" * 32
+    other = "sticker:" + "b" * 32
+    async with factory() as session:
+        for ref, offset in (
+            (repeated, 600),
+            (repeated, 480),
+            (repeated, 240),
+            (other, 120),
+        ):
+            await session.execute(
+                text(
+                    "INSERT INTO outbox (aggregate_type, aggregate_id, event_type, payload, "
+                    "created_at) VALUES ('conversation', :c, 'response.ready', "
+                    "CAST(:p AS jsonb), :o)"
+                ),
+                {
+                    "c": CONVERSATION,
+                    "o": NOW - timedelta(seconds=offset),
+                    "p": (
+                        '{"action": "reply", "content_parts": [{"type": "text", "text": "x"},'
+                        '{"type": "image", "media_ref": "' + ref + '"}]}'
+                    ),
+                },
+            )
+        await session.commit()
+
+    health = await ObservabilityService(session_factory=factory).reply_health(
+        tenant_id=TENANT, hours=24, now=NOW
+    )
+    sticker = health["sticker"]
+
+    assert sticker["uses"] == 4
+    # 第三次（offset 240）时前 1 小时内有 2 次 → 违反"同一张 1 小时 ≤2 次"。
+    assert sticker["over_same_per_hour"] >= 1
+    # 第二次（offset 480 vs 600）间隔 120 秒 < 5 分钟。
+    assert sticker["under_min_gap"] >= 1

@@ -382,6 +382,203 @@ class ObservabilityService:
 
         return {"tenant_id": tenant_id, "pools": pools}
 
+    async def reply_health(
+        self,
+        *,
+        tenant_id: str,
+        hours: int = 24,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """回复链路健康度：**决策有多迟**、**回的是不是旧消息**、**表情有没有重复**。
+
+        **只读，不参与任何决策。** 存在的理由是 2026-11-20 那场事故没有留下
+        任何能直接回答这三个问题的数字：日志里只有一行行"已发送"，要判断
+        "她是不是在补几分钟前的消息"必须手工 join 四张表。
+
+        三个口径（都由 ``chat_actions`` / ``outbox`` 这一唯一事实来源算出）：
+
+        * **决策延迟** = ``chat_actions.occurred_at - messages.occurred_at``。
+          用它而不是任务表的 ``finished_at``：后者含工期内无数次重试，
+          且只覆盖走任务链路的路径。
+        * **陈旧比例** = 延迟超过 ``stale_threshold_seconds`` 的决策占比。
+          有人在 3 分钟后才得到回复，观感上和"没回"没差别。
+        * **表情重复** = 同一会话内、同一 md5 在 1 小时内出现第 3 次，
+          或与上一次间隔不足 5 分钟。这两条正是 ``sticker_policy.admits``
+          的判据，所以它同时是"闸门有没有生效"的证据。
+
+        排除 ``merged_into:`` 行：那些消息与批尾同时决策，计入会让分布偏斜。
+
+        ``now`` 可注入（默认取系统时钟）：回放某一天的故障、以及集成测试里
+        固定时刻造数，都需要"不读时钟"的入口。
+        """
+        since = (now or datetime.now(UTC)) - timedelta(hours=max(1, hours))
+        stale_threshold = 120
+        async with self.session_factory() as session:
+            lag = (
+                await session.execute(
+                    text("""
+                    WITH decided AS (
+                        SELECT a.conversation_id,
+                               EXTRACT(
+                                   EPOCH FROM (a.occurred_at - m.occurred_at)
+                               ) AS lag_seconds
+                        FROM chat_actions a
+                        JOIN messages m
+                          ON m.message_id = a.target_message_id
+                         AND m.conversation_id = a.conversation_id
+                        WHERE a.tenant_id = :t
+                          AND a.occurred_at >= :since
+                          AND left(a.reason_code, 12) <> 'merged_into:'
+                    )
+                    SELECT count(*) AS decided,
+                           COALESCE(
+                               percentile_cont(0.5) WITHIN GROUP (ORDER BY lag_seconds), 0
+                           ) AS p50,
+                           COALESCE(
+                               percentile_cont(0.95) WITHIN GROUP (ORDER BY lag_seconds), 0
+                           ) AS p95,
+                           COALESCE(
+                               percentile_cont(0.99) WITHIN GROUP (ORDER BY lag_seconds), 0
+                           ) AS p99,
+                           COALESCE(max(lag_seconds), 0) AS max_lag,
+                           count(*) FILTER (WHERE lag_seconds > :stale) AS stale
+                    FROM decided
+                    """),
+                    {"t": tenant_id, "since": since, "stale": stale_threshold},
+                )
+            ).one()
+
+            reasons = (
+                await session.execute(
+                    text(
+                        "SELECT reason_code, count(*) AS decisions "
+                        "FROM chat_actions "
+                        "WHERE tenant_id = :t AND occurred_at >= :since "
+                        "AND left(reason_code, 12) <> 'merged_into:' "
+                        "GROUP BY reason_code ORDER BY decisions DESC"
+                    ),
+                    {"t": tenant_id, "since": since},
+                )
+            ).all()
+
+            slowest = (
+                await session.execute(
+                    text("""
+                    WITH decided AS (
+                        SELECT a.conversation_id,
+                               EXTRACT(
+                                   EPOCH FROM (a.occurred_at - m.occurred_at)
+                               ) AS lag_seconds
+                        FROM chat_actions a
+                        JOIN messages m
+                          ON m.message_id = a.target_message_id
+                         AND m.conversation_id = a.conversation_id
+                        WHERE a.tenant_id = :t
+                          AND a.occurred_at >= :since
+                          AND left(a.reason_code, 12) <> 'merged_into:'
+                    )
+                    SELECT d.conversation_id, c.kind,
+                           count(*) AS decisions,
+                           COALESCE(
+                               percentile_cont(0.95) WITHIN GROUP (ORDER BY d.lag_seconds), 0
+                           ) AS p95_seconds
+                    FROM decided d
+                    JOIN conversations c ON c.conversation_id = d.conversation_id
+                    GROUP BY d.conversation_id, c.kind
+                    HAVING count(*) >= 5
+                    ORDER BY p95_seconds DESC
+                    LIMIT 5
+                    """),
+                    {"t": tenant_id, "since": since},
+                )
+            ).all()
+
+            sticker = (
+                await session.execute(
+                    text("""
+                    WITH uses AS (
+                        SELECT o.aggregate_id AS conversation_id,
+                               o.created_at,
+                               part ->> 'media_ref' AS media_ref
+                        FROM outbox o
+                        JOIN conversations c
+                          ON c.conversation_id = o.aggregate_id
+                         AND c.tenant_id = :t
+                        CROSS JOIN LATERAL jsonb_array_elements(
+                            CASE
+                                WHEN jsonb_typeof(o.payload -> 'content_parts') = 'array'
+                                THEN o.payload -> 'content_parts'
+                                ELSE '[]'::jsonb
+                            END
+                        ) AS part
+                        WHERE o.event_type = 'response.ready'
+                          AND o.created_at >= :since
+                          AND part ->> 'media_ref' LIKE 'sticker:%'
+                    ), marked AS (
+                        SELECT u.conversation_id, u.media_ref, u.created_at,
+                               (
+                                   SELECT count(*) FROM uses p
+                                   WHERE p.conversation_id = u.conversation_id
+                                     AND p.media_ref = u.media_ref
+                                     AND p.created_at < u.created_at
+                                     AND p.created_at > u.created_at - INTERVAL '1 hour'
+                               ) AS prior_in_hour,
+                               (
+                                   SELECT EXTRACT(EPOCH FROM u.created_at - max(p.created_at))
+                                   FROM uses p
+                                   WHERE p.conversation_id = u.conversation_id
+                                     AND p.media_ref = u.media_ref
+                                     AND p.created_at < u.created_at
+                               ) AS gap_seconds
+                        FROM uses u
+                    )
+                    SELECT count(*) AS uses,
+                           count(*) FILTER (WHERE prior_in_hour >= 2) AS over_same_per_hour,
+                           count(*) FILTER (
+                               WHERE gap_seconds IS NOT NULL AND gap_seconds < 300
+                           ) AS under_min_gap
+                    FROM marked
+                    """),
+                    {"t": tenant_id, "since": since},
+                )
+            ).one()
+
+        decided = int(lag.decided)
+        stale = int(lag.stale)
+        return {
+            "tenant_id": tenant_id,
+            "window_hours": max(1, hours),
+            "stale_threshold_seconds": stale_threshold,
+            "decisions": {
+                "total": decided,
+                "stale": stale,
+                "stale_ratio": (stale / decided) if decided else 0.0,
+            },
+            "decision_lag_seconds": {
+                "p50": float(lag.p50),
+                "p95": float(lag.p95),
+                "p99": float(lag.p99),
+                "max": float(lag.max_lag),
+            },
+            "by_reason_code": [
+                {"reason_code": row.reason_code, "decisions": int(row.decisions)} for row in reasons
+            ],
+            "slowest_conversations": [
+                {
+                    "conversation_id": row.conversation_id,
+                    "kind": row.kind,
+                    "decisions": int(row.decisions),
+                    "p95_seconds": float(row.p95_seconds),
+                }
+                for row in slowest
+            ],
+            "sticker": {
+                "uses": int(sticker.uses),
+                "over_same_per_hour": int(sticker.over_same_per_hour),
+                "under_min_gap": int(sticker.under_min_gap),
+            },
+        }
+
     async def trace(self, *, message_id: str) -> dict[str, Any]:
         """按消息 ID 还原端到端：事件 → 消息 → 决策 → 投递。
 
@@ -583,6 +780,13 @@ def build_router(service: ObservabilityService) -> APIRouter:
     @router.get("/tasks/backlog")
     async def task_backlog(tenant_id: str = Query(min_length=1)) -> dict[str, Any]:
         return await service.task_backlog(tenant_id=tenant_id)
+
+    @router.get("/replies/health")
+    async def reply_health(
+        tenant_id: str = Query(min_length=1),
+        hours: int = Query(default=24, ge=1, le=168),
+    ) -> dict[str, Any]:
+        return await service.reply_health(tenant_id=tenant_id, hours=hours)
 
     @router.get("/trace/{message_id}")
     async def trace(message_id: str) -> dict[str, Any]:
