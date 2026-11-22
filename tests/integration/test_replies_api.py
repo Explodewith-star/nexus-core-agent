@@ -56,6 +56,16 @@ class BrokenLlm:
         raise LlmCallError("未配置", retryable=False)
 
 
+def _auth_headers(container: object) -> dict[str, str]:
+    """本地 `.env` 配了内部令牌时，`/internal/*` 一律要求 Bearer。
+
+    不带的话失败信息只有 `assert 401 == 200`，与"鉴权"这件事毫无关联——
+    2026-11-22 实测因此积了 14 条假红。
+    """
+    token = getattr(getattr(container, "settings", None), "internal_api_token", "") or ""
+    return {"authorization": f"Bearer {token}"} if token else {}
+
+
 @pytest.fixture
 async def make_client():  # type: ignore[no-untyped-def]
     """按需构造 app；返回 (client, session_factory, llm)。"""
@@ -78,7 +88,11 @@ async def make_client():  # type: ignore[no-untyped-def]
             )
             await s.commit()
         transport = httpx.ASGITransport(app=create_app(container))
-        client = httpx.AsyncClient(transport=transport, base_url="http://test")
+        # ????????????`.env` ????? `/internal/*` ???? Bearer?
+        # ?????? `assert 401 == 200`?????????????2026-11-22 ????
+        client = httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers=_auth_headers(container)
+        )
         disposables.append(client)
         return client, container.session_factory, container.llm
 

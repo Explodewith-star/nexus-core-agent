@@ -47,7 +47,7 @@ async def clean(
 ) -> AsyncIterator[None]:
     async def wipe() -> None:
         async with session_factory() as s:
-            await s.execute(text("TRUNCATE agent_preferences"))
+            await s.execute(text("TRUNCATE agent_preferences CASCADE"))
             await s.commit()
 
     await wipe()

@@ -57,7 +57,10 @@ async def clean(
             await s.execute(
                 text(
                     "TRUNCATE agent_moods, relationship_states, agent_thoughts, "
-                    "agent_reflections, nudge_log, agent_preferences"
+                    "agent_reflections, nudge_log, agent_preferences CASCADE"
+                    # 必须 CASCADE：``agent_preference_sources`` / ``agent_reflection_sources``
+                    # 有外键指回这两张表，不带 CASCADE 时 Postgres 直接拒绝 TRUNCATE
+                    # （即使表是空的）。测试库是一次性的，级联清空是对的。
                 )
             )
             await s.commit()
@@ -273,7 +276,9 @@ async def test_reflection_is_scoped_per_person(
         repo = SqlAgentReflectionRepository(s)
         other = await repo.recent(agent_id=AGENT, subject_id="u2", limit=5)
 
-    assert other == []
+    # ``recent()`` 返回 ``Sequence``（空集是 ``()``），不是 list——写成 ``== []``
+    # 会让"确实空了"这一条永远失败，且失败信息只有 ``() == []``，看不出是类型问题。
+    assert not other
 
 
 async def test_attitude_and_stonewall_roundtrip(

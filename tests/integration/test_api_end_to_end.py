@@ -30,6 +30,16 @@ class FixedClock:
         return NOW
 
 
+def _auth_headers(container: object) -> dict[str, str]:
+    """本地 `.env` 配了内部令牌时，`/internal/*` 一律要求 Bearer。
+
+    不带的话失败信息只有 `assert 401 == 200`，与"鉴权"这件事毫无关联——
+    2026-11-22 实测因此积了 14 条假红。
+    """
+    token = getattr(getattr(container, "settings", None), "internal_api_token", "") or ""
+    return {"authorization": f"Bearer {token}"} if token else {}
+
+
 @pytest.fixture
 async def client():  # type: ignore[no-untyped-def]
     """构造一个指向真实数据库、但使用独立 session 的 app。"""
@@ -44,7 +54,9 @@ async def client():  # type: ignore[no-untyped-def]
     app = create_app(container)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers=_auth_headers(container)
+    ) as c:
         yield c, container.session_factory
 
     await engine.dispose()
