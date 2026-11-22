@@ -1249,6 +1249,104 @@ async def test_creator_role_never_binds_a_different_sender_by_text() -> None:
     assert "doc:verified-app-developer" not in llm.requests[0].messages[1].content
 
 
+# --------------------------------------------- 地址识别：一条义务只授权一条后续
+#
+# 2026-11-20 事故：群聊 46 分钟里 21 条被判成 ``direct_question``。两个成因都在
+# "提权"这一步：① 没有校验时间方向；② 一条 @ 一路授权。
+
+
+async def test_followup_that_predates_the_question_is_not_promoted() -> None:
+    """提问之前发出的消息不能被它点亮——积压把决策推后时这是最常见的误判。"""
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState(
+        pending_questions=(PendingQuestion(message_id="q", channel_user_id="u1", asked_at=NOW),)
+    )
+    llm = FakeLlm(ok_reply())
+    earlier = replace(
+        group_chatter(),
+        message=IncomingMessage(
+            message_id="m0",
+            sender_channel_user_id="u1",
+            occurred_at=NOW - timedelta(seconds=30),
+            channel_sequence=0,
+        ),
+        signal=ParticipationSignal(
+            message_id="m0",
+            occurred_at=NOW - timedelta(seconds=30),
+            sender_id="u1",
+            text="这批先不动",
+            interest_score=0.1,
+        ),
+        conversation_segments_enabled=True,
+    )
+
+    result = value_of(await handler(uow, llm).handle(earlier))
+
+    assert not result.sendable
+    assert not llm.requests, "没被提权 = 走普通判定 = 不调模型"
+    assert uow.actions.rows[-1].reason_code != "direct_question"
+
+
+async def test_second_followup_is_not_promoted_after_the_first_consumes_the_obligation() -> None:
+    """用掉之后不再授权：对方接着说第二句要回到普通判定。
+
+    第一次提权后这一轮**没发出去**（证据门禁 / 预算 / 模型判沉默），所以
+    ``_advance`` 不会跑——"用掉"这件事必须单独落库，否则同一条 @ 会继续
+    授权后面每一句话。
+    """
+    uow = FakeUnitOfWork()
+    uow.states.rows["conv-1"] = ConversationState(
+        pending_questions=(PendingQuestion(message_id="q", channel_user_id="u1", asked_at=NOW),)
+    )
+    llm = FakeLlm(json.dumps({"should_send": False, "reason": "no"}))
+    first = replace(
+        group_chatter(),
+        message=IncomingMessage(
+            message_id="f1",
+            sender_channel_user_id="u1",
+            occurred_at=NOW + timedelta(seconds=1),
+            channel_sequence=1,
+        ),
+        signal=ParticipationSignal(
+            message_id="f1",
+            occurred_at=NOW + timedelta(seconds=1),
+            sender_id="u1",
+            text="接着刚才那句",
+            interest_score=0.1,
+        ),
+        conversation_segments_enabled=True,
+    )
+
+    value_of(await handler(uow, llm).handle(first))
+
+    state = uow.states.rows["conv-1"]
+    assert state.pending_questions[0].consumed_by == "f1", "提权轮次必须把义务用掉并落库"
+
+    second = replace(
+        first,
+        message=IncomingMessage(
+            message_id="f2",
+            sender_channel_user_id="u1",
+            occurred_at=NOW + timedelta(seconds=2),
+            channel_sequence=2,
+        ),
+        signal=ParticipationSignal(
+            message_id="f2",
+            occurred_at=NOW + timedelta(seconds=2),
+            sender_id="u1",
+            text="再补一句",
+            interest_score=0.1,
+        ),
+    )
+    llm.requests.clear()
+
+    result = value_of(await handler(uow, llm).handle(second))
+
+    assert not result.sendable
+    assert not llm.requests
+    assert uow.actions.rows[-1].reason_code != "direct_question"
+
+
 def value_of(result: object) -> ProduceResponseResult:
     assert isinstance(result, Ok), f"期望 Ok，实际 {result!r}"
     return cast(ProduceResponseResult, result.value)

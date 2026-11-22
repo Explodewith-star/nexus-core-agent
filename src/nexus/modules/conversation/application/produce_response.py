@@ -67,7 +67,6 @@ from nexus.modules.conversation.domain.output_policy import (
     DisclosureScope,
 )
 from nexus.modules.conversation.domain.participation import (
-    CONTINUATION_WINDOW,
     GroupControl,
     ParticipationDecision,
     ParticipationReason,
@@ -81,8 +80,10 @@ from nexus.modules.conversation.domain.social import SocialScope, developer_cont
 from nexus.modules.conversation.domain.tasks import TaskLease, TaskSpec, TaskState
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.world_state import (
+    DIRECTED_FOLLOWUP_WINDOW,
     AgentActed,
     ConversationState,
+    ObligationConsumed,
     active_pending_questions,
     reduce,
 )
@@ -480,11 +481,15 @@ class ProduceResponseHandler:
                 )
                 if not command.group_controls_enabled:
                     state = replace(state, group_paused_until=None)
+                # ``at`` 用**这条消息自己的时间**，不是决策时间：积压把决策推到
+                # 5~9 分钟之后时，用决策时间会把"提问之前发出的消息"也算作在回答她
+                # ——2026-11-20 实测 21 条 ``direct_question`` 就是这么来的。
+                promoted_question = None
                 pending_questions = active_pending_questions(
                     state,
                     channel_user_id=command.message.sender_channel_user_id,
-                    now=now,
-                    window=CONTINUATION_WINDOW,
+                    at=command.message.occurred_at,
+                    window=DIRECTED_FOLLOWUP_WINDOW,
                 )
                 if (
                     command.conversation_segments_enabled
@@ -505,6 +510,7 @@ class ProduceResponseHandler:
                         command,
                         signal=replace(command.signal, addressed_to_agent=True),
                     )
+                    promoted_question = pending_questions[0]
                 social = None
                 if self._social_enabled and self._agent_channel_user_id:
                     social = await uow.social.context(
@@ -664,8 +670,25 @@ class ProduceResponseHandler:
                 sendable = reply.sendable and not shadowed
                 await _fence_tasks(uow, command, self._clock.now())
 
+                if promoted_question is not None:
+                    # **用掉**与**已回答**是两件事：这一轮即使最后没发出去
+                    # （门禁拦下 / 预算不够 / 模型判沉默），同一条 @ 也不该再
+                    # 授权后面每一句话。2026-11-20 实测 21 条 ``direct_question``
+                    # 就是"一条 @ 一路授权"造成的。
+                    state = reduce(
+                        state,
+                        ObligationConsumed(
+                            question_message_id=promoted_question.message_id,
+                            by_message_id=command.message.message_id,
+                        ),
+                    )
+
                 if sendable:
                     await _advance(uow, command, state, budget, reply, now)
+                elif promoted_question is not None:
+                    # 没发出去也要落一次状态：``_advance`` 只在发送时调用，
+                    # 不写的话"用掉"这件事下一轮就不存在了。
+                    await uow.states.save(command.conversation_id, state)
 
                 await uow.actions.record(
                     tenant_id=command.tenant_id,
@@ -1263,15 +1286,14 @@ async def _advance(
         and not command.signal.nudged
         and not command.forced_reply
     ):
+        # 这里要的是"这条回复实际答掉了哪些提问"，所以直接看原表而不是
+        # ``active_pending_questions``——后者已经按"是否被用掉"过滤，
+        # 用它会让被用掉的义务永远留在状态里（虽然已失效，但会占上限）。
         answered_message_ids.update(
             question.message_id
-            for question in active_pending_questions(
-                state,
-                channel_user_id=command.message.sender_channel_user_id,
-                now=now,
-                window=CONTINUATION_WINDOW,
-            )
-            if question.asked_at <= command.message.occurred_at
+            for question in state.pending_questions
+            if question.channel_user_id == command.message.sender_channel_user_id
+            and question.asked_at <= command.message.occurred_at
         )
     updated = reduce(
         state,

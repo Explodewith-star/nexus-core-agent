@@ -25,16 +25,30 @@ from nexus.shared.domain.errors import InvalidValueError
 MAX_PENDING_QUESTIONS = 20
 MAX_SEEN_MESSAGE_IDS = 64
 TURN_OBLIGATION_WINDOW = timedelta(minutes=10)
+#: 一条"她在被直接提问"只授权**这么久之内**的后续消息算作"在跟她说话"。
+#:
+#: 与 ``TURN_OBLIGATION_WINDOW`` 分开是刻意的：那个管"这轮该谁说话"（判 pending
+#: 是否过期、清理旧条目），这个是**准入**——它决定一条群聊消息要不要被当成
+#: "对方在跟我说话"而必须回。混用就是 2026-11-20 那场事故的成因：决策延迟
+#: 被积压拉到 5~9 分钟后，10 分钟窗等于"她点过一次名，之后这 10 分钟里他说的
+#: 每句话都必须回"。
+DIRECTED_FOLLOWUP_WINDOW = timedelta(seconds=180)
 
 
 @dataclass(frozen=True, kw_only=True)
 class PendingQuestion(ValueObject):
-    """被直接提问、尚未被回答的问题。"""
+    """被直接提问、尚未被回答的问题。
+
+    ``consumed_by`` 是"**一条义务只授权一条后续**"的落点：它记下是哪条消息
+    用掉了这次"必回"资格。没有它，一条 @ 之后对方连着说的每一句都会被判成
+    ``direct_question``（2026-11-20 实测 21 条）。
+    """
 
     message_id: str
     channel_user_id: str
     asked_at: datetime
     text: str | None = None
+    consumed_by: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -105,6 +119,7 @@ class ConversationState(ValueObject):
                     "channel_user_id": question.channel_user_id,
                     "asked_at": question.asked_at.isoformat(),
                     "text": question.text,
+                    "consumed_by": question.consumed_by,
                 }
                 for question in self.pending_questions
             ],
@@ -152,6 +167,8 @@ class ConversationState(ValueObject):
                     channel_user_id=str(item["channel_user_id"]),
                     asked_at=datetime.fromisoformat(str(item["asked_at"])),
                     text=item.get("text"),
+                    # 旧状态里没有这个字段：缺省 None = 还没被用掉。
+                    consumed_by=item.get("consumed_by"),
                 )
                 for item in data.get("pending_questions", [])
             ),
@@ -169,17 +186,28 @@ def active_pending_questions(
     state: ConversationState,
     *,
     channel_user_id: str,
-    now: datetime,
+    at: datetime,
     window: timedelta = TURN_OBLIGATION_WINDOW,
 ) -> tuple[PendingQuestion, ...]:
-    """Return only this speaker's unanswered questions inside the bounded turn window."""
+    """这个人提出、**并且还没被用掉**的问题；``at`` 是候选消息/发言的时间。
+
+    **三个条件缺一不可**：
+
+    * 同一个发言人；
+    * ``asked_at <= at <= asked_at + window``——**时间方向必须校验**。只判
+      ``at - asked_at <= window`` 会让"提问之前发出的消息"也算作在回答她，
+      而 2026-11-20 实测正是这个方向错误把 21 条旧消息推成 ``direct_question``
+      （决策延迟 5~9 分钟，于是 09:28 的消息被 09:32 的 @ 点亮）；
+    * ``consumed_by is None``——一条义务只授权一条后续。
+    """
     if window < timedelta(0):
         raise InvalidValueError("pending question window 不能为负")
     return tuple(
         question
         for question in state.pending_questions
         if question.channel_user_id == channel_user_id
-        and timedelta(0) <= now - question.asked_at <= window
+        and question.consumed_by is None
+        and timedelta(0) <= at - question.asked_at <= window
     )
 
 
@@ -217,7 +245,21 @@ class AgentActed(ValueObject):
     answered_message_ids: tuple[str, ...] = ()
 
 
-type StateChange = MessageObserved | AgentQuestionAsked | AgentActed
+@dataclass(frozen=True, kw_only=True)
+class ObligationConsumed(ValueObject):
+    """一条"她该回答"的义务被某条后续消息用掉了。
+
+    与 ``AgentActed`` 分开是因为**用掉 ≠ 已经回答**：判成必回之后她还要生成、
+    还要打字，期间同一个人继续说就不该再被提升一次。把"用掉"记在这里，
+    即使这一轮最后没发出去（证据门禁拦下、预算不够），也不会让同一条 @
+    反复授权后面每一句话。
+    """
+
+    question_message_id: str
+    by_message_id: str
+
+
+type StateChange = MessageObserved | AgentQuestionAsked | AgentActed | ObligationConsumed
 
 
 # ---------------------------------------------------------------------- reducer
@@ -229,7 +271,24 @@ def reduce(state: ConversationState, change: StateChange) -> ConversationState:
         return _on_message(state, change)
     if isinstance(change, AgentQuestionAsked):
         return _on_agent_question(state, change)
+    if isinstance(change, ObligationConsumed):
+        return _on_obligation_consumed(state, change)
     return _on_agent_acted(state, change)
+
+
+def _on_obligation_consumed(
+    state: ConversationState, change: ObligationConsumed
+) -> ConversationState:
+    """把某条提问标记成"已被这条消息用掉"，之后不再授权其它消息。"""
+    pending = tuple(
+        replace(question, consumed_by=change.by_message_id)
+        if question.message_id == change.question_message_id and question.consumed_by is None
+        else question
+        for question in state.pending_questions
+    )
+    if pending == state.pending_questions:
+        return state
+    return replace(state, pending_questions=pending)
 
 
 def _on_message(state: ConversationState, change: MessageObserved) -> ConversationState:

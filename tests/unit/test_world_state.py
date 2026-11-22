@@ -10,6 +10,7 @@ from nexus.modules.conversation.domain.world_state import (
     AgentQuestionAsked,
     ConversationState,
     MessageObserved,
+    ObligationConsumed,
     PendingQuestion,
     StateChange,
     active_pending_questions,
@@ -123,7 +124,7 @@ def test_confirmed_agent_question_authorizes_one_bounded_same_speaker_reply() ->
     active = active_pending_questions(
         state,
         channel_user_id="u1",
-        now=asked_at + timedelta(seconds=1),
+        at=asked_at + timedelta(seconds=1),
         window=timedelta(minutes=10),
     )
     assert tuple(item.message_id for item in active) == ("agent-question",)
@@ -245,7 +246,7 @@ def test_active_pending_questions_are_bounded_by_speaker_and_age() -> None:
     active = active_pending_questions(
         state,
         channel_user_id="u1",
-        now=T0 + timedelta(minutes=10),
+        at=T0 + timedelta(minutes=10),
     )
 
     assert tuple(question.message_id for question in active) == ("current",)
@@ -278,3 +279,117 @@ def test_state_rejects_duplicate_pending_ids() -> None:
 
     with pytest.raises(InvalidValueError):
         ConversationState(pending_questions=(duplicate, duplicate))
+
+
+# ------------------------------------------------- 地址识别：一条义务只授权一条后续
+#
+# 2026-11-20 事故：群聊 46 分钟里 21 条消息被判成 ``direct_question``（必回），
+# 而其中大部分根本不是在对她说话。两个原因都在 ``active_pending_questions``：
+# ① 没校验时间方向——积压把决策推到 5~9 分钟后，09:28 发出的消息被 09:32 的 @ 点亮；
+# ② 一条 @ 一路授权——对方接着说了一句又一句，每句都被提升成必回。
+
+
+def test_question_does_not_authorize_messages_that_predate_it() -> None:
+    """提问**之前**发出的消息不能被它点亮。
+
+    这是"积压 + 旧消息"组合下最容易发生的一种误判：决策晚到 6 分钟，于是一条
+    6 分钟前的话被后来的 @ 判成"在回答她"。
+    """
+    asked_at = T0 + timedelta(minutes=5)
+    state = reduce(
+        EMPTY,
+        AgentQuestionAsked(message_id="agent-question", channel_user_id="u1", asked_at=asked_at),
+    )
+
+    before = active_pending_questions(
+        state,
+        channel_user_id="u1",
+        at=asked_at - timedelta(seconds=1),
+        window=timedelta(minutes=3),
+    )
+    at = active_pending_questions(
+        state,
+        channel_user_id="u1",
+        at=asked_at,
+        window=timedelta(minutes=3),
+    )
+
+    assert before == ()
+    assert tuple(item.message_id for item in at) == ("agent-question",)
+
+
+def test_question_stops_authorizing_after_the_followup_window() -> None:
+    """超过后续窗口就不再算"在跟她说话"——话题已经翻篇了。"""
+    asked_at = T0
+    state = reduce(
+        EMPTY,
+        AgentQuestionAsked(message_id="q", channel_user_id="u1", asked_at=asked_at),
+    )
+
+    assert active_pending_questions(
+        state,
+        channel_user_id="u1",
+        at=asked_at + timedelta(seconds=180),
+        window=timedelta(seconds=180),
+    )
+    assert not active_pending_questions(
+        state,
+        channel_user_id="u1",
+        at=asked_at + timedelta(seconds=181),
+        window=timedelta(seconds=180),
+    )
+
+
+def test_consumed_obligation_does_not_authorize_another_message() -> None:
+    """用掉之后不再授权：对方接着说的第二句要回到普通判定。"""
+    state = reduce(
+        EMPTY,
+        AgentQuestionAsked(message_id="q", channel_user_id="u1", asked_at=T0),
+    )
+    state = reduce(
+        state,
+        ObligationConsumed(question_message_id="q", by_message_id="follow-up-1"),
+    )
+
+    assert not active_pending_questions(
+        state,
+        channel_user_id="u1",
+        at=T0 + timedelta(seconds=10),
+        window=timedelta(minutes=3),
+    )
+    assert state.pending_questions[0].consumed_by == "follow-up-1"
+
+
+def test_consumption_is_idempotent_and_survives_round_trip() -> None:
+    """重复消费不改第一次的记号；``consumed_by`` 必须能序列化回去。"""
+    state = reduce(
+        EMPTY,
+        AgentQuestionAsked(message_id="q", channel_user_id="u1", asked_at=T0),
+    )
+    once = reduce(state, ObligationConsumed(question_message_id="q", by_message_id="m1"))
+    twice = reduce(
+        once,
+        ObligationConsumed(question_message_id="q", by_message_id="m2"),
+    )
+
+    assert twice == once
+    assert ConversationState.from_dict(twice.to_dict()) == twice
+
+
+def test_old_state_without_consumed_by_still_loads() -> None:
+    """库里已有的状态没有这个字段——反序列化必须当成"还没被用掉"。"""
+    legacy = {
+        "pending_questions": [
+            {
+                "message_id": "q",
+                "channel_user_id": "u1",
+                "asked_at": T0.isoformat(),
+                "text": "在吗",
+            }
+        ]
+    }
+
+    state = ConversationState.from_dict(legacy)
+
+    assert state.pending_questions[0].consumed_by is None
+    assert active_pending_questions(state, channel_user_id="u1", at=T0, window=timedelta(minutes=1))
