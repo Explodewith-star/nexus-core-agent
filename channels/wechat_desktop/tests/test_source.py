@@ -21,12 +21,15 @@ class FakeDb:
         messages: dict[str, list[dict[str, Any]]],
         *,
         self_info: dict[str, Any] | None = None,
+        nicknames: dict[str, str] | None = None,
     ) -> None:
         self.wxid = "wxid_bot"
         self._sessions = sessions
         self._messages = messages
         self._self_info = self_info or {}
+        self._nicknames = nicknames or {}
         self.message_queries: list[str] = []
+        self.nickname_queries: list[str] = []
 
     def get_sessions(self, limit: int = 60) -> list[dict[str, Any]]:
         return self._sessions[:limit]
@@ -37,6 +40,10 @@ class FakeDb:
 
     def get_self_info(self) -> dict[str, Any]:
         return self._self_info
+
+    def get_nickname(self, user: str) -> str:
+        self.nickname_queries.append(user)
+        return self._nicknames.get(user, user)
 
 
 def message_row(local_id: int, *, create_time: int, sender: str = "wxid_a") -> dict[str, Any]:
@@ -370,3 +377,63 @@ def test_compressed_mention_metadata_is_bounded(caplog: pytest.LogCaptureFixture
     raw = WechatDbSource(db, self_wxid="wxid_bot", startup_backlog_seconds=60).poll()[0]
     assert raw.mentioned_user_ids == ()
     assert "mention_source_invalid" in caplog.text
+
+
+# --------------------------------------------------------- 发言人显示名
+def _row_without_nickname(local_id: int, *, sender: str) -> dict[str, Any]:
+    now = int(time.time())
+    row = message_row(local_id, create_time=now - 10 + local_id, sender=sender)
+    row.pop("nick_name")
+    return row
+
+
+def test_sender_name_falls_back_to_exact_contact_lookup() -> None:
+    """消息行里没有昵称时，按 wxid 精确查一次 contact.db。
+
+    2026-11-23：`get_messages` 的行里没有 nick_name，事件里的
+    `sender.display_name` 一直是 null，平台侧 28 个身份全是 NULL，
+    模型只能看到「成员1/成员2」——介绍过的人隔天就不认识。
+    """
+    db = FakeDb(
+        sessions=[{"username": "c-group-1", "nick_name": "技术群"}],
+        messages={"c-group-1": [_row_without_nickname(1, sender="wxid_a")]},
+        nicknames={"wxid_a": "茶云"},
+    )
+    source = WechatDbSource(db, startup_backlog_seconds=60)
+
+    raw = source.poll()[0]
+    event = to_canonical_event(raw, config=ChannelConfig())
+
+    assert raw.sender_name == "茶云"
+    assert event["sender"]["display_name"] == "茶云"
+
+
+def test_sender_name_lookup_is_cached_per_person() -> None:
+    db = FakeDb(
+        sessions=[{"username": "c-group-1", "nick_name": "技术群"}],
+        messages={
+            "c-group-1": [
+                _row_without_nickname(1, sender="wxid_a"),
+                _row_without_nickname(2, sender="wxid_a"),
+                _row_without_nickname(3, sender="wxid_b"),
+            ]
+        },
+        nicknames={"wxid_a": "茶云", "wxid_b": "Blue"},
+    )
+    source = WechatDbSource(db, startup_backlog_seconds=60)
+
+    names = [message.sender_name for message in source.poll()]
+
+    assert names == ["茶云", "茶云", "Blue"]
+    assert db.nickname_queries == ["wxid_a", "wxid_b"]
+
+
+def test_unknown_sender_keeps_empty_name() -> None:
+    """查不到就留空，不能把 wxid 当名字写进 Prompt。"""
+    db = FakeDb(
+        sessions=[{"username": "c-group-1", "nick_name": "技术群"}],
+        messages={"c-group-1": [_row_without_nickname(1, sender="wxid_stranger")]},
+    )
+    source = WechatDbSource(db, startup_backlog_seconds=60)
+
+    assert source.poll()[0].sender_name == ""

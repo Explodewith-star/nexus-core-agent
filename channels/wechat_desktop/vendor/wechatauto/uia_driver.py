@@ -79,6 +79,9 @@ CHAT_INPUT_AID = "chat_input_field"                # 输入框；其 .Name == �
 # 未命中任何尾巴就原样返回，行为与剥之前的版本一致。
 CHAT_NAME_TAIL = re.compile(r"(?:(?:长按|按住)鼠标\s*)?语音输入(?:文字)?$")
 
+#: 「按住说话 / 发语音」按钮的文案族（按形状匹配，不按某一句文案记死）。
+VOICE_BUTTON_HINTS = ("发语音", "按住说话", "按住 说话", "语音输入")
+
 
 def _clean_chat_name(name: Optional[str]) -> Optional[str]:
     if not name:
@@ -906,6 +909,76 @@ class WeChatUIA:
     def current_chat(self) -> Optional[str]:
         e = self._chat_input()
         return (_clean_chat_name(e.Name) if e else None)
+
+    def voice_button_rect(self) -> Optional[Tuple[int, int, int, int]]:
+        """「按住说话 / 发语音」按钮的物理矩形；找不到或认不准返回 None。
+
+        微信版本间这颗按钮的文案一直在变（``发语音（按住右 Alt）`` /
+        ``按住 说话`` / ``长按鼠标 语音输入``），所以按**形状**匹配而不是
+        记死一句话——与 ``CHAT_NAME_TAIL`` 同一思路。
+
+        三处必须排除：
+
+        * 会话名本身。它也是一颗按钮，名字尾巴就带「语音输入文字」
+          （``文件传输助手按住鼠标 语音输入文字``），不排除会命中最上方
+          那颗标题按钮，长按下去就是把会话名拖来拖去。
+        * 菜单项 / 工具栏里的「语音转文字」之类，它们在输入区上方。
+        * 屏幕外的隐形容器。
+
+        找不到就返回 None，让调用方退回文字——**认不准就不发语音**，
+        和表情面板「认不准就不发」是同一条规矩。
+        """
+        if self._win is None and not self.ensure_window():
+            return None
+        win = self._win
+        try:
+            win_rect = win.BoundingRectangle
+        except Exception:
+            return None
+        if not win_rect or win_rect.width() <= 0 or win_rect.height() <= 0:
+            return None
+        # 语音按钮永远在输入区那一行：窗口下部 45% 之内。
+        floor = win_rect.top + int(win_rect.height() * 0.55)
+        candidates: List[Tuple[int, int, int, int]] = []
+
+        def _walk(el, depth: int) -> None:
+            if depth > 30:
+                return
+            try:
+                children = el.GetChildren()
+            except Exception:
+                return
+            for child in children:
+                name = ""
+                try:
+                    name = (child.Name or "").strip()
+                except Exception:
+                    pass
+                if name and any(hint in name for hint in VOICE_BUTTON_HINTS):
+                    if not CHAT_NAME_TAIL.search(name) and "转文字" not in name:
+                        try:
+                            rect = child.BoundingRectangle
+                            if (
+                                rect
+                                and rect.width() > 0
+                                and rect.height() > 0
+                                and rect.top >= floor
+                                and not child.IsOffscreen
+                            ):
+                                candidates.append(
+                                    (rect.left, rect.top, rect.right, rect.bottom)
+                                )
+                        except Exception:
+                            pass
+                _walk(child, depth + 1)
+
+        _walk(win, 0)
+        if not candidates:
+            return None
+        # 同一行里可能有「语音」和「表情」两个相邻按钮，取最靠右的那个：
+        # 微信 4.x 的输入区里「按住说话」在右侧、紧挨发送键。
+        candidates.sort(key=lambda r: (r[1], r[0]))
+        return candidates[-1]
 
     def search_box_rect(self) -> Optional[Tuple[int, int, int, int]]:
         """搜索框的物理矩形 (left, top, right, bottom)，拿不到返回 None。

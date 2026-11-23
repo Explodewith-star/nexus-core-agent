@@ -30,6 +30,7 @@ from typing import Any, Protocol
 
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.foreground import is_send_safe
+from nexus_channel_wechat.members import GroupMembers
 from nexus_channel_wechat.stickers import StickerEntry
 
 LOGGER = logging.getLogger("nexus.channel.wechat.sender")
@@ -80,7 +81,13 @@ class SendResult:
 
 
 class OutboundSender(Protocol):
-    def send_text(self, conversation_id: str, text: str) -> SendResult: ...
+    def send_text(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        mention_channel_user_ids: tuple[str, ...] = (),
+    ) -> SendResult: ...
 
     def send_sticker(self, conversation_id: str, md5: str) -> SendResult: ...
 
@@ -92,8 +99,15 @@ class OutboundSender(Protocol):
 class DrySender:
     """只记录，不触碰微信。"""
 
-    def send_text(self, conversation_id: str, text: str) -> SendResult:
-        LOGGER.info("[dry] -> %s: %s", conversation_id, text.replace("\n", " ⏎ "))
+    def send_text(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        mention_channel_user_ids: tuple[str, ...] = (),
+    ) -> SendResult:
+        at = f"[@ {','.join(mention_channel_user_ids)}] " if mention_channel_user_ids else ""
+        LOGGER.info("[dry] -> %s: %s%s", conversation_id, at, text.replace("\n", " ⏎ "))
         return SendResult(ok=True, detail="dry-run", dry_run=True)
 
     def send_sticker(self, conversation_id: str, md5: str) -> SendResult:
@@ -130,6 +144,8 @@ class UiaSender:
         # 一次只发一条：多步写动作不能被插队
         self._lock = threading.RLock()
         self._name_cache: dict[str, str] = {}
+        #: 群成员显示名（真 @ 用）。按群缓存，见 ``members.GroupMembers``。
+        self._members_obj: Any = None
         # 非加密随机是刻意的：拟人抖动需要"可复现的不均匀"，密码学安全的
         # 随机数分布过于均匀，反而不像真人打字节奏。S311 在此不适用。
         self._jitter = random.Random()  # noqa: S311
@@ -164,6 +180,7 @@ class UiaSender:
             with contextlib.suppress(Exception):
                 self._gui._cached_db = db
         self._db = db or self._open_db()
+        self._members_obj = GroupMembers(self._db) if self._db is not None else None
         self._warm_up_uia()
         LOGGER.info("UIA 发送后端就绪")
 
@@ -230,8 +247,18 @@ class UiaSender:
         self._db = None
 
     # ------------------------------------------------------------------ 发送
-    def send_text(self, conversation_id: str, text: str) -> SendResult:
+    def send_text(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        mention_channel_user_ids: tuple[str, ...] = (),
+    ) -> SendResult:
         with self._lock:
+            if mention_channel_user_ids:
+                return self._send_with_mention(
+                    conversation_id, str(text or "").strip(), tuple(mention_channel_user_ids)
+                )
             return self._send_text(conversation_id, str(text or "").strip())
 
     def send_sticker(self, conversation_id: str, md5: str) -> SendResult:
@@ -248,7 +275,6 @@ class UiaSender:
 
     def quote_target(self, message_id: str) -> str:
         """把一条入站消息的**屏幕上那行字**取出来，供 UIA 按文字定位。
-
         为什么按文字而不是按消息对象：微信的引用菜单是右键某条**已渲染的**消息，
         vendor 只能按可见文本找行（``_find_message_row_by_text``）。
 
@@ -267,6 +293,34 @@ class UiaSender:
             LOGGER.warning("引用定位失败：%s", type(exc).__name__)
             return ""
         return visible_text(str((row or {}).get("content") or ""))
+
+    # -- 给语音发送器等旁路用的只读入口 --------------------------------
+    @property
+    def gui(self) -> Any:
+        return self._gui
+
+    @property
+    def db(self) -> Any:
+        return self._db
+
+    def uia(self) -> Any:
+        """取 UIA 引擎（可能为 None）。窗口未物化时返回 None，由调用方决定放弃。"""
+        if self._gui is None:
+            return None
+        try:
+            return self._gui._get_uia()
+        except Exception as exc:
+            LOGGER.debug("UIA 引擎不可用：%s", exc)
+            return None
+
+    def resolve_display_name(self, chat_id: str) -> str:
+        return self._resolve_display_name(chat_id)
+
+    def ensure_target(self, display_name: str) -> tuple[bool, str]:
+        return self._ensure_target_chat(display_name)
+
+    def restore_foreground(self) -> None:
+        self._restore_foreground()
 
     def _send_sticker(self, chat_id: str, md5: str) -> SendResult:
         """从表情面板点一张收藏表情。
@@ -466,6 +520,129 @@ class UiaSender:
             self.failed += 1
             LOGGER.warning("发送失败 → %s：%s（retryable=%s）", display, detail, retryable)
         return SendResult(ok=ok, detail=detail, retryable=retryable)
+
+    def _send_with_mention(self, chat_id: str, text: str, targets: tuple[str, ...]) -> SendResult:
+        """在群里**真 @ 一个人**再发正文。
+
+        与"正文里写 @名字"的本质区别：微信的真提及是消息上的 ``atuserlist``，
+        由客户端在"选中成员"时写入；纯文本的 ``@名字`` 对方收不到提醒，
+        界面上也不点蓝。所以这里走 vendor 的 ``at_member``：输入 ``@`` →
+        成员弹层 → 选中 → 输入正文 → 发送。
+
+        三道保护，都指向同一个原则——**宁可少 @ 一次，也不能 @ 错人**：
+
+        * 目标不在该群成员表里 → 退回普通文本（她说的人不在这里）；
+        * 只处理**第一段**文字（分条时 @ 挂在第一条上，与引用同一条规矩）；
+        * 发完**回读验证**：那条消息的 ``atuserlist`` 里必须真有目标 wxid。
+          对不上只记 WARNING（已经发出去了，绝不能重试——重试就是发两遍）。
+        """
+        started = time.time()
+        if not text:
+            return SendResult(ok=False, detail="空消息，未发送", retryable=True)
+        if not chat_id.endswith("@chatroom") or not targets:
+            return self._send_text(chat_id, text)
+
+        if self._config.skip_when_fullscreen:
+            safe, why = is_send_safe(skip_fullscreen=True)
+            if not safe:
+                LOGGER.info("本轮跳过发送：%s", why)
+                self.skipped += 1
+                return SendResult(ok=False, detail=why, skipped=True, retryable=True)
+        if self._gui is None:
+            return SendResult(ok=False, detail="发送后端未初始化", retryable=True)
+
+        target = targets[0]
+        member = ""
+        if self._members_obj is not None:
+            member = self._members_obj.display_name(chat_id, target)
+        if not member:
+            # 他不在这个群里（或读不到成员表）：@ 做不到，但话还得说出去。
+            LOGGER.warning("目标不在该群成员表里，改普通发送：chat=%s target=%s", chat_id, target)
+            return self._send_text(chat_id, text)
+
+        display = self._resolve_display_name(chat_id)
+        if not display:
+            self.failed += 1
+            return SendResult(
+                ok=False, detail=f"无法解析会话显示名（chat_id={chat_id}）", retryable=True
+            )
+        if self._config.verify_target_chat:
+            ok_target, detail = self._ensure_target_chat(display)
+            if not ok_target:
+                LOGGER.error("拒绝发送 → %s：%s", display, detail)
+                self.failed += 1
+                return SendResult(ok=False, detail=f"目标会话校验失败：{detail}", retryable=True)
+
+        try:
+            self._type_delay(len(text))
+            resp = self._gui.at_member(member, text, who=display)
+        except Exception as exc:
+            # 与普通发送同一条规矩：弹层/点击中途异常时无法判断是否已发出
+            LOGGER.error("@ 发送异常 → %s：%s", display, exc)
+            self.failed += 1
+            return SendResult(ok=False, detail=f"异常：{exc}", retryable=False)
+        finally:
+            self._restore_foreground()
+
+        ok, detail, retryable = self._judge(resp)
+        if not ok and retryable:
+            # 弹层没找到人 / 输入框没聚焦：**确定一个字都没发出去**。
+            # 这时必须立刻退回普通文本——否则这条回复会卡在"@ 重试"里，
+            # 而用户看到的是"它不回我"。发出去少一个 @，远好过整句丢掉。
+            LOGGER.warning("@ 未发出，退回普通发送：%s", detail)
+            return self._send_text(chat_id, text)
+        if ok:
+            self.sent += 1
+            confirmed = self._mention_confirmed(chat_id, target)
+            if confirmed is False:
+                LOGGER.warning(
+                    "@ 未落到 atuserlist：chat=%s target=%s（消息已发出，不重试）",
+                    chat_id,
+                    target,
+                )
+                detail = f"{detail}；mention_unverified"
+            else:
+                LOGGER.info(
+                    "已发送（真 @ %s）→ %s（%.1fs，已验证=%s）",
+                    member,
+                    display,
+                    time.time() - started,
+                    "n/a" if confirmed is None else "yes",
+                )
+            return SendResult(ok=True, detail=detail, retryable=False)
+        self.failed += 1
+        LOGGER.warning("@ 发送失败 → %s：%s（retryable=%s）", display, detail, retryable)
+        return SendResult(ok=False, detail=detail, retryable=retryable)
+
+    def _mention_confirmed(self, chat_id: str, target: str) -> bool | None:
+        """回读她刚发的那条消息，看 ``atuserlist`` 里有没有目标 wxid。
+
+        这是"真 @ 成功"的**唯一硬证据**——界面上看不出区别（都可以显示成
+        ``@某人``），只有消息源里的 atuserlist 能证明对方会不会收到提醒。
+
+        ``None`` = 读不到（没有库 / 库还没同步到这条），此时不冤枉也不确认。
+        """
+        if self._db is None:
+            return None
+        try:
+            rows = self._db.get_messages(chat_id, limit=5)
+        except Exception as exc:
+            LOGGER.debug("回读 @ 结果失败：%s", exc)
+            return None
+        self_id = ""
+        with contextlib.suppress(Exception):
+            self_id = str(getattr(self._db, "wxid", "") or "")
+        if not self_id:
+            return None
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("sender_username") or "") != self_id:
+                continue
+            source = str(row.get("source") or "")
+            # 最新一条自己发的消息就足以判定：她一条只发一次，不重试。
+            return bool(source) and target in source
+        return None
 
     def _send_quote(self, chat_id: str, text: str, target_text: str) -> SendResult:
         """引用一条已有消息再回复（微信右键 →「引用」）。

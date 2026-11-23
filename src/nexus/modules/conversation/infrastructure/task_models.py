@@ -58,6 +58,9 @@ class ConversationTaskRow(Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     terminal_reason: Mapped[str | None] = mapped_column(Text)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: 自动重排过的时间。**只允许自动恢复一次**：再失败就不再用它阻塞会话
+    #: （观察丢失，但不会把整个群冻住）。见迁移 ``a7b8c9d0e1f2``。
+    auto_recovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         Index(

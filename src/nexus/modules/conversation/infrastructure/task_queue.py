@@ -11,7 +11,7 @@ import re
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import exists, func, select, text
+from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -188,14 +188,17 @@ class SqlTaskRepository:
                 ConversationTaskRow.task_kind.in_(
                     ("observe_message", "observe_turn", "sync_observation")
                 ),
-                ConversationTaskRow.state.in_(
-                    (
-                        TaskState.PENDING,
-                        TaskState.RETRY_WAIT,
-                        TaskState.LEASED,
-                        TaskState.FAILED,
-                        TaskState.EXPIRED,
-                    )
+                # 只有"还在跑"的任务阻塞后续决策；失败过一次已被自动重排过的
+                # 不再阻塞——否则一次瞬时失败就把这个会话永久冻住（2026-11-23：
+                # 西安桌游群因此 92 条消息全部堆在 pending）。
+                or_(
+                    ConversationTaskRow.state.in_(
+                        (TaskState.PENDING, TaskState.RETRY_WAIT, TaskState.LEASED)
+                    ),
+                    and_(
+                        ConversationTaskRow.state.in_((TaskState.FAILED, TaskState.EXPIRED)),
+                        ConversationTaskRow.auto_recovered_at.is_(None),
+                    ),
                 ),
             )
             .exists()
@@ -229,6 +232,12 @@ class SqlTaskRepository:
         row.terminal_reason = reason
         row.lease_token = None
         row.lease_until = None
+        if row.pool == "chat" and state in (TaskState.FAILED, TaskState.EXPIRED):
+            # 生成失败 / 超时**不等于**这条消息没发生过。观察（抽取事实、认人、
+            # 关系、相识时间线）与"回不回复"是两件事：今天那条介绍
+            # 「这是萝莉，你可以叫他少萝」正好赶上生成失败，于是整条消息
+            # 的记忆连同别名一起被跳过——用户看到的是"介绍过的人不认识"。
+            await self._schedule_observation(row, now)
         if state in (TaskState.EXPIRED, TaskState.FAILED):
             _LOG.warning(
                 "Persistent task terminated task=%s tenant=%s reason=%s attempt=%s",
@@ -237,6 +246,40 @@ class SqlTaskRepository:
                 reason,
                 row.attempt,
             )
+
+    async def _schedule_observation(self, row: ConversationTaskRow, now: datetime) -> None:
+        """给一条没能生成回复的消息补上观察任务（幂等）。"""
+        await self._session.execute(
+            insert(TaskLaneRow)
+            .values(
+                tenant_id=row.tenant_id,
+                conversation_id=row.conversation_id,
+                pool="enhancement",
+            )
+            .on_conflict_do_nothing()
+        )
+        await self._session.execute(
+            insert(ConversationTaskRow)
+            .values(
+                task_id=str(uuid4()),
+                tenant_id=row.tenant_id,
+                conversation_id=row.conversation_id,
+                source_message_id=row.source_message_id,
+                task_kind="observe_message",
+                pool="enhancement",
+                input_version=1,
+                occurred_at=row.occurred_at,
+                channel_sequence=row.channel_sequence,
+                available_at=now,
+                deadline_at=max(row.deadline_at, now + timedelta(days=1)),
+                max_attempts=row.max_attempts,
+                priority=row.priority,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["tenant_id", "source_message_id", "task_kind", "input_version"],
+                index_where=text("pool = 'enhancement'"),
+            )
+        )
 
     async def finish(
         self,
@@ -374,8 +417,12 @@ class SqlTaskQueue:
                             AND barrier.task_kind IN (
                                 'observe_message','observe_turn','sync_observation'
                             )
-                            AND barrier.state IN (
-                                'pending','retry_wait','leased','failed','expired'
+                            AND (
+                              barrier.state IN ('pending','retry_wait','leased')
+                              OR (
+                                barrier.state IN ('failed','expired')
+                                AND barrier.auto_recovered_at IS NULL
+                              )
                             )
                         )
                       )
@@ -504,6 +551,68 @@ class SqlTaskQueue:
                 row.task_id,
             )
             return True
+
+    async def recover_blocked_enhancement(self, *, now: datetime, limit: int = 3) -> int:
+        """把「失败过、还没自动恢复过」的观察任务重排一次（有限次）。
+
+        只在该会话**还有 chat backlog** 时做：没人等着被回复时，让它等人工处理
+        更省一次模型调用。
+
+        **为什么必须有它**：领取 chat 任务的 SQL 有一道 fail-closed 屏障，而
+        ``failed`` 是终态、没有任何自动恢复路径。2026-11-23 实测：西安桌游群
+        一条 ``observe_turn`` 重试耗尽后，该群 92 条消息全部堆在 pending，
+        18:38 之后她一条都没决策，日志里只有一行 WARNING。
+
+        ``auto_recovered_at`` 同时是"已经给过第二次机会"的标记：再失败就不再用
+        它阻塞会话（见屏障条件）。
+        """
+        if limit <= 0:
+            return 0
+        async with self._factory() as session, session.begin():
+            rows = (
+                await session.execute(
+                    text("""
+                    UPDATE conversation_tasks AS t
+                    SET state = 'pending',
+                        available_at = :now,
+                        deadline_at = GREATEST(t.deadline_at, :until),
+                        attempt = 0,
+                        lease_token = NULL,
+                        lease_until = NULL,
+                        finished_at = NULL,
+                        terminal_reason = NULL,
+                        auto_recovered_at = :now
+                    WHERE t.task_id IN (
+                        SELECT c.task_id
+                        FROM conversation_tasks AS c
+                        WHERE c.pool = 'enhancement'
+                          AND c.task_kind IN (
+                              'observe_message','observe_turn','sync_observation'
+                          )
+                          AND c.state IN ('failed','expired')
+                          AND c.auto_recovered_at IS NULL
+                          AND EXISTS (
+                              SELECT 1 FROM conversation_tasks AS k
+                              WHERE k.tenant_id = c.tenant_id
+                                AND k.conversation_id = c.conversation_id
+                                AND k.pool = 'chat'
+                                AND k.state IN ('pending','retry_wait')
+                          )
+                        ORDER BY c.occurred_at
+                        LIMIT :limit
+                    )
+                    RETURNING t.task_id
+                    """),
+                    {"now": now, "until": now + timedelta(days=1), "limit": limit},
+                )
+            ).all()
+            if rows:
+                _LOG.warning(
+                    "Persistent enhancement tasks auto recovered count=%s ids=%s",
+                    len(rows),
+                    ",".join(str(row[0]) for row in rows),
+                )
+            return len(rows)
 
     async def retry(
         self,

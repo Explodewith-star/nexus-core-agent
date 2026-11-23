@@ -95,6 +95,11 @@ class ReplyPipelineCommand:
     quoted: str = ""
     """他这次**引用**的那段内容。与 ``signal.text`` 分开，原因见
     ``ProduceResponseCommand.quoted``。"""
+    mention_candidates: tuple[tuple[str, str], ...] = ()
+    """这个会话里可以真 @ 的人，``(显示名, channel_user_id)``。
+
+    空 = 不给 @ 能力（见 ``GenerateReplyCommand.mention_candidates``）。
+    """
     mind: str = ""
     """此刻的状态文本（时段 / 心情 / 熟络 / 反思 / 表达策略）。空串表示不注入。"""
     preference: str = ""
@@ -241,6 +246,7 @@ class ReplyPipeline:
                 addressed_to=command.addressed_to,
                 batch_size=command.batch_size,
                 quoted=command.quoted,
+                mention_candidates=command.mention_candidates,
                 tool_context=command.tool_context,
                 mind=command.mind,
                 partner=command.partner,

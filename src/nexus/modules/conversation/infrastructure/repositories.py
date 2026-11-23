@@ -732,12 +732,28 @@ class SqlSendLedgerQuery:
     #: 额度形同虚设。P5 的 ``follow_up`` 就漏过一次——症状是"她一天之内
     #: 反复主动找你"，而配额日志显示一切正常。
     #:
-    #: 不含 ``continuation``：那是"跟她聊天的人继续说"，属于对方挑起的对话，
-    #: 且它自己有 3 连轮硬上限，不该占主动额度。
+    #: 不含 ``continuation``：那是"跟她聊天的人继续说"，属于对方挑起的对话。
+    #: 但它有自己的账（``_AMBIENT_REASONS``）——"不占主动额度"不等于"没有额度"，
+    #: 2026-11-23 实测这一条的区别就是"两分钟六条"从哪里漏出去的。
     _PROACTIVE_REASONS = frozenset({"interest_match", "follow_up"})
+
+    #: 自发发言的理由码集合：没人点她，她自己接了话。
+    #:
+    #: 它既不是被动（没有"对方找我"这个前提），也不是主动（不该吃掉
+    #: ``proactive_daily=1``），所以走 ``SendKind.AMBIENT`` 的短/中窗口预算。
+    #: 新增这类路径同样必须加进来，否则窗口预算数不到它。
+    _AMBIENT_REASONS = frozenset({"continuation"})
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
+
+    @classmethod
+    def _kind_of(cls, reason_code: str | None) -> SendKind:
+        if reason_code in cls._PROACTIVE_REASONS:
+            return SendKind.PROACTIVE
+        if reason_code in cls._AMBIENT_REASONS:
+            return SendKind.AMBIENT
+        return SendKind.PASSIVE
 
     async def recent_sends(self, *, conversation_id: str, since: datetime) -> Sequence[SendRecord]:
         stmt = (
@@ -754,14 +770,28 @@ class SqlSendLedgerQuery:
             SendRecord(
                 conversation_id=conversation_id,
                 sent_at=row.occurred_at,
-                kind=(
-                    SendKind.PROACTIVE
-                    if row.reason_code in self._PROACTIVE_REASONS
-                    else SendKind.PASSIVE
-                ),
+                kind=self._kind_of(row.reason_code),
             )
             for row in rows
         ]
+
+    async def last_agent_speech_at(self, *, conversation_id: str) -> datetime | None:
+        """她在这个会话里**最近一次真的说出话**的时刻（轮次水位）。
+
+        用 ``social_deliveries.delivered_at`` 而不是 ``chat_actions.occurred_at``：
+        后者是"决定要说"的时刻，在打字之前几十秒。水位必须落在她**开口**那一刻，
+        否则"她在打字期间到达的消息"会被判成下一轮——那正是 2026-11-23 那次
+        连回两条的成因（消息 21:49:13 到，她 21:49:20 才说完）。
+
+        只认 ``status='delivered'``：失败/过期的那条没被听见，不能算她说过。
+        """
+        stmt = select(func.max(SocialDeliveryRow.delivered_at)).where(
+            SocialDeliveryRow.conversation_id == conversation_id,
+            SocialDeliveryRow.status == "delivered",
+        )
+        async with self._session_factory() as session:
+            value = (await session.execute(stmt)).scalar_one_or_none()
+        return value
 
     async def count_proactive(self, *, since: datetime) -> int:
         """跨所有会话的主动发言条数。

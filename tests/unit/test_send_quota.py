@@ -248,6 +248,72 @@ def test_passive_replies_do_not_consume_the_proactive_budget() -> None:
     assert decision.allowed is True
 
 
+# ------------------------------------------------- 自发发言的短/中窗口预算
+def seconds_ago(seconds: int, *, kind: SendKind = SendKind.AMBIENT) -> SendRecord:
+    return SendRecord(conversation_id="c1", sent_at=NOW - timedelta(seconds=seconds), kind=kind)
+
+
+def test_second_ambient_speech_within_a_minute_is_blocked() -> None:
+    """一分钟内对同一个群自己开口第二次就拦。
+
+    真实成因（2026-11-23）：对方连发两张图，她各评了一句，逐条看都"有理由"，
+    合起来是两分钟六条。小时/天配额（群 150/500）在这个尺度上等于没有约束。
+    """
+    decision = decide([seconds_ago(24)], kind=SendKind.AMBIENT)
+
+    assert decision.allowed is False
+    assert decision.reason is QuotaReason.AMBIENT_BURST_LIMIT
+
+
+def test_first_ambient_speech_after_the_window_is_allowed() -> None:
+    assert decide([seconds_ago(120)], kind=SendKind.AMBIENT).allowed is True
+
+
+def test_ambient_mid_window_caps_a_long_run() -> None:
+    """短窗口放行了，中窗口还要挡住"每两分钟一句、十分钟五句"。
+
+    两层是不同尺度：短窗口管"别连着说"，中窗口管"别整段都是她在说"。
+    """
+    records = [seconds_ago(120), seconds_ago(240), seconds_ago(360)]
+
+    decision = decide(records, kind=SendKind.AMBIENT)
+
+    assert decision.allowed is False
+    assert decision.reason is QuotaReason.AMBIENT_WINDOW_LIMIT
+
+
+def test_ambient_budget_ignores_directed_replies() -> None:
+    """被 @ 的那几条不占自发预算。
+
+    否则"三个人同时问我"会变成"只能回一个"——那是另一个方向的 bug，
+    而且没有任何日志看得出来。
+    """
+    records = [seconds_ago(10, kind=SendKind.PASSIVE), seconds_ago(20, kind=SendKind.PASSIVE)]
+
+    assert decide(records, kind=SendKind.AMBIENT).allowed is True
+
+
+def test_ambient_budget_is_separate_from_proactive_daily() -> None:
+    """自发发言不吃"一天主动开口一次"的额度。
+
+    这正是 ``SendKind.AMBIENT`` 存在的理由：记被动等于没有约束，记主动会让她
+    连"对方接着说、她接着聊"都做不到。
+    """
+    records = [seconds_ago(600, kind=SendKind.PROACTIVE)]
+
+    assert decide(records, kind=SendKind.AMBIENT).allowed is True
+
+
+def test_ambient_still_respects_the_group_hourly_cap() -> None:
+    """短/中窗口过了，小时上限照样兜底——自发不是不受管。"""
+    config = SendQuotaConfig(group_hourly=2, group_daily=100)
+    records = [seconds_ago(600), seconds_ago(900)]
+
+    decision = decide(records, kind=SendKind.AMBIENT, config=config)
+
+    assert decision.reason is QuotaReason.HOURLY_LIMIT
+
+
 # -------------------------------------------------------------------- 配置
 @pytest.mark.parametrize(
     "field",
@@ -258,11 +324,20 @@ def test_passive_replies_do_not_consume_the_proactive_budget() -> None:
         "group_daily",
         "proactive_daily",
         "proactive_min_gap_minutes",
+        "ambient_burst",
+        "ambient_window_limit",
     ],
 )
 def test_negative_config_is_rejected(field: str) -> None:
     with pytest.raises(InvalidValueError):
         SendQuotaConfig(**{field: -1})
+
+
+@pytest.mark.parametrize("field", ["ambient_burst_window_seconds", "ambient_window_minutes"])
+def test_zero_ambient_window_is_rejected(field: str) -> None:
+    """窗口为 0 会让每个窗口都空，等于把这一层静默关掉——必须报错而不是放行。"""
+    with pytest.raises(InvalidValueError):
+        SendQuotaConfig(**{field: 0})
 
 
 def test_zero_means_never() -> None:

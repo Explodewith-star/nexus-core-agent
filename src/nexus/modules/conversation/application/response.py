@@ -78,6 +78,25 @@ class ResponseContext:
     同一个号可能对应另一条消息（实测本账号有一万多组同号行）。通道按它去反查，
     最坏的结果是引用了错误的那一条。平台手里本来就有这条消息的正文。
     """
+    voice: dict[str, str] | None = None
+    """这一轮请通道**用语音发**（``{"mode": "voice", "reason": ...}``）。
+
+    放在 ``ext`` 而不是 ``content_parts`` 里，是因为契约的 ``voice`` 段需要一个
+    已上传的 ``media_ref``，而这段音频是通道现场合成、平台上并不存在这个对象。
+    ``ext`` 本来就是自由扩展区，不必为它动跨语言契约。
+
+    **通道拿不到语音能力时必须退回文字**——这里是"建议"，不是"义务"。
+    """
+    mentions: tuple[tuple[str, str], ...] = ()
+    """这一轮要**真正 @ 到**的人，``(channel_user_id, display_name)``。
+
+    为什么是身份而不是"在正文里写 @名字"：微信的真提及是消息里的
+    ``atuserlist``，由平台在选中成员时生成；正文里拼一个 ``@李孬蛋`` 只是纯文本，
+    被 @ 的人**收不到提醒**——真机实测她这么写过，对方完全没反应。
+
+    名单由生成侧按"本会话出现过的人"限定（见 ``ReplyGenerator._resolve_mention``），
+    通道侧再按平台成员表核对一次名字，查不到就降级为普通文本。
+    """
 
 
 def build_idempotency_key(*, conversation_id: str, reply_to_message_id: str, text: str) -> str:
@@ -128,6 +147,13 @@ def build_response(
         target = (context.quote_target_text or "").strip()
         if target:
             payload.setdefault("ext", {})["quote_target_text"] = target[:200]
+    if context.voice:
+        payload.setdefault("ext", {})["voice"] = dict(context.voice)
+    if context.mentions:
+        payload["mentions"] = [
+            {"channel_user_id": user_id, **({"display_name": name} if name else {})}
+            for user_id, name in context.mentions
+        ]
 
     if not outcome.sendable:
         payload["action"] = "no_reply"

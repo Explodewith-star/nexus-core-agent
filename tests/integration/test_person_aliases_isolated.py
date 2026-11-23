@@ -180,3 +180,70 @@ async def test_same_alias_may_point_at_two_people(
         "wxid_a",
         "wxid_b",
     }
+
+
+async def test_real_introduction_is_learned_at_ingest(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """真机原话走一遍「落库即学」：这是 TD-11 的验收口径。
+
+    内存替身抓不到"介绍句抽得出来但写不进表"这一类问题——`person_aliases`
+    建表以来 0 行就是这么来的（抽取成功、绑定没发生）。
+    """
+    from nexus.modules.conversation.application.naming import NamingObservation, SpeakerNaming
+
+    repo = SqlPersonAliasRepository(factory)
+    naming = SpeakerNaming(aliases=repo, agent_channel_user_id="wxid_agent")
+
+    await naming.observe(
+        NamingObservation(
+            tenant_id="t1",
+            channel_type="wechat_desktop",
+            channel_instance_id="w1",
+            message_id="c-group-1:23241",
+            sender_channel_user_id="wxid_owner",
+            occurred_at=NOW,
+            text="@我真的不是肥鱼 给你介绍一下 这是萝莉 你可以叫他少萝 @茶云",
+            mention_channel_user_ids=("wxid_agent", "wxid_chayun"),
+        )
+    )
+
+    assert set(await repo.resolve(tenant_id="t1", channel_instance_id="w1", alias="萝莉")) == {
+        "wxid_chayun"
+    }
+    assert {
+        item.alias
+        for item in await repo.aliases_of(
+            tenant_id="t1", channel_instance_id="w1", channel_user_id="wxid_chayun"
+        )
+    } == {"萝莉", "少萝"}
+
+
+async def test_self_introduction_is_learned_from_a_long_sentence(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """「我是松洋，你也可以叫我孬蛋，肥鱼师傅」——旧规则整句都认不出来。"""
+    from nexus.modules.conversation.application.naming import NamingObservation, SpeakerNaming
+
+    repo = SqlPersonAliasRepository(factory)
+    naming = SpeakerNaming(aliases=repo, agent_channel_user_id="wxid_agent")
+
+    await naming.observe(
+        NamingObservation(
+            tenant_id="t1",
+            channel_type="wechat_desktop",
+            channel_instance_id="w1",
+            message_id="c-group-1:42",
+            sender_channel_user_id="wxid_songyang",
+            occurred_at=NOW,
+            text="@- 我是松洋，你也可以叫我孬蛋，肥鱼师傅",
+            display_name="李孬蛋",
+        )
+    )
+
+    assert set(await repo.resolve(tenant_id="t1", channel_instance_id="w1", alias="孬蛋")) == {
+        "wxid_songyang"
+    }
+    assert set(await repo.resolve(tenant_id="t1", channel_instance_id="w1", alias="李孬蛋")) == {
+        "wxid_songyang"
+    }

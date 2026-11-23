@@ -141,6 +141,38 @@ def test_fenced_sendable_response_marks_channel_preflight_required() -> None:
     }
 
 
+def test_mentions_are_carried_as_identities_not_text() -> None:
+    """真 @ 走身份，不走正文里的 "@名字"——后者对方收不到提醒。
+
+    名字只作提示（日志/降级文案），真正被 @ 的名字由通道按平台成员表解析。
+    """
+    ctx = context(mentions=(("wxid_vjxd2y9fhbd422", "李孬蛋"),))
+
+    response = build_response(outcome=sendable_outcome(), context=ctx)
+
+    assert response.mentions is not None
+    assert [(item.channel_user_id, item.display_name) for item in response.mentions] == [
+        ("wxid_vjxd2y9fhbd422", "李孬蛋")
+    ]
+
+
+def test_no_mentions_field_when_nobody_is_mentioned() -> None:
+    response = build_response(outcome=sendable_outcome(), context=context())
+
+    assert response.mentions in (None, [])
+
+
+def test_mention_without_display_name_is_allowed() -> None:
+    """名字是可选提示：通道自己会按群成员表取名，缺了不该让响应非法。"""
+    ctx = context(mentions=(("wxid_vjxd2y9fhbd422", ""),))
+
+    response = build_response(outcome=sendable_outcome(), context=ctx)
+
+    assert response.mentions is not None
+    assert response.mentions[0].channel_user_id == "wxid_vjxd2y9fhbd422"
+    assert response.mentions[0].display_name is None
+
+
 def test_silenced_produces_no_reply_without_disclosure() -> None:
     response = build_response(outcome=silenced_outcome(), context=context())
 

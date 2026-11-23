@@ -343,6 +343,9 @@ def make_command(
     message_id: str = "m1",
     sequence: int | None = 10,
     with_message: bool = True,
+    sender: str = "u1",
+    content: Mapping[str, Any] | None = None,
+    display_name: str | None = None,
 ) -> ReceiveEventCommand:
     record = InboundEventRecord(
         event_id=event_id,
@@ -360,7 +363,7 @@ def make_command(
     message = (
         IncomingMessage(
             message_id=message_id,
-            sender_channel_user_id="u1",
+            sender_channel_user_id=sender,
             occurred_at=NOW,
             channel_sequence=sequence,
         )
@@ -373,7 +376,8 @@ def make_command(
         conversation_kind=ConversationKind.GROUP,
         conversation_title="测试群",
         message=message,
-        content={"parts": [{"type": "text", "text": "hi"}]},
+        content=content or {"parts": [{"type": "text", "text": "hi"}]},
+        sender_display_name=display_name,
     )
 
 
@@ -382,13 +386,77 @@ def make_handler(
     *,
     agent_channel_user_id: str = "",
     conversation_segments_enabled: bool = False,
+    naming: Any = None,
 ) -> ReceiveEventHandler:
     return ReceiveEventHandler(
         uow_factory=lambda: cast(ConversationUnitOfWork, uow),
         clock=FakeClock(),
         agent_channel_user_id=agent_channel_user_id,
         conversation_segments_enabled=conversation_segments_enabled,
+        naming=naming,
     )
+
+
+@dataclass
+class FakeNaming:
+    observations: list[Any] = field(default_factory=list)
+
+    async def observe(self, observation: Any) -> None:
+        self.observations.append(observation)
+
+
+async def test_names_are_learned_when_the_message_is_stored() -> None:
+    """认人跟着落库走：不看回复成败、不看模型调用。
+
+    2026-11-23 的那条介绍（「这是萝莉，你可以叫他少萝 @茶云」）正好赶上
+    生成失败，挂在回复之后的观察整条被跳过——第二天就不认识这个人。
+    """
+    uow = FakeUnitOfWork()
+    naming = FakeNaming()
+    handler = make_handler(uow, naming=naming)
+    command = make_command(
+        sender="wxid_owner",
+        display_name="+",
+        content={
+            "parts": [{"type": "text", "text": "这是萝莉 你可以叫他少萝"}],
+            "mentions": [{"kind": "user", "channel_user_id": "wxid_chayun"}],
+        },
+    )
+
+    result = await handler.handle(command)
+
+    assert isinstance(result, Ok)
+    assert len(naming.observations) == 1
+    observation = naming.observations[0]
+    assert observation.message_id == "m1"
+    assert observation.sender_channel_user_id == "wxid_owner"
+    assert observation.display_name == "+"
+    assert observation.text == "这是萝莉 你可以叫他少萝"
+    assert observation.mention_channel_user_ids == ("wxid_chayun",)
+
+
+async def test_own_messages_do_not_teach_names() -> None:
+    """她自己说的话不是"别人怎么称呼自己"，否则会把她的口头禅记成别人的名字。"""
+    uow = FakeUnitOfWork()
+    naming = FakeNaming()
+    handler = make_handler(uow, agent_channel_user_id="agent", naming=naming)
+
+    await handler.handle(make_command(sender="agent", display_name="鲸鱼宝宝"))
+
+    assert naming.observations == []
+
+
+async def test_duplicate_event_does_not_relearn_names() -> None:
+    uow = FakeUnitOfWork()
+    naming = FakeNaming()
+    handler = make_handler(uow, naming=naming)
+
+    await handler.handle(make_command())
+    result = await handler.handle(make_command())
+
+    assert isinstance(result, Ok)
+    assert result.value.duplicate is True
+    assert len(naming.observations) == 1
 
 
 @pytest.mark.parametrize(

@@ -289,6 +289,14 @@ def create_app(
                 "file": app_container.settings.preference_file,
                 "learn": app_container.settings.preference_learn_enabled,
             },
+            # 语音回复：这一侧只管"要不要用语音说"，合成与发送在通道。
+            # 排查"她说好了发语音怎么还是文字"时先看 enabled 与概率。
+            "voice_out": {
+                "enabled": app_container.settings.voice_out_enabled,
+                "probability_percent": app_container.settings.voice_out_probability_percent,
+                "min_chars": app_container.settings.voice_out_min_chars,
+                "max_chars": app_container.settings.voice_out_max_chars,
+            },
             # 心智状态总开关。放在 /health 里是为了能一眼确认"她到底有没有状态"——
             # 排查"回复怎么突然变冷了"时第一个要问的就是这个。
             "mind_enabled": app_container.settings.mind_enabled,

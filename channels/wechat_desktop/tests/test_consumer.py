@@ -39,6 +39,7 @@ class RecordingSender:
         skipped: bool = False,
     ) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.mention_calls: list[tuple[str, str, tuple[str, ...]]] = []
         self.sticker_calls: list[tuple[str, str]] = []
         self.quote_calls: list[tuple[str, str, str]] = []
         self.quote_targets: list[str] = []
@@ -51,8 +52,15 @@ class RecordingSender:
         self.retryable = retryable
         self.skipped = skipped
 
-    def send_text(self, conversation_id: str, text: str) -> SendResult:
+    def send_text(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        mention_channel_user_ids: tuple[str, ...] = (),
+    ) -> SendResult:
         self.calls.append((conversation_id, text))
+        self.mention_calls.append((conversation_id, text, tuple(mention_channel_user_ids)))
         if self.skipped:
             return SendResult(ok=False, detail="前台是全屏应用", skipped=True, retryable=True)
         return SendResult(ok=self.ok, detail=self.detail, dry_run=True, retryable=self.retryable)
@@ -559,7 +567,13 @@ def test_partial_reply_safe_failure_retries_only_unsent_part(client, names, monk
     monkeypatch.setattr("nexus_channel_wechat.consumer.time.monotonic", lambda: clock[0])
 
     class FailSecondOnce(RecordingSender):
-        def send_text(self, conversation_id: str, text: str) -> SendResult:
+        def send_text(
+            self,
+            conversation_id: str,
+            text: str,
+            *,
+            mention_channel_user_ids: tuple[str, ...] = (),
+        ) -> SendResult:
             self.calls.append((conversation_id, text))
             return SendResult(
                 ok=len(self.calls) != 2, detail="确定未发", retryable=True, dry_run=True
@@ -662,12 +676,17 @@ def test_skip_after_partially_sent_resends_only_missing_parts(client, names) -> 
     calls = {"n": 0}
     real_send = sender.send_text
 
-    def flaky(conversation_id: str, text: str) -> SendResult:
+    def flaky(
+        conversation_id: str,
+        text: str,
+        *,
+        mention_channel_user_ids: tuple[str, ...] = (),
+    ) -> SendResult:
         calls["n"] += 1
         if calls["n"] == 2:  # 第二段遇到全屏
             sender.calls.append((conversation_id, text))
             return SendResult(ok=False, detail="全屏", skipped=True, retryable=True)
-        return real_send(conversation_id, text)
+        return real_send(conversation_id, text, mention_channel_user_ids=mention_channel_user_ids)
 
     sender.send_text = flaky  # type: ignore[method-assign]
     consumer_ = consumer(client, sender, names, defer_retry_seconds=0.0)

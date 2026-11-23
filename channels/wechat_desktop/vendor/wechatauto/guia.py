@@ -1162,6 +1162,63 @@ class WeChatGUI:
                 u.SetWindowLongW(self.render_hwnd, GWL_EXSTYLE, old_ex)
                 time.sleep(0.05)
 
+    def wx_press_hold(
+        self,
+        x: int,
+        y: int,
+        during=None,
+        min_seconds: float = 0.8,
+        max_seconds: float = 30.0,
+    ) -> bool:
+        """在渲染窗口坐标处**按住**鼠标左键，``during()`` 执行完再松开。
+
+        用途：微信 PC 端的「按住说话」。那个按钮就是普通的按住录音，右 Alt
+        只是它的快捷键——**键盘事件一律不发**（``keybd_event``/``SendInput``
+        打出去的键是给当前前台窗口的，2026-11-09 连按 Esc 收表情面板把用户
+        的微信主窗口关掉了）。这里只动鼠标。
+
+        ``during`` 里通常做「先等录音真正开始，再把声音播进虚拟麦克风，
+        播完再留一点尾巴」。按住时长由回调决定，``min_seconds``/``max_seconds``
+        只是兜底（太短微信会判成误触，太长会把用户的语音条拖成 30 秒）。
+        """
+        u = self._input._user32
+        if not self.point_belongs_to_wechat(x, y):
+            wxlog.warning("长按点不在微信窗口内，放弃：(%d,%d)", x, y)
+            return False
+        old = wintypes.POINT()
+        has_old = bool(u.GetCursorPos(ctypes.byref(old)))
+        GWL_EXSTYLE = -20
+        WS_EX_TRANSPARENT = 0x00000020
+        old_ex = u.GetWindowLongW(self.render_hwnd, GWL_EXSTYLE)
+        cleared = False
+        if old_ex & WS_EX_TRANSPARENT:
+            u.SetWindowLongW(self.render_hwnd, GWL_EXSTYLE, old_ex & ~WS_EX_TRANSPARENT)
+            cleared = True
+            time.sleep(0.05)
+        started = time.monotonic()
+        try:
+            rhythm.move_to(u, int(x), int(y))
+            rhythm.nap(0.15)
+            u.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            try:
+                if during is not None:
+                    during()
+                remaining = min_seconds - (time.monotonic() - started)
+                if remaining > 0:
+                    time.sleep(remaining)
+            finally:
+                u.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        finally:
+            if cleared:
+                u.SetWindowLongW(self.render_hwnd, GWL_EXSTYLE, old_ex)
+                time.sleep(0.05)
+            if has_old:
+                u.SetCursorPos(old.x, old.y)
+        elapsed = time.monotonic() - started
+        if elapsed > max_seconds:
+            wxlog.warning("长按录音耗时 %.1fs，超过上限 %.1fs", elapsed, max_seconds)
+        return True
+
     def wx_wheel(self, delta: int, x: Optional[int] = None, y: Optional[int] = None):
         """滚轮滚动渲染窗口内的内容。
 

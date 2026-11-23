@@ -191,6 +191,26 @@ class Settings(BaseSettings):
         "一个人刷 20 句时人也只回最后几句的要点",
     )
     auto_reply_max_chars: int = Field(default=400, gt=0, description="单条回复字数上限（私聊）")
+    voice_out_enabled: bool = Field(
+        default=False,
+        description="她**用语音回**（原生语音气泡）。默认关：通道侧要走虚拟声卡 +"
+        "长按录音，且必须由人把默认麦克风设成 CABLE Output。关掉时行为不变",
+    )
+    voice_out_probability_percent: int = Field(
+        default=35,
+        ge=0,
+        le=100,
+        description="私聊回复里大约多少比例用语音。**语音是「有时候」才有的语气**，"
+        "每句都发语音会变成播报。采样用消息 id 稳定哈希，同一条消息判定固定",
+    )
+    voice_out_min_chars: int = Field(
+        default=2, ge=0, description="低于这个字数不用语音（一个「嗯」不值得占一条语音条）"
+    )
+    voice_out_max_chars: int = Field(
+        default=60,
+        gt=0,
+        description="用语音的字数上限。太长像念稿，而且 TTS 按字计费；超过就发文字",
+    )
     auto_reply_group_max_chars: int = Field(
         default=200,
         gt=0,
@@ -256,6 +276,12 @@ class Settings(BaseSettings):
     )
     send_quota_proactive_gap_minutes: int = Field(
         default=120, ge=0, description="两次主动发言之间的最小间隔（分钟）"
+    )
+    mention_enabled: bool = Field(
+        default=False,
+        description="允许她在群里**真 @ 到人**（微信里带 atuserlist 的真提及）。"
+        "默认 False：这条路径要驱动发送侧的 '@ → 成员弹层 → 选中'，比纯粘贴风险高，"
+        "必须真机单条验证过再开；关着时提示词禁止她声称自己 @ 了谁",
     )
     interest_shadow: bool = Field(
         default=True,

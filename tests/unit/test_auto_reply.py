@@ -48,6 +48,7 @@ from nexus.modules.conversation.application.preference import (
     PreferenceSnapshot,
 )
 from nexus.modules.conversation.application.produce_response import (
+    TURN_COVERED_REASON,
     ProduceResponseHandler,
     ProduceResponseResult,
 )
@@ -490,6 +491,24 @@ def silent() -> Ok[Any]:
 
 
 @dataclass
+class FakeDisplayNames:
+    names_by_id: dict[str, str] = field(default_factory=dict)
+
+    async def names(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        channel_user_ids: Sequence[str],
+    ) -> dict[str, str]:
+        return {
+            user_id: self.names_by_id[user_id]
+            for user_id in channel_user_ids
+            if user_id in self.names_by_id
+        }
+
+
+@dataclass
 class FakeHistory:
     rows: list[HistoryMessage] = field(default_factory=list)
     replies: list[ReplyTurn] = field(default_factory=list)
@@ -536,6 +555,7 @@ def worker(
     reflection: Any = None,
     episodes: Any = None,
     encounters: Any = None,
+    display_names: Any = None,
 ) -> AutoReplyWorker:
     return AutoReplyWorker(
         source=source,
@@ -551,6 +571,7 @@ def worker(
         reflection=reflection,
         episodes=episodes,
         encounters=encounters,
+        display_names=display_names,
     )
 
 
@@ -868,12 +889,17 @@ class FakeSendLedger:
     records: list[Any] = field(default_factory=list)
     #: 跨会话的主动总量。默认 0 表示"今天还没主动说过话"。
     proactive_total: int = 0
+    #: 她在这个会话里最近一次说出话的时刻（轮次水位）。``None`` = 还没说过。
+    spoken_at: datetime | None = None
 
     async def recent_sends(self, *, conversation_id: str, since: datetime) -> Sequence[Any]:
         return [r for r in self.records if r.sent_at >= since]
 
     async def count_proactive(self, *, since: datetime) -> int:
         return self.proactive_total
+
+    async def last_agent_speech_at(self, *, conversation_id: str) -> datetime | None:
+        return self.spoken_at
 
 
 def sent_record(minutes_ago: int, kind: SendKind = SendKind.PASSIVE) -> SendRecord:
@@ -996,6 +1022,9 @@ async def test_ledger_failure_falls_open_not_closed() -> None:
         async def count_proactive(self, *, since: datetime) -> int:
             raise RuntimeError("db down")
 
+        async def last_agent_speech_at(self, *, conversation_id: str) -> datetime | None:
+            raise RuntimeError("db down")
+
     producer = FakeProduce(result=silent())
     worker_with_broken = AutoReplyWorker(
         source=FakeSource(rows=[pending()]),
@@ -1091,6 +1120,211 @@ async def test_same_speaker_continuation_is_not_blocked_by_proactive_quota() -> 
     assert command.max_chars == config.group_max_chars
     assert command.signal.interest_score == 0.71
     assert command.shadow is False
+
+
+# ------------------------------------------------- 轮次水位（L1，2026-11-23）
+
+
+async def test_message_arriving_while_she_was_typing_is_not_answered_again() -> None:
+    """轮次水位：她上一次开口**之前**到达的群消息，不再单独开一轮。
+
+    真实事故（2026-11-23 21:49）：对方 21:49:13 发了第二张图，她 21:49:20
+    才说完上一句。系统按"这条消息还没有 ``chat_actions``"又给它开了一轮，
+    于是同一个话题她连回两条。逐条看那两条都"有理由"，所以按消息类型
+    打补丁永远修不干净——问题是"一条刺激被算了两次"。
+    """
+    ledger = FakeSendLedger(spoken_at=NOW)
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending(occurred_at=NOW - timedelta(seconds=5))]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=ledger,
+    )
+
+    tick = await subject.run_once()
+
+    assert producer.commands == []
+    assert producer.abandoned == [TURN_COVERED_REASON]
+    assert tick.reason_code == TURN_COVERED_REASON
+
+
+async def test_old_pending_messages_are_not_folded_into_the_turn() -> None:
+    """水位只回看两分钟：更早的积压消息照常处理。
+
+    没有这个上界，一次通道积压之后她回一条，就会把几十分钟里所有群消息一次性
+    判成"已被回答"。那些问题里有可能没 @ 但确实在问她的，用户看到的是
+    "我发了一堆它一句都没回"，而日志里全是 ``covered_by_turn``。
+    """
+    ledger = FakeSendLedger(spoken_at=NOW)
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending(occurred_at=NOW - timedelta(minutes=10))]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=ledger,
+    )
+
+    await subject.run_once()
+
+    assert len(producer.commands) == 1
+    assert producer.abandoned == []
+
+
+async def test_directed_message_is_never_covered_by_the_previous_turn() -> None:
+    """@ 她的消息不受水位限制：被点名必须回。
+
+    这一条是水位机制的边界——没有它，"她刚说完话"就会变成"她现在听不见
+    有人叫她"，而用户完全看不出区别。
+    """
+    ledger = FakeSendLedger(spoken_at=NOW)
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(
+            rows=[
+                pending(
+                    occurred_at=NOW - timedelta(seconds=5),
+                    content={
+                        "parts": [{"type": "text", "text": "你在吗"}],
+                        "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                    },
+                )
+            ]
+        ),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=ledger,
+    )
+
+    await subject.run_once()
+
+    assert len(producer.commands) == 1
+    assert producer.abandoned == []
+
+
+async def test_private_chat_ignores_the_turn_watermark() -> None:
+    """私聊里每条消息都是对她说的，"她刚说完就当没看见"是另一个方向的 bug。
+
+    用户视角是"我问了好几句它只回一次"，比多回一条糟糕得多。
+    """
+    ledger = FakeSendLedger(spoken_at=NOW)
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(
+            rows=[
+                pending(
+                    conversation_kind=ConversationKind.DIRECT,
+                    occurred_at=NOW - timedelta(seconds=5),
+                )
+            ]
+        ),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=ledger,
+    )
+
+    await subject.run_once()
+
+    assert len(producer.commands) == 1
+    assert producer.abandoned == []
+
+
+async def test_watermark_query_failure_still_answers() -> None:
+    """读不到水位就当没有水位：漏回一句比"把没回答的消息当成回答过了"糟。"""
+
+    class BrokenLedger:
+        async def recent_sends(self, *, conversation_id: str, since: datetime) -> Sequence[Any]:
+            return []
+
+        async def count_proactive(self, *, since: datetime) -> int:
+            return 0
+
+        async def last_agent_speech_at(self, *, conversation_id: str) -> datetime | None:
+            raise RuntimeError("db down")
+
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending(occurred_at=NOW - timedelta(seconds=5))]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        send_ledger=BrokenLedger(),
+    )
+
+    await subject.run_once()
+
+    assert len(producer.commands) == 1
+
+
+async def test_continuation_is_capped_by_the_ambient_burst_window() -> None:
+    """续话记自发账，不吃"一天主动开口一次"的额度，但受一分钟一条的约束。
+
+    记被动等于"只要有人说话我就能说"（2026-11-23 那个群两分钟六条就是这么漏的），
+    记主动又会让 ``proactive_daily=1`` 把"对方接着说、她接着聊"整个掐死。
+    """
+    config = replace(
+        OPEN_CONFIG,
+        quota=SendQuotaConfig(proactive_daily=1, group_hourly=50, group_daily=100),
+        interest_shadow=True,
+    )
+    history = FakeHistory(
+        replies=[
+            ReplyTurn(
+                message_id="before-reply",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(seconds=20),
+            )
+        ],
+        rows=[
+            HistoryMessage(
+                message_id="before-reply",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(seconds=30),
+                content={"parts": [{"type": "text", "text": "接着聊"}]},
+            ),
+            HistoryMessage(
+                message_id="agent-reply",
+                sender_channel_user_id=AGENT,
+                occurred_at=NOW - timedelta(seconds=20),
+                content={"parts": [{"type": "text", "text": "上一句回复"}]},
+            ),
+        ],
+    )
+    ledger = FakeSendLedger(
+        records=[
+            SendRecord(
+                conversation_id="conv-1",
+                sent_at=NOW - timedelta(seconds=10),
+                kind=SendKind.AMBIENT,
+            )
+        ]
+    )
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=history,
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=config,
+        preferences=cast(Any, FakePreferenceService(hit=_hotpot_hit(0.71))),
+        send_ledger=ledger,
+    )
+
+    await subject.run_once()
+
+    quota = producer.commands[0].quota
+    assert quota is not None
+    assert quota.allowed is False
+    assert quota.reason is QuotaReason.AMBIENT_BURST_LIMIT
 
 
 # ------------------------------------------------------- 她自己的口味（P 系列）
@@ -2260,6 +2494,83 @@ def test_group_history_distinguishes_members() -> None:
     assert "成员1: 我住成都" in group
     assert "成员2: 我住杭州" in group
     assert "我: 知道了" in group
+
+
+def test_group_history_uses_display_names() -> None:
+    """有名字就用名字：只给「成员1/成员2」时，模型分得清谁在说，分不清谁是谁。
+
+    真机症状（2026-11-23）：介绍过的人第二天问「XX 是谁」，她答"没听过"。
+    """
+    messages = [
+        history_message("我住成都", sender="wxid_a"),
+        history_message("我住杭州", sender="wxid_b"),
+        history_message("知道了", sender=AGENT),
+    ]
+
+    rendered = render_history(
+        messages,
+        agent_id=AGENT,
+        conjunction_members=True,
+        names={"wxid_a": "茶云", "wxid_b": "Blue"},
+    )
+
+    assert rendered.splitlines() == ["茶云: 我住成都", "Blue: 我住杭州", "我: 知道了"]
+
+
+def test_group_history_keeps_member_index_for_duplicate_names() -> None:
+    """同名两人必须还能分开，否则用名字反而比编号更容易混人。"""
+    messages = [
+        history_message("我住成都", sender="wxid_a"),
+        history_message("我住杭州", sender="wxid_b"),
+    ]
+
+    rendered = render_history(
+        messages,
+        agent_id=AGENT,
+        conjunction_members=True,
+        names={"wxid_a": "小李", "wxid_b": "小李"},
+    )
+
+    assert rendered.splitlines() == ["小李(成员1): 我住成都", "小李(成员2): 我住杭州"]
+
+
+def test_missing_name_falls_back_to_member_index() -> None:
+    messages = [history_message("在吗", sender="wxid_a"), history_message("嗯", sender="wxid_b")]
+
+    rendered = render_history(
+        messages, agent_id=AGENT, conjunction_members=True, names={"wxid_a": "茶云"}
+    )
+
+    assert rendered.splitlines() == ["茶云: 在吗", "成员2: 嗯"]
+
+
+def test_addressed_label_uses_name_outside_history() -> None:
+    """本轮发言人不在历史里时也要用名字：否则「谁在问」就又变成编号了。"""
+    messages = [history_message("我住成都", sender="wxid_a")]
+
+    label = addressed_label(
+        messages,
+        agent_id=AGENT,
+        sender_id="wxid_new",
+        conjunction_members=True,
+        names={"wxid_a": "茶云", "wxid_new": "少萝"},
+    )
+
+    assert label == "少萝"
+
+
+async def test_run_once_labels_group_history_with_names() -> None:
+    history = FakeHistory(rows=[history_message("上一句", sender="u1")])
+    produce = FakeProduce(result=sendable())
+
+    await worker(
+        FakeSource(rows=[pending()]),
+        produce,
+        history=history,
+        display_names=FakeDisplayNames({"u1": "茶云"}),
+    ).run_once()
+
+    assert produce.commands[0].recent_messages.startswith("茶云:")
 
 
 async def test_history_disabled_when_limit_is_zero() -> None:

@@ -39,6 +39,13 @@ class SendKind(StrEnum):
     """
 
     PASSIVE = "passive"
+    #: **自发发言**：没人点她，她自己接了话（群聊里的 ``continuation``）。
+    #:
+    #: 单独一类是因为它两头都不能算：按被动记，它没有"被点名"这个前提，
+    #: 就变成"只要有人说话我就能说"；按主动记，``proactive_daily=1`` 会让她
+    #: 连"对方接着说，她接着聊"都做不到。它的约束不是"一天能开口几次"，
+    #: 而是**短时间内能不能再说一句**——见 ``ambient_*`` 那组配置。
+    AMBIENT = "ambient"
     PROACTIVE = "proactive"
 
 
@@ -63,6 +70,13 @@ class QuotaReason(StrEnum):
     OK = "ok"
     HOURLY_LIMIT = "hourly_limit"
     DAILY_LIMIT = "daily_limit"
+    #: 自发发言的**短窗口**预算触顶（默认 60 秒 1 条）。
+    #:
+    #: 小时/天口径（群 150/500）兜不住"两分钟六条"——那个尺度上人才觉得吵。
+    #: 所以多一层跟人的感受同尺度的限制，见 ``ambient_burst``。
+    AMBIENT_BURST_LIMIT = "ambient_burst_limit"
+    #: 自发发言的中窗口预算触顶（默认 10 分钟 3 条）。
+    AMBIENT_WINDOW_LIMIT = "ambient_window_limit"
     PROACTIVE_DAILY_LIMIT = "proactive_daily_limit"
     PROACTIVE_TOO_SOON = "proactive_too_soon"
     #: 全局（跨所有会话）主动发言触顶。``PROACTIVE_DAILY_LIMIT`` 是"这个群"，
@@ -112,6 +126,16 @@ class SendQuotaConfig(ValueObject):
     #: 跨所有会话的每日主动总次数上限。取 15 而不是 3：真实约束是单群 1 次/天，
     #: 这一条只是**兜底**，防止"群数量增加"把总量放大成不可控。
     proactive_global_daily: int = 15
+    #: 自发发言的短窗口预算：``ambient_burst`` 条 / ``ambient_burst_window_seconds``。
+    #:
+    #: 取值来自实测而非直觉：2026-11-23 那个群里她两分钟说了六条，逐条看都"有理由"
+    #: （两张图各评一句），合起来才是问题。人不会在一分钟里对同一个群自己开口两次。
+    ambient_burst: int = 1
+    ambient_burst_window_seconds: int = 60
+    #: 自发发言的中窗口预算：10 分钟 3 条。短窗口管"别连着说"，
+    #: 这一层管"别整段都是她在说"——两者是不同尺度，少一个都会漏。
+    ambient_window_limit: int = 3
+    ambient_window_minutes: int = 10
 
     def __post_init__(self) -> None:
         for name in (
@@ -121,9 +145,14 @@ class SendQuotaConfig(ValueObject):
             "group_daily",
             "proactive_daily",
             "proactive_min_gap_minutes",
+            "ambient_burst",
+            "ambient_window_limit",
         ):
             if getattr(self, name) < 0:
                 raise InvalidValueError(f"{name} 不能为负", value=getattr(self, name))
+        for name in ("ambient_burst_window_seconds", "ambient_window_minutes"):
+            if getattr(self, name) <= 0:
+                raise InvalidValueError(f"{name} 必须为正", value=getattr(self, name))
 
     def passive_limits(self, scope: SendScope) -> tuple[int, int]:
         """``(每小时, 每天)`` 两个上限。"""
@@ -182,7 +211,7 @@ class SendQuotaPolicy:
         in_hour = [r for r in records if r.sent_at > now - HOUR]
         in_day = [r for r in records if r.sent_at > now - DAY]
 
-        if kind is SendKind.PASSIVE:
+        if kind is SendKind.PASSIVE or kind is SendKind.AMBIENT:
             hourly_limit, daily_limit = config.passive_limits(scope)
             if len(in_hour) >= hourly_limit:
                 return self._deny(
@@ -198,6 +227,20 @@ class SendQuotaPolicy:
                     used_daily=len(in_day),
                     limit=daily_limit,
                 )
+            if kind is SendKind.AMBIENT:
+                breach = self._ambient_breach(records, now)
+                if breach is not None:
+                    limit = (
+                        config.ambient_burst
+                        if breach is QuotaReason.AMBIENT_BURST_LIMIT
+                        else config.ambient_window_limit
+                    )
+                    return self._deny(
+                        breach,
+                        used_hourly=len(in_hour),
+                        used_daily=len(in_day),
+                        limit=limit,
+                    )
             return SendQuotaDecision(
                 allowed=True,
                 reason=QuotaReason.OK,
@@ -242,6 +285,22 @@ class SendQuotaPolicy:
             used_daily=len(in_day),
             limit=config.proactive_daily,
         )
+
+    def _ambient_breach(self, records: Sequence[SendRecord], now: datetime) -> QuotaReason | None:
+        """自发发言的短/中窗口判定。两层都要过，缺一层就会漏掉一种尺度。
+
+        ``records`` 里只有自发那几条算数：被人 @ 了、私聊里回话都不该占这份预算
+        ——否则"三个人同时问我"会变成"我只能回一个"，那是另一个方向的 bug。
+        """
+        config = self._config
+        ambient = [r for r in records if r.kind is SendKind.AMBIENT]
+        burst_start = now - timedelta(seconds=config.ambient_burst_window_seconds)
+        if len([r for r in ambient if r.sent_at > burst_start]) >= config.ambient_burst:
+            return QuotaReason.AMBIENT_BURST_LIMIT
+        window_start = now - timedelta(minutes=config.ambient_window_minutes)
+        if len([r for r in ambient if r.sent_at > window_start]) >= config.ambient_window_limit:
+            return QuotaReason.AMBIENT_WINDOW_LIMIT
+        return None
 
     @staticmethod
     def _deny(

@@ -407,6 +407,11 @@ async def test_retry_exhaustion_and_deadline_have_decision_markers(task_factory:
         )
         == TaskState.FAILED
     )
+    # 生成失败也要观察（2026-11-23）：m1 补了一个 observe_message，
+    # 它跑完之前同一个会话不领下一条 chat 任务（fail-closed 屏障）。
+    observe = await queue.claim(now=NOW, pool="enhancement")
+    assert observe and observe.task.task_kind == "observe_message"
+    await queue.finish(observe, now=NOW)
     await register(task_factory, "m2", sequence=2)
     assert await queue.claim(now=NOW + timedelta(hours=2)) is None
     async with task_factory() as session:
@@ -1534,6 +1539,74 @@ async def test_persisted_enhancement_watermark_blocks_chat_until_completed(
     assert following and following.task.source_message_id == "m2"
 
 
+async def test_failed_enhancement_is_recovered_once_then_stops_blocking(
+    task_factory: Factory,
+) -> None:
+    """失败一次 → 自动再试一次；再失败 → 不再阻塞会话。
+
+    真机（2026-11-23）：一条 `observe_turn` 重试耗尽后，西安桌游群 92 条消息
+    堆在 pending，18:38 之后她一条都没决策——`failed` 是终态，没有任何恢复路径。
+    """
+    await register(task_factory, "m1")
+    await register(task_factory, "m2", sequence=2)
+    queue = SqlTaskQueue(task_factory)
+    lease = await queue.claim(now=NOW)
+    assert lease
+    async with task_factory() as session, session.begin():
+        session.add(
+            ChatActionRow(
+                tenant_id="t1",
+                conversation_id="c1",
+                kind="no_reply",
+                target_message_id="m1",
+                reason_code="no_signal",
+                occurred_at=NOW,
+            )
+        )
+        repository = SqlTaskRepository(session)
+        assert await repository.register(
+            TaskSpec(
+                task_id="observe-m1",
+                tenant_id="t1",
+                conversation_id="c1",
+                source_message_id="m1",
+                task_kind="observe_message",
+                pool="enhancement",
+                input_version=1,
+                occurred_at=lease.task.occurred_at,
+                channel_sequence=lease.task.channel_sequence,
+                available_at=NOW,
+                deadline_at=NOW + timedelta(days=1),
+                max_attempts=1,
+            )
+        )
+        await repository.finish(lease, now=NOW)
+
+    enrichment = await queue.claim(now=NOW, pool="enhancement")
+    assert enrichment
+    assert (
+        await queue.retry(enrichment, now=NOW, error_code="observer_failed", retryable=True)
+        == TaskState.FAILED
+    )
+    # 还没自动恢复过：fail-closed，先别放行
+    assert await queue.claim(now=NOW, pool="chat") is None
+
+    assert await queue.recover_blocked_enhancement(now=NOW) == 1
+    # 恢复后在跑，仍不放行
+    assert await queue.claim(now=NOW, pool="chat") is None
+    recovered = await queue.claim(now=NOW, pool="enhancement")
+    assert recovered and recovered.task.task_id == "observe-m1"
+    assert (
+        await queue.retry(recovered, now=NOW, error_code="observer_failed", retryable=True)
+        == TaskState.FAILED
+    )
+
+    # 第二次失败：观察丢了，但会话必须继续运转
+    following = await queue.claim(now=NOW, pool="chat")
+    assert following and following.task.source_message_id == "m2"
+    assert await queue.recover_blocked_enhancement(now=NOW) == 0
+
+
 async def test_real_worker_batch_retry_is_bounded_and_exhaustion_marks_every_member(
     task_factory: Factory,
 ) -> None:
@@ -1579,6 +1652,10 @@ async def test_real_worker_batch_retry_is_bounded_and_exhaustion_marks_every_mem
         clock._now += timedelta(seconds=advance)
         assert await scheduler.run_once()
     assert pipeline.calls == 3
+    # 生成失败也要观察（2026-11-23）：两条消息各补一个 observe_message，
+    # 它们跑完才算这一轮真的空。
+    assert await scheduler.run_once()
+    assert await scheduler.run_once()
     assert not await scheduler.run_once()
     async with task_factory() as session:
         tasks = (

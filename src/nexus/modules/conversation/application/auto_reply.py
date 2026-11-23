@@ -43,6 +43,7 @@ from nexus.modules.access.api import (
     AccessStoreUnavailableError,
     AdminMessageContext,
 )
+from nexus.modules.conversation.application.content import text_of
 from nexus.modules.conversation.application.encounters import (
     EncounterTracker,
     render_encounters,
@@ -58,6 +59,7 @@ from nexus.modules.conversation.application.mind import ReflectionRunner
 from nexus.modules.conversation.application.nudge import NudgeResponder, NudgeVerdict
 from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
 from nexus.modules.conversation.application.ports import (
+    ChannelDisplayNames,
     CommitmentMemoryManager,
     ConversationHistoryQuery,
     ConversationMemory,
@@ -80,6 +82,7 @@ from nexus.modules.conversation.application.preference import (
     PreferenceSnapshot,
 )
 from nexus.modules.conversation.application.produce_response import (
+    TURN_COVERED_REASON,
     ProduceResponseCommand,
     ProduceResponseResult,
     reason_code,
@@ -91,7 +94,11 @@ from nexus.modules.conversation.application.prompt import (
     StableBlocks,
 )
 from nexus.modules.conversation.application.recall_scope import RecallScope, scope_for
-from nexus.modules.conversation.domain.alias import equivalent_pairs, introduced_aliases
+from nexus.modules.conversation.domain.alias import (
+    equivalent_pairs,
+    introduced_aliases,
+    self_aliases,
+)
 from nexus.modules.conversation.domain.correction import (
     is_explicit_self_correction,
     normalize_correction_quote,
@@ -141,6 +148,13 @@ class AutoReplyConfig:
     memory_tools_enabled: bool = False
     """是否开放记忆查询工具（G1）。**默认关**——关掉时行为与引入前逐字一致。"""
     group_controls_enabled: bool = False
+    mention_enabled: bool = False
+    """是否允许她在群里**真 @ 到人**（微信里带 ``atuserlist`` 的真提及）。
+
+    默认关：这条路径要动发送侧（输入 ``@`` → 成员弹层 → 选中 → 正文），
+    比纯粘贴风险高一个量级，必须先真机单条验证过再开。关着时提示词会明确
+    禁止她声称自己 @ 了谁——"先答应、再做不到"是真机实测过的坑。
+    """
     vision_max_images: int = 3
     lookback_seconds: int = 300
     batch_limit: int = 1
@@ -420,27 +434,11 @@ class _CommitmentFailureIntercept:
 def _text_of(content: Mapping[str, Any]) -> str | None:
     """把 ``text`` 段落拼回正文。
 
-    只取 text 段：``quote`` 段是被引用的**别人的话**，混进正文会让模型
-    把引用内容当成本次提问；``system`` 段（拍一拍等）同理。
-
-    ``quote`` 段不会再被丢掉——它由 :func:`_quote_context` 单独送进 Prompt 的
-    「本轮要求」。两件事必须分开：``text`` 决定"他这次说了什么"（参与决策、
-    敌意计数、群控判定都按它算），引用内容只是**这句话的上下文**。
-    2026-11-17 真机证据：对方引用一段诗 + 「你给我记住吗」，她只看到后半句，
-    于是回了"什么诗？"——引用内容对她完全不存在。
+    规则在 :func:`nexus.modules.conversation.application.content.text_of`：
+    接收侧（落库即学称呼）与生成侧（装配 Prompt）必须用同一份，
+    否则"决策看到的"和"记住的"会不是同一句话。
     """
-    parts = content.get("parts")
-    if not isinstance(parts, list):
-        return None
-    texts = [
-        part["text"]
-        for part in parts
-        if isinstance(part, dict)
-        and part.get("type") == "text"
-        and isinstance(part.get("text"), str)
-    ]
-    joined = "\n".join(text for text in texts if text.strip()).strip()
-    return joined or None
+    return text_of(content)
 
 
 #: 通道读不到被引用内容时写下的占位。它们对模型没有信息量，还会诱导它
@@ -653,6 +651,7 @@ def render_history(
     *,
     agent_id: str,
     conjunction_members: bool = False,
+    names: Mapping[str, str] | None = None,
 ) -> str:
     """把历史消息渲染成 Prompt 的「最近对话」段。
 
@@ -664,14 +663,20 @@ def render_history(
     ``成员1`` / ``成员2``……编号只在本次 Prompt 内保持一致即可——模型不需要
     跨轮稳定，只需要在本轮不混人。
 
+    ``names`` 是 ``channel_user_id → 显示名``（昵称/备注）。有名字就用名字，
+    没有才退回 ``成员N``；**同名两人**时写成 ``名字(成员N)``，靠编号区分。
+    这一路以前是没有的：通道从来没上报过昵称，于是整段历史只有编号，
+    介绍过的人隔天就认不出来。
+
     非文本消息（图片/语音/文件）渲染成占位符而不是丢弃：丢弃会让模型以为
     中间那段对话不存在，接话时逻辑断裂。
-
-    **为什么不用真实昵称**：群昵称要从群成员表读，而"遍历群成员"是反风控
-    清单上的敏感操作。编号已经足够让模型分清"谁在说"，真实姓名换来的只是
-    称呼上的亲切感，不值得为它多一个高危操作。
     """
-    labels: dict[str, str] = {}
+    labels = speaker_labels(
+        messages,
+        agent_id=agent_id,
+        conjunction_members=conjunction_members,
+        names=names,
+    )
     lines: list[str] = []
     for item in messages:
         speaker = _speaker_for(item.sender_channel_user_id, agent_id, labels, conjunction_members)
@@ -685,6 +690,7 @@ def addressed_label(
     agent_id: str,
     sender_id: str,
     conjunction_members: bool,
+    names: Mapping[str, str] | None = None,
 ) -> str:
     """当前这条消息的发言人在历史里的称呼（``成员2`` / ``对方`` / ``你自己``）。
 
@@ -695,8 +701,13 @@ def addressed_label(
     编号必须与 :func:`render_history` 用同一套规则、同一次遍历顺序，
     否则会出现"历史里是成员2、提问里是成员1"的错位——那比不标更糟。
     """
-    labels = speaker_labels(messages, agent_id=agent_id, conjunction_members=conjunction_members)
-    return _speaker_for(sender_id, agent_id, labels, conjunction_members)
+    labels = speaker_labels(
+        messages,
+        agent_id=agent_id,
+        conjunction_members=conjunction_members,
+        names=names,
+    )
+    return _speaker_for(sender_id, agent_id, labels, conjunction_members, names)
 
 
 def _speaker_for(
@@ -704,12 +715,19 @@ def _speaker_for(
     agent_id: str,
     labels: dict[str, str],
     conjunction_members: bool,
+    names: Mapping[str, str] | None = None,
 ) -> str:
     if sender_id == agent_id:
         return "我"
     if not conjunction_members:
         return "对方"
-    return labels.setdefault(sender_id, f"成员{len(labels) + 1}")
+    if sender_id in labels:
+        return labels[sender_id]
+    member = f"成员{len(labels) + 1}"
+    name = str((names or {}).get(sender_id, "")).strip()
+    label = f"{name}({member})" if name and name in labels.values() else (name or member)
+    labels[sender_id] = label
+    return label
 
 
 def speaker_labels(
@@ -717,16 +735,31 @@ def speaker_labels(
     *,
     agent_id: str,
     conjunction_members: bool,
+    names: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """按首次出现顺序给历史里的发言人编号。
+    """按首次出现顺序给历史里的发言人编号（有显示名时用显示名）。
 
     单独暴露出来是为了让「最近对话」与「刚才这批消息」共用同一份编号：
     两边各自编号会出现"历史里是成员2、提问里是成员1"的错位，比不标更糟。
     """
-    labels: dict[str, str] = {}
+    members: dict[str, str] = {}
     for item in messages:
-        _speaker_for(item.sender_channel_user_id, agent_id, labels, conjunction_members)
-    return labels
+        _speaker_for(item.sender_channel_user_id, agent_id, members, conjunction_members)
+    if not names or not conjunction_members:
+        return members
+    resolved = {sender: str(names.get(sender) or "").strip() for sender in members}
+    counts: dict[str, int] = {}
+    for name in resolved.values():
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    return {
+        sender: (
+            f"{resolved[sender]}({member})" if counts[resolved[sender]] > 1 else resolved[sender]
+        )
+        if resolved[sender]
+        else member
+        for sender, member in members.items()
+    }
 
 
 def speakers_label(
@@ -735,25 +768,40 @@ def speakers_label(
     agent_id: str,
     sender_ids: Sequence[str],
     conjunction_members: bool,
+    names: Mapping[str, str] | None = None,
 ) -> str:
     """一批消息涉及哪些发言人（``成员2`` 或 ``成员2、成员3``）。
 
     与 :func:`addressed_label` 同一套规则，只是覆盖一批而不是一条。群聊里
     两个人接着说话时，只说"成员2这条消息"会让模型以为后面的内容也是成员2 说的。
     """
-    labels = speaker_labels(messages, agent_id=agent_id, conjunction_members=conjunction_members)
-    names: list[str] = []
+    labels = speaker_labels(
+        messages,
+        agent_id=agent_id,
+        conjunction_members=conjunction_members,
+        names=names,
+    )
+    found: list[str] = []
     for sender_id in sender_ids:
-        name = _speaker_for(sender_id, agent_id, labels, conjunction_members)
-        if name != "我" and name not in names:
-            names.append(name)
-    return "、".join(names)
+        name = _speaker_for(sender_id, agent_id, labels, conjunction_members, names)
+        if name != "我" and name not in found:
+            found.append(name)
+    return "、".join(found)
 
 
 #: 聚合等待最多重查几轮。有界是硬要求：单测里的 FixedClock 不前进，
 #: 无界循环会直接挂死；生产环境上一个刷屏的会话也不能卡住整个 worker。
 #: 4 轮够盖住「静默窗 6 秒 × 三连发」这种最常见的形态。
 _MERGE_MAX_ROUNDS = 4
+
+#: 轮次水位只回看这么久。她说话前 **2 分钟内**到达的消息算"她在打字时进来的"，
+#: 归属上一轮；更早的仍然按新消息处理。
+#:
+#: 为什么需要有界：没有这个上界，一旦通道积压（或 worker 被卡住），她回一条之后
+#: 会把几十分钟里所有积压的群消息一次性判成"已被回答"——那些问题里的确有没有
+#: @ 她但确实在问她的，用户看到的是"我发了一堆它一句都没回"，而且日志里
+#: 全是 `covered_by_turn`，看不出是积压导致的。生成 + 打字时长本来就在这个量级内。
+TURN_COVER_WINDOW = timedelta(minutes=2)
 
 
 def _has_non_text(items: Sequence[PendingMessage]) -> bool:
@@ -926,6 +974,7 @@ def render_turn(
     labels: Mapping[str, str],
     agent_id: str,
     conjunction_members: bool,
+    names: Mapping[str, str] | None = None,
 ) -> str:
     """把整批消息渲染成 Prompt 里的「对方刚才这几条」。
 
@@ -940,7 +989,11 @@ def render_turn(
         body = _render_parts(item.content)
         if conjunction_members:
             speaker = _speaker_for(
-                item.sender_channel_user_id, agent_id, dict(labels), conjunction_members
+                item.sender_channel_user_id,
+                agent_id,
+                dict(labels),
+                conjunction_members,
+                names,
             )
             lines.append(f"{speaker}: {body}")
         else:
@@ -1072,6 +1125,7 @@ def to_produce_command(
     images: tuple[LlmImage, ...] = (),
     image_error: str = "",
     media_note: str = "",
+    mention_candidates: tuple[tuple[str, str], ...] = (),
 ) -> ProduceResponseCommand:
     """一条未决策的入站消息 → 一次回复请求。
 
@@ -1174,6 +1228,7 @@ def to_produce_command(
         batch_size=len(items),
         # 被引用的那段内容单列，不并进 signal.text（见 `_quoted_texts` 的说明）。
         quoted=_quote_context(items),
+        mention_candidates=mention_candidates,
         # 「关于这个人的已知信息」。为空时行为与以前一致（纯本轮对话）。
         memory=memory,
         channel_user_id=channel_user_id,
@@ -1232,6 +1287,7 @@ class AutoReplyWorker:
         tracer: Tracer | None = None,
         nudge_expression: NudgeExpressionGenerator | None = None,
         named_people: NamedPeopleQuery | None = None,
+        display_names: ChannelDisplayNames | None = None,
         knowledge: KnowledgeService | None = None,
         defer_observations: bool = False,
     ) -> None:
@@ -1264,6 +1320,8 @@ class AutoReplyWorker:
         self._nudge_expression = nudge_expression
         #: ``None`` = 不按名字补画像（群里被问"X 是谁"就只能说不知道）。
         self._named_people = named_people
+        #: ``None`` = 群聊历史只有「成员N」，看不出谁是谁。
+        self._display_names = display_names
         #: ``None`` = 不注入授知库（只能靠上下文硬记）。
         self._knowledge = knowledge
         self._defer_observations = defer_observations
@@ -1410,6 +1468,21 @@ class AutoReplyWorker:
             return await self._handle_forced(head, commitment_intercept, scanned=len(pending))
 
         interest_burst = self._uses_interest_burst(head)
+        if await self._covered_by_turn(head):
+            # 她在打字期间到达的消息：已经属于上一轮，只留痕、不再生成一遍。
+            # 放在确定性拦截（遗忘/承诺/群控）**之后**：那些是命令，不能因为
+            # "她刚说过话"就被吞掉。
+            await self._produce.abandon(
+                to_produce_command(head, config=self._config),
+                reason_code=TURN_COVERED_REASON,
+            )
+            return AutoReplyTick(
+                scanned=len(pending),
+                message_id=head.message_id,
+                replied=False,
+                reason_code=TURN_COVERED_REASON,
+                covered=(head.message_id,),
+            )
         with observe_span(self._tracer, "conversation.aggregate"):
             turn = await self._resolve_turn(head)
         now = self._clock.now()
@@ -1432,7 +1505,9 @@ class AutoReplyWorker:
             # 所以失败只留 warning，不能让一条能正常发出的回复因此消失。
             await self._learn_knowledge(turn.items, now=now)
         with observe_span(self._tracer, "conversation.history"):
-            history, history_messages = await self._load_history(item, cursor_message=turn.head)
+            history, history_messages, speaker_names = await self._load_history(
+                item, cursor_message=turn.head
+            )
         if self._config.memory_corrections_enabled:
             history_messages = tuple(
                 message
@@ -1444,6 +1519,7 @@ class AutoReplyWorker:
                 history_messages,
                 agent_id=self._config.agent_channel_user_id,
                 conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+                names=speaker_names,
             )
         history_source_message_ids = tuple(
             sorted(
@@ -1498,6 +1574,7 @@ class AutoReplyWorker:
                     history_messages,
                     agent_id=self._config.agent_channel_user_id,
                     conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+                    names=speaker_names,
                 )
         memory_source_refs_before: tuple[str, ...] = ()
         if self._config.memory_corrections_enabled:
@@ -1780,6 +1857,7 @@ class AutoReplyWorker:
                 agent_id=self._config.agent_channel_user_id,
                 sender_ids=turn.sender_ids,
                 conjunction_members=conjunction,
+                names=speaker_names,
             )
             batch_text = render_turn(
                 turn,
@@ -1787,9 +1865,11 @@ class AutoReplyWorker:
                     history_messages,
                     agent_id=self._config.agent_channel_user_id,
                     conjunction_members=conjunction,
+                    names=speaker_names,
                 ),
                 agent_id=self._config.agent_channel_user_id,
                 conjunction_members=conjunction,
+                names=speaker_names,
             )
         else:
             addressed = addressed_label(
@@ -1797,7 +1877,20 @@ class AutoReplyWorker:
                 agent_id=self._config.agent_channel_user_id,
                 sender_id=item.sender_channel_user_id,
                 conjunction_members=conjunction,
+                names=speaker_names,
             )
+        # 能真 @ 的人 = 本会话里说过话、且有名字的人（排除她自己）。
+        # 平台不知道群成员名单，而"在这个会话里出现过"是成员身份最可靠的旁证；
+        # 通道发送前还会拿平台成员表再核一遍名字，查不到就降级成普通文本。
+        mention_candidates = (
+            tuple(
+                (name, sender_id)
+                for sender_id, name in speaker_names.items()
+                if name and sender_id != self._config.agent_channel_user_id
+            )
+            if self._config.mention_enabled
+            else ()
+        )
         images, image_error, media_note = (
             await load_images(
                 turn.items,
@@ -1845,6 +1938,7 @@ class AutoReplyWorker:
             # 有命中分 = 这一轮是"她自己想说话"，不是对方找她。
             proactive=interest > 0.0 and not continuation,
             shadow=interest > 0.0 and not continuation and self._config.interest_shadow,
+            mention_candidates=mention_candidates,
         )
         result = await self._produce.handle(command)
         if isinstance(result, Err):
@@ -1921,6 +2015,7 @@ class AutoReplyWorker:
                     history_messages,
                     agent_id=self._config.agent_channel_user_id,
                     conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+                    names=await self._speaker_names(item, history_messages),
                 )
             else:
                 history_messages, history = (), ""
@@ -2140,7 +2235,7 @@ class AutoReplyWorker:
             and self._nudge_expression is not None
             and budget_allowed
         ):
-            _, history_messages = await self._load_history(item)
+            _, history_messages, _ = await self._load_history(item)
             if related_items:
                 history_messages = (
                     *history_messages,
@@ -2158,6 +2253,7 @@ class AutoReplyWorker:
                 history_messages,
                 agent_id=self._config.agent_channel_user_id,
                 conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+                names=await self._speaker_names(item, history_messages),
             )
             expression = await self._nudge_expression.express(
                 history=transcript,
@@ -2452,6 +2548,51 @@ class AutoReplyWorker:
             and bool(_text_of(item.content))
         )
 
+    async def _covered_by_turn(self, item: PendingMessage) -> bool:
+        """这条消息在她上一次开口**之前**就已经到了吗？
+
+        是的话它属于已经被回答过的那一轮，不再单独开一轮决策。这不是加一条过滤
+        规则，而是把"轮"补成系统里的一等概念：**她发言即关闭一轮**，轮内到达的
+        消息（包括她在打字期间进来的）只作为背景进下一轮的历史。
+
+        2026-11-23 实测的成因：消息 21:49:13 到达，她 21:49:20 才说完；系统按
+        "这条消息还没有 ``chat_actions``" 又给它开了一轮，于是同一个话题她连回
+        两条、看起来很多余。逐条看那两条都"有理由"，所以按消息类型打补丁永远
+        修不干净——问题在于"一条刺激被算了两次"。
+
+        **只管群聊**：私聊里每条消息都是对她说的，"她刚说完就当没看见"
+        是另一个方向的 bug（用户看到的是"我问了它不回"）。
+
+        **定向消息不受水位限制**：@ 她、引用她一律照常处理。被点名必须回。
+
+        **回看有上界**（``TURN_COVER_WINDOW``）：只覆盖"她在打字期间"进来的那批。
+        没有这个上界，一次积压之后她回一条就会把几十分钟的群消息全判成已回答。
+        """
+        if item.conversation_kind is not ConversationKind.GROUP:
+            return False
+        if self._send_ledger is None:
+            return False
+        if _is_directed(item, self._config.agent_channel_user_id):
+            return False
+        try:
+            spoken_at = await self._send_ledger.last_agent_speech_at(
+                conversation_id=item.conversation_id
+            )
+        except Exception as exc:  # pragma: no cover - 仓储异常兜底
+            # 读不到水位就当没有水位：把一条没被回答的消息判成"回答过了"，
+            # 比多回一条糟糕得多，而且用户完全无从察觉。
+            structlog.get_logger(__name__).warning(
+                "auto_reply.turn_watermark_failed",
+                conversation_id=item.conversation_id,
+                error=str(exc),
+            )
+            return False
+        return (
+            spoken_at is not None
+            and item.occurred_at <= spoken_at
+            and spoken_at - item.occurred_at <= TURN_COVER_WINDOW
+        )
+
     async def _pending_snapshot(self) -> Sequence[PendingMessage]:
         """重查待处理队列。
 
@@ -2583,7 +2724,7 @@ class AutoReplyWorker:
 
     async def _load_history(
         self, item: PendingMessage, *, cursor_message: PendingMessage | None = None
-    ) -> tuple[str, tuple[HistoryMessage, ...]]:
+    ) -> tuple[str, tuple[HistoryMessage, ...], dict[str, str]]:
         """装配「最近对话」。失败只降级为空历史，不阻断回复。
 
         历史是增强项：查不到最多是"答得笨一点"，而抛异常会让这条消息
@@ -2592,12 +2733,16 @@ class AutoReplyWorker:
         同时把消息对象带出去：证据池要用它们的内容，语义召回要排除它们的 id。
         再查一次既多一次往返，也会让两次快照可能不一致。
 
+        第三个返回值是 ``渠道用户 → 显示名``。它也要带出去：稍后过滤/重渲染
+        历史（纠正、证据）以及「本轮谁在说」都要用同一份名字，各查一次
+        既多开销也可能拿到不一致的名字。
+
         ``cursor_message`` 是「历史上界」。消息聚合时必须传**批首**：
         传批尾的话，同批的其他几条会先作为历史出现一遍，又在「本轮要求」里
         再出现一遍——模型看到同一句话说两次，会当成对方重复强调。
         """
         if self._config.history_limit <= 0:
-            return "", ()
+            return "", (), {}
         try:
             messages = await self._history.recent_messages(
                 conversation_id=item.conversation_id,
@@ -2608,16 +2753,42 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning(
                 "auto_reply.history_failed", conversation_id=item.conversation_id, error=str(exc)
             )
-            return "", ()
+            return "", (), {}
+        names = await self._speaker_names(item, messages)
         return (
             render_history(
                 messages,
                 agent_id=self._config.agent_channel_user_id,
                 # 群聊里可能有多个发言人，全员标"对方"会让模型混人。
                 conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+                names=names,
             ),
             tuple(messages),
+            names,
         )
+
+    async def _speaker_names(
+        self, item: PendingMessage, messages: Sequence[HistoryMessage]
+    ) -> dict[str, str]:
+        """这批发言人的显示名。查不到就是空字典——回复路径不受影响。"""
+        if self._display_names is None or item.conversation_kind is ConversationKind.DIRECT:
+            return {}
+        sender_ids = tuple(dict.fromkeys(message.sender_channel_user_id for message in messages))
+        if not sender_ids:
+            return {}
+        try:
+            return dict(
+                await self._display_names.names(
+                    tenant_id=item.tenant_id,
+                    channel_instance_id=item.channel_instance_id,
+                    channel_user_ids=sender_ids,
+                )
+            )
+        except Exception as exc:
+            structlog.get_logger(__name__).warning(
+                "auto_reply.display_names_failed", error_type=type(exc).__name__
+            )
+            return {}
 
     async def _recall_messages(
         self, item: PendingMessage, *, history_ids: tuple[str, ...]
@@ -2835,29 +3006,28 @@ class AutoReplyWorker:
         return render_encounters(found)
 
     async def _learn_aliases(self, item: PendingMessage) -> None:
-        """把"这位就是松洋师傅，你可以叫他孪蛋"这类介绍动作落成别名。
+        """把"这位就是松洋师傅，你可以叫他孬蛋"这类介绍动作落成别名。
 
         只能绑到本条消息 ``@`` 到的人身上——不猜。没有 ``@`` 就只有"他"，
         而"他"在群里可以指任何人，绑错会一直错下去。
+
+        **自报（我是X / 叫我X）绑到说话人自己**：这一路以前完全不存在，
+        而真机上的介绍多是这个形状（「我是松洋，你也可以叫我孬蛋」），
+        于是 `person_aliases` 建表以来一条都没写进去过。
         """
         store = self._aliases
         if store is None:
             return
-        aliases = introduced_aliases(_text_of(item.content) or "")
-        if not aliases:
-            return
-        targets = _mention_ids(item.content, self._config.agent_channel_user_id)
-        for channel_user_id in targets:
-            await store.bind(
-                tenant_id=item.tenant_id,
-                channel_instance_id=item.channel_instance_id,
-                aliases=aliases,
-                channel_user_id=channel_user_id,
-                source_message_id=item.message_id,
-                at=item.occurred_at,
-            )
+        text = _text_of(item.content) or ""
+        await self._bind_aliases(
+            item, store, self_aliases(text), channel_user_id=item.sender_channel_user_id
+        )
+        introduced = introduced_aliases(text)
+        if introduced:
+            for channel_user_id in _mention_ids(item.content, self._config.agent_channel_user_id):
+                await self._bind_aliases(item, store, introduced, channel_user_id=channel_user_id)
         # 两条别名互指（"X 就是 Y"）：两边都能解析到人才绑。
-        for left, right in equivalent_pairs(_text_of(item.content) or ""):
+        for left, right in equivalent_pairs(text):
             left_ids = await store.resolve(
                 tenant_id=item.tenant_id,
                 channel_instance_id=item.channel_instance_id,
@@ -2869,14 +3039,28 @@ class AutoReplyWorker:
                 alias=right,
             )
             for channel_user_id in (*left_ids, *right_ids):
-                await store.bind(
-                    tenant_id=item.tenant_id,
-                    channel_instance_id=item.channel_instance_id,
-                    aliases=(left, right),
-                    channel_user_id=channel_user_id,
-                    source_message_id=item.message_id,
-                    at=item.occurred_at,
+                await self._bind_aliases(
+                    item, store, (left, right), channel_user_id=channel_user_id
                 )
+
+    async def _bind_aliases(
+        self,
+        item: PendingMessage,
+        store: PersonAliasStore,
+        aliases: Sequence[str],
+        *,
+        channel_user_id: str,
+    ) -> None:
+        if not aliases or not channel_user_id:
+            return
+        await store.bind(
+            tenant_id=item.tenant_id,
+            channel_instance_id=item.channel_instance_id,
+            aliases=aliases,
+            channel_user_id=channel_user_id,
+            source_message_id=item.message_id,
+            at=item.occurred_at,
+        )
 
     async def _learn_knowledge(self, items: Sequence[PendingMessage], *, now: datetime) -> None:
         """把「教她的话」记下来。
@@ -3029,15 +3213,21 @@ class AutoReplyWorker:
             structlog.get_logger(__name__).warning("auto_reply.send_ledger_failed", error=str(exc))
             return None
 
-        # 主动/被动由"对方有没有直接找我"决定；同一人的有效对话延续也算被动。
+        # 主动/被动由"对方有没有直接找我"决定。
         directed = _is_directed(item, self._config.agent_channel_user_id)
         # ``force_proactive``：主动接话头时，那条旧消息在私聊里本来算 directed，
         # 但这一轮是她自己挑起的，必须计主动额度（比被动严一个量级）。
-        kind = (
-            SendKind.PASSIVE
-            if (directed or continuation) and not force_proactive
-            else SendKind.PROACTIVE
-        )
+        #
+        # ``continuation`` 单独一类（``SendKind.AMBIENT``）：没人点她，她自己接了话。
+        # 记被动等于"只要有人说话我就能说"（2026-11-23 那个群两分钟六条就是这么来的），
+        # 记主动又会让 ``proactive_daily=1`` 把"对方接着说、她接着聊"整个掐死。
+        # 它的约束是短/中窗口预算，见 ``SendQuotaConfig.ambient_*``。
+        if force_proactive:
+            kind = SendKind.PROACTIVE
+        elif continuation and not directed:
+            kind = SendKind.AMBIENT
+        else:
+            kind = SendKind.PASSIVE
 
         # **跨会话**的主动总次数。单群上限只能保证"她在一个群里不吵"，
         # 群一多就会线性放大，而主动发言量恰好是风控重点看的维度。

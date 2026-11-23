@@ -1,0 +1,432 @@
+"""Windows 音频（winmm）最小封装：列设备、播一段 PCM、录一段 PCM。
+
+为什么不用 sounddevice / pyaudio：这里是「发一条微信语音」这条一次性的
+低频路径，多一个需要 PortAudio DLL 的依赖，就多一个装不上、版本冲突、
+CI 跑不了的失败面。winmm 是系统自带，ctypes 直调即可。
+
+三条使用约束：
+
+* **只播到指定设备**（CABLE Input）。绝不动系统默认播放设备——那会把
+  用户正在听的音乐切走。
+* **默认录音设备只读不写**。默认麦克风必须由人事先设成 CABLE Output；
+  这里只做「录音听到有声」的验证，不做任何设备切换。
+* 每个句柄都有 ``finally`` 关闭。音频句柄泄漏的症状是「第二次发送没声音」，
+  比报错难查得多。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import threading
+import time
+from ctypes import wintypes
+from dataclasses import dataclass
+
+import numpy as np
+
+WAVE_FORMAT_PCM = 1
+WAVE_MAPPER = 0xFFFFFFFF
+MAXPNAMELEN = 32
+WHDR_DONE = 0x00000001
+MMSYSERR_NOERROR = 0
+
+_MMSYSERR_HINTS = {
+    2: "bad_device_id",
+    4: "not_enabled",
+    5: "allocated",
+    8: "invalid_handle",
+    11: "not_supported",
+}
+
+_winmm = ctypes.WinDLL("winmm", use_last_error=True)
+
+
+class WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", wintypes.WORD),
+        ("nChannels", wintypes.WORD),
+        ("nSamplesPerSec", wintypes.DWORD),
+        ("nAvgBytesPerSec", wintypes.DWORD),
+        ("nBlockAlign", wintypes.WORD),
+        ("wBitsPerSample", wintypes.WORD),
+        ("cbSize", wintypes.WORD),
+    ]
+
+
+class WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", ctypes.c_void_p),
+        ("dwBufferLength", wintypes.DWORD),
+        ("dwBytesRecorded", wintypes.DWORD),
+        ("dwUser", ctypes.c_size_t),
+        ("dwFlags", wintypes.DWORD),
+        ("dwLoops", wintypes.DWORD),
+        ("lpNext", ctypes.c_void_p),
+        ("reserved", ctypes.c_void_p),
+    ]
+
+
+#: 注意字段顺序：**szPname 在 vDriverVersion 之后**，dwFormats 在名字之后。
+#: 按 SDK 头文件（mmsystem.h）的 ``WAVEOUTCAPSW`` / ``WAVEINCAPSW`` 抄，
+#: 而不是按"名字放最后"的直觉写——写错的症状是拿到的设备名整体左移一个字符
+#: （实测 ``Realtek(R) Audio)`` 而不是 ``扬声器 (Realtek(R) Audio)``），
+#: 而 ``sizeof`` 恰好还是 84，不会报错。
+class WAVEOUTCAPS(ctypes.Structure):
+    _fields_ = [
+        ("wMid", wintypes.WORD),
+        ("wPid", wintypes.WORD),
+        ("vDriverVersion", wintypes.UINT),
+        ("szPname", wintypes.WCHAR * 32),
+        ("dwFormats", wintypes.DWORD),
+        ("wChannels", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+        ("dwSupport", wintypes.DWORD),
+    ]
+
+
+class WAVEINCAPS(ctypes.Structure):
+    _fields_ = [
+        ("wMid", wintypes.WORD),
+        ("wPid", wintypes.WORD),
+        ("vDriverVersion", wintypes.UINT),
+        ("szPname", wintypes.WCHAR * 32),
+        ("dwFormats", wintypes.DWORD),
+        ("wChannels", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+    ]
+
+
+_winmm.waveOutGetNumDevs.restype = wintypes.UINT
+_winmm.waveOutGetDevCapsW.argtypes = [
+    ctypes.c_size_t,
+    ctypes.POINTER(WAVEOUTCAPS),
+    wintypes.UINT,
+]
+_winmm.waveOutGetDevCapsW.restype = wintypes.UINT
+_winmm.waveOutOpen.argtypes = [
+    ctypes.POINTER(ctypes.c_void_p),
+    wintypes.UINT,
+    ctypes.POINTER(WAVEFORMATEX),
+    ctypes.c_size_t,
+    ctypes.c_size_t,
+    wintypes.DWORD,
+]
+_winmm.waveOutOpen.restype = wintypes.UINT
+_winmm.waveOutPrepareHeader.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(WAVEHDR),
+    wintypes.UINT,
+]
+_winmm.waveOutPrepareHeader.restype = wintypes.UINT
+_winmm.waveOutWrite.argtypes = [ctypes.c_void_p, ctypes.POINTER(WAVEHDR), wintypes.UINT]
+_winmm.waveOutWrite.restype = wintypes.UINT
+_winmm.waveOutUnprepareHeader.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(WAVEHDR),
+    wintypes.UINT,
+]
+_winmm.waveOutUnprepareHeader.restype = wintypes.UINT
+_winmm.waveOutClose.argtypes = [ctypes.c_void_p]
+_winmm.waveOutClose.restype = wintypes.UINT
+_winmm.waveOutReset.argtypes = [ctypes.c_void_p]
+
+_winmm.waveInGetNumDevs.restype = wintypes.UINT
+_winmm.waveInGetDevCapsW.argtypes = [
+    ctypes.c_size_t,
+    ctypes.POINTER(WAVEINCAPS),
+    wintypes.UINT,
+]
+_winmm.waveInGetDevCapsW.restype = wintypes.UINT
+_winmm.waveInOpen.argtypes = [
+    ctypes.POINTER(ctypes.c_void_p),
+    wintypes.UINT,
+    ctypes.POINTER(WAVEFORMATEX),
+    ctypes.c_size_t,
+    ctypes.c_size_t,
+    wintypes.DWORD,
+]
+_winmm.waveInOpen.restype = wintypes.UINT
+_winmm.waveInPrepareHeader.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(WAVEHDR),
+    wintypes.UINT,
+]
+_winmm.waveInPrepareHeader.restype = wintypes.UINT
+_winmm.waveInAddBuffer.argtypes = [ctypes.c_void_p, ctypes.POINTER(WAVEHDR), wintypes.UINT]
+_winmm.waveInAddBuffer.restype = wintypes.UINT
+_winmm.waveInStart.argtypes = [ctypes.c_void_p]
+_winmm.waveInStart.restype = wintypes.UINT
+_winmm.waveInStop.argtypes = [ctypes.c_void_p]
+_winmm.waveInReset.argtypes = [ctypes.c_void_p]
+_winmm.waveInUnprepareHeader.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(WAVEHDR),
+    wintypes.UINT,
+]
+_winmm.waveInUnprepareHeader.restype = wintypes.UINT
+_winmm.waveInClose.argtypes = [ctypes.c_void_p]
+_winmm.waveInClose.restype = wintypes.UINT
+
+
+class AudioDeviceError(Exception):
+    """``code`` 是闭集机器码。"""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True, kw_only=True)
+class AudioDevice:
+    index: int
+    name: str
+
+
+def _hint(code: int) -> str:
+    return _MMSYSERR_HINTS.get(code, f"mm_error_{code}")
+
+
+def list_output_devices() -> tuple[AudioDevice, ...]:
+    devices: list[AudioDevice] = []
+    for index in range(int(_winmm.waveOutGetNumDevs())):
+        caps = WAVEOUTCAPS()
+        if _winmm.waveOutGetDevCapsW(index, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+            devices.append(AudioDevice(index=index, name=str(caps.szPname)))
+    return tuple(devices)
+
+
+def list_input_devices() -> tuple[AudioDevice, ...]:
+    devices: list[AudioDevice] = []
+    for index in range(int(_winmm.waveInGetNumDevs())):
+        caps = WAVEINCAPS()
+        if _winmm.waveInGetDevCapsW(index, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+            devices.append(AudioDevice(index=index, name=str(caps.szPname)))
+    return tuple(devices)
+
+
+def find_device(devices: tuple[AudioDevice, ...], hint: str) -> AudioDevice | None:
+    """按名字子串找设备，**不区分大小写**。
+
+    找不到就返回 None（调用方退回文字），不做「猜一个最像的」——
+    往错误设备播一条语音的后果是用户手机响了却什么都没收到。
+    """
+    matches = find_devices(devices, (hint,))
+    return matches[0] if matches else None
+
+
+def find_devices(
+    devices: tuple[AudioDevice, ...], hints: tuple[str, ...]
+) -> tuple[AudioDevice, ...]:
+    """按 ``hints`` 的优先级返回所有匹配设备（同一 hint 内保持系统顺序）。
+
+    为什么要支持多个别名：MME 的 ``waveOutGetDevCaps`` 把设备名截断到 31 个
+    字符，装机后的实际名字可能是 ``CABLE Input (VB-Audio Virtual``，
+    也可能被用户改名成 ``CABLE In 16 Ch (...)``。别名表放在配置里，
+    改名字不需要改代码。
+    """
+    found: list[AudioDevice] = []
+    for hint in hints:
+        needle = (hint or "").strip().lower()
+        if not needle:
+            continue
+        for device in devices:
+            if needle in device.name.lower() and device not in found:
+                found.append(device)
+    return tuple(found)
+
+
+def rms(pcm: bytes) -> float:
+    """16-bit PCM 的归一化 RMS（0~1）。"""
+    if not pcm:
+        return 0.0
+    samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype="<i2").astype(np.float64)
+    if samples.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(samples * samples)) / 32768.0)
+
+
+def _format(sample_rate: int, channels: int, bits: int = 16) -> WAVEFORMATEX:
+    block = channels * bits // 8
+    return WAVEFORMATEX(
+        wFormatTag=WAVE_FORMAT_PCM,
+        nChannels=channels,
+        nSamplesPerSec=sample_rate,
+        nAvgBytesPerSec=sample_rate * block,
+        nBlockAlign=block,
+        wBitsPerSample=bits,
+        cbSize=0,
+    )
+
+
+def play_pcm(
+    pcm: bytes,
+    *,
+    sample_rate: int,
+    channels: int,
+    device_index: int,
+    timeout_seconds: float = 30.0,
+) -> float:
+    """把 PCM 播到指定输出设备，阻塞到播完。返回实际耗时（秒）。
+
+    设备序号直接用 ``list_output_devices()`` 里那个 ``index``；调用方必须先
+    用 :func:`find_device` 确认它就是 CABLE Input。
+    """
+    if not pcm:
+        raise AudioDeviceError("audio_empty")
+    fmt = _format(sample_rate, channels)
+    handle = ctypes.c_void_p()
+    code = int(
+        _winmm.waveOutOpen(
+            ctypes.byref(handle),
+            device_index,
+            ctypes.byref(fmt),
+            0,
+            0,
+            0,
+        )
+    )
+    if code != MMSYSERR_NOERROR:
+        raise AudioDeviceError(f"wave_out_open_{_hint(code)}")
+
+    buffer = ctypes.create_string_buffer(pcm, len(pcm))
+    header = WAVEHDR()
+    header.lpData = ctypes.cast(buffer, ctypes.c_void_p)
+    header.dwBufferLength = len(pcm)
+    prepared = False
+    started = time.monotonic()
+    try:
+        code = int(_winmm.waveOutPrepareHeader(handle, ctypes.byref(header), ctypes.sizeof(header)))
+        if code != MMSYSERR_NOERROR:
+            raise AudioDeviceError(f"wave_out_prepare_{_hint(code)}")
+        prepared = True
+        code = int(_winmm.waveOutWrite(handle, ctypes.byref(header), ctypes.sizeof(header)))
+        if code != MMSYSERR_NOERROR:
+            raise AudioDeviceError(f"wave_out_write_{_hint(code)}")
+        deadline = started + max(1.0, timeout_seconds)
+        while not (header.dwFlags & WHDR_DONE):
+            if time.monotonic() > deadline:
+                raise AudioDeviceError("wave_out_timeout")
+            time.sleep(0.02)
+    finally:
+        if prepared:
+            _winmm.waveOutUnprepareHeader(handle, ctypes.byref(header), ctypes.sizeof(header))
+        _winmm.waveOutClose(handle)
+    return time.monotonic() - started
+
+
+def record_pcm(
+    seconds: float,
+    *,
+    sample_rate: int = 24000,
+    channels: int = 1,
+    device_index: int = WAVE_MAPPER,
+    timeout_seconds: float = 20.0,
+) -> bytes:
+    """从指定输入设备录一段，阻塞到录满。``WAVE_MAPPER`` = 系统默认麦克风。"""
+    want = int(max(0.05, seconds) * sample_rate) * channels * 2
+    fmt = _format(sample_rate, channels)
+    handle = ctypes.c_void_p()
+    code = int(_winmm.waveInOpen(ctypes.byref(handle), device_index, ctypes.byref(fmt), 0, 0, 0))
+    if code != MMSYSERR_NOERROR:
+        raise AudioDeviceError(f"wave_in_open_{_hint(code)}")
+
+    buffer = ctypes.create_string_buffer(want)
+    header = WAVEHDR()
+    header.lpData = ctypes.cast(buffer, ctypes.c_void_p)
+    header.dwBufferLength = want
+    prepared = False
+    try:
+        code = int(_winmm.waveInPrepareHeader(handle, ctypes.byref(header), ctypes.sizeof(header)))
+        if code != MMSYSERR_NOERROR:
+            raise AudioDeviceError(f"wave_in_prepare_{_hint(code)}")
+        prepared = True
+        code = int(_winmm.waveInAddBuffer(handle, ctypes.byref(header), ctypes.sizeof(header)))
+        if code != MMSYSERR_NOERROR:
+            raise AudioDeviceError(f"wave_in_add_buffer_{_hint(code)}")
+        code = int(_winmm.waveInStart(handle))
+        if code != MMSYSERR_NOERROR:
+            raise AudioDeviceError(f"wave_in_start_{_hint(code)}")
+        deadline = time.monotonic() + max(1.0, timeout_seconds)
+        while header.dwBytesRecorded < want and not (header.dwFlags & WHDR_DONE):
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
+        recorded = int(header.dwBytesRecorded)
+    finally:
+        _winmm.waveInStop(handle)
+        _winmm.waveInReset(handle)
+        if prepared:
+            _winmm.waveInUnprepareHeader(handle, ctypes.byref(header), ctypes.sizeof(header))
+        _winmm.waveInClose(handle)
+    return bytes(buffer.raw[:recorded])
+
+
+@dataclass(frozen=True, kw_only=True)
+class LoopbackResult:
+    ok: bool
+    reason: str
+    rms: float
+
+
+def loopback_check(
+    pcm: bytes,
+    *,
+    sample_rate: int,
+    channels: int,
+    cable_input_index: int,
+    record_device_index: int = WAVE_MAPPER,
+    threshold: float = 0.01,
+) -> LoopbackResult:
+    """播到 CABLE Input，同时从录音设备录回来，看有没有听到。
+
+    这是唯一能证明「微信录音会拿到我们的声音」的办法：默认麦克风若不是
+    CABLE Output，微信录到的是环境声（甚至是静音），发出去会是一条
+    听不见内容的语音——而回采看起来完全成功。所以发送前必须先过这一关。
+
+    阈值 0.01（约 -40 dBFS）高于安静房间的底噪、远低于正常说话的音量。
+
+    ``record_device_index`` 默认 ``WAVE_MAPPER``（系统默认麦克风，也就是微信
+    实际会录的那个）。探针会再用 **CABLE Output 自身** 跑一遍，用来区分
+    「虚拟线缆坏了 / 装了两套对不上」与「默认麦克风选错了」——这两种故障
+    在微信那边看起来一模一样。
+    """
+    info_rate = sample_rate
+    seconds = max(0.5, len(pcm) / (info_rate * channels * 2))
+    collected: list[bytes] = []
+    errors: list[str] = []
+
+    def _record() -> None:
+        try:
+            collected.append(
+                record_pcm(
+                    seconds,
+                    sample_rate=info_rate,
+                    channels=1,
+                    device_index=record_device_index,
+                )
+            )
+        except AudioDeviceError as exc:
+            errors.append(exc.code)
+
+    worker = threading.Thread(target=_record, name="voice-loopback-record", daemon=True)
+    worker.start()
+    # 给录音线程一点时间真正开始采样，否则开头几百毫秒必然丢掉
+    time.sleep(0.25)
+    try:
+        play_pcm(
+            pcm,
+            sample_rate=sample_rate,
+            channels=channels,
+            device_index=cable_input_index,
+            timeout_seconds=seconds + 10.0,
+        )
+    except AudioDeviceError as exc:
+        errors.append(exc.code)
+    worker.join(timeout=seconds + 10.0)
+
+    if errors:
+        return LoopbackResult(ok=False, reason=errors[0], rms=0.0)
+    level = rms(collected[0] if collected else b"")
+    if level < threshold:
+        return LoopbackResult(ok=False, reason="default_mic_silent", rms=level)
+    return LoopbackResult(ok=True, reason="ok", rms=level)

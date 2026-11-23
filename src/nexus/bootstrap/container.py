@@ -52,6 +52,7 @@ from nexus.modules.conversation.application.mind import (
     ReflectionRunner,
     ReflectionWriter,
 )
+from nexus.modules.conversation.application.naming import SpeakerNaming
 from nexus.modules.conversation.application.nudge import NudgeConfig, NudgeResponder
 from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
 from nexus.modules.conversation.application.ports import PendingMessageQuery
@@ -81,6 +82,7 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
 from nexus.modules.conversation.domain.send_quota import SendQuotaConfig
+from nexus.modules.conversation.domain.voice_policy import VoiceConfig
 from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepository
 from nexus.modules.conversation.infrastructure.encounters import (
     SqlPersonEncounterForgetter,
@@ -783,6 +785,22 @@ def build_container(
         developer_public=settings.developer_public,
         agent_channel_user_id=settings.agent_channel_user_id,
         tracer=tracer,
+        # 语音回复的**决策**（要不要用语音说）在平台侧；合成与发送在通道侧。
+        # 关掉时这里传 None，回复与引入前逐字一致。
+        voice=(
+            VoiceConfig(
+                enabled=settings.voice_out_enabled,
+                min_chars=settings.voice_out_min_chars,
+                max_chars=settings.voice_out_max_chars,
+                probability_percent=settings.voice_out_probability_percent,
+                quiet_hours=QuietHours(
+                    start_hour=settings.quiet_hours_start,
+                    end_hour=settings.quiet_hours_end,
+                ),
+            )
+            if settings.voice_out_enabled
+            else None
+        ),
     )
 
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
@@ -876,6 +894,7 @@ def build_container(
             cross_session_limit=settings.cross_session_limit,
             interest_open=settings.interest_open,
             group_controls_enabled=settings.group_controls_enabled,
+            mention_enabled=settings.mention_enabled,
             memory_tools_enabled=settings.memory_tools_enabled,
             interest_shadow=settings.interest_shadow,
             interest_alive_window=timedelta(minutes=settings.interest_alive_minutes),
@@ -933,6 +952,9 @@ def build_container(
             defer_observations=defer_observations,
             # 群里被问「洋哥是谁」时，按称呼把那个人的画像也带上（P7-R4）。
             named_people=SqlNamedPeopleQuery(session_factory),
+            # 群聊历史里用名字而不是「成员N」：编号分得清谁在说，
+            # 但分不清"谁是谁"——介绍过的人隔天就认不出来。
+            display_names=build_lookup_display_names(session_factory),
             nudge_expression=(
                 NudgeExpressionGenerator(traced_llm("nudge_expression"), model=settings.llm_model)
                 if settings.contextual_nudge_enabled
@@ -1013,6 +1035,13 @@ def build_container(
             task_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
             task_deadline=timedelta(seconds=settings.conversation_task_deadline_seconds),
             task_max_attempts=settings.conversation_task_max_attempts,
+            # 认人跟着消息落库走，不跟回复走：今天 1602 条消息里她只回了 106 条，
+            # 而介绍恰好落在"没回"或"生成失败"的那一条上。
+            naming=SpeakerNaming(
+                aliases=person_aliases,
+                identities=build_resolve_identity(session_factory),
+                agent_channel_user_id=settings.agent_channel_user_id,
+            ),
         ),
         produce_response_handler=produce_handler,
         ensure_conversation=_make_ensure_conversation(session_factory),

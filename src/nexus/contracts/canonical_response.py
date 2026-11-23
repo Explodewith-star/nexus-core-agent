@@ -53,6 +53,17 @@ class ReplyRef(BaseModel):
     """
 
 
+class Mention(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    channel_user_id: constr(min_length=1)
+    display_name: str | None = None
+    """
+    可选的名字提示，仅供日志与降级文案使用；真正被 @ 的名字以平台成员表为准（同一个人在不同群里可能叫不同名字）
+    """
+
+
 class Mode(Enum):
     immediate = "immediate"
     deferred = "deferred"
@@ -306,6 +317,10 @@ class CanonicalResponse(BaseModel):
     action: Action
     reply_to: ReplyRef | None = None
     content_parts: list[OutboundPart] | None = Field(None, max_length=16)
+    mentions: list[Mention] | None = Field([], max_length=5, validate_default=True)
+    """
+    这条回复要**真正 @ 到**的人（群聊）。适配器负责把它变成平台的真提及（微信里是消息的 atuserlist），而不是在正文里拼一个 '@名字'——后者对方收不到提醒。能力不支持或目标不在该会话里时，适配器降级为普通文本。
+    """
     delivery: Delivery | None = None
     reaction: Reaction | None = None
     target_message_id: str | None = None

@@ -56,6 +56,7 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.send_quota import QuotaReason, SendQuotaDecision
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.modules.conversation.domain.voice_policy import VoiceConfig
 from nexus.modules.conversation.domain.world_state import (
     AgentActed,
     ConversationState,
@@ -1008,6 +1009,7 @@ def handler(
     developer_public: bool = False,
     mind: MindService | None = None,
     tracer: Tracer | None = None,
+    voice: VoiceConfig | None = None,
 ) -> ProduceResponseHandler:
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(
@@ -1027,6 +1029,7 @@ def handler(
         agent_channel_user_id="agent",
         mind=mind,
         tracer=tracer,
+        voice=voice,
     )
 
 
@@ -2344,3 +2347,55 @@ async def test_naming_proposal_reaches_outbox_intact_despite_mislabeled_fragment
     assert [part["text"] for part in uow.outbox.rows[0].payload["content_parts"]] == parts
     assert len(generator.requests) == len(extractor.requests) == 1
     assert len(uow.actions.rows) == 1 and uow.actions.rows[0].kind == "reply"
+
+
+async def test_voice_hint_reaches_the_outbox_payload_for_a_direct_chat() -> None:
+    """?????????????? ext ???????? text ??"""
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(
+            uow,
+            FakeLlm(ok_reply()),
+            voice=VoiceConfig(enabled=True, min_chars=1, max_chars=100, probability_percent=100),
+        ).handle(
+            command(
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    text="????????",
+                    is_direct_message=True,
+                )
+            )
+        )
+    )
+
+    assert result.sendable
+    ext = uow.outbox.rows[0].payload.get("ext")
+    assert isinstance(ext, dict)
+    assert ext["voice"]["mode"] == "voice"
+    # content_parts ????????"???"????????
+    assert uow.outbox.rows[0].payload["content_parts"][0]["type"] == "text"
+
+
+async def test_voice_hint_is_absent_in_a_group_chat() -> None:
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(
+            uow,
+            FakeLlm(ok_reply()),
+            voice=VoiceConfig(enabled=True, min_chars=1, max_chars=100, probability_percent=100),
+        ).handle(
+            command(
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    text="????????",
+                    mentioned=True,
+                )
+            )
+        )
+    )
+
+    assert result.sendable
+    payload = uow.outbox.rows[0].payload
+    assert (payload.get("ext") or {}).get("voice") is None

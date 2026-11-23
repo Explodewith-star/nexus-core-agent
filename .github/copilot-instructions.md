@@ -63,6 +63,24 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   永远命中不了，`mentions_me` 恒 False。别名的来源是 `get_self_info()` 的昵称/备注，
   边界用 U+2005 或空白。同理**别人发的群消息正文带 `wxid_xxx:\n` 前缀**（自己发的不带），
   不剥掉会让模型和记忆抽取都吃到 wxid。
+- **「谁是谁」是三条独立的通路，断一条就永远认不出人**：通道必须上报 `sender.display_name`
+  （`source._sender_name` 按 wxid **点查一行** contact，按人缓存——不是枚举群成员）；
+  映射层必须把它带过 `ReceiveEventCommand.sender_display_name`；认人必须在**消息落库时**做
+  （`application/naming.py` 挂在 `ReceiveEventHandler` 提交之后），**不能挂在回复之后**
+  ——今天 1602 条里她只回 106 条，介绍往往落在没回或生成失败的那条上。
+  `render_history` 有名字就用名字，重名才写 `名字(成员N)`。TD-11 原来写的"通道已经带了
+  display_name、平台丢了"是错的：通道当时根本没填。
+- **「叫我X」在中文里和「（他）叫我去X」同形**，句子中间的「叫我」不能直接当命名：
+  真机历史抽出过「打联盟」「去呢」「通宵打LOL上分的」，来源是「兄弟天天叫我打联盟」
+  「叫我去呢」「不是你叫我通宵打LOL上分的」。现在只有**整句就是「叫我X」**（含
+  「以后大家叫我X」这类前缀）才无条件收，其余必须与 `channel_identities.display_name`
+  互相包含才算旁证。「我是X」同理（「我是你的主人」「我是急性子」）。改这块之前先跑
+  `scripts/backfill_aliases.py --dry-run` 把 30 天历史过一遍，看命中的到底是人还是句子。
+- **一条终态失败的观察任务会冻结整个会话**。领 chat 任务的 SQL 有一道 fail-closed 屏障，
+  而 `failed` 没有自动恢复路径：2026-11-23 实测一条 `observe_turn` 重试耗尽后，
+  西安桌游群 92 条消息堆在 pending、一个多小时没有决策。现在的口径是
+  `auto_recovered_at`：失败一次自动重排（调度器每 30 秒扫），再失败就不再阻塞。
+  **加任何新的"阻塞后续决策"的条件时，必须同时想清楚它的出口。**
 - **兴趣分必须来自 Agent 自己的偏好，不能退回发送者画像。** 当前 likes 用逐条 embedding，
   最终阈值 **0.64**；dislikes 用字面 `patterns`（第二人称句子的 embedding 会误炸）。
   群聊兴趣路径受 `interest_open`、白名单、`@` 他人排除、群活跃度、配额与影子模式共同控制；
@@ -117,6 +135,26 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   两个正交维度，`passive_hourly=3` 把私聊限成"一小时只能说三句"，实测第 4 句就被判
   `quota_exceeded`，用户看到的却是"我问了好几句它只回一次"。`decide()` 的 `scope` 是
   **强制关键字参数、无默认值**：默认成其中一个就等于把判断藏起来。
+- **小时/天配额抓不住"两分钟六条"**。群 150/500 在这个尺度上等于没约束，通道侧
+  `per_minute=8` 也拦不住。所以 `SendKind` 有第三类 `AMBIENT`（自发发言，群聊续话），
+  受 `ambient_burst`（60 秒 1 条）+ `ambient_window_limit`（10 分钟 3 条）两层窗口管。
+  **只数非 directed 的发言**——被 @ 的不占这份预算，否则"三个人同时问我"会变成"只能回一个"。
+  改这块注意 `continuation` 曾经两头占：在 `_DIRECTED_REASONS` 里（享受"必须回"）、
+  却不在任何预算里（`_PROACTIVE_REASONS` 也没有），于是既不能沉默也没额度。
+- **一条消息 ≠ 一轮**。她发言即关闭一轮（`AutoReplyWorker._covered_by_turn`），
+  轮内到达的非定向群消息只写 `covered_by_turn` 留痕、不再单独决策。水位必须取
+  `social_deliveries.delivered_at`（**送达**时刻），取 `chat_actions.occurred_at`
+  （决策时刻）会漏掉"她在打字期间到达"的那批——2026-11-23 两个人各回一句的 bug 就出在这几十秒里。
+  定向消息（@/引用）与私聊不受水位限制；读不到水位一律"当没有水位"（放行）。
+- **正文里写 `@某某` 不是 @ 人**。微信的真提及是消息上的 `atuserlist`，由客户端在
+  "选中成员"时写入；剪贴板粘贴出来的 `@名字` 只是纯文本，被 @ 的人**收不到提醒**，
+  界面上也不点蓝。真 @ 必须走 vendor 的 `at_member`（`@` → 成员弹层 → 选中 → 正文），
+  名字取**该群成员表里的显示名**（备注优先），不是好友备注也不是昵称。
+  `NEXUS_MENTION_ENABLED` 默认关：这条路径要驱动界面点击，先关微信、单条发、
+  回读那条消息的 `atuserlist` 才算验证通过；对不上只记 WARNING，**绝不重试**（重试就是发两遍）。
+- **别给模型一个不存在的功能的台词权**。她曾经答「能艾特，要我把他叫出来吗」，
+  被追五次后改口「我艾特不了人，手没这权限」——先空头承诺、再用"权限"解释自己是程序。
+  能力要么给（名单 + 真实现），要么在提示词里**明确禁止声称**，没有中间态。
 - **Agent 偏好阈值最终为 0.64，不能凭直觉往下调**。这是 bge-m3 第四轮实测的空档中点；
   相关 0.698~0.791、不相关 0.481~0.581。喜欢项用 topics 做 embedding，厌恶项必须用
   字面 patterns（embedding 会把普通第二人称句子误判成踩雷）。改前跑

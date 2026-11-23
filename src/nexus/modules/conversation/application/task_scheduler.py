@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Protocol
 
 import structlog
@@ -125,8 +125,10 @@ class PersistentTaskScheduler:
     lease_duration: timedelta = timedelta(seconds=90)
     heartbeat_seconds: float = 20
     idle_seconds: float = 1
+    recovery_interval_seconds: float = 30
     _active: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _next_pool: str = field(default="chat", init=False)
+    _next_recovery: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
         if self.concurrency < 1:
@@ -137,6 +139,8 @@ class PersistentTaskScheduler:
             raise ValueError("Task heartbeat must be positive and shorter than its lease")
         if not self.idle_seconds > 0:
             raise ValueError("Task scheduler idle interval must be positive")
+        if self.recovery_interval_seconds <= 0:
+            raise ValueError("Task recovery interval must be positive")
 
     async def _claim_next(self) -> TaskLease | None:
         preferred = self._next_pool
@@ -152,6 +156,7 @@ class PersistentTaskScheduler:
         return None
 
     async def run_once(self) -> bool:
+        await self._recover_blocked(now=self.clock.now())
         lease = await self._claim_next()
         if lease is None:
             return False
@@ -270,6 +275,27 @@ class PersistentTaskScheduler:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
 
+    async def _recover_blocked(self, *, now: datetime) -> None:
+        """定期把"失败过、还没自动恢复过"的观察任务重排一次。
+
+        没有它，一次瞬时失败就会把这个会话永久冻住：领 chat 任务的 SQL 有一道
+        fail-closed 屏障，而 ``failed`` 是终态。2026-11-23 实测代价是西安桌游群
+        92 条消息堆在 pending、18:38 之后一条都没决策。
+
+        恢复本身失败只 warning——它是自愈手段，不该变成新的故障点。
+        """
+        loop_now = asyncio.get_running_loop().time()
+        if loop_now < self._next_recovery:
+            return
+        self._next_recovery = loop_now + self.recovery_interval_seconds
+        try:
+            recovered = await self.queue.recover_blocked_enhancement(now=now)
+        except Exception:
+            structlog.get_logger(__name__).warning("task.recovery_failed")
+            return
+        if recovered:
+            structlog.get_logger(__name__).warning("task.auto_recovered", count=recovered)
+
     async def run_forever(self, *, stop: asyncio.Event) -> None:
         try:
             while not stop.is_set():
@@ -277,6 +303,7 @@ class PersistentTaskScheduler:
                     if task.done() and not task.cancelled() and task.exception() is not None:
                         structlog.get_logger(__name__).warning("task.start_failed")
                 self._active = {task for task in self._active if not task.done()}
+                await self._recover_blocked(now=self.clock.now())
                 if len(self._active) < self.concurrency:
                     lease = await self._claim_next()
                     if lease is not None:

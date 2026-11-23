@@ -208,6 +208,9 @@ class WechatDbSource:
         # 会话显示名兜底解析（session 表里常缺群名）+ 缓存：否则每个 poll
         # 都要为每个会话打开一次 contact.db。
         self._chat_names: dict[str, str] = {}
+        # 发言人显示名缓存（按 wxid）。消息行里**没有**昵称，只能按人查一次
+        # contact.db；同一个人在群里说一百句也只该查一次。
+        self._sender_names: dict[str, str] = {}
         self._image_reader = image_reader
         self._sticker_reader = sticker_reader
         self._video_reader = video_reader
@@ -472,6 +475,37 @@ class WechatDbSource:
             return []
         return [row for row in rows if isinstance(row, dict)]
 
+    def _sender_name(self, sender_id: str) -> str:
+        """发言人的显示名：按 wxid **精确查一行** contact.db，结果按人缓存。
+
+        **为什么需要**：``get_messages`` 返回的行里没有昵称（只有数字 sender_id，
+        经 Name2Id 解析成 wxid），所以事件里的 ``sender.display_name`` 一直是
+        null——平台侧 28 个身份、``display_name`` 全是 NULL，模型只能看到
+        「成员1/成员2」。真机症状：介绍过的人隔天就不认识了。
+
+        **为什么按人点查而不是枚举群成员**：枚举群成员在反风控清单上；
+        而"这个人叫什么"只需要 ``WHERE username=?`` 一行，不点界面、不遍历。
+        查不到（陌生人还没进通讯录）就留空，下次再试。
+        """
+        if not sender_id or sender_id == "unknown":
+            return ""
+        cached = self._sender_names.get(sender_id)
+        if cached:
+            return cached
+        getter = getattr(self._db, "get_nickname", None)
+        if not callable(getter):
+            return ""
+        try:
+            name = str(getter(sender_id) or "").strip()
+        except Exception as exc:  # 读本地库失败只是没有名字，不该影响采集
+            LOGGER.debug("读取发言人昵称失败 %s: %s", sender_id, exc)
+            return ""
+        # vendor 的 get_nickname 查不到时会原样返回传进去的 wxid，那不是名字。
+        if not name or name == sender_id:
+            return ""
+        self._sender_names[sender_id] = name
+        return name
+
     def _to_raw(
         self, row: dict[str, Any], *, chat_id: str, chat_name: str, is_group: bool
     ) -> RawMessage:
@@ -485,7 +519,7 @@ class WechatDbSource:
             chat_name=chat_name,
             is_group=is_group,
             sender_id=sender_id,
-            sender_name=str(row.get("nick_name") or ""),
+            sender_name=str(row.get("nick_name") or "") or self._sender_name(sender_id),
             local_id=int(row.get("local_id") or 0),
             create_time=int(row.get("create_time") or 0),
             text=content,

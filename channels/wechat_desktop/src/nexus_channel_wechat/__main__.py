@@ -46,6 +46,8 @@ from nexus_channel_wechat.sender import OutboundSender, UiaSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource, load_wechatauto
 from nexus_channel_wechat.stickers import build_catalog, load_labels
+from nexus_channel_wechat.tts import SiliconFlowTts
+from nexus_channel_wechat.voice_out import VoiceSender
 
 LOGGER = logging.getLogger("nexus.channel.wechat")
 
@@ -264,7 +266,11 @@ def _build_sink(config: ChannelConfig) -> EventSink:
     return HttpSink(config.platform_url, internal_api_token=config.internal_api_token)
 
 
-def _build_consumer(config: ChannelConfig, sender: OutboundSender) -> ResponseConsumer | None:
+def _build_consumer(
+    config: ChannelConfig,
+    sender: OutboundSender,
+    voice_sender: Any = None,
+) -> ResponseConsumer | None:
     client = Redis.from_url(config.redis_url, decode_responses=True)
     try:
         client.ping()
@@ -294,7 +300,40 @@ def _build_consumer(config: ChannelConfig, sender: OutboundSender) -> ResponseCo
             if config.internal_api_token
             else None
         ),
+        voice_sender=voice_sender,
     )
+
+
+def _build_voice_sender(config: ChannelConfig, sender: OutboundSender) -> Any:
+    """装配语音发送器。任何一步不满足都**只关闭语音**，不影响文字链路。"""
+    if not config.voice_send_enabled:
+        return None
+    if not isinstance(sender, UiaSender):
+        LOGGER.warning(
+            "语音发送需要 uia 发送后端（当前 backend=%s），本次关闭语音", config.send_backend
+        )
+        return None
+    try:
+        tts = SiliconFlowTts(
+            config.voice_tts_api_key,
+            base_url=config.voice_tts_base_url,
+            model=config.voice_tts_model,
+            voice=config.voice_tts_voice,
+            timeout_seconds=config.voice_tts_timeout_seconds,
+        )
+    except Exception as exc:
+        LOGGER.warning("语音合成初始化失败，语音发送关闭：%s", type(exc).__name__)
+        return None
+    voice = VoiceSender(config, sender, tts=tts)
+    status = voice.status()
+    LOGGER.info(
+        "语音发送：enabled=true dry_run=%s tts=%s outputs=%s inputs=%s",
+        status.dry_run,
+        status.tts,
+        " | ".join(status.output_devices) or "（无）",
+        " | ".join(status.input_devices) or "（无）",
+    )
+    return voice
 
 
 def main() -> int:
@@ -317,6 +356,12 @@ def main() -> int:
         config.sticker_send_enabled,
         config.sticker_dry_run,
     )
+    # 语音同理：一个残留的 shell 变量会让"我明明关了"变成"它怎么在发/怎么不发"。
+    LOGGER.info(
+        "语音开关：send_enabled=%s dry_run=%s（环境变量优先于 .env）",
+        config.voice_send_enabled,
+        config.voice_send_dry_run,
+    )
     if config.send_backend == "uia" or os.environ.get("NEXUS_CHANNEL_PREFLIGHT", "") in {
         "1",
         "true",
@@ -334,6 +379,7 @@ def main() -> int:
     source = _build_source(config)
     sink = _build_sink(config)
     _load_sticker_catalog(config, sender, source)
+    voice_sender = _build_voice_sender(config, sender)
     LOGGER.info(
         "配置：instance=%s backend=%s platform=%s redis=%s",
         config.channel_instance_id,
@@ -362,7 +408,7 @@ def main() -> int:
         poll_interval_seconds=config.poll_interval_seconds,
     )
 
-    consumer = _build_consumer(config, sender)
+    consumer = _build_consumer(config, sender, voice_sender)
     contact_lookup_server: ContactLookupServer | None = None
     if config.owner_channel_user_id and config.internal_api_token:
         if not isinstance(source, WechatDbSource):

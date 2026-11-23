@@ -1,0 +1,304 @@
+"""语音出站探针：**由人盯着跑**，不接生产链路。
+
+五个子命令，按风险从低到高：
+
+```powershell
+uv run python scripts/probe_voice_out.py status
+uv run python scripts/probe_voice_out.py say --text "今天想吃火锅" --out .state/say.wav
+uv run python scripts/probe_voice_out.py loopback --wav .state/say.wav
+uv run python scripts/probe_voice_out.py dry --chat 文件传输助手 --text "在吗"
+uv run python scripts/probe_voice_out.py send --chat 文件传输助手 --text "在吗" --yes
+```
+
+``status`` / ``say`` / ``loopback`` 不碰微信界面；``dry`` 只走到「按钮定位」
+就停；只有 ``send`` 会真的按住说话并发出消息。
+
+纪律（与文档一致，脚本自己守）：
+
+* 不发送任何键盘事件——长按的是按钮，不是右 Alt；
+* 不改系统默认播放设备；默认麦克风必须**由人事先**设成 CABLE Output；
+* 一次运行最多发一条，失败**不重试**；
+* ``send`` 必须显式带 ``--yes``，并且打印确认清单。
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+from nexus_channel_wechat.audio_win import (
+    AudioDeviceError,
+    find_devices,
+    list_input_devices,
+    list_output_devices,
+    loopback_check,
+)
+from nexus_channel_wechat.config import ChannelConfig
+from nexus_channel_wechat.foreground import foreground_window
+from nexus_channel_wechat.sender import UiaSender, build_sender
+from nexus_channel_wechat.tts import SiliconFlowTts, TtsError
+from nexus_channel_wechat.voice_out import VoiceSender
+from nexus_channel_wechat.wav import WavError, check_speakable, parse_wav
+
+#: 仓库根相对通道包的深度：``channels/wechat_desktop/src/nexus_channel_wechat``
+REPO = Path(__file__).resolve().parents[2]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+def _load_env() -> None:
+    """与通道进程读同一份 ``.env``。
+
+    不复刻那套查找逻辑，直接调 ``__main__._load_env_file``——探针与生产读到
+    不同的配置是最难查的一类问题（"配置里明明写了"）。
+    """
+    from nexus_channel_wechat.__main__ import _load_env_file
+
+    path = _load_env_file()
+    print(f"配置文件：{path or '（未找到 .env）'}")
+
+
+def _config() -> ChannelConfig:
+    return ChannelConfig.from_env()
+
+
+def _tts(config: ChannelConfig) -> SiliconFlowTts:
+    if not config.voice_tts_api_key:
+        raise SystemExit("缺少 NEXUS_VOICE_TTS_API_KEY / NEXUS_SILICONFLOW_API_KEY")
+    return SiliconFlowTts(
+        config.voice_tts_api_key,
+        base_url=config.voice_tts_base_url,
+        model=config.voice_tts_model,
+        voice=config.voice_tts_voice,
+        timeout_seconds=config.voice_tts_timeout_seconds,
+    )
+
+
+def _pair(config: ChannelConfig):
+    out = find_devices(
+        list_output_devices(),
+        tuple(h.strip() for h in config.voice_output_device_hint.split(",") if h.strip()),
+    )
+    inp = find_devices(
+        list_input_devices(),
+        tuple(h.strip() for h in config.voice_input_device_hint.split(",") if h.strip()),
+    )
+    return (out[0] if out else None), (inp[0] if inp else None)
+
+
+def cmd_status(config: ChannelConfig, *, probe_ui: bool = False) -> int:
+    print("== 输出设备 ==")
+    for device in list_output_devices():
+        print(f"  [{device.index}] {device.name}")
+    print("== 输入设备 ==")
+    for device in list_input_devices():
+        print(f"  [{device.index}] {device.name}")
+    out_device, in_device = _pair(config)
+    out_hints = tuple(h.strip() for h in config.voice_output_device_hint.split(",") if h.strip())
+    in_hints = tuple(h.strip() for h in config.voice_input_device_hint.split(",") if h.strip())
+    print("CABLE 输出候选:", [d.name for d in find_devices(list_output_devices(), out_hints)])
+    print("CABLE 输入候选:", [d.name for d in find_devices(list_input_devices(), in_hints)])
+    print("实际选中（播放用）:", out_device)
+    print("实际选中（录音用）:", in_device)
+    if out_device is not None and in_device is not None:
+        print(
+            "提示：候选多于一个说明机器上装了多套 VB-CABLE（A+B / 16Ch）。"
+            "协议对不上时回环会静音，请在配置里把 *DeviceHint 写成唯一能匹配的名字。"
+        )
+    hwnd, exe, title = foreground_window()
+    print(f"前台窗口: hwnd={hwnd} exe={exe or '-'} title={title or '-'}")
+    print(f"语音发送开关: enabled={config.voice_send_enabled} dry_run={config.voice_send_dry_run}")
+    print(f"TTS: key={'有' if config.voice_tts_api_key else '无'} voice={config.voice_tts_voice}")
+    if probe_ui:
+        # **会动窗口**：ensure_window(wake=True) 会把微信带到前台。
+        # 所以默认不跑，只有人明确加 --probe-ui 才做。
+        try:
+            uia_config = replace(config, send_backend="uia")
+            sender = build_sender(uia_config)
+            if isinstance(sender, UiaSender):
+                sender.start()
+                voice = VoiceSender(uia_config, sender)
+                status = voice.status(probe_ui=True)
+                print("「按住说话」按钮矩形:", status.button)
+                sender.close()
+                if status.button is None:
+                    print(
+                        "定位不到「按住说话」按钮：可能当前会话不是聊天页、"
+                        "或 UIA 树没物化（先跑一次通道启动，让它热激活 accessibility gate）。"
+                    )
+        except Exception as exc:
+            print(f"UIA 自检失败: {type(exc).__name__}: {exc}")
+            return 1
+    return 0 if (out_device and in_device) else 3
+
+
+def cmd_say(config: ChannelConfig, text: str, out: Path) -> int:
+    tts = _tts(config)
+    try:
+        result = tts.synthesize(text)
+    except TtsError as exc:
+        print(f"合成失败: {exc.code} retryable={exc.retryable}")
+        return 1
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(result.wav)
+    info = parse_wav(result.wav)
+    print(f"已写入 {out}（{info.seconds:.2f}s，{info.sample_rate}Hz x{info.channels}）")
+    return 0
+
+
+def cmd_loopback(config: ChannelConfig, path: Path) -> int:
+    out_device, _ = _pair(config)
+    if out_device is None:
+        print("找不到 CABLE 输出端点，无法回环")
+        return 3
+    info = parse_wav(path.read_bytes())
+    try:
+        check_speakable(info, min_seconds=0.2, max_seconds=60)
+    except WavError as exc:
+        print(f"音频不合格: {exc.code}")
+        return 1
+    result = loopback_check(
+        info.data,
+        sample_rate=info.sample_rate,
+        channels=info.channels,
+        cable_input_index=out_device.index,
+        threshold=config.voice_loopback_threshold,
+    )
+    print(
+        f"回环（系统默认麦克风）: ok={result.ok} reason={result.reason} rms={result.rms:.5f} "
+        f"（阈值 {config.voice_loopback_threshold}）"
+    )
+    _, in_device = _pair(config)
+    if in_device is not None:
+        direct = loopback_check(
+            info.data,
+            sample_rate=info.sample_rate,
+            channels=info.channels,
+            cable_input_index=out_device.index,
+            record_device_index=in_device.index,
+            threshold=config.voice_loopback_threshold,
+        )
+        print(
+            f"回环（直接录 CABLE Output）: ok={direct.ok} reason={direct.reason} "
+            f"rms={direct.rms:.5f}"
+        )
+        if not direct.ok:
+            print(
+                "直接录 CABLE Output 也没声音：虚拟线缆本身没通（装了两套对不上、"
+                "或驱动没装好），先修线缆再看麦克风。"
+            )
+        elif not result.ok:
+            print("线缆是通的，但**系统默认麦克风不是 CABLE Output**——微信录不到我们的声音。")
+    print("rms 很低说明系统默认麦克风不是 CABLE Output，请在 Windows 声音设置里改好再试。")
+    return 0 if result.ok else 1
+
+
+def _voice_sender(config: ChannelConfig, *, force_dry_run: bool) -> tuple[VoiceSender, UiaSender]:
+    uia_config = replace(config, send_backend="uia")
+    sender = build_sender(uia_config)
+    if not isinstance(sender, UiaSender):
+        raise SystemExit("uia 发送后端未就绪")
+    sender.start()
+    effective = replace(uia_config, voice_send_dry_run=force_dry_run)
+    voice = VoiceSender(effective, sender, tts=_tts(config))
+    return voice, sender
+
+
+def cmd_dry(config: ChannelConfig, chat: str, text: str) -> int:
+    voice, _sender = _voice_sender(config, force_dry_run=True)
+    status = voice.status(probe_ui=True)
+    print("按钮矩形:", status.button)
+    result = voice.send(chat, text)
+    print(f"结果: ok={result.ok} detail={result.detail} declined={result.declined}")
+    return 0 if result.detail == "voice_dry_run" else 1
+
+
+def cmd_send(config: ChannelConfig, chat: str, text: str, *, yes: bool) -> int:
+    if not yes:
+        print("真发必须显式加 --yes；本命令会按住「按住说话」并真的发出消息。")
+        return 2
+    if config.voice_send_dry_run:
+        print(
+            "配置里 NEXUS_CHANNEL_VOICE_SEND_DRY_RUN=true。"
+            "探针会临时按 dry_run=false 执行这一次；确认这正是你要的。"
+        )
+    print("发送前确认清单：")
+    print("  1. 微信已登录，且当前**不是**正在录音/通话；")
+    print("  2. 系统默认麦克风 = CABLE Output；")
+    print("  3. 目标会话就是 --chat 指定的那个；")
+    print("  4. 人就在旁边，能看到窗口发生什么。")
+    voice, sender = _voice_sender(config, force_dry_run=False)
+    status = voice.status(probe_ui=True)
+    if status.button is None:
+        print("定位不到「按住说话」按钮，放弃（不发）")
+        return 3
+    try:
+        result = voice.send(chat, text)
+    finally:
+        with contextlib.suppress(Exception):
+            sender.close()
+    print(f"结果: ok={result.ok} detail={result.detail} retryable={result.retryable}")
+    if not result.ok and result.retryable is False and result.detail == "voice_unconfirmed":
+        print("已发出但本地库未确认：请人工看微信窗口，**不要重跑本命令**。")
+    return 0 if result.ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    _load_env()
+    parser = argparse.ArgumentParser(description="语音出站探针（人工值守）")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    status_parser = sub.add_parser("status", help="只读：设备、前台窗口、开关")
+    status_parser.add_argument(
+        "--probe-ui",
+        action="store_true",
+        help="额外做一次 UIA 自检（**会把微信带到前台**，默认不做）",
+    )
+
+    say = sub.add_parser("say", help="只做 TTS，不播放")
+    say.add_argument("--text", required=True)
+    say.add_argument("--out", default=str(REPO / ".state" / "say.wav"))
+
+    loop = sub.add_parser("loopback", help="播放到 CABLE Input 并从默认麦克风录音")
+    loop.add_argument("--wav", required=True)
+
+    dry = sub.add_parser("dry", help="走完整闸门但不按按钮")
+    dry.add_argument("--chat", required=True)
+    dry.add_argument("--text", required=True)
+
+    send = sub.add_parser("send", help="真发一条语音（需 --yes）")
+    send.add_argument("--chat", required=True)
+    send.add_argument("--text", required=True)
+    send.add_argument("--yes", action="store_true")
+
+    args = parser.parse_args(argv)
+    config = _config()
+    if args.command == "status":
+        return cmd_status(config, probe_ui=args.probe_ui)
+    if args.command == "say":
+        return cmd_say(config, args.text, Path(args.out))
+    if args.command == "loopback":
+        return cmd_loopback(config, Path(args.wav))
+    if args.command == "dry":
+        return cmd_dry(config, args.chat, args.text)
+    if args.command == "send":
+        return cmd_send(config, args.chat, args.text, yes=args.yes)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except WavError as exc:
+        print(f"WAV 不合格: {exc.code}")
+        raise SystemExit(1) from exc
+    except AudioDeviceError as exc:
+        print(f"音频设备错误: {exc.code}")
+        raise SystemExit(1) from exc
+    except KeyboardInterrupt:
+        os._exit(130)

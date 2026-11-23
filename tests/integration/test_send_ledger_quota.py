@@ -127,10 +127,15 @@ async def test_follow_up_is_billed_as_proactive(
     assert [r.kind.value for r in records] == [SendKind.PROACTIVE.value]
 
 
-async def test_continuation_is_not_billed_as_proactive(
+async def test_continuation_is_billed_as_ambient(
     session_factory: async_sessionmaker[AsyncSession], clean: None
 ) -> None:
-    """对话延续不算主动：那是对方挑起的对话，且它自己有 3 连轮硬上限。"""
+    """对话延续记自发（ambient），既不是主动也不是被动。
+
+    它不算主动：那是对方挑起的对话，不该吃掉"一天主动开口一次"的额度。
+    但它也不能记被动——记被动等于"只要有人说话我就能说"，2026-11-23 那个群
+    两分钟六条就是从这条缝里漏出去的。真正的约束在 ``ambient_*`` 短窗口预算。
+    """
     await add_action(
         session_factory,
         occurred_at=NOW - timedelta(minutes=5),
@@ -141,7 +146,7 @@ async def test_continuation_is_not_billed_as_proactive(
         conversation_id=CONVERSATION, since=NOW - timedelta(hours=24)
     )
 
-    assert [r.kind.value for r in records] == [SendKind.PASSIVE.value]
+    assert [r.kind.value for r in records] == [SendKind.AMBIENT.value]
 
 
 async def test_count_proactive_spans_all_conversations(

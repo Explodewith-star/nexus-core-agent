@@ -79,6 +79,7 @@ from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.social import SocialScope, developer_context
 from nexus.modules.conversation.domain.tasks import TaskLease, TaskSpec, TaskState
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
+from nexus.modules.conversation.domain.voice_policy import VoiceConfig, VoiceReason, decide_voice
 from nexus.modules.conversation.domain.world_state import (
     DIRECTED_FOLLOWUP_WINDOW,
     AgentActed,
@@ -122,6 +123,14 @@ MERGED_REASON_PREFIX = "merged_into:"
 MERGED_OVERFLOW_REASON = "merged_overflow"
 """超出单批上限、被这一批挤掉。与 ``merged_into:`` 分开：前者是"我读过但没纳入"，
 后者是"我把它算在这次回复里"——排查"为什么这句话没被回答"时，两者结论完全不同。"""
+
+TURN_COVERED_REASON = "covered_by_turn"
+"""这条消息在她上一次开口**之前**就到了，属于已经被回答过的那一轮。
+
+不是"我不想回"，也不是"被合并进某条回复"：那一刻她已经说完，这条消息只作为
+背景进了下一轮的历史。留这一行是因为 ``chat_actions`` 兼作"这条消息决策过没有"
+的标记——不写就会被反复重判。
+"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -183,6 +192,12 @@ class ProduceResponseCommand:
     群控判定、记忆抽取全按它算。把引用内容混进去，"他引用了别人骂人的话"
     会被算成他自己在骂。但模型又必须看得到——引用后追问"你什么意思"、
     "这段你记住"，答不了就是因为这一项缺失。
+    """
+    mention_candidates: tuple[tuple[str, str], ...] = ()
+    """这个会话里可以真 @ 的人，``(显示名, channel_user_id)``。
+
+    由 worker 从"本会话出现过、且有名字的人"算好传入（含 agent 自己的名字会被排除）。
+    **空 = 这一轮不给 @ 能力**，提示词会明确禁止她声称自己 @ 了谁。
     """
     quota: SendQuotaDecision | None = None
     """发送配额结论。``None`` 表示这一轮没配配额（不检查）。
@@ -275,6 +290,7 @@ class ProduceResponseHandler:
         developer_public: bool = False,
         agent_channel_user_id: str = "",
         tracer: Tracer | None = None,
+        voice: VoiceConfig | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -291,6 +307,8 @@ class ProduceResponseHandler:
         self._developer_public = developer_public
         self._agent_channel_user_id = agent_channel_user_id
         self._tracer = tracer
+        #: ``None`` = 不筛语音（行为与引入前逐字一致）。
+        self._voice = voice
 
     async def handle(
         self, command: ProduceResponseCommand
@@ -612,6 +630,7 @@ class ProduceResponseHandler:
                     addressed_to=command.addressed_to,
                     batch_size=command.batch_size,
                     quoted=command.quoted,
+                    mention_candidates=command.mention_candidates,
                     tool_context=command.tool_context,
                     # 「此刻的你」= 她自己的状态 + 她读到的对方情绪。两段都放在
                     # 最前面：状态是"现在"，而记忆和历史都是"之前"。
@@ -663,7 +682,10 @@ class ProduceResponseHandler:
                         command, pipeline_command, reply, repository=uow.evidence
                     )
                 downgrades = (*downgrades, *recovery_downgrades)
-                response = _assemble(command, reply, now)
+                voice_hint = self._voice_hint(
+                    command, reply, now, is_direct=command.signal.is_direct_message
+                )
+                response = _assemble(command, reply, now, voice=voice_hint)
                 # 影子模式只拦"本来会真的发出去"的那一档：被规则或门禁
                 # 拦下的回复本来就不发，加影子标记只会把审计搞乱。
                 shadowed = command.shadow and reply.sendable
@@ -862,6 +884,41 @@ class ProduceResponseHandler:
                 await uow.commit()
         except Exception as exc:  # pragma: no cover - 观察是增强项
             LOGGER.warning("media.observation_failed", error=str(exc))
+
+    def _voice_hint(
+        self,
+        command: ProduceResponseCommand,
+        reply: ReplyOutcome,
+        now: datetime,
+        *,
+        is_direct: bool,
+    ) -> dict[str, str] | None:
+        """这一轮是否请通道用语音发（决定在平台，执行在通道）。
+
+        判据全在 ``domain/voice_policy.decide_voice``（纯函数）。这里只做两件事：
+        拿正文、把否决原因写日志——**"她为什么没发语音"必须查得清**，否则调采样
+        率时只能靠猜。
+
+        ``is_direct`` 取 ``command.signal.is_direct_message``：``IncomingMessage``
+        本身不带会话类型（那是渠道概念），而信号里这一位就是"私聊"。
+        """
+        if self._voice is None or reply.draft is None:
+            return None
+        decision = decide_voice(
+            text=reply.draft.text,
+            conversation_kind="direct" if is_direct else "group",
+            message_id=command.message.message_id,
+            now=now,
+            config=self._voice,
+        )
+        if decision is not VoiceReason.OK:
+            LOGGER.info(
+                "voice.skip reason=%s message_id=%s",
+                decision.value,
+                command.message.message_id,
+            )
+            return None
+        return {"mode": "voice", "reason": decision.value}
 
     async def _verify_extracted_claims(
         self,
@@ -1322,7 +1379,11 @@ def _merge_usage(base: LlmUsage, extra: LlmUsage) -> LlmUsage:
 
 
 def _assemble(
-    command: ProduceResponseCommand, reply: ReplyOutcome, now: datetime
+    command: ProduceResponseCommand,
+    reply: ReplyOutcome,
+    now: datetime,
+    *,
+    voice: dict[str, str] | None = None,
 ) -> CanonicalResponse:
     draft = reply.draft
     text = "" if draft is None else draft.text
@@ -1345,6 +1406,15 @@ def _assemble(
             # 引用只在群里成立：一对一发"引用"像在抬杠，而且没有歧义需要消除。
             quote=bool(draft is not None and draft.quote and not command.signal.is_direct_message),
             quote_target_text=command.signal.text or "",
+            # 真 @ 只在群里成立，且只有模型明确点了名、名字又在名单里时才带出去。
+            mentions=(
+                ((draft.mention_channel_user_id, draft.mention_display_name),)
+                if draft is not None
+                and draft.mention_channel_user_id
+                and not command.signal.is_direct_message
+                else ()
+            ),
+            voice=voice,
             memory_source_fence_required=command.memory_source_fence_required,
             memory_source_refs=tuple(
                 dict.fromkeys(

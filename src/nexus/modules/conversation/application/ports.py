@@ -332,6 +332,17 @@ class SendLedgerQuery(Protocol):
         """
         ...
 
+    async def last_agent_speech_at(self, *, conversation_id: str) -> datetime | None:
+        """她在这个会话里最近一次真的说出话的时刻（轮次水位）。
+
+        ``None`` = 她还没在这个会话里说过话。判定"这条消息是不是已经被上一轮
+        覆盖过了"靠它，见 ``AutoReplyWorker._covered_by_turn``。
+
+        **必须是送达时刻，不是决策时刻**：两者相差几十秒（打字时间），而
+        "她在打字期间到达的消息"恰好落在这一段里——用决策时刻会把它判成下一轮。
+        """
+        ...
+
 
 class InterestScorer(Protocol):
     """「这条消息和这个人的兴趣有多相关」，0~1（W4）。
@@ -997,6 +1008,22 @@ class FactRecorder(Protocol):
         at: datetime,
         source_message_id: str,
     ) -> bool: ...
+
+
+class ChannelDisplayNames(Protocol):
+    """渠道坐标 → 显示名（昵称/备注）。
+
+    **为什么在会话模块只声明协议**：显示名属于身份（``channel_identities``），
+    会话模块读它就是跨模块读别人的表。组合根把 identity 模块的实现注入进来。
+    """
+
+    async def names(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        channel_user_ids: Sequence[str],
+    ) -> Mapping[str, str]: ...
 
 
 class PersonAliasStore(Protocol):

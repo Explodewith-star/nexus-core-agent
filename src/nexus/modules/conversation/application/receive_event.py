@@ -11,6 +11,8 @@ from datetime import timedelta
 from typing import Any
 from uuid import uuid4
 
+from nexus.modules.conversation.application.content import text_of
+from nexus.modules.conversation.application.naming import NamingObservation, SpeakerNaming
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
     InboundEventRecord,
@@ -45,6 +47,12 @@ class ReceiveEventCommand:
     conversation_title: str | None = None
     message: IncomingMessage | None = None
     content: Mapping[str, Any] = field(default_factory=dict)
+    sender_display_name: str | None = None
+    """渠道给的发言人显示名（微信群昵称 / 备注）。
+
+    以前这一格根本不存在：事件里有 ``sender.display_name``，映射时被丢掉，
+    于是 ``channel_identities.display_name`` 全库没有一个非空值。
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,6 +82,7 @@ class ReceiveEventHandler:
         task_quiet_seconds: float = 6,
         task_deadline: timedelta = timedelta(minutes=30),
         task_max_attempts: int = 3,
+        naming: SpeakerNaming | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -85,6 +94,7 @@ class ReceiveEventHandler:
         self._task_quiet_seconds = task_quiet_seconds
         self._task_deadline = task_deadline
         self._task_max_attempts = task_max_attempts
+        self._naming = naming
 
     async def handle(self, command: ReceiveEventCommand) -> Result[ReceiveEventResult, DomainError]:
         with observe_span(
@@ -205,11 +215,46 @@ class ReceiveEventHandler:
         except DomainError as error:
             return Err(error)
 
+        # 认人放在提交之后：它写的是另外两张表（身份 / 称呼），
+        # 不该延长接收事务，也不该因为学不会一个称呼就把整条消息判失败。
+        if command.message is not None and self._naming is not None:
+            await self._observe_names(command)
+
         return Ok(
             ReceiveEventResult(
                 conversation_id=conversation_id,
                 duplicate=False,
                 outcome=outcome,
+            )
+        )
+
+    async def _observe_names(self, command: ReceiveEventCommand) -> None:
+        message = command.message
+        if message is None or self._naming is None:
+            return
+        if (
+            self._agent_channel_user_id
+            and message.sender_channel_user_id == self._agent_channel_user_id
+        ):
+            # 她自己说的话不算"别人怎么称呼自己"：她的昵称会把自己的名字
+            # 教给自己，还会让"她说的每句话都提到某人"污染别名表。
+            return
+        mentions = command.content.get("mentions")
+        await self._naming.observe(
+            NamingObservation(
+                tenant_id=command.record.tenant_id,
+                channel_type=command.record.channel_type,
+                channel_instance_id=command.record.channel_instance_id,
+                message_id=message.message_id,
+                sender_channel_user_id=message.sender_channel_user_id,
+                occurred_at=message.occurred_at,
+                text=text_of(command.content) or "",
+                mention_channel_user_ids=tuple(
+                    str(item.get("channel_user_id"))
+                    for item in mentions or ()
+                    if isinstance(item, Mapping) and item.get("channel_user_id")
+                ),
+                display_name=command.sender_display_name,
             )
         )
 

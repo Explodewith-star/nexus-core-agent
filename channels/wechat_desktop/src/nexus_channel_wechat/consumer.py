@@ -97,6 +97,7 @@ class ResponseConsumer:
         breaker: CircuitBreaker | None = None,
         rate_guard: ConversationRateGuard | None = None,
         source_preflight: Callable[[dict[str, Any]], bool] | None = None,
+        voice_sender: Callable[[str, str], Any] | None = None,
         defer_retry_seconds: float = 15.0,
         defer_max_seconds: float = 300.0,
     ) -> None:
@@ -114,6 +115,9 @@ class ResponseConsumer:
             redis_client, instance=channel_instance_id
         )
         self._source_preflight = source_preflight
+        #: 语音发送器（``VoiceSender.send``）。None 或未启用时，``ext.voice``
+        #: 只是提示，正文照常按文字发送——**降级方向永远是文字**。
+        self._voice = voice_sender
         self._defer_retry = defer_retry_seconds
         self._defer_max = defer_max_seconds
         self._deferred: dict[str, _Deferral] = {}
@@ -266,6 +270,12 @@ class ResponseConsumer:
         source_fence_required = (
             isinstance(ext, dict) and ext.get("memory_source_fence_required") is True
         )
+        voice_requested = _voice_requested(payload) and self._voice is not None
+        if _voice_requested(payload) and self._voice is None:
+            LOGGER.warning(
+                "平台要求这段用语音回，但通道未启用语音发送，按文字发送：%s",
+                conversation_id,
+            )
         # 文字在前、表情在后：一条"文字 + 表情"的回复里，表情是收尾的那个动作。
         jobs: list[tuple[str, str]] = [(("text"), text) for text in texts]
         jobs += [("sticker", md5) for md5 in stickers]
@@ -277,8 +287,12 @@ class ResponseConsumer:
             quote_text = quote_target_text or self._sender.quote_target(quote_target_id)
             if not quote_text:
                 LOGGER.info("引用目标取不到，改普通发送：message_id=%s", quote_target_id)
+        # 真 @ 与引用同一条规矩：只挂在**第一段文字**上（分条时其余几条是接着说）。
+        mention_ids = _mention_targets(payload)
         for index, (kind, value) in enumerate(jobs):
             part_key = f"{response_id}#{index}" if response_id else ""
+            # 真 @ 只挂第一段文字：分条时后续几条是"接着说"，每条都 @ 一遍就成了刷屏。
+            at_ids = mention_ids if (kind == "text" and index == 0) else ()
             if part_key and self._was_sent(part_key):
                 # 崩溃/重投后重进：已经发出去的段绝不再发一遍
                 LOGGER.debug("该段已发送过，跳过：%s", part_key)
@@ -336,9 +350,49 @@ class ResponseConsumer:
                     # **只有"确定没发出去"才会走到这里**（_judge 把"已操作发送"
                     # 判成不可重试），所以退回重发不会发两遍。
                     LOGGER.warning("引用发送失败，退回普通发送：%s", result.detail)
-                    result = self._sender.send_text(str(conversation_id), value)
+                    result = self._sender.send_text(
+                        str(conversation_id), value, mention_channel_user_ids=at_ids
+                    )
             elif kind == "text":
-                result = self._sender.send_text(str(conversation_id), value)
+                # 平台说这一段「用语音回」，且通道开了语音发送：先试语音，
+                # **任何不成功都退回文字**。语音是增强项，不能因为它丢了这句话。
+                # 只给**第一段**试语音：分条的其余几段如果也念出来，
+                # 就成了一段话连发三条语音，比全发文字还吵。
+                voice_result = None
+                if voice_requested and self._voice is not None and index == 0:
+                    try:
+                        voice_result = self._voice(str(conversation_id), value)
+                    except Exception as exc:
+                        LOGGER.error("语音发送器异常：%s", type(exc).__name__)
+                        voice_result = None
+                    if voice_result is not None and voice_result.ok:
+                        self._breaker.record_success()
+                        self._rate_guard.record(str(conversation_id))
+                        if part_key:
+                            self._remember_sent(part_key)
+                        sent_parts += 1
+                        continue
+                    if voice_result is not None and voice_result.skipped:
+                        skipped_parts += 1
+                        defer_reason = voice_result.detail
+                        break
+                    if voice_result is not None and not voice_result.retryable:
+                        # 已经按过长按并松开，只是本地库没确认：绝不再发一遍文字，
+                        # 否则对方会同时收到一条语音和一条一模一样的文字。
+                        LOGGER.error(
+                            "语音结果不确定，已 ACK 防止重复（请人工确认）：%s",
+                            voice_result.detail,
+                        )
+                        self._deferred.pop(entry_id, None)
+                        self._ack(entry_id)
+                        return ConsumeStats(read=1, failed=1)
+                    LOGGER.info(
+                        "本段改发文字（语音未发出）：%s",
+                        "" if voice_result is None else voice_result.detail,
+                    )
+                result = self._sender.send_text(
+                    str(conversation_id), value, mention_channel_user_ids=at_ids
+                )
             else:
                 result = self._sender.send_sticker(str(conversation_id), value)
             if result.declined:
@@ -551,6 +605,25 @@ def _extract_texts(payload: dict[str, Any]) -> list[str]:
 STICKER_PREFIX = "sticker:"
 
 
+def _mention_targets(payload: dict[str, Any]) -> tuple[str, ...]:
+    """平台要求"真 @ 某个人"时返回那人的 channel_user_id；否则空元组。
+
+    只取身份，**不取名字**：同一个人在不同群里可能叫不同名字，名字必须由
+    通道按该群的成员表解析（``members.GroupMembers``）。平台只负责决定"@ 谁"。
+    """
+    raw = payload.get("mentions")
+    if not isinstance(raw, list):
+        return ()
+    found: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        user_id = item.get("channel_user_id")
+        if isinstance(user_id, str) and user_id.strip():
+            found.append(user_id.strip())
+    return tuple(dict.fromkeys(found))
+
+
 def _quote_target(payload: dict[str, Any]) -> tuple[str, str]:
     """平台要求"引用某条消息回复"时返回 ``(message_id, 原文)``；否则两个空串。
 
@@ -567,6 +640,23 @@ def _quote_target(payload: dict[str, Any]) -> tuple[str, str]:
     ext = payload.get("ext")
     raw = ext.get("quote_target_text") if isinstance(ext, dict) else None
     return message_id, visible_text(raw) if isinstance(raw, str) else ""
+
+
+#: 平台用 ``ext.voice`` 表达「这一段请用语音发」。
+#:
+#: 为什么不新增契约字段：契约的 ``content_parts`` 里 ``voice`` 段需要一个
+#: ``media_ref``（一段已上传的音频），而我们的音频是**通道现场合成**的——
+#: 平台上没有这个对象。``ext`` 本来就是自由扩展区（表情前缀、引用原文、
+#: 记忆来源都走它），放在这里不必动跨语言契约。
+VOICE_EXT_KEY = "voice"
+
+
+def _voice_requested(payload: dict[str, Any]) -> bool:
+    ext = payload.get("ext")
+    if not isinstance(ext, dict):
+        return False
+    voice = ext.get(VOICE_EXT_KEY)
+    return isinstance(voice, dict) and voice.get("mode") == "voice"
 
 
 def _extract_stickers(payload: dict[str, Any]) -> list[str]:

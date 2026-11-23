@@ -31,6 +31,13 @@
       "maxItems": 16,
       "items": { "$ref": "#/$defs/OutboundPart" }
     },
+    "mentions": {
+      "type": "array",
+      "maxItems": 5,
+      "default": [],
+      "description": "这条回复要**真正 @ 到**的人（群聊）。适配器负责把它变成平台的真提及（微信里是消息的 atuserlist），而不是在正文里拼一个 '@名字'——后者对方收不到提醒。能力不支持或目标不在该会话里时，适配器降级为普通文本。",
+      "items": { "$ref": "#/$defs/Mention" }
+    },
     "delivery": { "$ref": "#/$defs/Delivery" },
     "reaction": { "$ref": "#/$defs/Reaction" },
     "target_message_id": { "type": "string" },
@@ -111,6 +118,19 @@
           "type": "boolean",
           "default": false,
           "description": "是否要求渠道以“引用”形式呈现；能力不支持时由适配器降级为普通回复"
+        }
+      }
+    },
+    "Mention": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "要 @ 的人。只给身份，不给正文里的写法：正文里的 \"@某某\" 由适配器按平台的成员机制生成，平台上不该知道这套格式。",
+      "required": ["channel_user_id"],
+      "properties": {
+        "channel_user_id": { "type": "string", "minLength": 1 },
+        "display_name": {
+          "type": "string",
+          "description": "可选的名字提示，仅供日志与降级文案使用；真正被 @ 的名字以平台成员表为准（同一个人在不同群里可能叫不同名字）"
         }
       }
     },

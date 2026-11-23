@@ -209,6 +209,15 @@ class ReplyDraft:
     只在群里成立（一对一的引用像在抬杠），且由 :meth:`ReplyGenerator._admit_quote`
     按频次闸放行；真正落到协议上是 ``reply_to.quote``。
     """
+    mention_channel_user_id: str = ""
+    """这一轮要**真正 @ 到**的人的渠道身份（空串 = 不 @）。
+
+    由模型在 JSON 里给名字、代码按"本会话出现过的人"解析成身份。**只能是解析
+    成功的身份**：模型写的名字不在名单里一律作废（模型会编名字，也会把
+    「@ 不出来」当成一句话写进正文）。
+    """
+    mention_display_name: str = ""
+    """被 @ 的那个名字，仅供日志与降级文案；真正发出去的名字以通道成员表为准。"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -270,6 +279,16 @@ class GenerateReplyCommand:
 
     必须能逐次覆盖：不同场景上限不同（私聊答疑需要比群聊更长），
     而生成器是长生命周期的单例，把上限写死在它身上等于全局只能有一个值。
+    """
+    mention_candidates: tuple[tuple[str, str], ...] = ()
+    """这个会话里**可以真 @ 的人**，``(显示名, channel_user_id)``。
+
+    只放"在这个会话里说过话、且有名字"的人：平台不知道群成员名单，
+    而"说过话"是成员身份最可靠的旁证；通道侧发送前还会再核对一次成员表。
+
+    空元组 = 这一轮不给 @ 能力，指令里必须明说**不许声称自己 @ 了谁**——
+    真机事故：她先答「能艾特，要我把他叫出来吗」，被追五次后改口
+    「我艾特不了人，手没这权限」，两句都是模型在替一个不存在的功能编台词。
     """
 
 
@@ -424,6 +443,20 @@ class ReplyGenerator:
         if not parsed.suppressed:
             self._remember_reply(command.conversation_id, sticker)
             quote = self._admit_quote(command.conversation_id, parsed.quote)
+        mention_name, mention_id = "", ""
+        if not parsed.suppressed and parsed.mention:
+            resolved = _resolve_mention(parsed.mention, command.mention_candidates)
+            if resolved is None:
+                # @ 失败不是回复失败：名字对不上人就当没这回事，正文照发。
+                # 但必须留痕——"她为什么没 @ 出来"只能查这里。
+                _log.info(
+                    "reply.mention_dropped",
+                    conversation_id=command.conversation_id,
+                    name=parsed.mention,
+                    candidates=len(command.mention_candidates),
+                )
+            else:
+                mention_name, mention_id = resolved
         return Ok(
             ReplyDraft(
                 text=text,
@@ -440,6 +473,8 @@ class ReplyGenerator:
                 image_gist=parsed.image_gist,
                 sticker=sticker,
                 quote=quote,
+                mention_channel_user_id=mention_id,
+                mention_display_name=mention_name,
             )
         )
 
@@ -738,6 +773,21 @@ class ReplyGenerator:
                 "让微信把你回的那条一起带出来；其余情况一律 false。"
                 "**每四五条回复最多引用一次**；拿不准就 false——引用错了比不引用更尴尬。"
             )
+        if command.mention_candidates:
+            names = "、".join(name for name, _ in command.mention_candidates)
+            lines.append(
+                '你在群里能**真的 @ 到人**。要 @ 谁就在 JSON 里加 "mention" 字段，'
+                f"填名单里的名字（只有这几个：{names}）；不 @ 人时填空字符串。"
+                "正文要和 mention 说的是同一件事，别一边说着别人的事一边 @ 另一个人。"
+                "名单外的人你 @ 不到——那时不要答应「我把他叫出来」，"
+                "直接说「他不在这个群」或让对方自己 @ 一下。"
+            )
+        else:
+            lines.append(
+                "你 @ 不到人。不许说自己 @ 了谁，也不许答应「我把他 @ 出来」；"
+                "被要求 @ 人时就说「你 @ 他一下，我接着跟他说」，"
+                "不要用「没有权限」「我只是个程序」这类话解释。"
+            )
         if command.decision.reason.is_directed:
             lines.append(
                 "这条消息是直接对你说的（私聊 / 被 @ / 引用了你的话），必须给出回复，"
@@ -833,6 +883,37 @@ class ReplyGenerator:
         )
 
 
+def _resolve_mention(name: str, candidates: tuple[tuple[str, str], ...]) -> tuple[str, str] | None:
+    """把模型写的名字解析成"这一轮真的可以 @ 的人"，``(显示名, channel_user_id)``。
+
+    三条规矩，都是为了让"她 @ 的人"和"她说的那个人"是同一个：
+
+    * **只认名单里的人**。模型会写没见过的名字（它是从对话里学的，不知道谁在群里）。
+    * **必须唯一**。两个人都叫「洋哥」时宁可不 @，也不能 @ 错人。
+    * **宽容前缀**（``@李孬蛋`` / ``李孬蛋`` / ``@孬蛋``），但只在唯一命中时放行。
+
+    返回 ``None`` = 不 @，调用方记一条日志后当没这回事——**不能**因为 @ 不成就
+    整条回复失败（用户看到的是"它不回我"）。
+    """
+    query = name.strip().lstrip("@").strip()
+    if not query or not candidates:
+        return None
+    folded = query.casefold()
+
+    exact = [item for item in candidates if item[0].casefold() == folded]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+
+    loose = [
+        item
+        for item in candidates
+        if folded and (folded in item[0].casefold() or item[0].casefold() in folded)
+    ]
+    return loose[0] if len(loose) == 1 else None
+
+
 @dataclass(frozen=True, kw_only=True)
 class _ParsedReply:
     text: str
@@ -846,6 +927,7 @@ class _ParsedReply:
     image_gist: str = ""
     sticker: str = ""
     quote: bool = False
+    mention: str = ""
 
 
 def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _ParsedReply | None:
@@ -901,6 +983,10 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
         or (isinstance(raw_quote, str) and raw_quote.strip().lower() == "true")
         or raw_quote == 1
     )
+    raw_mention = payload.get("mention", "")
+    # 这里只做形状检查：这个名字能不能对上人由生成器按名单解析（它才知道名单）。
+    # 允许写成 null / [] / "无"，都当成"不 @ 人"。
+    mention_text = " ".join(raw_mention.split())[:24] if isinstance(raw_mention, str) else ""
 
     # 模型偶尔把 parts 写进 reply（``['第一段', '第二段']``），原样发出去就是
     # 一句带方括号和引号的话。只在没有 parts 时还原。
@@ -974,6 +1060,7 @@ def _parse(raw: str, *, max_chars: int, finish_reason: str | None = None) -> _Pa
         image_gist=gist_text,
         sticker=sticker_text,
         quote=quote_flag,
+        mention=mention_text,
     )
 
 

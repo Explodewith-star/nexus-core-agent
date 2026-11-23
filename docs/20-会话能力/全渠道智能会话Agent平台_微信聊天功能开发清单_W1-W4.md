@@ -48,7 +48,7 @@ W4 兴趣实现的最终口径见 P1–P5 §12–13。
 | 发送配额 | ✅ 私聊/群聊被动配额分轴；主动每群 1 次/滚动 24h、间隔 120 分钟、全局 15 次 | W2 §5.1、P1–P5 §13 |
 | 熔断 | ✅ 通道侧连续失败/成功率熔断；熔断时不攒消息补发 | W2 §5.3 |
 | 分条发送 | ✅ 最多 3 段，逐段发送并按段幂等；通道按实际条数限速 | W3 §6.2–6.3 |
-| 对谁说 | ✅ 群聊用「成员1/成员2」编号并标明当前发言人；不持久化真实群成员昵称 | W3 §6 |
+| 对谁说 | ✅ 群聊标明当前发言人；有昵称时用昵称（重名退回「名字(成员N)」），未知名才用「成员k」编号 | W3 §6 |
 | 字数上限 | ✅ 群聊被动 200 / 私聊 400；群聊主动插话单独限 40 | W1-W4 §6、P1–P5 §13 |
 | 拟人节奏 | ✅ `rhythm=natural`、4 字/秒、带抖动、90s 上限 | `channels/.../sender.py` |
 | 句末标点 | ✅ 微信日常短句和普通陈述句不以句号收尾；问号、感叹号、必要省略号按语气保留 | `src/nexus/modules/conversation/application/prompt.py` |
@@ -296,12 +296,20 @@ gate.py --full         8 步全绿；通道包测试 124 → 128
 
 ### 6.0 一个关键偏离：不建 `group_members` 表
 
-原计划要存群成员显示名，把历史里的「成员k」换成真实昵称。**放弃了**，理由：
+原计划要存群成员显示名，把历史里的「成员k」换成真实昵称。当时**放弃了**，理由：
 取昵称只能靠 `get_group_members`，而"遍历群成员"是反风控清单上的敏感操作；
 而"接住某人的话"这个目标并不需要真实姓名——**把当前发言人也用同一套编号标进
 历史就够了**。为亲切感多一个高危操作，不划算。
 
-代价：模型看到的是「成员1/成员2」而不是「李孬蛋」。可接受——它对本轮分清
+> **2026-11-23 推翻**：这个取舍对"分清谁在说"成立，对"谁是谁"不成立。
+> 介绍过的人隔天问「少萝是谁」她答"没这个记录"——编号分得清人，却记不住人。
+> 真正缺的不是群成员枚举，而是**按 wxid 点查一行**：`contact` 表里
+> `WHERE username=?` 就能拿到昵称/备注，与"看这条消息是谁发的"同风险等级，
+> 完全不在反风控清单上（清单禁的是遍历/批量）。现已改为
+> 通道按人缓存点查 → `sender.display_name` → `channel_identities.display_name`
+> → Prompt 用名字渲染，重名才退回 `名字(成员N)`。仍然**不枚举群成员**。
+
+代价（历史状态）：模型看到的是「成员1/成员2」而不是「李孬蛋」。可接受——它对本轮分清
 "谁在说"完全够用，真实姓名换来的只是称呼上的亲近。
 
 ### 6.1 对谁说
@@ -425,7 +433,35 @@ embedding 会误炸，因此改用喜欢项 embedding + 厌恶项字面模式；
 ```text
 QUOTA_EXCEEDED      = "quota_exceeded"      # W2：被动撞配额
 PROACTIVE_SUPPRESSED = "proactive_suppressed"  # W2：主动被拦
+AMBIENT_LIMIT       = "ambient_limit"       # 2026-11-23：自发发言撞短/中窗口预算
 ```
+
+`AMBIENT_LIMIT` 与 `PROACTIVE_SUPPRESSED` 分开，是因为调参方向相反：
+前者要调"这一分钟别说太密"（`ambient_burst` / `ambient_window_limit`），
+后者要调"一天能主动开口几次"（`proactive_daily`）。塞进同一个码，
+统计出来会得出互相矛盾的结论。
+
+### 出站真 @：`mentions`（2026-11-23，默认关）
+
+契约 `canonical-response` 新增 `mentions: [{channel_user_id, display_name?}]`。
+**只给身份，不给正文写法**：微信的真提及是消息上的 `atuserlist`，由客户端在
+"选中成员"时写入；正文里拼 `@名字` 只是纯文本，被 @ 的人收不到提醒。
+
+- 决策侧：生成协议 `"mention": "<名字>"`，只接受"本会话说过话且有名字"的人，
+  由 `_resolve_mention` 解析成身份（同名两人一律不 @）。
+- 通道侧：`members.GroupMembers` 按该群成员表取"微信里显示的名字"，
+  `UiaSender._send_with_mention` 走 vendor 的 `at_member`（`@` → 成员弹层 →
+  选中 → 正文 → 发送）；**目标不在群成员表就退回普通文本**。
+- 验证：发完回读那条消息的 `atuserlist`，不含目标只记 WARNING、**绝不重试**。
+- 开关 `NEXUS_MENTION_ENABLED` **默认 false**（要驱动界面点击，必须先真机单条验证）。
+
+### L1 轮次水位：`covered_by_turn`
+
+2026-11-23 新增。她上一次开口**之前**到达的群消息不再单独开一轮，写
+`chat_actions(kind='no_reply', reason_code='covered_by_turn')` 留痕（不写就会
+被反复重判）。它不在 `ParticipationReason` 里——它不是参与策略的判断结果，
+而是"这条消息属于上一轮"这个事实的记账，与 `merged_into:` / `merged_overflow`
+同族。
 
 熔断发生在通道侧，通道不写库，所以**没有** `circuit_open` 这个码——
 它只体现为 ERROR 日志（通道进程没有 HTTP 面，`/health` 看不到它）。
@@ -442,6 +478,9 @@ PROACTIVE_SUPPRESSED = "proactive_suppressed"  # W2：主动被拦
 | `NEXUS_SEND_QUOTA_GROUP_DAILY` | 500 | W2 ✅ |
 | `NEXUS_SEND_QUOTA_PROACTIVE_DAILY` | 1 | W2 ✅ |
 | `NEXUS_SEND_QUOTA_PROACTIVE_GAP_MINUTES` | 120 | W2 ✅ |
+| `ambient_burst` / `ambient_burst_window_seconds` | 1 / 60 | 2026-11-23 ✅（代码内默认，暂无环境变量） |
+| `ambient_window_limit` / `ambient_window_minutes` | 3 / 10 | 2026-11-23 ✅（同上） |
+| `NEXUS_MENTION_ENABLED` | `false` | 2026-11-23 ⏳（真 @ 通路，等真机单条验证后再开） |
 | `NEXUS_QUIET_HOURS_START` / `_END` | `23` / `8` | W2 ✅ |
 | `NEXUS_CHANNEL_BREAKER_FAILURES` | 3 | W2 ✅ |
 | `NEXUS_CHANNEL_BREAKER_COOLDOWN_SECONDS` | 1800 | W2 ✅ |

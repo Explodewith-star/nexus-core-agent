@@ -70,6 +70,36 @@ class ChannelConfig:
     voice_asr_model: str = "FunAudioLLM/SenseVoiceSmall"
     voice_asr_timeout_seconds: float = 45.0
 
+    #: **她自己发语音**（原生语音气泡）。默认关：要走虚拟声卡 + 长按录音，
+    #: 会占用前台、改变默认麦克风的判定，且一次只发一条、失败不重试。
+    voice_send_enabled: bool = False
+    #: 语音 dry-run：合成、回环、定位按钮全都照做，但**不按按钮**。
+    #: 默认 True——先在日志里看到"本会说什么、多长、回环 rms 多少"，
+    #: 确认后才允许真发。与表情的 dry-run 是同一个失败方向。
+    voice_send_dry_run: bool = True
+    #: 虚拟声卡端点名的别名表（逗号分隔，按顺序优先）。MME 把设备名截断到
+    #: 31 个字符，装机后可能叫 ``CABLE Input (VB-Audio Virtual``。
+    voice_output_device_hint: str = "CABLE Input,CABLE In"
+    voice_input_device_hint: str = "CABLE Output,CABLE Out"
+    #: 一条语音的时长闸门。太短是"咳一声"，太长是播报（真人说话 2~15 秒）。
+    voice_min_seconds: float = 0.8
+    voice_max_seconds: float = 20.0
+    #: 按住之后先等多久再放音（微信打开录音通道要时间，否则第一个字被吃掉）。
+    voice_lead_seconds: float = 0.45
+    #: 放完再留一点尾巴，避免最后一个字被截。
+    voice_tail_seconds: float = 0.35
+    #: 回环判"听到了"的 RMS 阈值（约 -40 dBFS）：高于安静房间底噪、
+    #: 远低于正常说话。低于它说明默认麦克风不是 CABLE Output。
+    voice_loopback_threshold: float = 0.01
+    #: 松开后等本地库出现 ``local_type=34`` 的时限（秒）。
+    voice_verify_timeout: float = 12.0
+    #: 语音合成（硅基流动 CosyVoice2）。没 Key 时整块降级：语音发送自动关闭。
+    voice_tts_api_key: str = ""
+    voice_tts_base_url: str = "https://api.siliconflow.cn/v1"
+    voice_tts_model: str = "FunAudioLLM/CosyVoice2-0.5B"
+    voice_tts_voice: str = "FunAudioLLM/CosyVoice2-0.5B:anna"
+    voice_tts_timeout_seconds: float = 60.0
+
     #: 模拟打字速度（字/秒）。vendor 用「剪贴板 + Ctrl+V」一次性粘贴，
     #: 从客户端看是"输入框突然出现一整段文字"，与真人逐字输入差异极大。
     #: 无法改成逐字输入（输入法状态不可控、易出错），只能在粘贴前等待，
@@ -112,6 +142,12 @@ class ChannelConfig:
                 raise ValueError("NEXUS_CHANNEL_MEDIA_KEY_SAMPLE_FILE 必须是绝对路径")
         if self.voice_asr_enabled and not self.voice_asr_api_key:
             raise ValueError("语音转写需要 NEXUS_VOICE_ASR_API_KEY（或 NEXUS_SILICONFLOW_API_KEY）")
+        if self.voice_send_enabled and not self.voice_tts_api_key:
+            raise ValueError("语音发送需要 NEXUS_VOICE_TTS_API_KEY（或 NEXUS_SILICONFLOW_API_KEY）")
+        if self.voice_min_seconds < 0 or self.voice_max_seconds <= self.voice_min_seconds:
+            raise ValueError("语音时长闸门非法：必须 0 <= min < max")
+        if not 0.0 <= self.voice_loopback_threshold <= 1.0:
+            raise ValueError("NEXUS_CHANNEL_VOICE_LOOPBACK_THRESHOLD 必须在 [0, 1]")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> ChannelConfig:
@@ -180,6 +216,24 @@ class ChannelConfig:
             voice_asr_base_url=get_or("VOICE_ASR_BASE_URL", "https://api.siliconflow.cn/v1"),
             voice_asr_model=get_or("VOICE_ASR_MODEL", "FunAudioLLM/SenseVoiceSmall"),
             voice_asr_timeout_seconds=float(get_or("VOICE_ASR_TIMEOUT_SECONDS", "45")),
+            voice_send_enabled=get("VOICE_SEND_ENABLED", "false").lower() in {"1", "true", "yes"},
+            voice_send_dry_run=get("VOICE_SEND_DRY_RUN", "true").lower() in {"1", "true", "yes"},
+            voice_output_device_hint=get_or("VOICE_OUTPUT_DEVICE_HINT", "CABLE Input,CABLE In"),
+            voice_input_device_hint=get_or("VOICE_INPUT_DEVICE_HINT", "CABLE Output,CABLE Out"),
+            voice_min_seconds=float(get_or("VOICE_MIN_SECONDS", "0.8")),
+            voice_max_seconds=float(get_or("VOICE_MAX_SECONDS", "20")),
+            voice_lead_seconds=float(get_or("VOICE_LEAD_SECONDS", "0.45")),
+            voice_tail_seconds=float(get_or("VOICE_TAIL_SECONDS", "0.35")),
+            voice_loopback_threshold=float(get_or("VOICE_LOOPBACK_THRESHOLD", "0.01")),
+            voice_verify_timeout=float(get_or("VOICE_VERIFY_TIMEOUT", "12")),
+            voice_tts_api_key=(
+                source.get("NEXUS_VOICE_TTS_API_KEY", "").strip()
+                or source.get("NEXUS_SILICONFLOW_API_KEY", "").strip()
+            ),
+            voice_tts_base_url=get_or("VOICE_TTS_BASE_URL", "https://api.siliconflow.cn/v1"),
+            voice_tts_model=get_or("VOICE_TTS_MODEL", "FunAudioLLM/CosyVoice2-0.5B"),
+            voice_tts_voice=get_or("VOICE_TTS_VOICE", "FunAudioLLM/CosyVoice2-0.5B:anna"),
+            voice_tts_timeout_seconds=float(get_or("VOICE_TTS_TIMEOUT_SECONDS", "60")),
             typing_speed_cps=float(get_or("TYPING_SPEED_CPS", "4.0")),
             typing_max_seconds=float(get_or("TYPING_MAX_SECONDS", "90")),
             breaker_failures=int(get_or("BREAKER_FAILURES", "3")),

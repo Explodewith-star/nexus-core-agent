@@ -60,6 +60,8 @@ class TaskQueue(Protocol):
 
     async def retry_failed_enhancement(self, task_id: str, *, now: datetime) -> bool: ...
 
+    async def recover_blocked_enhancement(self, *, now: datetime, limit: int = 3) -> int: ...
+
     async def retry(
         self,
         lease: TaskLease,

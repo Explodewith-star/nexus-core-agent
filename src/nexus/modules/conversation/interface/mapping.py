@@ -65,6 +65,9 @@ def to_command(event: CanonicalEvent) -> ReceiveEventCommand:
         conversation_title=event.conversation.title,
         message=message,
         content=_content(event),
+        # 渠道给的名字要一路带到应用层：落库即学称呼靠它，
+        # 群里渲染「谁在说话」也靠它（以前它在这一层就被丢掉了）。
+        sender_display_name=event.sender.display_name,
     )
 
 

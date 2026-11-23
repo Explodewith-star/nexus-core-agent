@@ -57,6 +57,8 @@ class Queue:
         self.renew_lost = False
         self.renew_count = 0
         self.renewed = asyncio.Event()
+        self.recovery_calls: list[datetime] = []
+        self.recoverable = 0
 
     async def claim(
         self,
@@ -110,6 +112,10 @@ class Queue:
 
     async def retry_failed_enhancement(self, task_id: str, *, now: datetime) -> bool:
         return False
+
+    async def recover_blocked_enhancement(self, *, now: datetime, limit: int = 3) -> int:
+        self.recovery_calls.append(now)
+        return self.recoverable
 
 
 class Source:
@@ -180,6 +186,45 @@ async def test_success_releases_inline_observation_barrier() -> None:
     assert source.started and source.finished
     assert not queue.retries
     assert not await scheduler.run_once()
+
+
+async def test_tick_recovers_failed_enhancement_before_claiming() -> None:
+    """一次瞬时失败不能把整个会话冻住：每一拍先尝试恢复被阻塞的观察任务。
+
+    2026-11-23 实测：西安桌游群一条 observe_turn 失败后，该群 92 条消息堆在
+    pending，18:38 之后一条都没决策。
+    """
+    queue, source = Queue(), Source()
+    queue.recoverable = 1
+    scheduler = PersistentTaskScheduler(
+        queue,
+        Clock(),
+        lambda _: source,
+        lambda _, execution: Worker(execution),
+        recovery_interval_seconds=0.001,
+    )
+
+    assert await scheduler.run_once()
+
+    assert queue.recovery_calls == [NOW]
+
+
+async def test_recovery_failure_does_not_break_the_tick() -> None:
+    class BrokenQueue(Queue):
+        async def recover_blocked_enhancement(self, *, now: datetime, limit: int = 3) -> int:
+            raise RuntimeError("db down")
+
+    queue, source = BrokenQueue(), Source()
+    scheduler = PersistentTaskScheduler(
+        queue,
+        Clock(),
+        lambda _: source,
+        lambda _, execution: Worker(execution),
+        recovery_interval_seconds=0.001,
+    )
+
+    assert await scheduler.run_once()
+    assert source.started and source.finished
 
 
 async def test_enhancement_pool_finishes_only_after_observer_returns() -> None:

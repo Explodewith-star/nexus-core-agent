@@ -41,6 +41,15 @@ _PROACTIVE_QUOTA_REASONS = frozenset(
     }
 )
 
+#: 自发发言的短/中窗口触顶。单独判，因为它的答案不是"今天别再开口"，
+#: 而是"这一分钟别再说"——记录成独立机器码才看得出来该调哪个数。
+_AMBIENT_QUOTA_REASONS = frozenset(
+    {
+        QuotaReason.AMBIENT_BURST_LIMIT,
+        QuotaReason.AMBIENT_WINDOW_LIMIT,
+    }
+)
+
 _NON_WORD = re.compile(r"[\W_]+", re.UNICODE)
 
 #: 低信息量语料。命中则视为"不值得接"，但**直接指向时该规则不生效**。
@@ -120,6 +129,13 @@ class ParticipationReason(StrEnum):
     #: 主动发言被配额或最小间隔拦住。与 ``QUOTA_EXCEEDED`` 分开，因为
     #: 调参时要知道"是它想插嘴但被拦了"还是"对方找它但发太多"。
     PROACTIVE_SUPPRESSED = "proactive_suppressed"
+    #: **自发发言**撞上短/中窗口预算（``SendKind.AMBIENT``）：没人点她，
+    #: 她本来会接这句，但刚刚才在同一个群说过话。
+    #:
+    #: 与 ``PROACTIVE_SUPPRESSED`` 分开：那个是"一天主动开口的额度用完了"，
+    #: 这个是"这一分钟她说得太密"。混在一起调参时会得出相反的结论
+    #: ——一个要把额度调大，一个要把间隔调长。
+    AMBIENT_LIMIT = "ambient_limit"
     #: **她自己接起一个悬着的话头**（P5）。没有新消息、没人点她，
     #: 是她看见一个话头悬着没人接，自己补了一句。
     #:
@@ -331,6 +347,7 @@ FAST_REJECT_REASONS: frozenset[ParticipationReason] = frozenset(
         ParticipationReason.ADDRESSED_TO_OTHER,
         ParticipationReason.QUOTA_EXCEEDED,
         ParticipationReason.PROACTIVE_SUPPRESSED,
+        ParticipationReason.AMBIENT_LIMIT,
         ParticipationReason.STONEWALLED,
         ParticipationReason.CONTINUATION_LIMIT,
         ParticipationReason.COOLDOWN,
@@ -481,6 +498,8 @@ class ParticipationPolicy:
             signal.is_directed and quota is not None and (quota.reason in _PROACTIVE_QUOTA_REASONS)
         )
         if quota is not None and not quota.allowed and not proactive_axis_mismatch:
+            if quota.reason in _AMBIENT_QUOTA_REASONS:
+                return ParticipationReason.AMBIENT_LIMIT
             return (
                 ParticipationReason.QUOTA_EXCEEDED
                 if signal.is_directed
