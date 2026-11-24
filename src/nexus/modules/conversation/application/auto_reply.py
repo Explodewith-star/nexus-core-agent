@@ -91,6 +91,7 @@ from nexus.modules.conversation.application.prompt import (
     DEFAULT_PERSONA,
     DIRECT_RULES,
     GROUP_RULES,
+    TOOL_CONTRACT,
     StableBlocks,
 )
 from nexus.modules.conversation.application.recall_scope import RecallScope, scope_for
@@ -344,6 +345,19 @@ class AutoReplyConfig:
     def rules_for(self, kind: ConversationKind) -> str:
         """按会话类型选人设。私聊与群聊的社交语境完全不同，不能共用一份。"""
         return self.direct_rules if kind is ConversationKind.DIRECT else self.group_rules
+
+    @property
+    def tool_contract(self) -> str:
+        """告诉模型**它有哪些工具、什么时候必须用**。
+
+        这个字段在 ``StableBlocks`` 里一直存在，但从来没人给它赋值——
+        于是工具虽然下发了，模型连"我能查"都不知道。2026-11-24 实测：
+        最近 3352 条出站响应里 ``audit.tool_calls`` **全是空数组**，
+        一次都没调用过（连带"问某人是谁却答不知道"）。
+        """
+        if not self.memory_tools_enabled:
+            return ""
+        return TOOL_CONTRACT
 
     def max_chars_for(self, kind: ConversationKind) -> int:
         """按会话类型选字数上限。群聊必须短，理由见 ``group_max_chars``。"""
@@ -1192,6 +1206,7 @@ def to_produce_command(
             rules=config.rules_for(pending.conversation_kind),
             persona=config.persona,
             preferences=config.preferences,
+            tool_contract=config.tool_contract,
         ),
         recent_messages=history,
         recalled_messages=recalled,
@@ -3071,7 +3086,35 @@ class AutoReplyWorker:
                 "auto_reply.world_memory_failed", error_type=type(exc).__name__
             )
             return ""
-        return render_encounters(found)
+        return render_encounters(found, aliases=await self._aliases_by_person(item, found))
+
+    async def _aliases_by_person(
+        self, item: PendingMessage, found: Sequence[Any]
+    ) -> dict[str, tuple[str, ...]]:
+        """把这批人各自的称呼一次性取出来（渲染熟人册用）。
+
+        失败返回空字典：称呼是"锦上添花"，没有它熟人册照旧可用，
+        不该因为它整段不注入。
+        """
+        if self._aliases is None or not found:
+            return {}
+        result: dict[str, tuple[str, ...]] = {}
+        for encounter in found:
+            user_id = encounter.subject_channel_user_id
+            try:
+                bindings = await self._aliases.aliases_of(
+                    tenant_id=item.tenant_id,
+                    channel_instance_id=item.channel_instance_id,
+                    channel_user_id=user_id,
+                )
+            except Exception as exc:  # pragma: no cover - 只读查询兜底
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.encounter_aliases_failed", error_type=type(exc).__name__
+                )
+                return {}
+            if bindings:
+                result[user_id] = tuple(binding.alias for binding in bindings)
+        return result
 
     async def _learn_aliases(self, item: PendingMessage) -> None:
         """把"这位就是松洋师傅，你可以叫他孬蛋"这类介绍动作落成别名。
@@ -3199,7 +3242,11 @@ class AutoReplyWorker:
             return ""
         try:
             named = await self._named_people.people_named_in(
-                conversation_id=item.conversation_id, text=text
+                conversation_id=item.conversation_id,
+                text=text,
+                # 私聊里跨会话查：被问的人可能从没在这个私聊说过话。
+                # 群聊保持会话内——别的群的人不该被搬进这个群（R1 红线）。
+                any_conversation=item.conversation_kind is ConversationKind.DIRECT,
             )
         except Exception as exc:  # pragma: no cover - 只读查询兜底
             structlog.get_logger(__name__).warning(

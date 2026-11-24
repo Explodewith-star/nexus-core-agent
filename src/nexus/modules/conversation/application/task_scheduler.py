@@ -18,7 +18,11 @@ from nexus.modules.conversation.application.produce_response import (
     ProduceResponseResult,
 )
 from nexus.modules.conversation.application.tasks import TaskQueue
-from nexus.modules.conversation.domain.tasks import TaskLease, TaskLeaseLostError
+from nexus.modules.conversation.domain.tasks import (
+    ENHANCEMENT_RETRY_AFTER,
+    TaskLease,
+    TaskLeaseLostError,
+)
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.result import Err, Result
 from nexus.shared.domain.errors import DomainError
@@ -235,6 +239,15 @@ class PersistentTaskScheduler:
                         now=self.clock.now(),
                         error_code=error.code if error is not None else "task_deferred",
                         retryable=error.retryable if error is not None else True,
+                        # 观察任务用"分钟级"退避：它和回复共享同一个模型供应商，
+                        # 按秒级退避（2s/4s/8s）在 20 分钟的抖动里必然三次全废，
+                        # 而观察失败等于那段时间的记忆永久丢失
+                        # （2026-11-24 实测 104 条 observe 任务一次抖动全部耗尽）。
+                        retry_after=(
+                            ENHANCEMENT_RETRY_AFTER
+                            if lease.task.pool == "enhancement"
+                            else timedelta()
+                        ),
                     )
             elif lease.task.pool == "enhancement":
                 await self.queue.finish(lease, now=self.clock.now())

@@ -77,7 +77,12 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.social import SocialScope, developer_context
-from nexus.modules.conversation.domain.tasks import TaskLease, TaskSpec, TaskState
+from nexus.modules.conversation.domain.tasks import (
+    ENHANCEMENT_MAX_ATTEMPTS,
+    TaskLease,
+    TaskSpec,
+    TaskState,
+)
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.modules.conversation.domain.voice_policy import VoiceConfig, VoiceReason, decide_voice
 from nexus.modules.conversation.domain.world_state import (
@@ -1264,7 +1269,7 @@ async def _finish_tasks(
                         lease.task.deadline_at,
                         available_at + timedelta(days=1),
                     ),
-                    max_attempts=lease.task.max_attempts,
+                    max_attempts=ENHANCEMENT_MAX_ATTEMPTS,
                 )
             )
         await uow.tasks.finish(

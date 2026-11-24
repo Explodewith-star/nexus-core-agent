@@ -107,8 +107,18 @@ class EncounterTracker:
         )
 
 
-def render_encounters(encounters: Sequence[Encounter]) -> str:
-    """渲染成"资料"段。空输入返回空串——不注入空标题浪费前缀。"""
+def render_encounters(
+    encounters: Sequence[Encounter],
+    *,
+    aliases: Mapping[str, Sequence[str]] | None = None,
+) -> str:
+    """渲染成"资料"段。空输入返回空串——不注入空标题浪费前缀。
+
+    ``aliases`` 是"这个人还被叫做什么"（``person_aliases``）。
+    必须带上：2026-11-24 实测，私聊问「少萝是谁」她答不知道——熟人册里
+    只写了显示名「茶云」，而"少萝"是同一批人里另一个真实存在的称呼。
+    用户视角这不是"没记住"，而是"认人时好时坏"。
+    """
     if not encounters:
         return ""
     lines = [
@@ -116,6 +126,13 @@ def render_encounters(encounters: Sequence[Encounter]) -> str:
     ]
     for item in encounters:
         who = item.subject_display_name or item.subject_channel_user_id
+        also = tuple(
+            alias
+            for alias in (aliases or {}).get(item.subject_channel_user_id, ())
+            if alias and alias != who
+        )
+        if also:
+            who = f"{who}（也叫 {'、'.join(also[:5])}）"
         when = item.first_seen_at.date().isoformat()
         intro = {
             IntroKind.SELF_INTRO: "他自己介绍自己",

@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.domain.tasks import (
+    ENHANCEMENT_MAX_ATTEMPTS,
     TERMINAL_STATES,
     TaskLease,
     TaskLeaseLostError,
@@ -272,7 +273,7 @@ class SqlTaskRepository:
                 channel_sequence=row.channel_sequence,
                 available_at=now,
                 deadline_at=max(row.deadline_at, now + timedelta(days=1)),
-                max_attempts=row.max_attempts,
+                max_attempts=ENHANCEMENT_MAX_ATTEMPTS,
                 priority=row.priority,
             )
             .on_conflict_do_nothing(

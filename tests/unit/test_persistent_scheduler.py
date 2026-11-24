@@ -53,6 +53,7 @@ class Queue:
     def __init__(self, count: int = 1) -> None:
         self.pending = [lease(number) for number in range(count)]
         self.retries: list[tuple[str, bool]] = []
+        self.retry_after: list[timedelta] = []
         self.finished: list[str] = []
         self.renew_lost = False
         self.renew_count = 0
@@ -99,6 +100,7 @@ class Queue:
         jitter: float = 0,
     ) -> TaskState:
         self.retries.append((error_code, retryable))
+        self.retry_after.append(retry_after)
         return TaskState.RETRY_WAIT
 
     async def finish(
@@ -252,6 +254,43 @@ async def test_retry_uses_domain_retryability_and_does_not_finish_task() -> None
     assert await scheduler.run_once()
     assert queue.retries == [("domain_error", True)]
     assert source.finished
+
+
+async def test_enhancement_retry_waits_minutes_not_seconds() -> None:
+    """观察任务失败后按**分钟级**退避重试。
+
+    2026-11-24 实测：一次约 20 分钟的模型抖动里，104 条 observe 任务按
+    2s/4s/8s 的指数退避三次全废，那段时间"谁是谁"一个都没记住。
+    观察失败没有任何用户可见的替代品（回复还能重来，记忆不能），
+    所以它的退避必须能跨过短时故障。
+    """
+    queue = Queue()
+    queue.pending = [lease(0, pool="enhancement")]
+    scheduler = PersistentTaskScheduler(
+        queue,
+        Clock(),
+        lambda _: Source(),
+        lambda _, execution: Worker(execution, decided=False),
+    )
+
+    assert await scheduler.run_once()
+
+    assert queue.retry_after == [timedelta(minutes=10)]
+
+
+async def test_chat_retry_keeps_fast_backoff() -> None:
+    """回复任务仍用秒级退避：有人在等这条回复，慢一分钟观感完全不同。"""
+    queue = Queue()
+    scheduler = PersistentTaskScheduler(
+        queue,
+        Clock(),
+        lambda _: Source(),
+        lambda _, execution: Worker(execution, decided=False),
+    )
+
+    assert await scheduler.run_once()
+
+    assert queue.retry_after == [timedelta()]
 
 
 async def test_observer_failure_stays_fail_closed() -> None:

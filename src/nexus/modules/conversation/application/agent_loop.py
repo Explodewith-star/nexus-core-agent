@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, replace
 
 import structlog
@@ -114,7 +115,7 @@ class MemoryAgentLoop:
             response = await self._complete(request)
             return AgentLoopResult(response=response, usage=response.usage)
 
-        working = replace(request, tools=self._tools, tool_choice="auto")
+        working = replace(request, tools=self._tools, tool_choice="auto", json_mode=False)
         usage = LlmUsage()
         names: list[str] = []
         outcomes: list[ToolOutcome] = []
@@ -125,12 +126,39 @@ class MemoryAgentLoop:
             usage = _sum_usage(usage, response.usage)
             rounds += 1
             if not response.tool_calls:
+                if response.text.strip():
+                    if _needs_json(request) and not _is_json(response.text):
+                        # 探索轮关掉了 json_mode，模型可能直接说人话。
+                        # 调用方要的是可直接发出去的 JSON，所以补一次受约束的收尾，
+                        # 把这段正文带上（它也常常已经是对的，只是缺约束）。
+                        return await self._finalise(
+                            working, response, usage, names, outcomes, rounds
+                        )
+                    return AgentLoopResult(
+                        response=response,
+                        tool_names=tuple(names),
+                        outcomes=tuple(outcomes),
+                        rounds=rounds,
+                        usage=usage,
+                    )
+                # **空正文 + 零 tool_calls = 这个模型没吃到工具**（实测
+                # deepseek-flash 在 tools + json_object 并存时会返回空 content）。
+                # 不能把它当结果返回：上游会判成"空输出"重试，重试还是空。
+                # 退回纯 JSON 单轮——少一次工具调用，好过整条回复丢掉。
+                _log.warning(
+                    "agent_loop.tools_unsupported",
+                    conversation_hint=ctx.conversation_id,
+                    tools=self._tools and len(self._tools),
+                )
+                fallback = await self._complete(
+                    replace(request, tools=(), tool_choice="none", json_mode=True)
+                )
                 return AgentLoopResult(
-                    response=response,
-                    tool_names=tuple(names),
-                    outcomes=tuple(outcomes),
-                    rounds=rounds,
-                    usage=usage,
+                    response=fallback,
+                    tool_names=(),
+                    outcomes=(),
+                    rounds=rounds + 1,
+                    usage=_sum_usage(usage, fallback.usage),
                 )
 
             calls = tuple(response.tool_calls)[: self._config.max_tools_per_round]
@@ -154,14 +182,16 @@ class MemoryAgentLoop:
                 )
             working = replace(working, messages=tuple(messages))
 
-        # 到上限：拿掉 tools 再问一次，逼它用已有资料作答。
+        # 到上限：拿掉 tools、回到 JSON 模式再问一次，逼它用已有资料作答。
+        # **必须同时把 json_mode 打开**：这一轮要的是一条能直接发的回复，
+        # 而探索轮是关掉 json_mode 的（见上面的说明）。
         _log.warning(
             "agent_loop.round_limit",
             rounds=rounds,
             tools=names,
             message_hint=ctx.conversation_id,
         )
-        final = replace(working, tools=(), tool_choice="none")
+        final = replace(working, tools=(), tool_choice="none", json_mode=True)
         response = await self._complete(final)
         usage = _sum_usage(usage, response.usage)
         return AgentLoopResult(
@@ -174,6 +204,60 @@ class MemoryAgentLoop:
 
     async def _complete(self, request: LlmRequest) -> LlmResponse:
         return await self._llm.complete(request)  # type: ignore[attr-defined,no-any-return]
+
+    async def _finalise(
+        self,
+        working: LlmRequest,
+        draft: LlmResponse,
+        usage: LlmUsage,
+        names: list[str],
+        outcomes: list[ToolOutcome],
+        rounds: int,
+    ) -> AgentLoopResult:
+        """把"说人话"的那一轮收成一个受 JSON 约束的回复。
+
+        探索轮刻意关掉 ``json_mode``（否则模型不会发 tool_call），代价是它可能
+        直接说一段人话。调用方解析的是 JSON，所以这里补一次带约束的收尾——
+        **只在正文不是合法 JSON 时才补**，正常的 JSON 回复零额外调用。
+        """
+        request = replace(
+            working,
+            messages=(
+                *working.messages,
+                LlmMessage(role=LlmRole.ASSISTANT, content=draft.text),
+                LlmMessage(
+                    role=LlmRole.USER,
+                    content="把你刚才那句话按要求的 JSON 格式重说一遍，不要加别的内容。",
+                ),
+            ),
+            tools=(),
+            tool_choice="none",
+            json_mode=True,
+        )
+        final = await self._complete(request)
+        return AgentLoopResult(
+            response=final,
+            tool_names=tuple(names),
+            outcomes=tuple(outcomes),
+            rounds=rounds + 1,
+            usage=_sum_usage(usage, final.usage),
+        )
+
+
+def _needs_json(request: LlmRequest) -> bool:
+    return bool(request.json_mode)
+
+
+def _is_json(text: str) -> bool:
+    """正文是不是一段合法 JSON 对象。解析失败只当"不是"，不抛。"""
+    body = text.strip()
+    if not body.startswith("{"):
+        return False
+    try:
+        json.loads(body)
+    except ValueError:
+        return False
+    return True
 
 
 __all__ = [

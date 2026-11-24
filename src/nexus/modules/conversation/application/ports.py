@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from nexus.modules.conversation.application.social import SocialRepository
 from nexus.modules.conversation.application.tasks import TaskRepository
+from nexus.modules.conversation.domain.alias import AliasBinding
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceRef
@@ -279,9 +280,18 @@ class NamedPeopleQuery(Protocol):
     """
 
     async def people_named_in(
-        self, *, conversation_id: str, text: str
+        self,
+        *,
+        conversation_id: str,
+        text: str,
+        any_conversation: bool = False,
     ) -> Sequence[tuple[str, str]]:
-        """返回 ``[(称呼, channel_user_id)]``，按称呼长度降序（长名字优先匹配）。"""
+        """返回 ``[(称呼, channel_user_id)]``，按称呼长度降序（长名字优先匹配）。
+
+        ``any_conversation=True`` 时不限于"在这个会话说过话"——私聊用它：
+        被问到的人可能从没在这个私聊说过话，而"认得"和"在这里说过话"
+        是两件事。群聊必须保持会话内（R1 红线）。
+        """
         ...
 
 
@@ -1067,3 +1077,13 @@ class PersonAliasStore(Protocol):
     async def resolve(
         self, *, tenant_id: str, channel_instance_id: str, alias: str
     ) -> tuple[str, ...]: ...
+
+    async def aliases_of(
+        self, *, tenant_id: str, channel_instance_id: str, channel_user_id: str
+    ) -> Sequence[AliasBinding]:
+        """这个人所有的现用称呼（按绑定先后）。
+
+        用来渲染"茶云（也叫 少萝、萝莉、宝宝）"——熟人册只写显示名时，
+        用户问"少萝是谁"她答不知道，而少萝就是同一个人。
+        """
+        ...

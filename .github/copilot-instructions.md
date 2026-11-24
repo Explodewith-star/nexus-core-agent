@@ -152,9 +152,31 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   名字取**该群成员表里的显示名**（备注优先），不是好友备注也不是昵称。
   `NEXUS_MENTION_ENABLED` 默认关：这条路径要驱动界面点击，先关微信、单条发、
   回读那条消息的 `atuserlist` 才算验证通过；对不上只记 WARNING，**绝不重试**（重试就是发两遍）。
+- **「谁是谁」只能有一个入口，否则症状是"忽好忽坏"**。2026-11-24 查清：
+  最近 3352 条出站响应的 `audit.tool_calls` **全是空数组**——`who_is` 工具
+  一次都没被执行过。两层原因：`StableBlocks.tool_contract` **从来没被赋值**
+  （模型不知道有工具），且 agent loop 把 `tools` 与 `json_mode` 塞进同一请求
+  （实测 json_mode 下 DeepSeek 不返回 tool_calls、还常返回空 content）。
+  现在：探索轮 `json_mode=False + tools`、收尾轮回 `json_mode=True`、
+  `prompt.TOOL_CONTRACT` 明确"先查再说不知道"；**空正文 + 零 tool_calls
+  要识别成"模型没吃到工具"并退回纯 JSON**，否则会被当成 `empty_completion` 空转。
+- **名字检测必须读 `person_aliases`，不是 `social_names`**。后者是"本人许可的
+  称呼"（模型顺手学的），实测全表 5 行、3 行是句子碎片（「了我为啥不来」「呢」）、
+  还按会话隔离。用它的症状就是"问少萝是谁答不知道"——少萝明明在 22 行的
+  `person_aliases` 里。短叫法要放行（`羊驼`→`羊驼大王`，前缀 ≥2 字且不少于全名一半），
+  但**原名命中优先**（问「茶云」别用「茶云萝莉」回话）。私聊可跨会话查，
+  群聊必须限本会话（R1 红线）。
+- **观察任务的退避要按"分钟"算，不能跟着回复的秒级退避**。回复还能重来，
+  记忆不能：2026-11-24 一次约 20 分钟的模型抖动里，104 条 observe 任务按
+  2s/4s/8s 三次全废，那段时间认识的人一个都没记住。现用
+  `ENHANCEMENT_MAX_ATTEMPTS=6` + `ENHANCEMENT_RETRY_AFTER=10min`。
+- **改认人相关代码后跑 `scripts/probe_identity.py`**：`--chat/--ask` 打印
+  "检测到谁 → 别名 → 相识 → 事实"整条链路，`--audit` 统计真实的 `tool_calls`。
+  这块前后修过五次、每次"看起来都对"，缺的就是这个一眼看全的入口。
 - **别给模型一个不存在的功能的台词权**。她曾经答「能艾特，要我把他叫出来吗」，
   被追五次后改口「我艾特不了人，手没这权限」——先空头承诺、再用"权限"解释自己是程序。
   能力要么给（名单 + 真实现），要么在提示词里**明确禁止声称**，没有中间态。
+
 - **Agent 偏好阈值最终为 0.64，不能凭直觉往下调**。这是 bge-m3 第四轮实测的空档中点；
   相关 0.698~0.791、不相关 0.481~0.581。喜欢项用 topics 做 embedding，厌恶项必须用
   字面 patterns（embedding 会把普通第二人称句子误判成踩雷）。改前跑

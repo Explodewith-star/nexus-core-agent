@@ -26,6 +26,19 @@ TERMINAL_STATES = (
     TaskState.EXPIRED,
 )
 
+#: 观察（enhancement）任务的重试预算。**比回复任务宽松一个量级**，理由有二：
+#:
+#: * 观察失败 = 那一段"谁是谁、第一次见、说过什么"永久丢失，而它没有任何
+#:   用户可见的替代品（回复还能重来一次，记忆不能）。
+#: * 它和回复共享同一个模型供应商。2026-11-24 实测那次抖动持续了约 20 分钟，
+#:   而 ``retry_at`` 的指数退避在 3 次尝试内只覆盖十几秒——104 条观察任务
+#:   全部重试耗尽，那段时间认识的人一个都没记住。
+#:
+#: 10 分钟间隔 × 6 次 ≈ 50 分钟跨度，足以跨过一次短时故障；
+#: 而 deadline 是 +24 小时，不会把任务拖成僵尸。
+ENHANCEMENT_MAX_ATTEMPTS = 6
+ENHANCEMENT_RETRY_AFTER = timedelta(minutes=10)
+
 
 class TaskLeaseLostError(DomainError):
     """The task no longer belongs to this execution attempt."""

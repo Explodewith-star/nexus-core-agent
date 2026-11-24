@@ -85,3 +85,21 @@ def test_render_falls_back_when_name_or_quote_missing() -> None:
 def test_render_of_nothing_is_empty() -> None:
     """空输入不注入标题：稳定前缀里多一个空段只是浪费。"""
     assert render_encounters(()) == ""
+
+
+def test_render_carries_aliases() -> None:
+    """熟人册要写"还可以叫什么叫"：只写显示名时，「少萝是谁」她答不知道。
+
+    2026-11-24 实测：库里有 少萝/萝莉/宝宝/茶云萝莉 四个别名都指向茶云，
+    而熟人册只渲染了显示名「茶云」，于是另一种真实存在的叫法问不出人。
+    """
+    text = render_encounters([encounter()], aliases={"u2": ("蛋哥", "孬蛋", "洋哥")})
+
+    assert "蛋哥（也叫 孬蛋、洋哥）" in text
+
+
+def test_render_does_not_repeat_the_display_name_as_alias() -> None:
+    """显示名本身也在别名表里，别再重复写一遍（"蛋哥（也叫 蛋哥）"）。"""
+    text = render_encounters([encounter()], aliases={"u2": ("蛋哥",)})
+
+    assert "（也叫" not in text

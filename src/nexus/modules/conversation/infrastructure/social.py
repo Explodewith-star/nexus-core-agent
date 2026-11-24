@@ -54,6 +54,7 @@ from nexus.modules.conversation.infrastructure.models import (
     EpisodeSourceBlockRow,
     EpisodeSourceRow,
     MessageRow,
+    PersonAliasRow,
     RelationshipStateRow,
     SocialDeliveryRow,
     SocialDeliverySourceRow,
@@ -737,6 +738,32 @@ class SqlSocialRepository:
                 )
 
 
+def _name_match(alias: str, haystack: str) -> int:
+    """这句话里提到这个称呼了吗。返回匹配强度：0 = 原名命中，1 = 短叫法命中，-1 = 没命中。
+
+    真人不会用全称说话：库里存的是「羊驼大王」，用户问的是「羊驼是谁」。
+    只做正向包含的话，一半的别名永远匹配不上——这正是 2026-11-24
+    「问羊驼是谁她答不知道」的那一半原因。
+
+    放宽的边界（两条同时满足，宁可漏也不能乱认）：
+
+    * 前缀至少两个字（一个字的匹配全是噪声）；
+    * 前缀不少于全名的**一半**长度（「羊驼」/「羊驼大王」= 50% 可以，
+      「冬天」/「冬天的大粉丝」= 33% 不行——那多半是在说天气）。
+
+    返回强度而不是布尔：同一个人既有「茶云」又有「茶云萝莉」时，
+    用户说「茶云」就该用「茶云」这个名字回话，而不是把长名字扣上去。
+    """
+    if alias in haystack:
+        return 0
+    for length in range(len(alias) - 1, 1, -1):
+        if length * 2 < len(alias):
+            break
+        if alias[:length] in haystack:
+            return 1
+    return -1
+
+
 class SqlNamedPeopleQuery:
     """「这句话里提到了这个群认识的谁」（P7-R4）。
 
@@ -747,38 +774,93 @@ class SqlNamedPeopleQuery:
     不做分词/模糊匹配——昵称往往两三个字，模糊匹配会把「老王」和「老王家」
     混在一起，而认错人的代价比少认一次高得多（真实事故：被问「洋哥是谁」
     答「真没想起来，我确实没见过这人」）。
+
+    **数据源是 ``person_aliases`` + ``channel_identities.display_name``，
+    不是 ``social_names``**（2026-11-24 修）。原来的实现只读 ``social_names``，
+    而那张表是"本人许可的称呼"（模型顺手学到的），实测全表只有 5 行、
+    3 行是句子碎片（「了我为啥不来」「呢」）、且按会话隔离；
+    真正干净、跨会话的称呼关系在 ``person_aliases``（22 行）。
+    症状：问「少萝是谁」「羊驼是谁」她答不知道——两个名字都在
+    ``person_aliases`` 里，却永远进不了这个名字检测。
     """
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
     async def people_named_in(
-        self, *, conversation_id: str, text: str
+        self,
+        *,
+        conversation_id: str,
+        text: str,
+        any_conversation: bool = False,
     ) -> Sequence[tuple[str, str]]:
+        """这句话提到了谁。
+
+        ``any_conversation=True`` 时不限于"在这个会话说过话的人"——私聊问
+        「X 是谁」用的就是它：X 可能从没在这个私聊里出现过，而"认得"和
+        "在这里说过话"是两件事。群聊**必须**保持会话内（R1 红线：
+        别的群的人不该被搬进这个群）。
+        """
         haystack = (text or "").replace(" ", "")
         if not haystack:
             return ()
-        stmt = (
-            select(SocialNameRow.name, SocialNameRow.user_id)
-            .where(SocialNameRow.conversation_id == conversation_id)
-            .where(SocialNameRow.accepted.is_(True))
-            .order_by(SocialNameRow.occurred_at.desc(), SocialNameRow.source_message_id.desc())
-            .limit(200)
-        )
         async with self._session_factory() as session:
-            rows = (await session.execute(stmt)).all()
+            rows = await self._candidates(
+                session, conversation_id=conversation_id, any_conversation=any_conversation
+            )
 
-        picked: dict[str, str] = {}
+        picked: dict[str, tuple[int, int, str]] = {}
         for name, user_id in rows:
             cleaned = (name or "").strip()
-            if not cleaned or not user_id or user_id in picked:
+            if not cleaned or not user_id:
                 continue
-            if cleaned in haystack:
-                picked[user_id] = cleaned
-        # 长名字优先：同时出现「洋哥」和「松洋师傅」时，先按更具体的那个认人。
+            strength = _name_match(cleaned, haystack)
+            if strength < 0:
+                continue
+            # 排序键：先看匹配强度（原名优先），再看名字长度（长的更具体）。
+            key = (strength, -len(cleaned), cleaned)
+            if user_id not in picked or key < picked[user_id]:
+                picked[user_id] = key
         return tuple(
-            sorted(((name, uid) for uid, name in picked.items()), key=lambda item: -len(item[0]))
+            sorted(
+                ((key[2], uid) for uid, key in picked.items()),
+                key=lambda item: (0 if item[0] in haystack else 1, -len(item[0])),
+            )
         )
+
+    @staticmethod
+    async def _candidates(
+        session: AsyncSession, *, conversation_id: str, any_conversation: bool = False
+    ) -> Sequence[tuple[str, str]]:
+        """这个人所有的称呼（可选：只取在本会话说过话的人）。
+
+        两个约束，都是刻意的：
+
+        * **默认只取"在这个会话说过话"的人**：``person_aliases`` 是跨会话的，
+          直接拿去匹配会把别的群的人搬进这个群的对话里（R1 红线）。
+          用 ``messages`` 而不是 ``person_encounters``：前者一定完整，
+          后者是"第一次见"时写的，观察任务失败时可能缺行。
+        * **只读 ``person_aliases``**：显示名在入库时已经被绑成别名
+          （``naming.SpeakerNaming`` 把 ≤12 字的 display_name 绑给本人），
+          再跨模块去读 ``channel_identities`` 只会破坏分层契约。
+        """
+        conversation = (
+            select(ConversationRow.tenant_id, ConversationRow.channel_instance_id)
+            .where(ConversationRow.conversation_id == conversation_id)
+            .subquery()
+        )
+        stmt = select(PersonAliasRow.alias, PersonAliasRow.channel_user_id).where(
+            PersonAliasRow.tenant_id.in_(select(conversation.c.tenant_id)),
+            PersonAliasRow.channel_instance_id.in_(select(conversation.c.channel_instance_id)),
+            PersonAliasRow.valid_to.is_(None),
+        )
+        if not any_conversation:
+            seen_here = select(MessageRow.sender_channel_user_id).where(
+                MessageRow.conversation_id == conversation_id,
+                MessageRow.sender_channel_user_id.is_not(None),
+            )
+            stmt = stmt.where(PersonAliasRow.channel_user_id.in_(seen_here))
+        return tuple((await session.execute(stmt)).all())
 
 
 class SqlSocialForgetter:

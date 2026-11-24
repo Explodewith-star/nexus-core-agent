@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from nexus.modules.conversation.application.naming import NamingObservation, SpeakerNaming
+from nexus.modules.conversation.domain.alias import AliasBinding
 
 NOW = datetime(2026, 11, 23, 14, 6, 33, tzinfo=UTC)
 AGENT = "wxid_agent"
@@ -46,6 +47,15 @@ class FakeAliases:
     ) -> tuple[str, ...]:
         found = self.known.get(alias)
         return (found,) if found else ()
+
+    async def aliases_of(
+        self, *, tenant_id: str, channel_instance_id: str, channel_user_id: str
+    ) -> Sequence[AliasBinding]:
+        return tuple(
+            AliasBinding(alias=alias, channel_user_id=user_id)
+            for alias, user_id in self.known.items()
+            if user_id == channel_user_id
+        )
 
 
 @dataclass
