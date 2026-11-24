@@ -82,7 +82,8 @@ def create_app(
     ASGITransport 本就不会触发 lifespan，但显式关掉比依赖这个实现细节更清楚。"""
     app_container = container or build_container()
     # 日志落盘。放在这里而不是 ``__main__``：uvicorn 以 ``--factory`` 直接调
-    # ``create_app``，没有别的入口能保证执行到；且测试里传了容器也不会漏配。
+    # ``create_app``，没有别的入口能保证执行到。注意测试也会走这里，文件
+    # handler 因此自己判断"测试进程不落盘"（见 ``logging._under_test``）。
     configure_logging(app_container.settings.log_level, app_container.settings.log_json)
     if app_container.settings.owner_channel_user_id and app_container.access_service is None:
         raise ValueError("配置创造者后必须装配 AccessService")

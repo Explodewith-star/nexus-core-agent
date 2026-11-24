@@ -288,6 +288,9 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   `cmd /k` 窗口输出——事后复盘连 HTTP 状态码都查不到（真实事故：9 条 `llm_unavailable`
   只剩一句"模型服务暂时不可用"）。现在由 `bootstrap/api.py::create_app` 配置，写
   `logs/platform.log`（`TimedRotatingFileHandler`，7 天）。加新的启动入口要同样调一次。
+  **测试进程必须让路**：`create_app` 会被 TestClient 调用，不加守卫的话一次 gate 就往生产
+  日志里写几十行 `testserver`／`tenant=t1` 的假数据（两种格式混在一起，真要查的那天记录被
+  冲散）。守卫在 `logging._under_test()`，`tests/unit/test_logging_file_handler.py` 守着。
 - **系统元数据不许当台词**。通道把失败原因塞进入站消息的 `system` 段，平台若直接当
   `forced_reply` 发出去，用户看到的是「此会话未获准进行图片识别；图片不会发送到模型」，
   而且这句会被回采成"用户说的"污染上下文。人话模板由平台持有（`images.py`），并且要有

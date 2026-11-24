@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,17 @@ import structlog
 #: 又不至于把磁盘占满（一天约 10~30MB）。
 LOG_DIR = Path("logs")
 LOG_KEEP_DAYS = 7
+
+
+def _under_test() -> bool:
+    """当前进程是不是测试进程。
+
+    测试会真的走 ``create_app``（用 TestClient），所以文件 handler 会在测试里
+    也建起来——那等于把 `tenant=t1 / conversation_id=c1` 这类假数据混进生产
+    日志。实测一次 gate 就往 ``logs/platform.log`` 里写了几十行 testserver
+    请求，真正要查的那天记录被冲散。**测试进程一律不落盘。**
+    """
+    return "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
 def configure_logging(
@@ -37,9 +49,10 @@ def configure_logging(
     **日志落盘失败绝不能影响启动**。
     """
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
-    with_file = _file_handler(log_dir or LOG_DIR)
-    if with_file is not None:
-        handlers.append(with_file)
+    if not _under_test():
+        with_file = _file_handler(log_dir or LOG_DIR)
+        if with_file is not None:
+            handlers.append(with_file)
 
     logging.basicConfig(
         format="%(message)s",
