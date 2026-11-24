@@ -293,6 +293,65 @@ async def test_chat_retry_keeps_fast_backoff() -> None:
     assert queue.retry_after == [timedelta()]
 
 
+async def test_stuck_turn_is_cancelled_at_budget_and_retried() -> None:
+    """模型挂住时不能无限占着 lane。
+
+    2026-11-24 实测：provider 内部重试 + 退避让一次生成占住会话几十秒，同会话
+    后面的消息全在排队，决策延迟峰值 24 分钟、17:00 一次排空 250 条。
+    回复进 outbox 之前取消是安全的（UoW 回滚），所以到点就该放手重排。
+    """
+    queue, source = Queue(), Source()
+    cancelled = asyncio.Event()
+
+    class StuckWorker:
+        async def run_once(self) -> object:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+            return None
+
+    scheduler = PersistentTaskScheduler(
+        queue,
+        Clock(),
+        lambda _: source,
+        lambda _, execution: StuckWorker(),
+        heartbeat_seconds=0.01,
+        turn_budget_seconds=0.05,
+    )
+
+    assert await asyncio.wait_for(scheduler.run_once(), timeout=2)
+
+    assert cancelled.is_set()
+    assert queue.retries == [("turn_budget_exceeded", True)]
+    assert source.finished
+
+
+async def test_budget_timeout_of_observation_keeps_minute_backoff() -> None:
+    """超时砍断的观测任务也要按分钟级重排，不能跟着回复用秒级退避。"""
+    queue = Queue()
+    queue.pending = [lease(0, pool="enhancement")]
+
+    class StuckWorker:
+        async def run_once(self) -> object:
+            await asyncio.Event().wait()
+            return None
+
+    scheduler = PersistentTaskScheduler(
+        queue,
+        Clock(),
+        lambda _: Source(),
+        lambda _, execution: StuckWorker(),
+        heartbeat_seconds=0.01,
+        turn_budget_seconds=0.05,
+    )
+
+    assert await asyncio.wait_for(scheduler.run_once(), timeout=2)
+
+    assert queue.retries == [("turn_budget_exceeded", True)]
+    assert queue.retry_after == [timedelta(minutes=10)]
+
+
 async def test_observer_failure_stays_fail_closed() -> None:
     source = Source()
     scheduler = PersistentTaskScheduler(

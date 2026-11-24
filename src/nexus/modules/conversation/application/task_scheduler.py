@@ -25,7 +25,7 @@ from nexus.modules.conversation.domain.tasks import (
 )
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.result import Err, Result
-from nexus.shared.domain.errors import DomainError, LlmUnavailableError
+from nexus.shared.domain.errors import DomainError
 
 
 class ScheduledWorker(Protocol):
@@ -249,18 +249,23 @@ class PersistentTaskScheduler:
                     budget_seconds=self.turn_budget_seconds,
                 )
                 work.cancel()
-                execution.error = LlmUnavailableError("单轮超时", retryable=True)
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await work
                 pulse.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await pulse
+                # 退避口径必须与非超时路径一致：观察任务被超时砍断同样要按分钟级
+                # 重排，否则供应商抖 20 分钟时它会在 2s/4s/8s 里把次数烧光。
+                retry_after = (
+                    ENHANCEMENT_RETRY_AFTER if lease.task.pool == "enhancement" else timedelta()
+                )
                 for member in execution.leases:
                     await self.queue.retry(
                         member,
                         now=self.clock.now(),
                         error_code="turn_budget_exceeded",
                         retryable=True,
+                        retry_after=retry_after,
                     )
                 if not execution.observation_failed:
                     await source.end_observation()
