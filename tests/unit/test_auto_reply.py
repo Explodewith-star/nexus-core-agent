@@ -515,6 +515,16 @@ class FakeHistory:
     calls: list[dict[str, Any]] = field(default_factory=list)
     error: Exception | None = None
     reply_error: Exception | None = None
+    #: 近 30 天说过话的人（真 @ 的候选来源）。默认空 = 只有历史里的发言人可用。
+    speakers: list[str] = field(default_factory=list)
+    speaker_error: Exception | None = None
+
+    async def recent_speakers(
+        self, *, conversation_id: str, since: datetime, limit: int
+    ) -> Sequence[str]:
+        if self.speaker_error is not None:
+            raise self.speaker_error
+        return self.speakers[:limit]
 
     async def recent_reply_turns(
         self, *, conversation_id: str, cursor: HistoryCursor, since: datetime, limit: int
@@ -1149,6 +1159,84 @@ async def test_message_arriving_while_she_was_typing_is_not_answered_again() -> 
     assert producer.commands == []
     assert producer.abandoned == [TURN_COVERED_REASON]
     assert tick.reason_code == TURN_COVERED_REASON
+
+
+async def test_mention_candidates_include_people_who_spoke_long_ago() -> None:
+    """「把 X 叫出来」问的是"你认不认识他"，不是"他刚才说话了吗"。
+
+    2026-11-24 实测：用户让她 @ 李孬蛋，她答「@不了，他不在我能叫到的名单里」——
+    李孬蛋在那个群有 400+ 条历史消息，只是当天没说话。候选只取最近十几条历史
+    的发言人就必然漏掉他。
+    """
+    history = FakeHistory(
+        rows=[
+            HistoryMessage(
+                message_id="conv-1:0",
+                sender_channel_user_id="u1",
+                occurred_at=NOW - timedelta(minutes=1),
+                content={"parts": [{"type": "text", "text": "把他叫出来"}]},
+            )
+        ],
+        speakers=["u1", "u9"],
+    )
+    names = FakeDisplayNames(names_by_id={"u1": "羊驼大王", "u9": "李孬蛋"})
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=history,
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, mention_enabled=True),
+        display_names=cast(Any, names),
+    )
+
+    await subject.run_once()
+
+    candidates = producer.commands[0].mention_candidates
+    assert ("李孬蛋", "u9") in candidates
+    assert ("羊驼大王", "u1") in candidates
+
+
+async def test_mention_candidates_exclude_herself_and_are_off_by_default() -> None:
+    """候选里不能有她自己（@ 自己是最强的机器指纹），开关默认关。"""
+    history = FakeHistory(speakers=[AGENT, "u1"])
+    names = FakeDisplayNames(names_by_id={AGENT: "我真的不是肥鱼", "u1": "羊驼大王"})
+
+    for enabled, expected in ((False, 0), (True, 1)):
+        producer = FakeProduce(result=sendable())
+        subject = AutoReplyWorker(
+            source=FakeSource(rows=[pending()]),
+            history=history,
+            produce=cast(ProduceResponseHandler, producer),
+            clock=FixedClock(),
+            config=replace(CONFIG, mention_enabled=enabled),
+            display_names=cast(Any, names),
+        )
+
+        await subject.run_once()
+
+        candidates = producer.commands[0].mention_candidates
+        assert len(candidates) == expected
+        assert all(name != "我真的不是肥鱼" for name, _ in candidates)
+
+
+async def test_mention_candidate_lookup_failure_still_replies() -> None:
+    """候选查询炸了只是"少几个可 @ 的人"，绝不能连回复一起丢掉。"""
+    history = FakeHistory(speakers=["u9"], speaker_error=RuntimeError("db down"))
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=history,
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, mention_enabled=True),
+        display_names=cast(Any, FakeDisplayNames(names_by_id={"u9": "李孬蛋"})),
+    )
+
+    await subject.run_once()
+
+    assert len(producer.commands) == 1
+    assert producer.commands[0].mention_candidates == ()
 
 
 async def test_old_pending_messages_are_not_folded_into_the_turn() -> None:

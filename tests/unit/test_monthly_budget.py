@@ -136,6 +136,10 @@ class StubHistory:
     async def recent_messages(self, *, conversation_id, cursor, limit):  # type: ignore[no-untyped-def]
         return ()
 
+    async def recent_speakers(self, *, conversation_id, since, limit):  # type: ignore[no-untyped-def]
+        # 真 @ 的候选来源；这些用例不关心 @，返回空即可。
+        return ()
+
 
 class StubProduce:
     def __init__(self) -> None:

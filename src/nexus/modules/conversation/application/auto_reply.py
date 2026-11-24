@@ -803,6 +803,15 @@ _MERGE_MAX_ROUNDS = 4
 #: 全是 `covered_by_turn`，看不出是积压导致的。生成 + 打字时长本来就在这个量级内。
 TURN_COVER_WINDOW = timedelta(minutes=2)
 
+#: 「可以真 @ 谁」的回看长度。30 天是刻意的宽：群里"把 X 叫出来"问的是
+#: "你认不认识他"，而不是"他刚才说话了吗"。名单只是候选，真正发不出去
+#: 通道会按群成员表再核一次。
+_MENTION_LOOKBACK = timedelta(days=30)
+
+#: 候选上限。写进 Prompt 的名单太长会挤掉真正有用的上下文，
+#: 而模型本来也不会去挑第 15 个人。
+_MENTION_CANDIDATES = 12
+
 
 def _has_non_text(items: Sequence[PendingMessage]) -> bool:
     """这批里有没有非文本消息（图片 / 语音 / 文件）。
@@ -1879,15 +1888,17 @@ class AutoReplyWorker:
                 conjunction_members=conjunction,
                 names=speaker_names,
             )
-        # 能真 @ 的人 = 本会话里说过话、且有名字的人（排除她自己）。
-        # 平台不知道群成员名单，而"在这个会话里出现过"是成员身份最可靠的旁证；
-        # 通道发送前还会拿平台成员表再核一遍名字，查不到就降级成普通文本。
+        # 能真 @ 的人 = **这个群里有过的人**（近 30 天说过话）+ 有显示名，排除她自己。
+        #
+        # 为什么不能只用 `speaker_names`（最近十几条历史的发言人）：2026-11-24
+        # 实测，用户让她 @ 李孬蛋，她答「@不了，他不在我能叫到的名单里」——
+        # 李孬蛋在那个群有 400+ 条历史消息，只是当天没说话。
+        # **认识一个人和刚跟他说过话是两件事。**
+        #
+        # 名单仍然只是"建议给模型的候选"：通道发送前会按微信群成员表再核一次
+        # 名字，不在群里就退回普通文本——所以放宽候选不会 @ 到群外的人。
         mention_candidates = (
-            tuple(
-                (name, sender_id)
-                for sender_id, name in speaker_names.items()
-                if name and sender_id != self._config.agent_channel_user_id
-            )
+            await self._mention_candidates(item, speaker_names)
             if self._config.mention_enabled
             else ()
         )
@@ -2766,6 +2777,63 @@ class AutoReplyWorker:
             tuple(messages),
             names,
         )
+
+    async def _mention_candidates(
+        self, item: PendingMessage, speaker_names: dict[str, str]
+    ) -> tuple[tuple[str, str], ...]:
+        """这一轮可以真 @ 谁：``(显示名, channel_user_id)``，最多 ``_MENTION_CANDIDATES``。
+
+        取两段的并集：
+
+        * 本次历史里的发言人（``speaker_names`` 已经有名字，零额外查询）；
+        * **这个会话近 30 天说过话的人**（``recent_speakers``）——"认得"不等于
+          "刚说过话"，只取第一段会让"把 X 叫出来"永远失败在一个刚没说话的人身上。
+
+        名字取不到的人剔除：@ 人必须有一个能在弹层里被认出来的名字，
+        没有名字的人放进去只会让模型挑到一个必然失败的选项。
+        """
+        names: dict[str, str] = {
+            sender_id: name
+            for sender_id, name in speaker_names.items()
+            if name and sender_id != self._config.agent_channel_user_id
+        }
+        history = getattr(self._history, "recent_speakers", None)
+        if callable(history) and self._display_names is not None:
+            try:
+                speakers = await history(
+                    conversation_id=item.conversation_id,
+                    since=item.occurred_at - _MENTION_LOOKBACK,
+                    limit=_MENTION_CANDIDATES,
+                )
+            except Exception as exc:  # 查询失败只是候选变少，不该影响回复
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.recent_speakers_failed", error_type=type(exc).__name__
+                )
+                speakers = ()
+            missing = [
+                sender_id
+                for sender_id in speakers
+                if sender_id
+                and sender_id != self._config.agent_channel_user_id
+                and sender_id not in names
+            ]
+            if missing:
+                try:
+                    extra = await self._display_names.names(
+                        tenant_id=item.tenant_id,
+                        channel_instance_id=item.channel_instance_id,
+                        channel_user_ids=tuple(missing),
+                    )
+                except Exception as exc:
+                    structlog.get_logger(__name__).warning(
+                        "auto_reply.recent_speaker_names_failed",
+                        error_type=type(exc).__name__,
+                    )
+                    extra = {}
+                for sender_id, name in extra.items():
+                    if name and sender_id != self._config.agent_channel_user_id:
+                        names[sender_id] = name
+        return tuple((name, sender_id) for sender_id, name in names.items())[:_MENTION_CANDIDATES]
 
     async def _speaker_names(
         self, item: PendingMessage, messages: Sequence[HistoryMessage]

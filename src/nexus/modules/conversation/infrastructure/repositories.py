@@ -271,6 +271,40 @@ class SqlConversationHistoryQuery:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
+    async def recent_speakers(
+        self, *, conversation_id: str, since: datetime, limit: int
+    ) -> Sequence[str]:
+        """这个会话里最近说过话的人（按最后发言时间倒序，去重）。
+
+        **为什么不复用 ``recent_messages``**：那个只取 Prompt 那十几条，
+        而"能 @ 谁"要看的是"这个群里有过谁"。2026-11-24 实测：用户让她 @
+        李孬蛋，她答「@不了，他不在我能叫到的名单里」——李孬蛋在那个群有
+        400+ 条历史消息，只是当天没说话。认识一个人和刚跟他说过话是两件事。
+
+        排除被遗忘挡住的消息（``episode_source_blocks``）：那些内容既不该
+        进上下文，也不该让人重新出现在"可 @ 名单"里。
+        """
+        if limit <= 0:
+            return []
+        last_at = func.max(MessageRow.occurred_at).label("last_at")
+        stmt = (
+            select(MessageRow.sender_channel_user_id, last_at)
+            .where(
+                MessageRow.conversation_id == conversation_id,
+                MessageRow.occurred_at >= since,
+                MessageRow.sender_channel_user_id.is_not(None),
+                ~select(EpisodeSourceBlockRow.message_id)
+                .where(EpisodeSourceBlockRow.message_id == MessageRow.message_id)
+                .exists(),
+            )
+            .group_by(MessageRow.sender_channel_user_id)
+            .order_by(last_at.desc())
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return [row.sender_channel_user_id for row in rows if row.sender_channel_user_id]
+
     async def recent_reply_turns(
         self, *, conversation_id: str, cursor: HistoryCursor, since: datetime, limit: int
     ) -> Sequence[ReplyTurn]:

@@ -190,6 +190,26 @@ class ConversationHistoryQuery(Protocol):
         """
         ...
 
+    async def recent_speakers(
+        self,
+        *,
+        conversation_id: str,
+        since: datetime,
+        limit: int,
+    ) -> Sequence[str]:
+        """这个会话里**最近说过话**的人（去重后的渠道身份，最近说的在前）。
+
+        与 ``recent_messages`` 的区别是**回看长度**：那个只覆盖 Prompt 里
+        那十几条，这个是一条 ``DISTINCT`` 查询，可以看三十天。
+
+        为什么需要它：真 @ 人之前得先知道"能 @ 谁"。2026-11-24 实测，
+        用户让她 @ 李孬蛋，她答「@不了，他不在我能叫到的名单里」——
+        因为候选名单只来自最近十几条历史，而李孬蛋当天没在那个群说过话，
+        尽管他在那个群有 400+ 条历史消息、她也认得他的名字。
+        **"认得"不等于"刚说过话"**。
+        """
+        ...
+
 
 class PendingMessageQuery(Protocol):
     """回答"有哪些入站消息还没决定过要不要回"。
