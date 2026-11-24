@@ -25,7 +25,7 @@ from nexus.modules.conversation.domain.tasks import (
 )
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.result import Err, Result
-from nexus.shared.domain.errors import DomainError
+from nexus.shared.domain.errors import DomainError, LlmUnavailableError
 
 
 class ScheduledWorker(Protocol):
@@ -130,6 +130,14 @@ class PersistentTaskScheduler:
     heartbeat_seconds: float = 20
     idle_seconds: float = 1
     recovery_interval_seconds: float = 30
+    turn_budget_seconds: float = 60.0
+    """单轮硬上限。超时按可重试失败处理并**释放 lane**。
+
+    2026-11-24 实测：模型服务抖动时一次生成会占住这个会话几十秒（provider
+    内部还重试 2 次 + 退避），同会话后面的消息全部排队，决策延迟峰值 **24 分钟**，
+    17:00 那 250 条 `no_reply` 就是积压一次性排空。回复还没进 outbox 之前
+    取消是安全的（UoW 回滚，不存在"发了一半"），所以到点就放手比死等好。
+    """
     _active: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _next_pool: str = field(default="chat", init=False)
     _next_recovery: float = field(default=0.0, init=False)
@@ -227,7 +235,36 @@ class PersistentTaskScheduler:
                                 raise
 
             pulse = asyncio.create_task(heartbeat())
-            done, _ = await asyncio.wait((work, pulse), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                (work, pulse),
+                timeout=self.turn_budget_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                # 到点还没跑完：取消并释放 lane（见 ``turn_budget_seconds``）。
+                # 此时回复还没进 outbox，取消是安全的；下一轮重试即可。
+                structlog.get_logger(__name__).warning(
+                    "task.turn_budget_exceeded",
+                    task_id=lease.task.task_id,
+                    budget_seconds=self.turn_budget_seconds,
+                )
+                work.cancel()
+                execution.error = LlmUnavailableError("单轮超时", retryable=True)
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await work
+                pulse.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pulse
+                for member in execution.leases:
+                    await self.queue.retry(
+                        member,
+                        now=self.clock.now(),
+                        error_code="turn_budget_exceeded",
+                        retryable=True,
+                    )
+                if not execution.observation_failed:
+                    await source.end_observation()
+                return
             if pulse in done:
                 await pulse
             await work

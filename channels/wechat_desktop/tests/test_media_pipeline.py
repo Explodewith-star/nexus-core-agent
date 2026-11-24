@@ -415,6 +415,42 @@ def test_video_without_cover_reports_missing_instead_of_guessing(tmp_path: Path)
         reader(db, replace(RAW, msg_type="video"))
 
 
+def _png() -> bytes:
+    import io as _io
+
+    from PIL import Image as _Image
+
+    buffer = _io.BytesIO()
+    _Image.new("RGB", (4, 4), (10, 20, 30)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_whitelist_is_read_live_so_a_newly_allowed_chat_works_immediately() -> None:
+    """判准入时要**现取**名单，不能用启动时那一份。
+
+    2026-11-24 实测：13:25 把「平职.Net深入学习交流群」加进白名单，13:26–14:55
+    这个群的图片仍然全被判「未获准」——采集走的是平台下发的实时 ACL，
+    图片识别却按启动时的 env 名单判，两个白名单在同一个进程里。
+    """
+    from nexus_channel_wechat.media import ImageEventMapper
+
+    allowed: set[str] = set()
+    mapper = ImageEventMapper(
+        config=CONFIG,
+        read=lambda _: (_png(),),
+        upload=Mock(return_value=PART),
+        whitelist=lambda: frozenset(allowed),
+    )
+
+    denied = mapper(RAW)
+    assert denied["content_parts"][0]["event"] == "media.image_unavailable"
+
+    allowed.add(RAW.chat_id)
+    accepted = mapper(RAW)
+    assert accepted["content_parts"][0].get("event") != "media.image_unavailable"
+    assert "media_ref" in accepted["content_parts"][0]
+
+
 def test_video_row_is_mapped_to_a_captioned_image_part(tmp_path: Path) -> None:
     from nexus_channel_wechat.media import ImageEventMapper
 

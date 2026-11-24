@@ -284,6 +284,23 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   `TRUNCATE outbox` 抢同一张表；自动回复 worker 还会消费测试插入的 `messages`。症状是
   "单独跑全过、`gate.py` 连跑偶发 1 failed"，很难查。
 - **`.importlinter` 必须是纯 ASCII**。import-linter 用系统编码读配置，中文会导致 GBK 解码失败。
+- **日志必须落盘，不能只打控制台**。`configure_logging` 曾经写完就没人调用过，平台只靠
+  `cmd /k` 窗口输出——事后复盘连 HTTP 状态码都查不到（真实事故：9 条 `llm_unavailable`
+  只剩一句"模型服务暂时不可用"）。现在由 `bootstrap/api.py::create_app` 配置，写
+  `logs/platform.log`（`TimedRotatingFileHandler`，7 天）。加新的启动入口要同样调一次。
+- **系统元数据不许当台词**。通道把失败原因塞进入站消息的 `system` 段，平台若直接当
+  `forced_reply` 发出去，用户看到的是「此会话未获准进行图片识别；图片不会发送到模型」，
+  而且这句会被回采成"用户说的"污染上下文。人话模板由平台持有（`images.py`），并且要有
+  静默间隔——同一件事每次都说一遍，比不说更像机器。
+- **200 但 body 不合预期也要能重试**。`_RETRYABLE_STATUS` 只覆盖 408/409/425/429/5xx，
+  所以"调用成功、内容解析失败"必须由 `_parse` 自己标 `retryable=True`，否则一次抖动
+  就把这条消息 `abandon` 成永久丢弃。定向消息还要额外留一次机会，**错误码不是丢消息的理由**。
+- **白名单只能有一份**。通道里采集走平台下发的实时 ACL（`PolicyRefresher`），识别走
+  启动时的 env——两份并存时"加进白名单"会出现"消息采到了、图说不认识"。判定一律用
+  `source.allowed_chats()`（env ∪ 实时策略）现取，不要缓存进 `config`。
+- **回调里干等模型 = 整队列停摆**。`turn_budget_seconds` 是硬上限（到点取消工作、释放
+  lane、`retry(...true)`）；模型连续失败要开短冷却，让后来的消息先收尾，否则一次上游抖动
+  会把决策延迟推到几十分钟（实测峰值 24 分钟、一次排空 250 条）。冷却只拦非定向消息。
 
 ## 心智状态（M1-M6）的坑
 

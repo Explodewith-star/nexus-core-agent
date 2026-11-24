@@ -50,6 +50,7 @@ class ImageEventMapper:
         read_quoted_voice: Callable[[RawMessage], str] | None = None,
         upload: Callable[[dict[str, Any], bytes], dict[str, Any]] | None,
         defer_missing_local: bool = False,
+        whitelist: Callable[[], tuple[str, ...]] | None = None,
     ) -> None:
         self._config = config
         self._read = read
@@ -60,6 +61,14 @@ class ImageEventMapper:
         self._read_quoted_voice = read_quoted_voice
         self._upload = upload
         self._defer_missing_local = defer_missing_local
+        #: 每次判定都**现取**名单：启动时读一次的那份，
+        #: 会让"刚加进白名单的群"一直被判未获准（2026-11-24 实测 11 次）。
+        self._whitelist = whitelist
+
+    def _allowed(self, chat_id: str) -> bool:
+        if self._whitelist is None:
+            return chat_id in self._config.whitelist
+        return chat_id in self._whitelist()
 
     def _quoted_event(self, event: dict[str, Any], raw: RawMessage) -> None:
         """对方引用了表情/图片/语音时，把**被引用的那条内容**也读出来。
@@ -73,7 +82,7 @@ class ImageEventMapper:
         """
         if not raw.quoted_md5 and not raw.quoted_server_id:
             return
-        if raw.chat_id not in self._config.whitelist:
+        if not self._allowed(raw.chat_id):
             return
         if raw.quoted_kind == "语音" or (not raw.quoted_kind and raw.msg_type in _VOICES):
             self._quoted_voice_event(event, raw)
@@ -161,7 +170,7 @@ class ImageEventMapper:
         语音**不走视觉开关**（它不是看一眼的事），但同样只在白名单会话里做——
         转写会把音频发到第三方 ASR，这是隐私边界，不能因为"顺手"就放开。
         """
-        if self._read_voice is None or raw.chat_id not in self._config.whitelist:
+        if self._read_voice is None or not self._allowed(raw.chat_id):
             return event
         if raw.sender_id == self._config.self_wxid:
             return event
@@ -232,7 +241,7 @@ class ImageEventMapper:
                     else "图片识别目前未启用；这条消息只包含图片标记，没有图片内容。"
                 ),
             )
-        if raw.chat_id not in self._config.whitelist:
+        if not self._allowed(raw.chat_id):
             return self._unavailable(
                 event,
                 message_id=message_id,

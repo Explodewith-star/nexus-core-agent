@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -347,6 +348,19 @@ class WechatDbSource:
             source_shard=str(row.get("shard") or ""),
         )
         return self._voice_reader(self._db, proxy)
+
+    def allowed_chats(self) -> frozenset[str]:
+        """当前**实际生效**的准入名单（启动时 env ∪ 平台下发的实时策略）。
+
+        图片/语音识别要用它，而不是 ``config.whitelist``：后者只在启动时读一次，
+        管理员在平台上"加入白名单"之后，采集立刻生效、识别却一直是旧名单——
+        2026-11-24 实测 11 次「未获准进行图片识别」全出在这个缝里。
+        """
+        names = set(self._whitelist)
+        if self._policy_refresher is not None:
+            with contextlib.suppress(Exception):
+                names |= set(self._policy_refresher.current_policy().allow)
+        return frozenset(names)
 
     # ------------------------------------------------------------------ 轮询
     def poll(self) -> list[RawMessage]:

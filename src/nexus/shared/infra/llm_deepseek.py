@@ -244,8 +244,15 @@ class DeepSeekProvider:
             finish_reason = choice.get("finish_reason")
             usage_raw: Any = body.get("usage") or {}
         except (KeyError, IndexError, TypeError, ValueError) as exc:
+            # **200 但 body 不合预期 = 上游抖动，不是我们的错**，必须可重试。
+            # 2026-11-24 实测：一段约 20 分钟的窗口里 9 条消息被判
+            # `generation_failed:llm_unavailable` 后**永久丢弃**（其中两条是
+            # 明确 @ 她的）。HTTP 状态是 200（不是 429/5xx，所以不可能走可重试
+            # 分支），只是 body 被截断/换成了别的形态——这正是过载时的典型表现。
+            # 判成不可重试的代价是"这条消息永远没有回复"，而重试的最坏结果
+            # 只是多花几次调用（有 max_attempts 兜底）。
             raise LlmCallError(
-                f"响应格式异常：{exc}", retryable=False, attempt_count=attempt_count
+                f"响应格式异常：{exc}", retryable=True, attempt_count=attempt_count
             ) from exc
 
         usage = LlmUsage(

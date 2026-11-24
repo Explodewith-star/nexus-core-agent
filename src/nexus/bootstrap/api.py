@@ -47,6 +47,7 @@ from nexus.modules.conversation.interface.http import InternalApi, build_router
 from nexus.modules.knowledge.interface.http import ForgetApi
 from nexus.modules.knowledge.interface.http import build_router as build_forget_router
 from nexus.shared.application.clock import BEIJING
+from nexus.shared.infra.logging import configure_logging
 
 
 def _ambient_quota(container: Container) -> dict[str, int]:
@@ -80,6 +81,9 @@ def create_app(
     """``enable_relay=False`` / ``enable_auto_reply=False`` 供测试使用：
     ASGITransport 本就不会触发 lifespan，但显式关掉比依赖这个实现细节更清楚。"""
     app_container = container or build_container()
+    # 日志落盘。放在这里而不是 ``__main__``：uvicorn 以 ``--factory`` 直接调
+    # ``create_app``，没有别的入口能保证执行到；且测试里传了容器也不会漏配。
+    configure_logging(app_container.settings.log_level, app_container.settings.log_json)
     if app_container.settings.owner_channel_user_id and app_container.access_service is None:
         raise ValueError("配置创造者后必须装配 AccessService")
     log = structlog.get_logger(__name__)

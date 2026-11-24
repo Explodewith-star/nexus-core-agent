@@ -400,6 +400,12 @@ def main() -> int:
         ),
         upload=sink.upload_image if isinstance(sink, HttpSink) else None,
         defer_missing_local=True,
+        # 图片/语音的准入**必须与采集用同一份策略**：采集走平台下发的实时
+        # ACL，图片却按启动时的 env 判，于是"刚加进白名单的群"仍然被判未获准
+        # （2026-11-24 实测 13:25 加入、13:26–14:55 仍 11 次拒绝）。
+        whitelist=(
+            (lambda: tuple(source.allowed_chats())) if isinstance(source, WechatDbSource) else None
+        ),
     )
     agent = ChannelAgent(
         source=source,

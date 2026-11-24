@@ -224,14 +224,27 @@ async def test_client_error_is_not_retried() -> None:
     assert sleeps == []
 
 
-async def test_malformed_response_is_not_retried() -> None:
-    provider, _, calls = provider_with(lambda request, call: httpx.Response(200, json={"x": 1}))
+async def test_malformed_response_is_retried() -> None:
+    """200 但 body 不合预期 = 上游抖动，必须重试。
+
+    2026-11-24 实测：一段约 20 分钟的窗口里 9 条消息因此被判
+    `generation_failed:llm_unavailable` 后**永久丢弃**（两条是明确 @ 她的）。
+    状态码是 200，所以不会走可重试分支；判死等于"这条消息永远没有回复"，
+    而重试的最坏结果只是多花几次调用（有 ``max_attempts`` 兜底）。
+    """
+    provider, sleeps, calls = provider_with(
+        lambda request, call: httpx.Response(200, json={"x": 1})
+    )
 
     with pytest.raises(LlmCallError) as captured:
         await provider.complete(REQUEST)
 
-    assert captured.value.retryable is False
+    # **可重试标记是给上层看的**：provider 自己不重试坏 body（那是解析层，
+    # 再解析同一份坏数据没意义），但上层拿到 retryable=True 会保持 pending
+    # 重新走一轮完整调用——这正是"@ 她却被吞掉"要修的那条缝。
+    assert captured.value.retryable is True
     assert len(calls) == 1
+    assert not sleeps
 
 
 async def test_missing_cache_fields_default_to_zero() -> None:

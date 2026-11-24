@@ -817,6 +817,15 @@ _MERGE_MAX_ROUNDS = 4
 #: 全是 `covered_by_turn`，看不出是积压导致的。生成 + 打字时长本来就在这个量级内。
 TURN_COVER_WINDOW = timedelta(minutes=2)
 
+#: 模型连续失败几次后进入"冷却"（秒）。冷却期内**非定向**消息直接收尾，
+#: 定向消息照旧排队——被 @ 了就必须等，哪怕慢。
+#:
+#: 2026-11-24 实测：模型服务抖动 20 分钟，同会话决策延迟峰值 24 分钟、
+#: 17:00 一次排空 250 条。逐条去撞一个已知挂掉的上游只会把积压放大。
+LLM_FAILURE_THRESHOLD = 3
+LLM_COOLDOWN_SECONDS = 60
+LLM_COOLDOWN_REASON = "llm_unavailable_cooldown"
+
 #: 「可以真 @ 谁」的回看长度。30 天是刻意的宽：群里"把 X 叫出来"问的是
 #: "你认不认识他"，而不是"他刚才说话了吗"。名单只是候选，真正发不出去
 #: 通道会按群成员表再核一次。
@@ -1351,6 +1360,33 @@ class AutoReplyWorker:
         self._defer_observations = defer_observations
         #: ``None`` = 她没有偏好（不主动插话）。
         self._preferences = preferences
+        #: 模型连续失败计数与冷却截止（进程内即可：它只影响"这一分钟内别硬撞"）。
+        self._llm_failures = 0
+        self._llm_cooldown_until: datetime | None = None
+
+    def _llm_cooling_down(self, now: datetime) -> bool:
+        return self._llm_cooldown_until is not None and now < self._llm_cooldown_until
+
+    def _asks_her(self, message: PendingMessage) -> bool:
+        """这条消息是不是冲她来的（@ / 引用 / 私聊）。冷却期里这些照旧处理。"""
+        if message.conversation_kind is ConversationKind.DIRECT:
+            return True
+        return _is_directed(message, self._config.agent_channel_user_id)
+
+    def _record_llm_failure(self, now: datetime) -> None:
+        self._llm_failures += 1
+        if self._llm_failures < LLM_FAILURE_THRESHOLD:
+            return
+        self._llm_cooldown_until = now + timedelta(seconds=LLM_COOLDOWN_SECONDS)
+        self._llm_failures = 0
+        structlog.get_logger(__name__).warning(
+            "auto_reply.llm_cooldown_open",
+            seconds=LLM_COOLDOWN_SECONDS,
+        )
+
+    def _record_llm_success(self) -> None:
+        self._llm_failures = 0
+        self._llm_cooldown_until = None
 
     async def run_once(self) -> AutoReplyTick:
         now = self._clock.now()
@@ -1505,6 +1541,21 @@ class AutoReplyWorker:
                 message_id=head.message_id,
                 replied=False,
                 reason_code=TURN_COVERED_REASON,
+                covered=(head.message_id,),
+            )
+        if self._llm_cooling_down(now) and not self._asks_her(head):
+            # 模型连续失败中：非定向消息先记一笔收尾，别让它们排队等一个
+            # 必然失败的生成长达几十分钟（2026-11-24 决策延迟峰值 24 分钟
+            # 就是这么来的）。**定向消息不在此列**——被 @ 就得等，宁可慢。
+            await self._produce.abandon(
+                to_produce_command(head, config=self._config),
+                reason_code=LLM_COOLDOWN_REASON,
+            )
+            return AutoReplyTick(
+                scanned=len(pending),
+                message_id=head.message_id,
+                replied=False,
+                reason_code=LLM_COOLDOWN_REASON,
                 covered=(head.message_id,),
             )
         with observe_span(self._tracer, "conversation.aggregate"):
@@ -1969,8 +2020,18 @@ class AutoReplyWorker:
         result = await self._produce.handle(command)
         if isinstance(result, Err):
             error = result.error
-            if error.retryable:
+            if error.code == "llm_unavailable":
+                self._record_llm_failure(now)
+            addressed_here = any(
+                _is_directed(member, self._config.agent_channel_user_id) for member in turn.items
+            ) or (item.conversation_kind is ConversationKind.DIRECT)
+            if error.retryable or addressed_here:
                 # 上游抖动：保持 pending，下一轮再试。静默吞消息比多花几次调用糟。
+                #
+                # **"这条消息是冲她来的"也走这条路**：模型输出不合协议、上游返回
+                # 坏 body 这类"不可重试"的判断，对一条 @ 她或私聊的消息并不成立
+                # ——宁可多试两次（``max_attempts`` 兜底），也不能"被点名却不回"。
+                # 2026-11-24 实测有两条 @ 她的消息就是这么被永久丢掉的。
                 return AutoReplyTick(
                     scanned=len(pending),
                     message_id=item.message_id,
@@ -1992,6 +2053,7 @@ class AutoReplyWorker:
         # 记忆是增强项，失败不该影响"这条消息已经处理过"这个事实。
         # 逐条做（不是只做批尾）：批内每句话都可能有可抽取的事实，
         # 只处理批尾等于把同批其他消息的内容挡在记忆之外。
+        self._record_llm_success()
         if not self._defer_observations:
             for member in turn.items:
                 await self.observe_persisted_message(

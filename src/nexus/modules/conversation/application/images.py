@@ -14,6 +14,17 @@ from nexus.shared.application.media import ImageScope, ImageStore, MediaError
 
 _FOLLOW_UP = re.compile(r"图|照片|表情|梗|什么意思|看懂|这是啥")
 _UNAVAILABLE = "这张图片我这边没读到，可以再发一次，或者直接用文字告诉我图里是什么。"
+
+#: **对用户说的**那句话。刻意与通道塞进 ``system`` 段的审计文本分开。
+#:
+#: 2026-11-24 事故：通道把「此会话未获准进行图片识别；图片不会发送到模型」
+#: 写进 ``system`` 段，而平台直接拿这段原文当 ``forced_reply`` 发出去——
+#: 她在群里说了两次内部实现，还提到"模型"。审计文本是给日志和抽取器看的，
+#: 不该变成台词。
+IMAGE_UNAVAILABLE_REPLY = "这张图我这边打不开，你直接说给我听吧"
+
+#: 同一会话里重复提示的最小间隔。用户连发四张图时，这句话说一遍就够。
+IMAGE_NOTICE_GAP = timedelta(hours=6)
 #: 「她当时看到了什么」的字数上限。太长会挤占后续每一轮的历史预算，
 #: 而它只是给她自己看的备忘，不是给用户的描述。
 OBSERVATION_MAX_CHARS = 40

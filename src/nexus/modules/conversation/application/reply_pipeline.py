@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
+from nexus.modules.conversation.application.images import IMAGE_NOTICE_GAP, IMAGE_UNAVAILABLE_REPLY
 from nexus.modules.conversation.application.memory_tools import ToolContext
 from nexus.modules.conversation.application.prompt import StableBlocks
 from nexus.modules.conversation.application.reply import (
@@ -174,6 +175,9 @@ class ReplyPipeline:
         #: 放在 worker 开头（旧位置）意味着"决定不接"也要等延迟，而那段延迟
         #: 在用户侧完全不可见。
         self._think_delay = think_delay
+        #: 每个会话上次说"这张图我看不到"的时间（见 ``_image_notice``）。
+        #: 进程内即可：它的作用是"别复读"，重启后最多多说一次。
+        self._image_notice_at: dict[str, datetime] = {}
 
     def evaluate_claims(
         self,
@@ -214,7 +218,20 @@ class ReplyPipeline:
         # 只有"整轮一张都读不到"才跳过模型。部分失败已降级成 media_note
         # （见 load_images），同批里读成功的图必须照常交给模型。
         if command.image_error and not command.images:
-            outcome = _forced_outcome(replace(command, forced_reply=command.image_error))
+            notice = self._image_notice(command.conversation_id, now=command.now)
+            if notice is None:
+                # 六小时内已经说过一次：不重复说同一句话，但**必须留痕**
+                # （chat_actions 靠 tick 的 reason 记账）。
+                return Ok(
+                    ReplyOutcome(
+                        decision=replace(
+                            decision,
+                            should_reply=False,
+                            reason=ParticipationReason.NO_SIGNAL,
+                        )
+                    )
+                )
+            outcome = _forced_outcome(replace(command, forced_reply=notice))
             return Ok(
                 replace(
                     outcome,
@@ -226,6 +243,17 @@ class ReplyPipeline:
             )
 
         return await self.generate(command, decision=decision)
+
+    def _image_notice(self, conversation_id: str, *, now: datetime) -> str | None:
+        """读图失败时**对用户说的那句话**（六小时内只说一次）。
+
+        返回 ``None`` = 这个会话刚说过，这次不重复。
+        """
+        last = self._image_notice_at.get(conversation_id)
+        if last is not None and now - last < IMAGE_NOTICE_GAP:
+            return None
+        self._image_notice_at[conversation_id] = now
+        return IMAGE_UNAVAILABLE_REPLY
 
     async def generate(
         self, command: ReplyPipelineCommand, *, decision: ParticipationDecision

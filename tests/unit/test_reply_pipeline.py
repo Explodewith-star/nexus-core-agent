@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 
+from nexus.modules.conversation.application.images import IMAGE_UNAVAILABLE_REPLY
 from nexus.modules.conversation.application.prompt import StableBlocks
 from nexus.modules.conversation.application.reply import ReplyGenerationConfig, ReplyGenerator
 from nexus.modules.conversation.application.reply_pipeline import (
@@ -140,6 +141,35 @@ async def test_image_loading_failure_is_audited_reply_without_model_call() -> No
     assert outcome.sendable and outcome.system_action
     assert outcome.draft is not None and outcome.draft.reason == "media_unavailable"
     assert not llm.requests
+
+
+async def test_image_loading_failure_says_a_human_line_not_the_channel_notice() -> None:
+    """读图失败时说的是人话，不是通道塞进 ``system`` 段的审计文本。
+
+    2026-11-24 事故：通道那段的原文是「此会话未获准进行图片识别；图片不会
+    发送到模型」，平台直接当台词发出去两次——她在群里说了内部实现，还提到"模型"。
+    """
+    llm = FakeLlm(ok_reply())
+    outcome = expect_ok(
+        await pipeline(llm).run(
+            command(image_error="此会话未获准进行图片识别；图片不会发送到模型。")
+        )
+    )
+
+    assert outcome.draft is not None and outcome.draft.text == IMAGE_UNAVAILABLE_REPLY
+    for banned in ("模型", "未获准", "识别"):
+        assert banned not in outcome.draft.text
+
+
+async def test_repeated_image_notices_are_suppressed_within_the_gap() -> None:
+    """连发四张图只提示一次——重复说同一句话比不说更像机器。"""
+    llm = FakeLlm(ok_reply())
+    subject = pipeline(llm)
+    first = expect_ok(await subject.run(command(image_error="未获准")))
+    second = expect_ok(await subject.run(command(image_error="未获准")))
+
+    assert first.sendable
+    assert not second.sendable
 
 
 async def test_image_error_does_not_make_undirected_group_speak() -> None:

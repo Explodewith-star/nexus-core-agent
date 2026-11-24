@@ -1239,6 +1239,90 @@ async def test_mention_candidate_lookup_failure_still_replies() -> None:
     assert producer.commands[0].mention_candidates == ()
 
 
+async def test_directed_message_keeps_pending_even_on_non_retryable_error() -> None:
+    """被 @ 的消息即使遇到"不可重试"错误，也要留一次机会。
+
+    2026-11-24 实测：两条明确 @ 她的消息（「@我真的不是肥鱼」）因为上游返回
+    坏 body 被判不可重试，直接 `abandon` → 永远不会回。宁可多试两次
+    （``max_attempts`` 兜底），也不能"被点名却不回"。
+    """
+    producer = FakeProduce(result=Err(InvalidValueError("模型输出不合协议")))
+    subject = AutoReplyWorker(
+        source=FakeSource(
+            rows=[
+                pending(
+                    content={
+                        "parts": [{"type": "text", "text": "@她 你在吗"}],
+                        "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                    }
+                )
+            ]
+        ),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+    )
+
+    tick = await subject.run_once()
+
+    assert producer.abandoned == [], "定向消息不能一失败就收尾"
+    assert tick.error == "invalid_value"
+
+
+async def test_group_chatter_is_not_processed_while_the_model_is_failing() -> None:
+    """模型连续失败后开一分钟冷却：非定向消息直接收尾，别排队等一个必然失败。
+
+    2026-11-24 实测：抖动 20 分钟里决策延迟峰值 24 分钟，17:00 一次排空 250 条。
+    """
+    failing = FakeProduce(result=Err(LlmUnavailableError("上游挂了", retryable=True)))
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, failing),
+        clock=FixedClock(),
+        config=CONFIG,
+    )
+
+    for _ in range(3):
+        await subject.run_once()
+
+    producer = FakeProduce(result=sendable())
+    subject._produce = cast(ProduceResponseHandler, producer)
+    tick = await subject.run_once()
+
+    assert producer.commands == []
+    assert tick.reason_code == "llm_unavailable_cooldown"
+    assert producer.abandoned == ["llm_unavailable_cooldown"]
+
+
+async def test_directed_message_still_goes_through_during_cooldown() -> None:
+    """冷却只拦"没人点她"的消息：@ 她、私聊照旧处理，宁可慢不能漏。"""
+    failing = FakeProduce(result=Err(LlmUnavailableError("上游挂了", retryable=True)))
+    directed = pending(
+        content={
+            "parts": [{"type": "text", "text": "@她 你在吗"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        }
+    )
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending()]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, failing),
+        clock=FixedClock(),
+        config=CONFIG,
+    )
+    for _ in range(3):
+        await subject.run_once()
+    subject._source = FakeSource(rows=[directed])
+
+    producer = FakeProduce(result=sendable())
+    subject._produce = cast(ProduceResponseHandler, producer)
+    await subject.run_once()
+
+    assert len(producer.commands) == 1
+
+
 async def test_old_pending_messages_are_not_folded_into_the_turn() -> None:
     """水位只回看两分钟：更早的积压消息照常处理。
 
