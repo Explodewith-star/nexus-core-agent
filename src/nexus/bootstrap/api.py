@@ -49,6 +49,28 @@ from nexus.modules.knowledge.interface.http import build_router as build_forget_
 from nexus.shared.application.clock import BEIJING
 
 
+def _ambient_quota(container: Container) -> dict[str, int]:
+    """自发发言的两层窗口（``ambient_burst`` / ``ambient_window_limit``）。
+
+    自动回复未启用时返回 0：那种情况下这些数根本不会被用到，
+    写默认值会让人以为"它在按这个数限流"。
+    """
+    quota = None if container.auto_reply_config is None else container.auto_reply_config.quota
+    if quota is None:
+        return {
+            "burst": 0,
+            "burst_window_seconds": 0,
+            "window_limit": 0,
+            "window_minutes": 0,
+        }
+    return {
+        "burst": quota.ambient_burst,
+        "burst_window_seconds": quota.ambient_burst_window_seconds,
+        "window_limit": quota.ambient_window_limit,
+        "window_minutes": quota.ambient_window_minutes,
+    }
+
+
 def create_app(
     container: Container | None = None,
     *,
@@ -261,6 +283,19 @@ def create_app(
                 "group_daily": app_container.settings.send_quota_group_daily,
                 "proactive_daily": app_container.settings.send_quota_proactive_daily,
                 "proactive_gap_minutes": app_container.settings.send_quota_proactive_gap_minutes,
+            },
+            # 自发发言的短/中窗口（`SendKind.AMBIENT`）。刻意不放进 `send_quota`：
+            # 那一组是"这个会话一共能说多少"，这一组是"这一分钟能说几句"，
+            # 排查时看成同一个数就会得出相反结论（一个要调大、一个要调小）。
+            "ambient_quota": _ambient_quota(app_container),
+            # 真 @ 人的总开关。这一项最容易被"以为开了其实没开"坑：
+            # 配置项名写错、或者改了 .env 没重启，症状都是"她 @ 不出来"而日志干净。
+            # 放在 /health 里，一眼可查。
+            "mention": {
+                "enabled": bool(
+                    app_container.auto_reply_config is not None
+                    and app_container.auto_reply_config.mention_enabled
+                ),
             },
             "quiet_hours": [
                 app_container.settings.quiet_hours_start,
