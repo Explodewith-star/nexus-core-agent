@@ -262,6 +262,10 @@ class ImagePart(BaseModel):
     width: conint(ge=1) | None = None
     height: conint(ge=1) | None = None
     is_sticker: bool | None = False
+    sticker_md5: constr(pattern=r"^[0-9a-f]{32}$") | None = None
+    """
+    微信原生表情的 md5，仅 is_sticker=true 时有值。用来把「她看到过的表情」和「她收藏夹里的那张」对上；不带这个字段就无法回发、也无法收藏别人的表情。
+    """
     caption: str | None = None
 
 

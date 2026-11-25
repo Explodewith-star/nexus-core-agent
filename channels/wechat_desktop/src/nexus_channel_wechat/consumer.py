@@ -480,6 +480,7 @@ class ResponseConsumer:
 
         if response_id:
             self._remember_sent(response_id)
+        self._favorite_requested(payload, conversation_id)
         self._ack(entry_id)
         LOGGER.info(
             "已发送 -> %s（%d 段，共 %d 字）",
@@ -575,6 +576,38 @@ class ResponseConsumer:
 
     def _sent_key(self, response_id: str) -> str:
         return f"nexus:sent:{self._instance}:{response_id}"
+
+    def _favorite_requested(self, payload: dict[str, Any], conversation_id: str) -> None:
+        """平台判定"这张值得收"时，在 ``ext.sticker_favorites`` 里点名。
+
+        **在回复发完之后做**，而且**永不重试**：收藏是永久性账号改动，
+        失败只记日志（重试等于再右键一次，菜单可能叠在一起）。
+        """
+        ext = payload.get("ext")
+        if not isinstance(ext, dict):
+            return
+        wanted = ext.get("sticker_favorites")
+        if not isinstance(wanted, list) or not wanted:
+            return
+        for value in wanted:
+            md5 = str(value or "").strip().lower()
+            if not md5:
+                continue
+            try:
+                result = self._sender.favorite_sticker(conversation_id, md5)
+            except Exception as exc:  # 收藏失败绝不能影响已经发出去的回复
+                LOGGER.warning("表情收藏异常：md5=%s error_type=%s", md5[:8], type(exc).__name__)
+                continue
+            if result.ok:
+                LOGGER.info("表情收藏完成：md5=%s detail=%s", md5[:8], result.detail)
+            else:
+                LOGGER.warning(
+                    "表情收藏未完成：md5=%s detail=%s declined=%s skipped=%s",
+                    md5[:8],
+                    result.detail,
+                    result.declined,
+                    result.skipped,
+                )
 
     def _ack(self, entry_id: str) -> None:
         try:

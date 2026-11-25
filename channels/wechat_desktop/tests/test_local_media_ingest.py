@@ -163,6 +163,45 @@ def test_native_sticker_upload_is_marked_for_visual_interpretation() -> None:
     assert upload.call_args.args[1] == b"synthetic-sticker"
 
 
+def test_native_sticker_carries_the_wechat_md5() -> None:
+    """只带 ``image:<hash>`` 不够：她见过的图必须能和微信侧那张对上，否则发不出去。"""
+    md5 = "34bf3a4fb091e3df11d7346aef56cd61"
+    read_sticker = Mock(return_value=(b"synthetic-sticker",))
+    upload = Mock(return_value=PART)
+    mapper = ImageEventMapper(
+        config=CONFIG,
+        read=Mock(),
+        read_sticker=read_sticker,
+        upload=upload,
+    )
+
+    event = mapper(
+        replace(
+            RAW,
+            msg_type="动画表情",
+            text=f'<msg><emoji md5="{md5}" cdnurl="x"/></msg>',
+            raw_content=f'<msg><emoji md5="{md5}" cdnurl="x"/></msg>',
+        )
+    )
+
+    assert event["content_parts"] == [{**PART, "is_sticker": True, "sticker_md5": md5}]
+
+
+def test_sticker_without_an_md5_still_reports_the_part() -> None:
+    """正文里没有 md5 只说明"这次认不出是哪张"，图本身照样要交给模型看。"""
+    upload = Mock(return_value=PART)
+    mapper = ImageEventMapper(
+        config=CONFIG,
+        read=Mock(),
+        read_sticker=Mock(return_value=(b"synthetic-sticker",)),
+        upload=upload,
+    )
+
+    event = mapper(replace(RAW, msg_type="动画表情", text="[表情]", raw_content="[表情]"))
+
+    assert event["content_parts"] == [{**PART, "is_sticker": True}]
+
+
 def test_animation_frames_become_one_part_per_frame() -> None:
     read = Mock(return_value=(b"frame-0", b"frame-1"))
     upload = Mock(side_effect=[PART, {**PART, "media_ref": "image:" + "b" * 64}])

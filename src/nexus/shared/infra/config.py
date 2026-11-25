@@ -436,6 +436,53 @@ class Settings(BaseSettings):
         description="收藏表情目录（JSON：md5 -> 两到八个字的描述）。"
         "留空 = 她不知道自己有哪些表情，也就不会发表情。",
     )
+    sticker_retrieval_topk: int = Field(
+        default=8,
+        ge=0,
+        description="表情检索候选数（V2.0）。0 = 关闭检索，退回「全目录标签清单」"
+        "（回滚开关；也是向量服务不可用时的降级目标）。",
+    )
+    sticker_same_global_per_day: int = Field(
+        default=4,
+        ge=0,
+        description="同一张表情跨会话 24 小时的上限。0 = 不限。"
+        "单会话的「1 小时 2 次」看不出「她今天在四个群里各发了一遍同一张」。",
+    )
+    sticker_text_max_chars: int = Field(
+        default=15,
+        ge=0,
+        description="配了表情的那条回复正文上限。真人甩图时不会同时写 30 字小作文。",
+    )
+    sticker_autolabel_enabled: bool = Field(
+        default=True,
+        description="通道启动时自动给新收藏的表情打标。关掉就回到「手动跑脚本」。",
+    )
+    sticker_favorite_enabled: bool = Field(
+        default=False,
+        description="允许她自己收藏别人的表情（会在真账号上写 UI）。默认关："
+        "收藏是永久性账号改动，默认方向必须是「判断了但没动」。",
+    )
+    sticker_favorite_shadow: bool = Field(
+        default=True,
+        description="收藏影子模式：只记 would_favorite 不点面板。先观察分布再开真收。",
+    )
+    sticker_favorite_daily: int = Field(
+        default=5,
+        ge=0,
+        description="评分自动收藏的每日上限（在真正写进面板那一侧计数）。",
+    )
+    sticker_favorite_score: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="收藏阈值。改之前先看 score_parts 是哪一维在给分。",
+    )
+    sticker_cool_hours: int = Field(
+        default=2,
+        ge=0,
+        description="自发收藏的冷静期（小时）。刚收完立刻用是最强的机器指纹；"
+        "管理员明确要求时不受它约束。",
+    )
     monthly_budget_micro_usd: int = Field(
         default=0,
         ge=0,

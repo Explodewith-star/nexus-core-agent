@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,15 +76,28 @@ def favorite_md5s(db: Any) -> tuple[str, ...]:
 def build_catalog(
     db: Any,
     read: Callable[[str], tuple[bytes, ...] | None],
-    labels: dict[str, str],
+    labels: dict[str, Any],
 ) -> tuple[StickerEntry, ...]:
     """顺序表 + 本地素材 + 标签 ＝ 可发目录。
 
     素材读不到、或算不出指纹的表情直接跳过：没有指纹就没法在面板上定位它，
     留着只会点错格。
     """
+    return build_entries(favorite_md5s(db), read, labels)
+
+
+def build_entries(
+    md5s: Iterable[str],
+    read: Callable[[str], tuple[bytes, ...] | None],
+    labels: dict[str, Any],
+) -> tuple[StickerEntry, ...]:
+    """同 ``build_catalog``，但收藏集合由调用方给。
+
+    「刚收藏的表情要能立刻发」靠这条：刷新时手上已经有收藏集合，
+    不必（也不该）为了再算一遍去开库。
+    """
     entries: list[StickerEntry] = []
-    for md5 in favorite_md5s(db):
+    for md5 in md5s:
         try:
             frames = read(md5)
         except Exception as exc:
@@ -95,7 +108,7 @@ def build_catalog(
         mark = fingerprint(frames[0])
         if mark is None:
             continue
-        entries.append(StickerEntry(md5=md5, label=labels.get(md5, ""), fingerprint=mark))
+        entries.append(StickerEntry(md5=md5, label=_short_label(labels.get(md5)), fingerprint=mark))
     LOGGER.info(
         "sticker.catalog entries=%d labelled=%d",
         len(entries),
@@ -104,8 +117,13 @@ def build_catalog(
     return tuple(entries)
 
 
-def load_labels(path: str) -> dict[str, str]:
-    """读语义标签缓存（md5 -> 两到八个字的描述）。文件不存在就是空字典。"""
+def load_labels(path: str) -> dict[str, Any]:
+    """读语义标签缓存。文件不存在就是空字典。
+
+    两种格式并存：V1 是 ``md5 -> "四个字"``，V2 是 ``md5 -> {substitutes: [...], …}``。
+    通道只用 md5 和指纹（发送时按面板定位），标签是给平台看的，所以这里原样透传，
+    由 ``StickerEntry.label`` 取一个可读的短描述。
+    """
     if not path:
         return {}
     file = Path(path)
@@ -119,7 +137,24 @@ def load_labels(path: str) -> dict[str, str]:
     if not isinstance(payload, dict):
         return {}
     return {
-        str(key): str(value).strip()
+        str(key): value
         for key, value in payload.items()
-        if isinstance(key, str) and isinstance(value, str) and value.strip()
+        if isinstance(key, str) and _has_value(value)
     }
+
+
+def _has_value(value: Any) -> bool:
+    """空字符串与空对象都算"没有标签"：旧文件里留着占位，不该被当成已打标。"""
+    if isinstance(value, dict):
+        return bool(value.get("substitutes"))
+    return bool(str(value or "").strip())
+
+
+def _short_label(value: Any) -> str:
+    """把一条标签压成"日志里能看的一小段"。"""
+    if isinstance(value, dict):
+        substitutes = value.get("substitutes")
+        if isinstance(substitutes, list) and substitutes:
+            return "／".join(str(item) for item in substitutes[:2])
+        return str(value.get("scene") or "").strip()
+    return str(value or "").strip()

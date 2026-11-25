@@ -170,6 +170,24 @@ MEMORY_TOOL_SPECS: tuple[ToolSpec, ...] = (
             "required": ["query"],
         },
     ),
+    ToolSpec(
+        name="sticker_history",
+        description=(
+            "查你自己收藏的表情包：什么时候收的、为什么收、用过几次。"
+            "被问到「这张表情你什么时候收的」「你怎么会有这张」「你收藏了几个表情」时"
+            "**必须调用**，不要凭印象回答。\n"
+            "不给 md5 时返回最近收藏的几张；给了 md5（或它的前 8 位）就返回那一张。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "md5": {
+                    "type": "string",
+                    "description": "表情编号（前 8 位就够），不给自己最近收藏的几张",
+                }
+            },
+        },
+    ),
 )
 
 

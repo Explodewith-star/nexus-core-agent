@@ -13,9 +13,10 @@ import json
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import structlog
 from redis.asyncio import Redis
 from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -67,6 +68,13 @@ from nexus.modules.conversation.application.reply import (
     ReplyGenerator,
 )
 from nexus.modules.conversation.application.reply_pipeline import ReplyPipeline
+from nexus.modules.conversation.application.sticker_collection import (
+    StickerCollectionConfig,
+    StickerCollectionService,
+)
+from nexus.modules.conversation.application.sticker_sync import (
+    StickerShelfSync,
+)
 from nexus.modules.conversation.application.task_scheduler import (
     ClaimSource,
     EnhancementTaskWorker,
@@ -107,9 +115,11 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlPendingMessageQuery,
     SqlPersonMessageQuery,
     SqlSendLedgerQuery,
+    SqlStickerInboundQuery,
     SqlStickerUsageQuery,
 )
 from nexus.modules.conversation.infrastructure.social import SqlNamedPeopleQuery, SqlSocialForgetter
+from nexus.modules.conversation.infrastructure.stickers import SqlStickerShelf
 from nexus.modules.conversation.infrastructure.task_queue import SqlTaskQueue
 from nexus.modules.conversation.infrastructure.task_source import SqlClaimSource
 from nexus.modules.conversation.infrastructure.uow import SqlAlchemyUnitOfWork
@@ -197,6 +207,11 @@ class Container:
     """``None`` = 记忆查询工具未开启（G1）。关掉时回复路径与引入前一致。"""
     auto_reply_config: AutoReplyConfig | None = None
     """``None`` = 自动回复未启用。开关都在这里，便于排查"到底哪一项没开"。"""
+    sticker_sync: StickerShelfSync | None = None
+    """标签文件变了就重新同步（后台任务，不用重启平台）。"""
+    sticker_shelf: SqlStickerShelf | None = None
+    """表情架（V2.0）。``None`` 表示未装配（单测/调试）。
+    非 ``None`` 时启动会做一次"收藏夹 → 架子"的同步，否则检索恒为空。"""
 
     async def aclose(self) -> None:
         """释放连接。重复调用安全。"""
@@ -204,31 +219,122 @@ class Container:
         await self.engine.dispose()
 
 
-def load_sticker_catalog(path: str) -> tuple[tuple[str, str], ...]:
-    """读收藏表情目录（md5 -> 描述）。
+_log_catalog = structlog.get_logger(__name__)
 
-    目录是本机私有的（来自用户自己的收藏），所以走配置文件而不是常量。
+
+def _build_sticker_collection(
+    settings: Settings,
+    shelf: SqlStickerShelf,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> StickerCollectionService | None:
+    """表情收藏服务。总开关关掉时返回 ``None``（整条路径不存在）。"""
+    if not (settings.sticker_favorite_enabled or settings.sticker_favorite_shadow):
+        return None
+
+    async def _remaining() -> int:
+        used = await shelf.count_favorited_since(
+            tenant_id=settings.channel_tenant_id,
+            channel_instance_id=settings.channel_instance_id,
+            since=datetime.now(UTC) - timedelta(hours=24),
+        )
+        return max(0, settings.sticker_favorite_daily - used)
+
+    def _labels(md5: str) -> Any:
+        return load_sticker_labels(settings.sticker_catalog_file).get(md5)
+
+    return StickerCollectionService(
+        shelf=shelf,
+        writer=shelf,
+        inbound=SqlStickerInboundQuery(session_factory),
+        config=StickerCollectionConfig(
+            enabled=True,
+            shadow=settings.sticker_favorite_shadow,
+            threshold=settings.sticker_favorite_score,
+            daily_limit=settings.sticker_favorite_daily,
+            cool_hours=settings.sticker_cool_hours,
+        ),
+        budget=_remaining,
+        labels=_labels,
+    )
+
+
+_CATALOG_CACHE: dict[str, tuple[float, tuple[tuple[str, str], ...], dict[str, Any]]] = {}
+
+
+def load_sticker_catalog(path: str) -> tuple[tuple[str, str], ...]:
+    """读收藏表情目录 ``(md5, 简短描述)``。
+
+    两种格式都认：V1 的 ``{md5: "四个字"}`` 与 V2 的
+    ``{md5: {substitutes: [...], scene: ..., …}}``。V2 的短描述取第一句替代语
+    （它比情绪词更接近"这张图能被用来说什么"）。
+
+    **按 mtime 缓存**：通道给新表情补标之后会写回同一个文件，平台不该为了
+    读到它而重启。文件变了下一次读取就生效。
+
     读不到/格式错都返回空——**不知道有哪些表情就不会发表情**，
     这比"以为有、结果发错"安全得多。
     """
+    return _load_catalog(path)[0]
+
+
+def load_sticker_labels(path: str) -> dict[str, Any]:
+    """读**结构化**标签（V2.0）：``md5 -> StickerLabel``。
+
+    校验不过的条目会被丢掉（那张图暂时不进候选），但**不会**让整个目录失效——
+    一条脏标签不该让所有表情都不可用。
+    """
+    return dict(_load_catalog(path)[1])
+
+
+def _load_catalog(path: str) -> tuple[tuple[tuple[str, str], ...], dict[str, Any]]:
     if not path:
-        return ()
+        return (), {}
     from pathlib import Path
 
-    file = Path(path)
-    if not file.is_file():
-        return ()
+    from nexus.modules.conversation.domain.sticker_shelf import parse_label
+
     try:
-        payload = json.loads(file.read_text(encoding="utf-8"))
+        mtime = Path(path).stat().st_mtime
+    except OSError:
+        return (), {}
+    cached = _CATALOG_CACHE.get(path)
+    if cached is not None and cached[0] == mtime:
+        return cached[1], cached[2]
+
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ()
+        return (), {}
     if not isinstance(payload, dict):
-        return ()
-    return tuple(
-        (str(md5).lower(), str(label).strip())
-        for md5, label in payload.items()
-        if isinstance(md5, str) and len(md5) == 32 and isinstance(label, str) and label.strip()
-    )
+        return (), {}
+
+    pairs: list[tuple[str, str]] = []
+    labels: dict[str, Any] = {}
+    for md5, value in payload.items():
+        if not isinstance(md5, str) or len(md5) != 32:
+            continue
+        key = md5.lower()
+        if isinstance(value, str):
+            short = value.strip()
+            if not short:
+                continue
+            pairs.append((key, short))
+            continue
+        if not isinstance(value, dict):
+            continue
+        try:
+            label = parse_label(value)
+        except Exception as exc:
+            # 一条脏标签只是这张暂时不能当候选；不该让整份目录变空
+            # （症状会是"她突然一张表情都不发了"，而原因在另一张图上）。
+            _log_catalog.warning(
+                "sticker.label_invalid md5=%s error_type=%s", key[:8], type(exc).__name__
+            )
+            continue
+        labels[key] = label
+        pairs.append((key, label.substitutes[0]))
+    _CATALOG_CACHE[path] = (mtime, tuple(pairs), labels)
+    return tuple(pairs), labels
 
 
 def _make_ensure_conversation(
@@ -563,7 +669,12 @@ def build_container(
             ),
             max_entries=settings.embedding_cache_entries,
         )
-        if (settings.recall_enabled or settings.interest_open or settings.preference_enabled)
+        if (
+            settings.recall_enabled
+            or settings.interest_open
+            or settings.preference_enabled
+            or settings.sticker_retrieval_topk > 0
+        )
         and settings.siliconflow_api_key
         else None
     )
@@ -607,6 +718,30 @@ def build_container(
         identity_lookup=forget_identity_lookup,
         agent_channel_user_id=settings.agent_channel_user_id,
     )
+    # 表情架：标签的读、写、检索三件事共用同一张表与同一份向量索引。
+    sticker_shelf = SqlStickerShelf(session_factory, embedding=embedding_provider)
+
+    def _sticker_labels_with_stamp() -> tuple[float, Any]:
+        """(标签文件 mtime, 结构化标签)。mtime 不变成就不必再同步。"""
+        from pathlib import Path
+
+        path = settings.sticker_catalog_file
+        if not path:
+            return 0.0, {}
+        try:
+            mtime = Path(path).stat().st_mtime
+        except OSError:
+            return 0.0, {}
+        return mtime, load_sticker_labels(path)
+
+    sticker_sync = StickerShelfSync(
+        writer=sticker_shelf,
+        retriever=sticker_shelf,
+        labels_loader=_sticker_labels_with_stamp,
+        tenant_id=settings.channel_tenant_id,
+        channel_instance_id=settings.channel_instance_id,
+        clock=resolved_clock,
+    )
     episode_memory = EpisodeMemory(
         store=SqlEpisodeStore(
             session_factory,
@@ -638,6 +773,7 @@ def build_container(
                 recall=episodic_recall,
                 commitments=commitment_memory,
                 agent_id=settings.agent_channel_user_id or "",
+                stickers=sticker_shelf,
             ),
             config=AgentLoopConfig(enabled=True),
             tracer=tracer,
@@ -683,12 +819,20 @@ def build_container(
             resolved_clock,
             ReplyGenerationConfig(
                 model=settings.llm_model,
-                sticker_catalog=load_sticker_catalog(settings.sticker_catalog_file),
+                sticker_same_per_day=settings.sticker_same_global_per_day,
+                sticker_text_max_chars=settings.sticker_text_max_chars,
+                sticker_retrieval_topk=settings.sticker_retrieval_topk,
+                tenant_id=settings.channel_tenant_id,
             ),
             # 同一张表情的频率要按**真正发出去的时间**算，所以查 outbox。
             # 不传的话会退化成进程内缓存（重启即丢），实测那样同一张会占 4/7。
             sticker_usage=SqlStickerUsageQuery(session_factory),
             agent_loop=memory_agent_loop,
+            # 目录与标签每次现取（带 mtime 缓存）：通道给新表情补标之后，
+            # 平台不需要重启就该能选到它。
+            catalog_provider=lambda: load_sticker_catalog(settings.sticker_catalog_file),
+            labels_provider=lambda: load_sticker_labels(settings.sticker_catalog_file),
+            sticker_retriever=sticker_shelf,
         ),
         output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
         think_delay=think_delay,
@@ -802,6 +946,9 @@ def build_container(
             if settings.voice_out_enabled
             else None
         ),
+        # 表情收藏：默认走影子（判断但不动收藏夹）。真正写 UI 需要显式打开
+        # ``NEXUS_STICKER_FAVORITE_ENABLED``——它会在真账号上留下永久改动。
+        stickers=_build_sticker_collection(settings, sticker_shelf, session_factory),
     )
 
     # 自动回复要在"知道 Agent 是谁"的前提下才允许启动：否则会把 Agent 自己
@@ -1076,4 +1223,6 @@ def build_container(
         image_store=image_store,
         memory_agent_loop=memory_agent_loop,
         auto_reply_config=auto_reply_config,
+        sticker_shelf=sticker_shelf,
+        sticker_sync=sticker_sync,
     )

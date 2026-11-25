@@ -228,6 +228,11 @@
         "width": { "type": "integer", "minimum": 1 },
         "height": { "type": "integer", "minimum": 1 },
         "is_sticker": { "type": "boolean", "default": false },
+        "sticker_md5": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "微信原生表情的 md5，仅 is_sticker=true 时有值。用来把「她看到过的表情」和「她收藏夹里的那张」对上；不带这个字段就无法回发、也无法收藏别人的表情。"
+        },
         "caption": { "type": "string" }
       }
     },

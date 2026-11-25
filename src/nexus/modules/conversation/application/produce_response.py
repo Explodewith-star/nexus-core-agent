@@ -60,6 +60,7 @@ from nexus.modules.conversation.application.response import (
     build_response,
     total_cost_micro_usd,
 )
+from nexus.modules.conversation.application.sticker_collection import StickerCollectionService
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.mind import count_hostility, parse_appraisal
 from nexus.modules.conversation.domain.output_policy import (
@@ -302,6 +303,7 @@ class ProduceResponseHandler:
         agent_channel_user_id: str = "",
         tracer: Tracer | None = None,
         voice: VoiceConfig | None = None,
+        stickers: StickerCollectionService | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -320,6 +322,37 @@ class ProduceResponseHandler:
         self._tracer = tracer
         #: ``None`` = 不筛语音（行为与引入前逐字一致）。
         self._voice = voice
+        #: ``None`` = 不做表情收藏决策（默认，且默认还要影子模式）。
+        self._stickers = stickers
+
+    async def _collect_stickers(
+        self,
+        command: ProduceResponseCommand,
+        reply: ReplyOutcome,
+        now: datetime,
+    ) -> tuple[str, ...]:
+        """对方发了表情且她真的喜欢 → 记一次收藏决策。
+
+        放在**生成之后**：评分最重的一维是 ``sticker_like``（她看到这张图的反应），
+        而那只有这一轮才有。任何异常都吞掉——收藏是增强项，
+        绝不能让它把一条已经生成好的回复搞丢。
+        """
+        service = self._stickers
+        if service is None or reply.draft is None:
+            return ()
+        try:
+            return await service.evaluate(
+                tenant_id=command.tenant_id,
+                channel_instance_id=command.channel_instance_id,
+                message_id=command.message.message_id,
+                sender_channel_user_id=command.channel_user_id or "",
+                sticker_like=reply.draft.sticker_like,
+                image_gist=reply.draft.image_gist,
+                now=now,
+            )
+        except Exception as exc:
+            LOGGER.warning("sticker.collect_failed", error_type=type(exc).__name__)
+            return ()
 
     async def handle(
         self, command: ProduceResponseCommand
@@ -774,6 +807,13 @@ class ProduceResponseHandler:
                         track_question_obligation=command.conversation_segments_enabled,
                     )
                 await _record_merged(uow, command, now)
+
+                if self._stickers is not None and reply.draft is not None and not shadowed:
+                    favorites = await self._collect_stickers(command, reply, now)
+                    if favorites:
+                        ext = dict(response.ext or {})
+                        ext["sticker_favorites"] = list(favorites)
+                        response = response.model_copy(update={"ext": ext})
 
                 if sendable:
                     await uow.outbox.add(

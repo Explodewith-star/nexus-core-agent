@@ -11,6 +11,7 @@ from nexus.modules.conversation.domain.sticker_policy import (
     StickerRule,
     StickerUse,
     admits,
+    admits_globally,
     blocked_ids,
     is_sticker_request,
     least_recently_used,
@@ -71,6 +72,26 @@ class TestAdmits:
     def test_rule_rejects_nonsense(self) -> None:
         with pytest.raises(ValueError):
             StickerRule(same_per_hour=0)
+
+
+class TestAdmitsGlobally:
+    """跨会话上限：单会话的「1 小时 2 次」看不出"她在四个群里各发了一遍"。"""
+
+    def test_zero_means_unlimited(self) -> None:
+        uses = tuple(StickerUse(md5=A, at=NOW) for _ in range(9))
+        assert admits_globally(uses, md5=A, now=NOW, per_day=0) is True
+
+    def test_blocked_after_the_daily_cap(self) -> None:
+        uses = tuple(StickerUse(md5=A, at=NOW + timedelta(hours=i)) for i in range(4))
+        assert admits_globally(uses, md5=A, now=NOW + timedelta(hours=5), per_day=4) is False
+
+    def test_opens_again_after_24_hours(self) -> None:
+        uses = tuple(StickerUse(md5=A, at=NOW) for _ in range(5))
+        assert admits_globally(uses, md5=A, now=NOW + timedelta(hours=25), per_day=4) is True
+
+    def test_only_the_same_sticker_counts(self) -> None:
+        uses = tuple(StickerUse(md5=B, at=NOW) for _ in range(9))
+        assert admits_globally(uses, md5=A, now=NOW, per_day=4) is True
 
 
 class TestIsStickerRequest:

@@ -45,7 +45,9 @@ from nexus_channel_wechat.response_preflight import HttpResponseSourcePreflight
 from nexus_channel_wechat.sender import OutboundSender, UiaSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource, load_wechatauto
-from nexus_channel_wechat.stickers import build_catalog, load_labels
+from nexus_channel_wechat.sticker_labeling import needs_label
+from nexus_channel_wechat.sticker_refresh import StickerCatalogRefresher, label_missing
+from nexus_channel_wechat.stickers import build_catalog, favorite_md5s, load_labels
 from nexus_channel_wechat.tts import SiliconFlowTts
 from nexus_channel_wechat.voice_out import VoiceSender
 
@@ -235,29 +237,77 @@ def _build_source(config: ChannelConfig) -> MessageSource:
     )
 
 
-def _load_sticker_catalog(config: ChannelConfig, sender: Any, source: MessageSource) -> None:
-    """把收藏表情目录交给发送后端。
+def _load_sticker_catalog(
+    config: ChannelConfig, sender: Any, source: MessageSource
+) -> StickerCatalogRefresher | None:
+    """把收藏表情目录交给发送后端，并返回一个增量刷新器。
 
     没有目录、没有密钥、没开开关时都**静默跳过**——发表情是增强项，
     任何一步不满足都只影响"这次不发表情"，不能影响文字链路。
     """
     if not config.sticker_send_enabled:
-        return
+        return None
     if not isinstance(sender, UiaSender):
-        return
+        return None
     if not isinstance(source, WechatDbSource):
         LOGGER.warning("表情发送需要本机消息源，当前来源不支持，已跳过")
-        return
+        return None
     try:
         labels = load_labels(config.sticker_catalog_file)
         stickers = build_catalog(source._db, source.read_favorite_sticker, labels)
     except Exception as exc:  # 目录构建失败不该拦住通道启动
         LOGGER.warning("表情目录构建失败：%s", type(exc).__name__)
-        return
+        return None
     if stickers:
         sender.use_stickers(stickers)
     else:
         LOGGER.warning("表情目录为空（收藏表情未读到素材），本次不发表情")
+    _autolabel_new_stickers(config, source, labels)
+    return StickerCatalogRefresher(
+        catalog_file=config.sticker_catalog_file,
+        favorites=lambda: favorite_md5s(source._db),
+        read_frames=source.read_favorite_sticker,
+        publish=sender.use_stickers,
+        autolabel=config.sticker_autolabel,
+        known=[entry.md5 for entry in stickers],
+    )
+
+
+def _has_label(value: Any) -> bool:
+    """文件里这一条算不算"已经有**可用**标签"。
+
+    **V1 的字符串标签不算**：4 个字的情绪词撑不起检索（没有 ``substitutes``
+    就没有可嵌入的句子，也没有 ``scene`` 能做去冗余）。2026-11-25 首次上线时
+    最常用的那 7 张全是 V1，于是它们进不了 ``agent_stickers``、检索永远看不到
+    ——"装了 V2 却没生效"的典型形状。所以这里把 V1 判成"需要重打"。
+    """
+    return not needs_label(value)
+
+
+def _autolabel_new_stickers(
+    config: ChannelConfig, source: WechatDbSource, labels: dict[str, Any]
+) -> None:
+    """给"收藏里有、标签文件里没有"的表情补标（后台，不挡启动）。
+
+    旧路径要求人工跑 ``scripts/describe_stickers.py`` 再重启，实际结果是
+    **加了收藏就再也没人跑**：新表情永远没有标签，等于加了个寂寞。
+    这条路径让它自己长——补完写回文件，平台侧按 mtime 热加载即可生效。
+    运行中新增的收藏由 ``StickerCatalogRefresher`` 接着补，两处共用同一份实现。
+    """
+    if not config.sticker_autolabel:
+        return
+    try:
+        favourites = favorite_md5s(source._db)
+    except Exception as exc:
+        LOGGER.info("sticker.autolabel_skipped error=%s", type(exc).__name__)
+        return
+    # 空标签也算"没有"：旧文件里可能留着 label 为空的占位。
+    missing = [md5 for md5 in sorted(favourites) if not _has_label(labels.get(md5))]
+    label_missing(
+        catalog_file=config.sticker_catalog_file,
+        missing=missing,
+        read_frames=source.read_favorite_sticker,
+    )
 
 
 def _build_sink(config: ChannelConfig) -> EventSink:
@@ -378,7 +428,7 @@ def main() -> int:
     sender = build_sender(config)
     source = _build_source(config)
     sink = _build_sink(config)
-    _load_sticker_catalog(config, sender, source)
+    sticker_refresher = _load_sticker_catalog(config, sender, source)
     voice_sender = _build_voice_sender(config, sender)
     LOGGER.info(
         "配置：instance=%s backend=%s platform=%s redis=%s",
@@ -443,6 +493,16 @@ def main() -> int:
             daemon=True,
         )
         outbound.start()
+    # 收藏夹增量刷新：她刚收藏的表情要能**立刻发**，不能等下次重启。
+    # 只读库、不驱动界面，所以放进后台线程；``stop`` 与出站消费共用，
+    # 退出时一起收。
+    if sticker_refresher is not None:
+        threading.Thread(
+            target=sticker_refresher.run_forever,
+            args=(outbound_stop,),
+            name="sticker-catalog-refresh",
+            daemon=True,
+        ).start()
 
     try:
         if os.environ.get("NEXUS_CHANNEL_ONCE", "") in {"1", "true", "yes"}:

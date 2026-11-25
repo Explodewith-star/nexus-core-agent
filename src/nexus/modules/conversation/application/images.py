@@ -105,6 +105,25 @@ def has_sticker_image(content: Mapping[str, Any]) -> bool:
     )
 
 
+def sticker_md5s(content: Mapping[str, Any]) -> tuple[str, ...]:
+    """这条消息里那些原生表情的**微信 md5**（通道在 ``ImagePart`` 上带的）。
+
+    ``is_sticker`` 只说"这是表情包"，md5 才能把它和她收藏夹里那张对上。
+    没有 md5 的表情只能看、不能回发，也不能收藏。
+    """
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ()
+    found: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") != "image":
+            continue
+        md5 = str(part.get("sticker_md5") or "").strip().lower()
+        if len(md5) == 32 and md5 not in found:
+            found.append(md5)
+    return tuple(found)
+
+
 def image_captions(content: Mapping[str, Any]) -> tuple[str, ...]:
     """通道给图片打的说明（例如"这是视频封面，只看到这一幕"）。
 

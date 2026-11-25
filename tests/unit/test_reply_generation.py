@@ -9,6 +9,7 @@ from nexus.modules.conversation.application.reply import (
     GenerateReplyCommand,
     ReplyGenerationConfig,
     ReplyGenerator,
+    _dedupe_families,
     output_token_budget,
 )
 from nexus.modules.conversation.domain.participation import (
@@ -16,6 +17,7 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationReason,
 )
 from nexus.modules.conversation.domain.sticker_policy import StickerRule, StickerUse, admits
+from nexus.modules.conversation.domain.sticker_shelf import StickerHit, StickerLabel
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.llm import (
@@ -69,6 +71,7 @@ def command(
     images: tuple[LlmImage, ...] = (),
     text: str | None = None,
     quoted: str = "",
+    mind: str = "",
 ) -> GenerateReplyCommand:
     return GenerateReplyCommand(
         conversation_id="c1",
@@ -92,6 +95,7 @@ def command(
         message_text=(text if text is not None else ("第一条\n第二条" if batch_size > 1 else None)),
         batch_size=batch_size,
         quoted=quoted,
+        mind=mind,
     )
 
 
@@ -734,7 +738,7 @@ async def test_everything_cooling_turns_the_sticker_slot_off() -> None:
 
 
 async def test_requested_prompt_demands_a_sticker_and_forbids_inventory_talk() -> None:
-    """点单轮次的提示词：必须配、只从可用的里挑、不许提自己有几个表情。"""
+    """点单轮次的提示词：必须配、只从可用的里挑、不许评价自己的表情库存。"""
     llm = FakeLlm(_sticker_reply(STICKER_MD5))
     generator_instance = gated_generator(llm)
 
@@ -742,7 +746,8 @@ async def test_requested_prompt_demands_a_sticker_and_forbids_inventory_talk() -
 
     prompt = llm.requests[0].messages[-1].content
     assert "必须配" in prompt
-    assert "不要提自己有几个表情" in prompt
+    assert "不要评价自己的表情" in prompt
+    assert "库存" in prompt
 
 
 async def test_sticker_prompt_tells_her_which_ones_she_just_used() -> None:
@@ -805,3 +810,234 @@ async def test_quote_instruction_is_only_offered_for_group_turns() -> None:
 
     assert '"quote"' in group_llm.requests[0].messages[-1].content
     assert '"quote"' not in direct_llm.requests[0].messages[-1].content
+
+
+class _FakeStickerUsage:
+    """只有跨会话记录（全局闸用），会话内记录走进程内缓存。"""
+
+    def __init__(self, global_uses: tuple[StickerUse, ...]) -> None:
+        self._global = global_uses
+
+    async def recent_sticker_uses(
+        self, *, conversation_id: str, since: datetime
+    ) -> tuple[StickerUse, ...]:
+        del conversation_id, since
+        return ()
+
+    async def recent_global_sticker_uses(self, *, since: datetime) -> tuple[StickerUse, ...]:
+        return tuple(item for item in self._global if item.at >= since)
+
+
+def _sticker_only_reply(md5: str) -> str:
+    return json.dumps({"should_send": True, "reply": "", "sticker": md5[:8], "reason": "direct"})
+
+
+async def test_sticker_only_reply_needs_no_text() -> None:
+    """只发表情不说话：真人最高频的动作之一，空正文不该把它判成空回复。"""
+    result = await gated_generator(FakeLlm(_sticker_only_reply(STICKER_MD5))).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.suppressed is False
+    assert result.value.text == ""
+    assert result.value.parts == ()
+    assert result.value.sticker == STICKER_MD5
+
+
+async def test_sticker_only_is_suppressed_when_the_pick_is_unusable() -> None:
+    """挑了个不在目录里的编号 + 没有正文：这一轮确实没话可说，走 no_reply。"""
+    result = await gated_generator(FakeLlm(_sticker_only_reply("deadbeef"))).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.suppressed is True
+    assert result.value.reason == "sticker_only_blocked"
+
+
+async def test_long_text_drops_the_sticker_not_the_reply() -> None:
+    """配表情的正文要短；真写长了只丢表情，正文照发（丢回复才是事故）。"""
+    long_reply = json.dumps(
+        {
+            "should_send": True,
+            "reply": "行行行我举手投降，你说的都对，我这就把话收回去还不行吗。",
+            "sticker": STICKER_MD5[:8],
+            "reason": "direct",
+        }
+    )
+
+    result = await gated_generator(FakeLlm(long_reply)).generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.sticker == ""
+    assert result.value.text.startswith("行行行我举手")
+
+
+async def test_same_sticker_is_capped_across_conversations() -> None:
+    """单会话闸看不出"她今天在四个群里各发了一遍同一张"。"""
+    usage = _FakeStickerUsage(
+        tuple(StickerUse(md5=STICKER_MD5, at=NOW - timedelta(minutes=30 * i)) for i in range(4))
+    )
+    generator_instance = ReplyGenerator(
+        FakeLlm(_sticker_reply(STICKER_MD5)),
+        FakeClock(),
+        ReplyGenerationConfig(
+            model="deepseek-flash",
+            sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"), ("1" * 32, "看戏")),
+            sticker_same_per_day=4,
+        ),
+        sticker_usage=usage,
+    )
+
+    result = await generator_instance.generate(command())
+
+    assert isinstance(result, Ok)
+    assert result.value.sticker == ""
+
+
+async def test_prompt_withholds_the_sticker_choice_when_the_gap_is_not_reached() -> None:
+    """提示词必须说真话：代码要求隔 3 条，就不能只写「上一条配过就别配」。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = gated_generator(llm, gap=3)
+
+    await generator_instance.generate(command())
+    await generator_instance.generate(command())
+
+    prompt = llm.requests[1].messages[-1].content
+    assert "sticker 必须填空字符串" in prompt
+
+
+class _FakeRetriever:
+    """给生成器用的检索替身：只返回固定候选，记录收到的查询。"""
+
+    def __init__(self, hits: tuple[StickerHit, ...]) -> None:
+        self._hits = hits
+        self.queries: list[str] = []
+
+    @property
+    def enabled(self) -> bool:
+        return True
+
+    async def index(self, *, tenant_id: str, items: object) -> int:
+        del tenant_id, items
+        return 0
+
+    async def search(self, **kwargs: object) -> tuple[StickerHit, ...]:
+        self.queries.append(str(kwargs.get("query")))
+        return self._hits
+
+
+def _hit(md5: str, scene: str, substitutes: tuple[str, ...]) -> StickerHit:
+    return StickerHit(
+        md5=md5,
+        labels=StickerLabel(substitutes=substitutes, scene=scene),
+        similarity=0.9,
+    )
+
+
+async def test_retrieval_candidates_replace_the_full_catalog_in_the_prompt() -> None:
+    """有候选就只给这几张：目录涨到几百张时 Prompt 不能跟着涨。"""
+    hits = (
+        _hit("a" * 32, "被指责但不想认真回应时", ("你骂我也没用", "反正我摆烂", "我就这样了")),
+        _hit("b" * 32, "真的很委屈想哭的时候", ("我不说了", "你开心就好", "算了")),
+    )
+    retriever = _FakeRetriever(hits)
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = ReplyGenerator(
+        llm,
+        FakeClock(),
+        ReplyGenerationConfig(
+            model="deepseek-flash",
+            sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"),),
+            sticker_retrieval_topk=8,
+        ),
+        sticker_retriever=retriever,
+    )
+
+    await generator_instance.generate(command(text="你是不是傻"))
+
+    prompt = llm.requests[0].messages[-1].content
+    assert "能替代：你骂我也没用" in prompt
+    assert "场景：被指责但不想认真回应时" in prompt
+    assert "sticker_intent" in prompt
+    assert retriever.queries, "检索必须被调用"
+
+
+async def test_retrieval_query_carries_her_own_state() -> None:
+    """只用对方的话检索会检索到"镜像情绪"（被骂→委屈）；拼上她的状态才会是她的反应。"""
+    retriever = _FakeRetriever(())
+    generator_instance = ReplyGenerator(
+        FakeLlm(_sticker_reply(STICKER_MD5)),
+        FakeClock(),
+        ReplyGenerationConfig(
+            model="deepseek-flash",
+            sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"),),
+            sticker_retrieval_topk=8,
+        ),
+        sticker_retriever=retriever,
+    )
+
+    await generator_instance.generate(command(text="你是不是傻", mind="此刻有点烦"))
+
+    assert "你是不是傻" in retriever.queries[0]
+    assert "此刻有点烦" in retriever.queries[0]
+
+
+async def test_empty_retrieval_falls_back_to_the_catalog_list() -> None:
+    """向量库还没索引过时不能变成"没有候选也没有清单"。"""
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = ReplyGenerator(
+        llm,
+        FakeClock(),
+        ReplyGenerationConfig(
+            model="deepseek-flash",
+            sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"),),
+            sticker_retrieval_topk=8,
+        ),
+        sticker_retriever=_FakeRetriever(()),
+    )
+
+    await generator_instance.generate(command())
+
+    prompt = llm.requests[0].messages[-1].content
+    assert "鲸鱼娘举问号" in prompt
+    assert "sticker_intent" not in prompt
+
+
+def test_dedupe_keeps_at_most_two_from_one_scene_family() -> None:
+    """一次给 5 张"被怼了还在嘴硬"，等于只有一个选项。"""
+    hits = [
+        _hit("a" * 32, "被指责但不想认真回应时", ("甲", "乙", "丙")),
+        _hit("b" * 32, "被指责但完全不打算回", ("甲", "乙", "丙")),
+        _hit("c" * 32, "被指责但懒得理你", ("甲", "乙", "丙")),
+        _hit("d" * 32, "真的很委屈想哭的时候", ("甲", "乙", "丙")),
+    ]
+
+    kept = _dedupe_families(hits, limit=8)
+
+    assert [hit.md5[0] for hit in kept] == ["a", "b", "d"]
+
+
+async def test_sticker_fallback_list_carries_the_on_image_text() -> None:
+    """降级清单也必须带"图上的字"。
+
+    2026-11-25 实测：检索报错退回清单时只剩"第一句替代语"，于是她给
+    「这围裙是按我做的？」配了一张图上写着「压力一只蓝色大肥鱼？」的表情，
+    对方读成"你在压我"。清单里少一个字段，观感就从"俏皮"变成"莫名其妙"。
+    """
+    label = StickerLabel(
+        substitutes=("啊？我吗", "别压力我", "我只是一条鱼"),
+        scene="被突然甩锅或分配任务时",
+        on_image_text="压力一只蓝色大肥鱼？",
+    )
+    llm = FakeLlm(_sticker_reply(STICKER_MD5))
+    generator_instance = ReplyGenerator(
+        llm,
+        FakeClock(),
+        ReplyGenerationConfig(model="deepseek-flash", sticker_catalog=((STICKER_MD5, "啊？我吗"),)),
+        labels_provider=lambda: {STICKER_MD5: label},
+    )
+
+    await generator_instance.generate(command())
+
+    prompt = llm.requests[0].messages[-1].content
+    assert "图上字：压力一只蓝色大肥鱼？" in prompt
+    assert "能替代：啊？我吗" in prompt
+    assert "表情上的字对方也会读" in prompt

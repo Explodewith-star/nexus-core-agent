@@ -95,6 +95,8 @@ class OutboundSender(Protocol):
 
     def quote_target(self, message_id: str) -> str: ...
 
+    def favorite_sticker(self, conversation_id: str, md5: str) -> SendResult: ...
+
 
 class DrySender:
     """只记录，不触碰微信。"""
@@ -126,6 +128,10 @@ class DrySender:
     def quote_target(self, message_id: str) -> str:
         # dry 模式读不到微信库，也就无法按文字定位；返回空串等于"不引用"。
         return ""
+
+    def favorite_sticker(self, conversation_id: str, md5: str) -> SendResult:
+        LOGGER.info("[dry] 收藏 %s 的表情 %s", conversation_id, md5[:8])
+        return SendResult(ok=True, detail="dry-run", dry_run=True)
 
 
 class UiaSender:
@@ -285,6 +291,23 @@ class UiaSender:
         with self._lock:
             return self._send_sticker(conversation_id, str(md5 or "").strip().lower())
 
+    def favorite_sticker(self, conversation_id: str, md5: str) -> SendResult:
+        """把**当前会话最新一条消息**（如果是表情）收进收藏夹。
+
+        成功判据只有一个：``kFavEmoticonOrderTable`` 里出现了这个 md5。
+        微信点完右键菜单不会有任何回调，**没出现就是没成功**，如实返回失败。
+
+        不做重试：重试等于再右键一次，菜单可能叠在一起，而"这张没收进去"
+        远好于"反复操作界面"。
+
+        定位方式的取舍：微信没有"按 md5 找到某条表情气泡"的入口，所以右键的是
+        **当前会话最新一行**——她刚收到这张图，它就在那儿。如果最新一行不是表情，
+        菜单里没有「添加到表情」，或者回读对不上，两条路径都只是失败，
+        不会误收别的图。
+        """
+        with self._lock:
+            return self._favorite_sticker(conversation_id, str(md5 or "").strip().lower())
+
     def send_quote(self, conversation_id: str, text: str, target_text: str) -> SendResult:
         with self._lock:
             return self._send_quote(
@@ -341,6 +364,100 @@ class UiaSender:
 
     def restore_foreground(self) -> None:
         self._restore_foreground()
+
+    def _favorite_sticker(self, chat_id: str, md5: str) -> SendResult:
+        """右键当前会话最新一条消息 →「添加到表情」→ **回读收藏表**确认。
+
+        三道闸，缺一不可：
+
+        1. ``sticker_favorite_enabled``：默认关。收藏是**永久性账号改动**
+           （收藏夹只增不减），默认方向必须是"判断了但没动"。
+        2. ``sticker_dry_run``：dry 只做定位与菜单判断，不点「添加到表情」。
+        3. **回读**：点完立刻查 ``kFavEmoticonOrderTable``，没出现这个 md5 就是失败。
+
+        dry 一律不碰右键菜单：菜单一旦打开就要有人关它，而现在没有安全的关闭
+        方式（全局 Esc 会打到前台窗口，2026-11-09 关掉过用户的微信主窗口）。
+        """
+        from nexus_channel_wechat.stickers import favorite_md5s
+
+        if not self._config.sticker_favorite_enabled:
+            return SendResult(ok=False, detail="sticker_favorite_disabled", declined=True)
+        if not md5:
+            return SendResult(ok=False, detail="sticker_md5_missing", declined=True)
+        if self._gui is None or self._db is None:
+            return SendResult(ok=False, detail="发送后端未就绪", declined=True)
+        if md5 in set(favorite_md5s(self._db)):
+            # 已经在收藏夹里：什么也不做，也算成功（幂等）。
+            return SendResult(ok=True, detail="already_favorited")
+        if self._config.sticker_dry_run:
+            LOGGER.warning(
+                "表情收藏 dry-run：不触碰微信界面（本会收藏 md5=%s）。"
+                "真收请把 NEXUS_CHANNEL_STICKER_DRY_RUN 设为 false",
+                md5[:8],
+            )
+            return SendResult(ok=False, detail="dry_run_offline", declined=True)
+
+        if self._config.skip_when_fullscreen:
+            safe, why = is_send_safe(skip_fullscreen=True)
+            if not safe:
+                return SendResult(ok=False, detail=why, skipped=True)
+
+        display = self._resolve_display_name(chat_id)
+        if not display:
+            return SendResult(ok=False, detail="无法解析会话显示名", retryable=True)
+        if self._config.verify_target_chat:
+            ok_target, detail = self._ensure_target_chat(display)
+            if not ok_target:
+                return SendResult(ok=False, detail=f"目标会话校验失败：{detail}", retryable=True)
+
+        vendor = self._wechatauto
+        if vendor is None:
+            return SendResult(ok=False, detail="vendor 未就绪", declined=True)
+        # **UIA 驱动不在 GUI 对象上**：``WeChatGUI`` 只持有 ``self._uia``，真正入口是
+        # ``_get_uia()``（惰性创建 + 自愈）。2026-11-25 首次真机验证把方法调在 GUI 上，
+        # ``hasattr`` 判假 → 直接返回 ``no-message``，日志看起来像"右键不到消息"，
+        # 与真实原因（调错对象）完全对不上。
+        uia = None
+        getter = getattr(self._gui, "_get_uia", None)
+        if callable(getter):
+            try:
+                uia = getter()
+            except Exception as exc:
+                LOGGER.warning("表情收藏：UIA 引擎不可用 %s", type(exc).__name__)
+        if uia is None:
+            return SendResult(ok=False, detail="uia_not_ready", declined=True)
+        try:
+            point = uia._right_click_latest_row(display)
+        except Exception as exc:
+            LOGGER.warning("表情收藏：右键最新一行失败 %s", type(exc).__name__)
+            point = None
+        if point is None:
+            return SendResult(ok=False, detail="no-message：右键不到最新一条消息", declined=True)
+        try:
+            item = uia._uia_find_menu_item("添加到表情")
+        except Exception as exc:
+            LOGGER.warning("表情收藏：找菜单项失败 %s", type(exc).__name__)
+            item = None
+        if item is None:
+            # 最新一条不是表情（菜单里没有这一项）。**不猜**、不换一条再试。
+            return SendResult(ok=False, detail="no-favorite-item：最新一条不是表情", declined=True)
+        try:
+            rect = item.BoundingRectangle
+            uia._click_at(int((rect.left + rect.right) // 2), int((rect.top + rect.bottom) // 2))
+        except Exception as exc:
+            LOGGER.warning("表情收藏：点击菜单项失败 %s", type(exc).__name__)
+            return SendResult(ok=False, detail="favorite_click_failed", declined=True)
+
+        # 回读是**唯一**的成功判据。收藏表是微信自己的事实来源。
+        try:
+            landed = md5 in set(favorite_md5s(self._db))
+        except Exception:
+            landed = False
+        if not landed:
+            LOGGER.warning("表情收藏：回读未命中 md5=%s（当作失败，不重试）", md5[:8])
+            return SendResult(ok=False, detail="favorite_not_landed", declined=True)
+        LOGGER.info("表情收藏成功 md5=%s", md5[:8])
+        return SendResult(ok=True, detail="favorited")
 
     def _send_sticker(self, chat_id: str, md5: str) -> SendResult:
         """从表情面板点一张收藏表情。

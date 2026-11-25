@@ -21,6 +21,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    Numeric,
     PrimaryKeyConstraint,
     Text,
     UniqueConstraint,
@@ -599,6 +600,67 @@ class PersonSummaryRow(Base):
         Index("ix_person_summaries_recent", "tenant_id", "channel_instance_id", "last_seen_at"),
         CheckConstraint("message_count > 0", name="ck_person_summary_count"),
         CheckConstraint("last_seen_at >= first_seen_at", name="ck_person_summary_clock"),
+    )
+
+
+class AgentStickerRow(Base):
+    """她的表情架：**她见过或收藏过的每一张表情**，以及"为什么收它"。
+
+    这张表要回答三类问题，缺一列都答不出来：
+
+    1. **她能不能发这张** —— ``state``（只有 ``favorited`` 才进候选目录）。
+    2. **为什么收的、什么时候收的** —— ``reason_code`` + ``score_parts`` +
+       ``source_message_id``。三列一起才叫可追溯；只记一个分数，
+       三个月后回看就是黑箱。
+    3. **收进来有没有用** —— ``use_count`` / ``last_used_at``（从 ``outbox``
+       回填的 relevance feedback）。一直没用过的图要能衰减掉。
+
+    ``cool_until`` 是**自发的收藏**才有的冷静期：刚收完立刻甩出去是最强的机器
+    指纹；但管理员明确要求"收藏这张并发出来"时它是 ``NULL``（立即可以用）。
+
+    与 ``sticker_labels.json`` 的关系：那份文件是**离线打标的产物**，这里存的是
+    **打标结果 + 她的决策**。文件丢了可以重打，决策丢了就不可重建。
+    """
+
+    __tablename__ = "agent_stickers"
+
+    md5: Mapped[str] = mapped_column(Text, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_instance_id: Mapped[str] = mapped_column(Text, nullable=False)
+    #: 打标结果（substitutes / emotion / vad / scene / on_image_text …），见打标规范。
+    labels: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: ``panel`` 收藏夹本来就有 / ``received`` 别人发的 / ``admin_order`` 管理员要求的
+    source_kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'panel'"))
+    #: ``shadow`` 只观察 / ``pending`` 想收 / ``favorited`` 已在面板 / ``disabled`` 停用
+    state: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'shadow'"))
+    score: Mapped[float] = mapped_column(Numeric(4, 3), nullable=False, server_default=text("0"))
+    #: 四维明细 ``{reaction, taste, novelty, social}``：调阈值前先看它是哪一维在给分。
+    score_parts: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: 闭集：``admin_request`` / ``user_praise`` / ``reaction_high`` / ``taste_match`` / ``manual``
+    reason_code: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'manual'"))
+    source_message_id: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    source_identity_id: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    favorited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cool_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    use_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    disabled_reason: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('shadow', 'pending', 'favorited', 'disabled')", name="ck_agent_sticker_state"
+        ),
+        CheckConstraint(
+            "source_kind IN ('panel', 'received', 'admin_order')",
+            name="ck_agent_sticker_source",
+        ),
+        CheckConstraint("score >= 0 AND score <= 1", name="ck_agent_sticker_score"),
+        Index("ix_agent_stickers_state", "tenant_id", "channel_instance_id", "state"),
     )
 
 

@@ -194,8 +194,12 @@ def build_response(
         parts: tuple[str, ...] = (negotiation.text,)
     elif draft.parts:
         parts = draft.parts
-    else:
+    elif draft.text.strip():
         parts = (draft.text,)
+    else:
+        # **只发表情**：正文为空时不要塞一个空 text part —— 通道侧虽然会过滤掉，
+        # 但空段在审计里会被算成"发了一条空消息"。
+        parts = ()
     payload["content_parts"] = [{"type": "text", "text": item} for item in parts]
     if draft.sticker:
         # 表情用 ``image`` 段 + ``sticker:<md5>`` 的 media_ref 表达：

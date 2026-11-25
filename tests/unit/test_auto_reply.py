@@ -4281,3 +4281,42 @@ async def test_cross_session_recall_is_disabled_in_groups() -> None:
     ).run_once()
 
     assert not recall.across_calls
+
+
+def test_select_turn_merges_same_sender_burst_even_when_not_directed() -> None:
+    """群聊里同一个人的连发必须并成一批，哪怕没点她。
+
+    2026-11-25 实测鱼群「你看 / 露馅了 / [图]」三条 10 秒内的消息被拆成三轮：
+    ``supplement`` 当时要求"批首必须 directed"，于是群里的同人连发永不合并。
+    后果是纯图消息单独成轮，被判 ``no_signal`` 或单独去回一轮。
+    """
+    rows = [
+        replace(burst("你看")[0], occurred_at=NOW),
+        replace(burst("露馅了")[0], message_id="conv-1:2", occurred_at=NOW + timedelta(seconds=4)),
+        replace(
+            pending(
+                message_id="conv-1:3",
+                content={"parts": [{"type": "image", "media_ref": "image:x"}], "mentions": []},
+            ),
+            occurred_at=NOW + timedelta(seconds=10),
+        ),
+    ]
+
+    turn = select_turn(rows, head=rows[0], agent_id=AGENT, max_messages=5, quiet_seconds=6.0)
+
+    assert [item.message_id for item in turn.items] == ["conv-1:1", "conv-1:2", "conv-1:3"]
+
+
+def test_select_turn_still_stops_when_the_speaker_changes() -> None:
+    """合并的是"一个人连发"，不是"一个群在说话"：换人立刻截断。"""
+    rows = [
+        replace(burst("你看")[0], occurred_at=NOW),
+        replace(
+            pending(message_id="conv-1:2", sender_channel_user_id="u2"),
+            occurred_at=NOW + timedelta(seconds=3),
+        ),
+    ]
+
+    turn = select_turn(rows, head=rows[0], agent_id=AGENT, max_messages=5, quiet_seconds=6.0)
+
+    assert [item.message_id for item in turn.items] == ["conv-1:1"]

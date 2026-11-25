@@ -182,6 +182,29 @@ def blocked_ids(
     )
 
 
+def admits_globally(
+    uses: list[StickerUse] | tuple[StickerUse, ...],
+    *,
+    md5: str,
+    now: datetime,
+    per_day: int,
+) -> bool:
+    """**跨会话**的同一张上限（``per_day`` 次 / 24 小时）。
+
+    为什么单会话的「1 小时 2 次」不够：那个闸只看**这一个会话**。
+    她对 A 群发一张、对 B 群发一张、对私聊发一张，三处都合规，而对方在
+    「同一天里看到她三次发同一张」——2026-11-25 实测：同一张在 4 个会话里
+    累计 72 次，占全部表情的 46%，单会话视角完全看不出问题。
+
+    ``per_day <= 0`` 表示不限（回滚开关）。
+    """
+    if per_day <= 0:
+        return True
+    day_ago = now - timedelta(hours=24)
+    recent = [use.at for use in uses if use.md5 == md5 and day_ago <= use.at <= now]
+    return len(recent) < per_day
+
+
 def least_recently_used(
     catalog: tuple[str, ...],
     uses: list[StickerUse] | tuple[StickerUse, ...],

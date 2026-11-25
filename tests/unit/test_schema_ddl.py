@@ -44,6 +44,8 @@ EXPECTED_TABLES = {
     "person_encounters",
     # 按人聚合的投影（熟人册读它）。可重建，见 rebuild_person_summaries.py。
     "person_summaries",
+    # 她的表情架：见过什么、收过什么、为什么收（V2.0）。
+    "agent_stickers",
     # conversation · 人物称呼（G4）
     "person_aliases",
     # conversation · 授知与分寸（D1/D2）

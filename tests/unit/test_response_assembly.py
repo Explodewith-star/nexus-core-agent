@@ -420,3 +420,29 @@ def test_reply_without_a_sticker_has_only_text_parts() -> None:
 
     assert response.content_parts is not None
     assert [part.root.type for part in response.content_parts] == ["text"]
+
+
+def test_sticker_only_reply_emits_no_empty_text_part() -> None:
+    """只发表情时不能塞一个空 text 段：通道会过滤，但审计里就成了"发了一条空消息"。"""
+    md5 = "66047f74cb583db50429ab876947eeaf"
+    outcome = sendable_outcome()
+    outcome = ReplyOutcome(
+        decision=outcome.decision,
+        draft=ReplyDraft(
+            text="",
+            model="deepseek-flash",
+            usage=USAGE,
+            latency_ms=42,
+            sticker=md5,
+        ),
+        policy=outcome.policy,
+        claims=(),
+    )
+
+    response = build_response(outcome=outcome, context=context(), usage=USAGE, latency_ms=42)
+
+    assert response.content_parts is not None
+    assert [part.root.type for part in response.content_parts] == ["image"]
+    sticker_part = response.content_parts[0].root
+    assert isinstance(sticker_part, OutboundPart2)
+    assert sticker_part.media_ref == f"sticker:{md5}"

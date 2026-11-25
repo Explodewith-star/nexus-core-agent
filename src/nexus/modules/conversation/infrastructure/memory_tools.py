@@ -70,6 +70,34 @@ def _failure(tool: str, reason: str) -> str:
     return _wrap({"tool": tool, "error": reason, "found": False})
 
 
+def _sticker_row(record: Any) -> dict[str, Any]:
+    """把架子上一行变成给模型看的一小段事实。
+
+    ``reason_code`` 同时给出机器码与一句人话：模型要用后者组织回答，
+    前者留着可追溯（"她说的是不是真的"要能对回这一列）。
+    """
+    return {
+        "found": True,
+        "md5": record.md5,
+        "liked_reason": _REASON_TEXT.get(getattr(record.reason_code, "value", ""), ""),
+        "reason_code": getattr(record.reason_code, "value", ""),
+        "score": round(float(record.score or 0.0), 2),
+        "state": getattr(record.state, "value", ""),
+        "used_times": int(record.use_count or 0),
+        "cool_until": record.cool_until.isoformat() if record.cool_until else "",
+        "substitutes": list(record.labels.substitutes) if record.labels else [],
+    }
+
+
+_REASON_TEXT = {
+    "admin_request": "你当时特意让我收下的",
+    "user_praise": "别人夸这张好看，我就收下了",
+    "reaction_high": "我看到它的时候挺喜欢的",
+    "taste_match": "这张正好是我喜欢的那类",
+    "manual": "我自己想留着用的",
+}
+
+
 class SqlMemoryToolRunner:
     """6 个只读记忆查询工具的实现。"""
 
@@ -84,6 +112,7 @@ class SqlMemoryToolRunner:
         commitments: Any = None,
         agent_id: str = "",
         directory: PersonDirectory | None = None,
+        stickers: Any = None,
     ) -> None:
         self._encounters = encounters
         self._aliases = aliases
@@ -91,6 +120,8 @@ class SqlMemoryToolRunner:
         self._memory = memory
         self._recall = recall
         self._commitments = commitments
+        #: 表情架（V2.0）。``None`` = 不提供 sticker_history 工具。
+        self._stickers = stickers
         self._agent_id = agent_id
         # 「这个人是谁」的唯一入口。没注入时按同一实现就地拼一个——
         # 只有一份解析逻辑，两种供给方式（生产注入 / 测试用零件）。
@@ -285,6 +316,41 @@ class SqlMemoryToolRunner:
         return _wrap({"found": bool(items), "count": len(items), "items": items})
 
     # ── 共用 ─────────────────────────────────────────────────────────────
+    async def _sticker_history(self, ctx: ToolContext, args: dict[str, Any]) -> str:
+        """她自己的表情是从哪来的、什么时候收的、用过几次。
+
+        **必须查库而不是凭印象**：她对"这张是什么时候收的"没有任何记忆，
+        而这件事恰好全在 ``agent_stickers`` 里（``favorited_at`` + ``reason_code``
+        + ``score_parts``）。让她编一个时间，是这个功能最容易出的错。
+        """
+        if self._stickers is None:
+            return _failure("sticker_history", "disabled")
+        wanted = str(args.get("md5") or "").strip().lower()
+        if wanted:
+            record = await self._stickers.get(md5=wanted)
+            if record is None and len(wanted) >= 8:
+                # 模型常只给前 8 位：在最近收藏里按前缀找一张，找不到就如实说没有。
+                for candidate in await self._stickers.favorited(
+                    tenant_id=ctx.tenant_id,
+                    channel_instance_id=ctx.channel_instance_id,
+                    limit=200,
+                ):
+                    if candidate.md5.startswith(wanted):
+                        record = candidate
+                        break
+            if record is None:
+                return json.dumps({"found": False}, ensure_ascii=False)
+            return json.dumps(_sticker_row(record), ensure_ascii=False)
+        rows = await self._stickers.favorited(
+            tenant_id=ctx.tenant_id,
+            channel_instance_id=ctx.channel_instance_id,
+            limit=10,
+        )
+        return json.dumps(
+            {"found": bool(rows), "items": [_sticker_row(item) for item in rows]},
+            ensure_ascii=False,
+        )
+
     async def _facts_for(self, ctx: ToolContext, channel_user_id: str) -> list[dict[str, Any]]:
         if self._memory is None:
             return []

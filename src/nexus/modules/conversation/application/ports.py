@@ -26,6 +26,14 @@ from nexus.modules.conversation.domain.mind import (
 from nexus.modules.conversation.domain.preference import LearnedPreference
 from nexus.modules.conversation.domain.send_quota import SendRecord
 from nexus.modules.conversation.domain.sticker_policy import StickerUse
+from nexus.modules.conversation.domain.sticker_shelf import (
+    FavoriteReason,
+    StickerHit,
+    StickerLabel,
+    StickerRecord,
+    StickerSource,
+    StickerState,
+)
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.shared.application.uow import UnitOfWork
@@ -265,6 +273,114 @@ class StickerUsageQuery(Protocol):
     async def recent_sticker_uses(
         self, *, conversation_id: str, since: datetime
     ) -> Sequence[StickerUse]: ...
+
+    async def recent_global_sticker_uses(self, *, since: datetime) -> Sequence[StickerUse]:
+        """**跨会话**的最近使用记录（不带会话收窄）。
+
+        单会话视角看不出"她今天在四个群里各发了一遍同一张"——2026-11-25 实测
+        同一张累计 72 次（占全部表情 46%），每一处单独看都合规。
+        """
+        ...
+
+
+class StickerShelfQuery(Protocol):
+    """读表情架：这张是哪一刻收的、为什么收、现在能不能用。"""
+
+    async def get(self, *, md5: str) -> StickerRecord | None: ...
+
+    async def favorited(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        limit: int = 200,
+    ) -> Sequence[StickerRecord]: ...
+
+    async def record_use(self, *, md5: str, at: datetime) -> None:
+        """记一次真实使用（relevance feedback：收进来却从没用过的图要能衰减）。"""
+        ...
+
+    async def count_favorited_since(
+        self, *, tenant_id: str, channel_instance_id: str, since: datetime
+    ) -> int:
+        """今天已经收了几张（额度在**真正写进面板**那一侧计数）。"""
+        ...
+
+
+class StickerShelfWriter(Protocol):
+    """写表情架。**唯一写入口**——别处不要直接改这张表。"""
+
+    async def upsert_seen(
+        self,
+        *,
+        md5: str,
+        tenant_id: str,
+        channel_instance_id: str,
+        labels: StickerLabel | None,
+        source_kind: StickerSource,
+        source_message_id: str = "",
+        source_identity_id: str = "",
+        seen_at: datetime,
+        state: StickerState | None = None,
+    ) -> StickerRecord:
+        """ "我又见到这张了"：新图插入，老图只更新标签/末次见到。"""
+        ...
+
+    async def decide(
+        self,
+        *,
+        md5: str,
+        score: float,
+        score_parts: Mapping[str, float],
+        reason_code: FavoriteReason,
+        decided_at: datetime,
+        state: StickerState,
+        cool_until: datetime | None = None,
+    ) -> None:
+        """落评分与理由。``state`` 由调用方给（影子模式下是 ``shadow``）。"""
+        ...
+
+    async def mark_favorited(self, *, md5: str, at: datetime) -> None:
+        """面板回读成功之后才调用——**这是"能不能发"的唯一开关**。"""
+        ...
+
+    async def disable(self, *, md5: str, reason: str, at: datetime) -> None: ...
+
+
+class StickerInboundQuery(Protocol):
+    """这条入站消息里带了哪些**原生表情**的微信 md5。
+
+    收藏决策发生在"回复生成之后"（reaction 只有那时才有），而
+    ``ProduceResponseCommand.message`` 只承载标识、不带正文，所以要从
+    ``messages.content`` 现查一行——它是唯一事实来源，且只查一行。
+    """
+
+    async def stickers_in(self, message_id: str) -> tuple[str, ...]: ...
+
+
+class StickerRetriever(Protocol):
+    """向量检索 + 索引。没有 embedding 能力时整体降级为空（调用方退回标签清单）。"""
+
+    @property
+    def enabled(self) -> bool: ...
+
+    async def index(self, *, tenant_id: str, items: Mapping[str, StickerLabel]) -> int:
+        """把"还没索引过"的标签写进向量库；已索引的不再花钱嵌一次。"""
+        ...
+
+    async def search(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        query: str,
+        limit: int,
+        exclude: Sequence[str] = (),
+        now: datetime | None = None,
+        exploration_hours: int = 72,
+    ) -> Sequence[StickerHit]:
+        """按"想说的那句话"取候选；只返回 ``favorited`` 且过了冷静期的。"""
+        ...
 
 
 class NamedPeopleQuery(Protocol):

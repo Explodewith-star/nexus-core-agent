@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import struct
 from collections.abc import Callable
@@ -25,6 +26,32 @@ _QUOTED_MEDIA_TYPES = APPMSG_TYPES
 #: 引用内容里"本机能读到素材"的类型：表情按 md5、图片按 svrid。
 _QUOTED_MEDIA_KINDS = frozenset({"表情", "图片"})
 _UPLOAD_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, struct.error, httpx.HTTPError)
+
+#: 原生表情消息的正文是 ``<msg><emoji md5="…"/></msg>``，md5 就在里面。
+#: 用正则而不是 XML 解析：正文偶尔带残留转义，正则对它是幂等的。
+_EMOJI_MD5 = re.compile(r"""<emoji\b[^>]*\bmd5\s*=\s*["']([0-9a-fA-F]{32})["']""")
+#: 没有 md5 属性时退一步认 ``cdnurl``/属性顺序不同的写法：抓任何 32 位十六进制。
+_SOLE_MD5 = re.compile(r"\b([0-9a-f]{32})\b")
+_MD5 = re.compile(r"[0-9a-f]{32}")
+
+
+def _sticker_md5(content: str) -> str:
+    """从表情消息的正文里取微信自己的 md5（取不到返回空串）。
+
+    **为什么非要它**：入站表情上传成 ``image:<hash>`` 之后，"她看到过这张图"
+    与"她能不能回发/收藏这张"就分家了——后者必须知道微信侧的 md5。
+    只带 hash 的后果是：她见过一张好笑的图，却永远无法在以图还图时用上它。
+    """
+    if not content:
+        return ""
+    match = _EMOJI_MD5.search(content)
+    if match is not None:
+        return match.group(1).lower()
+    if "<emoji" not in content.lower():
+        return ""
+    sole = _SOLE_MD5.findall(content.lower())
+    return sole[0] if len(sole) == 1 else ""
+
 
 #: 视频只看到封面一帧，必须说清楚，否则模型会把封面当成整段视频的内容。
 _VIDEO_CAPTION = "这是一段视频的封面（只看得到这一幕，不是全部画面）"
@@ -159,6 +186,11 @@ class ImageEventMapper:
                     **part,
                     "caption": f"这是对方刚刚引用的一条{kind}，不是新发的消息；对方问的是它。",
                     "is_sticker": kind == "表情",
+                    **(
+                        {"sticker_md5": raw.quoted_md5}
+                        if kind == "表情" and _MD5.fullmatch(raw.quoted_md5 or "")
+                        else {}
+                    ),
                 }
             )
         if parts:
@@ -282,6 +314,12 @@ class ImageEventMapper:
                     continue
                 if is_sticker:
                     part = {**part, "is_sticker": True}
+                    md5 = _sticker_md5(raw.raw_content)
+                    if md5:
+                        # 只带 hash 不够：她"看到过"这张图与"能不能回发/收藏"是两件事，
+                        # 后者必须知道微信自己的 md5。<emoji> 的 XML 就在正文里，
+                        # 不需要为了这一个字段去查本地库。
+                        part["sticker_md5"] = md5
                 elif is_video:
                     part = {**part, "caption": _VIDEO_CAPTION}
                 parts.append(part)

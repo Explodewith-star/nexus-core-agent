@@ -47,8 +47,15 @@ class ChannelConfig:
     #: 表情 dry-run：面板照开、匹配照样算，但**不点**。默认 True，
     #: 让人先在日志里看到"本会点哪一格、置信度多少"，确认后再关掉。
     sticker_dry_run: bool = True
-    #: 收藏表情的语义标签缓存（md5 -> 描述）。没有它模型不知道该发哪个。
+    #: 收藏表情的语义标签缓存（md5 -> 结构化标签）。没有它模型不知道该发哪个。
     sticker_catalog_file: str = ""
+    #: 允许她**自己收藏**别人发的表情（右键 → 添加到表情）。
+    #: 默认关：收藏是永久性账号改动（收藏夹只增不减），而这条路径要驱动界面点击。
+    #: 打开前必须先跑 scripts/probe_sticker_favorite.py 单条验证回读。
+    sticker_favorite_enabled: bool = False
+    #: 启动时给"新收藏、还没标签"的表情自动补标（写回同一个文件）。
+    #: 关掉就回到"人工跑 scripts/describe_stickers.py + 重启"的老路。
+    sticker_autolabel: bool = True
 
     self_wxid: str = ""
     whitelist: tuple[str, ...] = field(default_factory=tuple)
@@ -193,6 +200,7 @@ class ChannelConfig:
             in {"1", "true", "yes"},
             sticker_dry_run=get("STICKER_DRY_RUN", "true").lower() in {"1", "true", "yes"},
             sticker_catalog_file=get("STICKER_CATALOG_FILE").strip(),
+            sticker_autolabel=get("STICKER_AUTOLABEL", "true").lower() in {"1", "true", "yes"},
             self_wxid=get("SELF_WXID"),
             whitelist=whitelist,
             owner_channel_user_id=source.get("NEXUS_OWNER_CHANNEL_USER_ID", "").strip(),

@@ -14,7 +14,7 @@ from sqlalchemy import func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
+from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS, sticker_md5s
 from nexus.modules.conversation.application.ports import (
     HistoryCursor,
     HistoryMessage,
@@ -247,15 +247,29 @@ class SqlStickerUsageQuery:
         )
         async with self._session_factory() as session:
             rows = (await session.execute(stmt)).all()
+        return _sticker_uses(rows)
 
-        uses: list[StickerUse] = []
-        for created_at, payload in rows:
-            parts = (payload or {}).get("content_parts") or ()
-            for part in parts:
-                ref = part.get("media_ref") if isinstance(part, Mapping) else None
-                if isinstance(ref, str) and ref.startswith("sticker:"):
-                    uses.append(StickerUse(md5=ref.removeprefix("sticker:"), at=created_at))
-        return uses
+    async def recent_global_sticker_uses(self, *, since: datetime) -> Sequence[StickerUse]:
+        stmt = (
+            select(OutboxRow.created_at, OutboxRow.payload)
+            .where(OutboxRow.event_type == "response.ready")
+            .where(OutboxRow.created_at >= since)
+            .order_by(OutboxRow.created_at)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return _sticker_uses(rows)
+
+
+def _sticker_uses(rows: Sequence[Any]) -> tuple[StickerUse, ...]:
+    uses: list[StickerUse] = []
+    for created_at, payload in rows:
+        parts = (payload or {}).get("content_parts") or ()
+        for part in parts:
+            ref = part.get("media_ref") if isinstance(part, Mapping) else None
+            if isinstance(ref, str) and ref.startswith("sticker:"):
+                uses.append(StickerUse(md5=ref.removeprefix("sticker:"), at=created_at))
+    return tuple(uses)
 
 
 class SqlConversationHistoryQuery:
@@ -1641,3 +1655,18 @@ class SqlPreferenceRepository:
             elif idle_days >= half_life_days:
                 row.strength = max(0.05, row.strength * 0.5)
         return archived
+
+
+class SqlStickerInboundQuery:
+    """读一条入站消息里的原生表情 md5（``messages.content`` 是唯一事实来源）。"""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def stickers_in(self, message_id: str) -> tuple[str, ...]:
+        stmt = select(MessageRow.content).where(MessageRow.message_id == message_id)
+        async with self._session_factory() as session:
+            content = await session.scalar(stmt)
+        if not isinstance(content, Mapping):
+            return ()
+        return sticker_md5s(content)

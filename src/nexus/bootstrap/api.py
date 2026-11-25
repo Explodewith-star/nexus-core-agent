@@ -37,12 +37,13 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from nexus import __version__
-from nexus.bootstrap.container import Container, build_container
+from nexus.bootstrap.container import Container, build_container, load_sticker_labels
 from nexus.bootstrap.media import build_media_router
 from nexus.bootstrap.observability import ObservabilityService
 from nexus.bootstrap.observability import build_router as build_observability_router
 from nexus.modules.access.interface.http import AccessApi
 from nexus.modules.access.interface.http import build_router as build_access_router
+from nexus.modules.conversation.application.sticker_sync import sync_panel_stickers
 from nexus.modules.conversation.interface.http import InternalApi, build_router
 from nexus.modules.knowledge.interface.http import ForgetApi
 from nexus.modules.knowledge.interface.http import build_router as build_forget_router
@@ -99,6 +100,38 @@ def create_app(
                 tenant_id=app_container.settings.channel_tenant_id,
                 channel_instance_id=app_container.settings.channel_instance_id,
             )
+
+        # 表情架同步：检索是 ``embeddings JOIN agent_stickers``，架子上没有行
+        # 时候选恒为空、每一轮都静默退回"全目录清单"。所以必须在这里显式做一次，
+        # 并在日志里留下条数——否则"V2 装了但没生效"是查不出来的。
+        if app_container.sticker_shelf is not None:
+            try:
+                labels = load_sticker_labels(app_container.settings.sticker_catalog_file)
+                synced = await sync_panel_stickers(
+                    writer=app_container.sticker_shelf,
+                    retriever=app_container.sticker_shelf,
+                    labels=labels,
+                    tenant_id=app_container.settings.channel_tenant_id,
+                    channel_instance_id=app_container.settings.channel_instance_id,
+                    now=app_container.clock.now(),
+                )
+                log.info("app.sticker_shelf_synced", count=synced)
+            except Exception as exc:  # 增强项：同步失败不该拦住服务启动
+                log.warning("app.sticker_shelf_sync_failed", error_type=type(exc).__name__)
+
+        # 标签文件变了就重新同步表情架（不用重启）。没它的话"通道补完标 → 平台仍
+        # 看不到"要等到下次重启，等于把自动化又变成了手动。
+        if app_container.sticker_sync is not None:
+            tasks.append(
+                asyncio.create_task(
+                    app_container.sticker_sync.run_forever(
+                        interval_seconds=60.0,
+                        stop=stop,
+                    ),
+                    name="sticker-shelf-sync",
+                )
+            )
+            log.info("app.sticker_sync_started")
 
         if enable_relay:
             tasks.append(

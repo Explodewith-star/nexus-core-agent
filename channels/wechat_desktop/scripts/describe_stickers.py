@@ -1,24 +1,32 @@
-"""给收藏表情生成语义标签（一次性，结果缓存成 JSON）。
+"""给收藏表情生成结构化标签（一次性/全量重跑，结果缓存成 JSON）。
 
-模型要"挑一个表情"，前提是它知道每个表情长什么样。表情没有名字，
-`kNonStoreEmoticonTable.caption` 实测全是空串，`kStoreEmoticonCaptionsTable`
-只覆盖商店贴纸包（她的 10 个收藏一个都没命中），所以只能看一眼再起名。
-
-产物是本机私有数据（从用户自己的收藏推导），写到 `.state/`，不进仓库。
+日常不需要手动跑：通道启动时会自动给"没有标签的新表情"补标
+（``sticker_labeling.label_missing_in_background``）。这个脚本是给
+「全量重打」「修某几张」「换模型重打」用的。
 
 用法（在 `channels/wechat_desktop` 下）::
 
+    # 只补没标签的（与通道启动时同一条路径）
     uv run python scripts/describe_stickers.py --out ../../.state/sticker_labels.json
+
+    # 全部重打（换模型/改 prompt 之后）
+    uv run python scripts/describe_stickers.py --out ../../.state/sticker_labels.json --force
+
+    # 只重打某几张（md5 前缀，逗号分隔）
+    uv run python scripts/describe_stickers.py --out ../../.state/sticker_labels.json \
+        --only 34bf3a4f
+
+标签口径见《图片标签识别与发送V2.0升级》§6：一张表情描述成
+「它能替代哪几句人话 + 场景 + 图上文字 + 情绪/VAD」，多帧拼图一起送进去。
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
-import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -27,18 +35,17 @@ if __package__ in {None, ""}:
 
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.media_keys import KeyScope, MediaKeyStore
-from nexus_channel_wechat.media_setup import running_client_identity
+from nexus_channel_wechat.media_setup import initialize_current_client, running_client_identity
 from nexus_channel_wechat.source import load_wechatauto
+from nexus_channel_wechat.sticker_labeling import (
+    describe,
+    load_labels,
+    merge_labels,
+    needs_label,
+)
 from nexus_channel_wechat.stickers import build_catalog
 
 REPO = Path(__file__).resolve().parents[3]
-_PROMPT = (
-    "这是一个微信表情包。用 2 到 6 个汉字描述它表达的情绪或动作，"
-    "例如「看戏」「无语」「举着问号」「鼓掌」。只输出这几个字，不要标点、不要解释。"
-)
-#: 这个模型是**推理型**：预算给小了会全部花在 thinking 里，``content`` 留空。
-#: 实测 ``max_tokens=64`` 时 finish_reason=length、content=""，只剩 reasoning。
-_MAX_TOKENS = 900
 
 
 def load_env() -> None:
@@ -53,41 +60,31 @@ def load_env() -> None:
         os.environ.setdefault(key.strip(), value.strip())
 
 
-def describe(client: httpx.Client, api_key: str, model: str, png: bytes) -> str:
-    encoded = base64.b64encode(png).decode("ascii")
-    response = client.post(
-        "/chat/completions",
-        headers={"Authorization": f"Bearer {api_key}"},
-        json={
-            "model": model,
-            "temperature": 0.2,
-            "max_tokens": _MAX_TOKENS,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": _PROMPT},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/png;base64,{encoded}"},
-                        },
-                    ],
-                }
-            ],
-        },
-    )
-    response.raise_for_status()
-    payload = response.json()
-    text = payload["choices"][0]["message"]["content"]
-    clean = "".join(ch for ch in str(text).strip() if ch.isprintable() and ch not in "，。！、,.!")
-    return clean[:8]
+def _poster(client: httpx.Client):
+    def post(body: dict[str, Any]) -> dict[str, Any]:
+        response = client.post("/chat/completions", json=body)
+        response.raise_for_status()
+        payload = response.json()
+        return payload if isinstance(payload, dict) else {}
+
+    return post
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="为收藏表情生成语义标签")
+    parser = argparse.ArgumentParser(description="为收藏表情生成结构化标签（V2.0）")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base-url", default="")
     parser.add_argument("--model", default="")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="已有的标签也重打（换模型或改了 prompt 之后用）",
+    )
+    parser.add_argument(
+        "--only",
+        default="",
+        help="只处理这些 md5 前缀（逗号分隔，例如 34bf3a4f,66047f74）",
+    )
     args = parser.parse_args()
 
     load_env()
@@ -103,14 +100,28 @@ def main() -> int:
 
     wechatauto = load_wechatauto(config.wechatauto_path)
     db = wechatauto.WeChatDB()
-    version, session = running_client_identity()
-    scope = KeyScope(config.self_wxid, config.channel_instance_id, version, session)
+    # **必须走和通道同一条密钥路径**：微信重启后客户端 session 变了，DPAPI 里那份
+    # 旧 blob 已经解不开——只调 ``store.load()`` 会直接 `media_key_unprotect_failed`
+    # （2026-11-25 实测）。通道启动时就是用 ``initialize_current_client`` 重新派生
+    # 并落盘的，脚本照抄这一步才不会"加个收藏就打不了标"。
+    if config.media_key_auto_refresh:
+        scope, verified = initialize_current_client(
+            account=config.self_wxid,
+            instance=config.channel_instance_id,
+            sample=config.media_key_sample_file,
+            output=config.media_key_file,
+        )
+        print(f"媒体密钥已刷新（校验样本 {verified} 个）")
+    else:
+        version, session = running_client_identity()
+        scope = KeyScope(config.self_wxid, config.channel_instance_id, version, session)
     store = MediaKeyStore(Path(config.media_key_file))
     store.load(scope)
 
     from nexus_channel_wechat.local_stickers import LocalStickerReader
 
-    reader = LocalStickerReader(store, scope, identity=lambda: (version, session))
+    reader = LocalStickerReader(store, scope)
+    existing = load_labels(args.out)
     catalog = build_catalog(
         db, lambda md5: reader.read_quoted(db, md5, chat_id="", create_time=0), {}
     )
@@ -118,21 +129,42 @@ def main() -> int:
         print("没有可读的收藏表情", file=sys.stderr)
         return 1
 
-    labels: dict[str, str] = {}
-    with httpx.Client(base_url=base_url.rstrip("/"), timeout=60.0) as client:
-        for entry in catalog:
-            frames = reader.read_quoted(db, entry.md5, chat_id="", create_time=0)
+    wanted = [item.strip().lower() for item in args.only.split(",") if item.strip()]
+    targets = [
+        entry
+        for entry in catalog
+        if (
+            (args.force or needs_label(existing.get(entry.md5)))
+            and (not wanted or any(entry.md5.startswith(prefix) for prefix in wanted))
+        )
+    ]
+    if not targets:
+        print(f"没有需要打标的（目录 {len(catalog)} 条，文件里已有 {len(existing)} 条）")
+        return 0
+
+    labelled: dict[str, Any] = {}
+    with httpx.Client(
+        base_url=base_url.rstrip("/"),
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=60.0,
+    ) as client:
+        post = _poster(client)
+        for entry in targets:
             try:
-                # 动图用最后一帧：梗图的"表情"通常落在最后那一格。
-                labels[entry.md5] = describe(client, api_key, model, frames[-1])
+                frames = tuple(reader.read_quoted(db, entry.md5, chat_id="", create_time=0))
             except Exception as exc:
-                print(f"{entry.md5[:8]} 失败：{type(exc).__name__}", file=sys.stderr)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(
-        json.dumps(labels, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
-    )
-    print(f"wrote {len(labels)}/{len(catalog)} labels -> {args.out}")
-    return 0
+                print(f"{entry.md5[:8]} 读不出来：{type(exc).__name__}", file=sys.stderr)
+                continue
+            label = describe(post, model=model, frames=frames, animated=len(frames) > 1)
+            if label is None:
+                print(f"{entry.md5[:8]} 打标失败（已重试）", file=sys.stderr)
+                continue
+            labelled[entry.md5] = label
+            print(f"{entry.md5[:8]} -> {'／'.join(label['substitutes'])}")
+
+    total = merge_labels(args.out, labelled)
+    print(f"wrote {len(labelled)} new labels, file now has {total} -> {args.out}")
+    return 0 if labelled else 1
 
 
 if __name__ == "__main__":

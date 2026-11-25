@@ -919,10 +919,15 @@ def select_turn(
     三条规则（逐条都有理由）：
 
     * **只取同一会话**：跨会话合并会让 A 群的上下文被用来回答 B 群；
-    * **群里非 directed 默认截断**：仅接纳批首指向Agent、同一发送者在静默窗内的
-      连续补充；换人、@／引用别人及控制指令截断；
+    * **同一个人连发就并成一批**（不区分是否 directed）：换人、@／引用别人及控制指令截断；
     * **超上限取最后 N 条**：一个人刷 20 句时人也只回最后几句的要点，
       更早的记 ``merged_overflow`` 而不是悄悄丢掉。
+
+    ``supplement`` 曾额外要求「批首必须 directed」。那让**群聊里同一个人的连发永不合并**：
+    2026-11-25 实测鱼群「你看 / 露馅了 / [图]」三条 10 秒内的消息被拆成三轮，
+    而私聊同样三条会合成一轮（``DIRECT`` 分支不截断）。图被单独当成一轮去回、
+    或者被单独判 ``no_signal``，都是这个条件造成的。同一发送者 + 静默窗内
+    本来就是"一个人连发"的定义，与"她要不要参与"无关。
     """
     limit = max(1, max_messages)
     same = [item for item in pending if item.conversation_id == head.conversation_id]
@@ -934,7 +939,6 @@ def select_turn(
     for item in same:
         supplement = (
             bool(selected)
-            and _is_directed(head, agent_id)
             and item.sender_channel_user_id == head.sender_channel_user_id
             and selected[-1].sender_channel_user_id == head.sender_channel_user_id
             and not _mentions_other(item.content, agent_id)
