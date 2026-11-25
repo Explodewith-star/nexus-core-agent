@@ -33,6 +33,7 @@ from sqlalchemy import text
 
 from nexus.modules.conversation.infrastructure.encounters import (
     SqlPersonEncounterRepository,
+    SqlPersonSummaryRepository,
 )
 from nexus.modules.conversation.infrastructure.social import SqlNamedPeopleQuery
 from nexus.modules.identity.api import build_lookup_display_names
@@ -163,9 +164,12 @@ async def diagnose(chat: str, question: str) -> int:
                 tenant_id, instance_id = (
                     (settings_row[0], settings_row[1]) if settings_row else ("t1", "wx-1")
                 )
-                repo = SqlPersonEncounterRepository(
-                    factory, display_names=build_lookup_display_names(factory)
+                repo_cls: Any = (
+                    SqlPersonSummaryRepository
+                    if get_settings().person_summary_projection
+                    else SqlPersonEncounterRepository
                 )
+                repo = repo_cls(factory, display_names=build_lookup_display_names(factory))
                 roster = await repo.recent(
                     tenant_id=tenant_id,
                     channel_instance_id=instance_id,

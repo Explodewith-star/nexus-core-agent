@@ -42,6 +42,8 @@ EXPECTED_TABLES = {
     "conversation_tasks",
     # conversation · 跨会话记忆（C1）
     "person_encounters",
+    # 按人聚合的投影（熟人册读它）。可重建，见 rebuild_person_summaries.py。
+    "person_summaries",
     # conversation · 人物称呼（G4）
     "person_aliases",
     # conversation · 授知与分寸（D1/D2）

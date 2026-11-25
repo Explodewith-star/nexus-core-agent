@@ -563,6 +563,45 @@ class SocialRelationshipRow(Base):
     )
 
 
+class PersonSummaryRow(Base):
+    """按人聚合的**投影**（熟人册读它，不读事件表）。
+
+    为什么要有它：``person_encounters`` 的主键含 ``conversation_id``，同一个人
+    在每个会话各一行（实测 26 行里同一个 wxid 占 5 行）。把它当"人级"表读有
+    两个后果，2026-11-25 都真实发生过：① 一个活跃的人能把名额占满；② 按
+    ``first_seen_at`` 排序时，聊了一个月的老熟人永远排不进前 N——私聊问
+    「你都认识谁」她答"茶云和羊驼我真没印象"。
+
+    **这是投影，不是事实源**：字段全部可由 ``person_encounters`` 重算，
+    ``scripts/rebuild_person_summaries.py`` 能重建并对比漂移。任何写入都必须
+    经过 ``SqlPersonSummaryRepository.refresh()``——那条路径和事件表的 upsert
+    在同一个事务之后调用，失败只记 WARNING（熟人册退化，不影响回复）。
+    """
+
+    __tablename__ = "person_summaries"
+
+    tenant_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    channel_instance_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject_channel_user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    #: 第一次见他的那个会话（"在哪认识的"）。
+    first_conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    message_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    first_message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    first_quote: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    intro_kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'appeared'"))
+    #: 这个投影是什么时候算出来的——排查漂移时比"看起来不对"有用得多。
+    rebuilt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        # 熟人册的排序键：按"最近打交道"取前 N 个人。
+        Index("ix_person_summaries_recent", "tenant_id", "channel_instance_id", "last_seen_at"),
+        CheckConstraint("message_count > 0", name="ck_person_summary_count"),
+        CheckConstraint("last_seen_at >= first_seen_at", name="ck_person_summary_clock"),
+    )
+
+
 class SocialDeliveryRow(Base):
     __tablename__ = "social_deliveries"
 

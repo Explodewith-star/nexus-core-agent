@@ -169,6 +169,17 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **按人取记录不要用"最近 N 个"的窗口**。`EncounterTracker.resolve()` /
   `SqlPersonEncounterRepository.lookup()` 是按 id 直取；用 `recent()` 反查一个很久
   没说话的人会查不到，`who_is` 就答"不认识"——尽管库里明明有他。
+- **`person_encounters` 是事件表，别当人级表读**。主键含 `conversation_id`（同一个人
+  跨会话多行），"按人"的聚合在 `person_summaries` 投影里，由 `EncounterTracker`
+  在登记后 `refresh()`；`NEXUS_PERSON_SUMMARY_PROJECTION=false` 可切回现算。
+  **投影刷新失败只记 WARNING**：熟人册退化可接受，丢接触记录不可接受。
+  相关：`scripts/rebuild_person_summaries.py --check` 对比 `min/max/sum` 漂移，
+  `--rebuild` 整体重算；**任何"按人"的新查询都要想清楚读哪张**。
+- **新增派生表（投影）时必须同时给出三样**：① 谁在什么时候刷新它；
+  ② 失败方向（宁可退化不要阻断主流程）；③ 一个 `--check` 能发现漂移的重建脚本。
+  只写"看起来更快的表"而没有③，出事时没人知道是数据错了还是逻辑错了。
+- **迁移建投影表时要顺手回填**。投影为空的那几分钟，熟人册会突然"一个都不认识"——
+  这种退化比慢一点难解释得多。
 - **名字检测必须读 `person_aliases`，不是 `social_names`**。后者是"本人许可的
   称呼"（模型顺手学的），实测全表 5 行、3 行是句子碎片（「了我为啥不来」「呢」）、
   还按会话隔离。用它的症状就是"问少萝是谁答不知道"——少萝明明在 22 行的

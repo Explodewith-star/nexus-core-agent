@@ -87,6 +87,7 @@ from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepo
 from nexus.modules.conversation.infrastructure.encounters import (
     SqlPersonEncounterForgetter,
     SqlPersonEncounterRepository,
+    SqlPersonSummaryRepository,
 )
 from nexus.modules.conversation.infrastructure.episode_memory import SqlEpisodeStore
 from nexus.modules.conversation.infrastructure.knowledge import (
@@ -852,10 +853,23 @@ def build_container(
     if settings.auto_reply_enabled and settings.agent_channel_user_id:
         # 跨会话记忆（C1）：接触时间线。关掉开关时整条链路不装配，
         # 行为与引入前逐字一致（不登记、不渲染）。
+        # 读走**投影**（person_summaries，按人聚合），写仍进事件表并在同一处
+        # 顺手刷新投影；``NEXUS_PERSON_SUMMARY_PROJECTION=false`` 时读回落到
+        # 事件表（等价于引入投影前的现算路径）。
+        person_summaries = (
+            SqlPersonSummaryRepository(
+                session_factory,
+                display_names=build_lookup_display_names(session_factory),
+            )
+            if settings.person_summary_projection
+            else None
+        )
         encounter_tracker = (
             EncounterTracker(
                 person_encounters,
                 agent_channel_user_id=settings.agent_channel_user_id or "",
+                reader=person_summaries,
+                projection=person_summaries,
             )
             if settings.cross_session_memory_enabled and settings.agent_channel_user_id
             else None

@@ -31,6 +31,13 @@ class Settings(BaseSettings):
             "（3 小时 15.9MB/16.5MB），排查时全在噪声里翻。要用就设 NEXUS_LOG_SPAN_EVENTS=true。"
         ),
     )
+    person_summary_projection: bool = Field(
+        default=True,
+        description=(
+            "熟人册读按人聚合的投影表（person_summaries）而不是现算事件表。"
+            "关掉即回到引入投影前的现算路径——用于灰度对比与回滚。"
+        ),
+    )
 
     database_url: str = Field(
         default="postgresql+asyncpg://nexus:nexus@localhost:5432/nexus",

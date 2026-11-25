@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Protocol
@@ -21,6 +22,8 @@ from typing import Any, Protocol
 from nexus.modules.conversation.application.person_directory import PersonContext
 from nexus.modules.conversation.application.ports import PendingMessage
 from nexus.modules.conversation.domain.encounter import Encounter, IntroKind, intro_kind_of
+
+LOGGER = logging.getLogger(__name__)
 
 
 class EncounterStore(Protocol):
@@ -58,6 +61,41 @@ class EncounterStore(Protocol):
         ...
 
 
+class EncounterReader(Protocol):
+    """熟人册的**读**接口。事件表与投影都满足它。"""
+
+    async def recent(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        since: datetime,
+        limit: int,
+        exclude_user_ids: Sequence[str] = (),
+    ) -> Sequence[Encounter]: ...
+
+    async def lookup(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        subject_channel_user_ids: Sequence[str],
+    ) -> Sequence[Encounter]: ...
+
+
+class SummaryProjection(Protocol):
+    """按人聚合的投影：登记接触之后、由写路径顺手刷新。"""
+
+    async def refresh(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        subject_channel_user_id: str,
+        at: datetime,
+    ) -> None: ...
+
+
 def _quote_of(content: Mapping[str, Any]) -> str:
     """取正文的 text 段（引用的别人的话不算他的自我介绍）。"""
     parts = content.get("parts")
@@ -74,11 +112,25 @@ def _quote_of(content: Mapping[str, Any]) -> str:
 
 
 class EncounterTracker:
-    """写：登记接触。读：最近认识的人。"""
+    """写：登记接触（事件表）+ 刷新投影。读：最近认识的人。
 
-    def __init__(self, store: EncounterStore, *, agent_channel_user_id: str) -> None:
+    读与写**可以不是同一个实现**：写进 ``person_encounters``（事件、幂等），
+    读走 ``person_summaries``（按人聚合的投影）。``reader`` 为 ``None`` 时
+    读也回落到事件表——行为与引入投影前逐字一致，便于灰度与回滚。
+    """
+
+    def __init__(
+        self,
+        store: EncounterStore,
+        *,
+        agent_channel_user_id: str,
+        reader: EncounterReader | None = None,
+        projection: SummaryProjection | None = None,
+    ) -> None:
         self._store = store
         self._agent = agent_channel_user_id
+        self._reader = reader or store
+        self._projection = projection
 
     async def observe(self, item: PendingMessage) -> None:
         """登记一次接触。
@@ -99,6 +151,20 @@ class EncounterTracker:
             quote=quote,
             intro_kind=intro_kind_of(quote),
         )
+        if self._projection is not None:
+            # 投影失败**不能影响登记**：熟人册退化是可接受的，丢接触记录不可接受。
+            # 另外投影只是聚合，错了可以 --rebuild 重算。
+            try:
+                await self._projection.refresh(
+                    tenant_id=item.tenant_id,
+                    channel_instance_id=item.channel_instance_id,
+                    subject_channel_user_id=item.sender_channel_user_id,
+                    at=item.occurred_at,
+                )
+            except Exception as exc:  # pragma: no cover - 只在 DB/约束异常时命中
+                LOGGER.warning(
+                    "encounters.projection_refresh_failed error_type=%s", type(exc).__name__
+                )
 
     async def recent(
         self,
@@ -112,7 +178,7 @@ class EncounterTracker:
     ) -> Sequence[Encounter]:
         from datetime import timedelta
 
-        return await self._store.recent(
+        return await self._reader.recent(
             tenant_id=tenant_id,
             channel_instance_id=channel_instance_id,
             since=now - timedelta(days=max(1, days)),
@@ -128,7 +194,7 @@ class EncounterTracker:
         channel_user_ids: Sequence[str],
     ) -> Sequence[Encounter]:
         """按人取接触记录（不受"最近 N 个"窗口限制）。"""
-        return await self._store.lookup(
+        return await self._reader.lookup(
             tenant_id=tenant_id,
             channel_instance_id=channel_instance_id,
             subject_channel_user_ids=channel_user_ids,

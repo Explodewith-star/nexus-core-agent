@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -21,6 +21,7 @@ from nexus.modules.conversation.domain.encounter import Encounter, IntroKind
 from nexus.modules.conversation.infrastructure.models import (
     ConversationRow,
     PersonEncounterRow,
+    PersonSummaryRow,
 )
 
 
@@ -294,6 +295,223 @@ class SqlPersonEncounterRepository:
         async with self._session_factory() as session, session.begin():
             removed = (await session.execute(stmt)).all()
         return len(removed)
+
+
+class SqlPersonSummaryRepository:
+    """熟人册的读路径：只读**投影** ``person_summaries``。
+
+    接口与 ``SqlPersonEncounterRepository`` 的读方法一致（``recent`` /
+    ``lookup``），所以 ``EncounterTracker`` 换实现就对；写仍然走事件表 +
+    ``refresh()``。
+
+    投影坏了怎么办：``recent`` 读不到人时**不静默返回空**——空名单会让
+    "问她都认识谁"变成"一个都不认识"，比慢一点糟得多。由
+    ``scripts/rebuild_person_summaries.py --check`` 发现并重建。
+    """
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        display_names: DisplayNames | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._display_names = display_names
+
+    async def refresh(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        subject_channel_user_id: str,
+        at: datetime,
+    ) -> None:
+        """按事件表重算**一个人**的聚合。调用方负责吞异常。"""
+        person = (
+            PersonSummaryRow.tenant_id == tenant_id,
+            PersonSummaryRow.channel_instance_id == channel_instance_id,
+            PersonSummaryRow.subject_channel_user_id == subject_channel_user_id,
+        )
+        async with self._session_factory() as session, session.begin():
+            earliest = (
+                await session.execute(
+                    select(
+                        PersonEncounterRow.conversation_id,
+                        PersonEncounterRow.first_seen_at,
+                        PersonEncounterRow.first_message_id,
+                        PersonEncounterRow.first_quote,
+                        PersonEncounterRow.intro_kind,
+                    )
+                    .where(
+                        PersonEncounterRow.tenant_id == tenant_id,
+                        PersonEncounterRow.channel_instance_id == channel_instance_id,
+                        PersonEncounterRow.subject_channel_user_id == subject_channel_user_id,
+                    )
+                    .order_by(PersonEncounterRow.first_seen_at.asc())
+                    .limit(1)
+                )
+            ).first()
+            if earliest is None:
+                await session.execute(delete(PersonSummaryRow).where(*person))
+                return
+            aggregate = (
+                await session.execute(
+                    select(
+                        func.max(PersonEncounterRow.last_seen_at),
+                        func.sum(PersonEncounterRow.message_count),
+                    ).where(
+                        PersonEncounterRow.tenant_id == tenant_id,
+                        PersonEncounterRow.channel_instance_id == channel_instance_id,
+                        PersonEncounterRow.subject_channel_user_id == subject_channel_user_id,
+                    )
+                )
+            ).one()
+            values = {
+                "tenant_id": tenant_id,
+                "channel_instance_id": channel_instance_id,
+                "subject_channel_user_id": subject_channel_user_id,
+                "first_conversation_id": str(earliest.conversation_id),
+                "first_seen_at": earliest.first_seen_at,
+                "last_seen_at": aggregate[0],
+                "message_count": int(aggregate[1] or 0),
+                "first_message_id": str(earliest.first_message_id),
+                "first_quote": str(earliest.first_quote or ""),
+                "intro_kind": str(earliest.intro_kind),
+                "rebuilt_at": at,
+            }
+            await session.execute(
+                pg_insert(PersonSummaryRow)
+                .values(**values)
+                .on_conflict_do_update(
+                    index_elements=[
+                        PersonSummaryRow.tenant_id,
+                        PersonSummaryRow.channel_instance_id,
+                        PersonSummaryRow.subject_channel_user_id,
+                    ],
+                    set_={
+                        key: value
+                        for key, value in values.items()
+                        if key
+                        not in {
+                            "tenant_id",
+                            "channel_instance_id",
+                            "subject_channel_user_id",
+                        }
+                    },
+                )
+            )
+
+    async def recent(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        since: datetime,
+        limit: int,
+        exclude_user_ids: Sequence[str] = (),
+    ) -> Sequence[Encounter]:
+        if limit <= 0:
+            return ()
+        stmt = (
+            select(
+                PersonSummaryRow.subject_channel_user_id,
+                PersonSummaryRow.first_conversation_id,
+                PersonSummaryRow.first_seen_at,
+                PersonSummaryRow.last_seen_at,
+                PersonSummaryRow.message_count,
+                PersonSummaryRow.first_message_id,
+                PersonSummaryRow.first_quote,
+                PersonSummaryRow.intro_kind,
+                ConversationRow.display_name,
+                ConversationRow.title,
+                ConversationRow.kind,
+            )
+            .join(
+                ConversationRow,
+                ConversationRow.conversation_id == PersonSummaryRow.first_conversation_id,
+            )
+            .where(
+                PersonSummaryRow.tenant_id == tenant_id,
+                PersonSummaryRow.channel_instance_id == channel_instance_id,
+                PersonSummaryRow.first_seen_at >= since,
+            )
+            .order_by(PersonSummaryRow.last_seen_at.desc())
+            .limit(limit)
+        )
+        excluded = [item for item in exclude_user_ids if item]
+        if excluded:
+            stmt = stmt.where(PersonSummaryRow.subject_channel_user_id.not_in(excluded))
+        return await self._to_encounters(tenant_id, channel_instance_id, stmt)
+
+    async def lookup(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        subject_channel_user_ids: Sequence[str],
+    ) -> Sequence[Encounter]:
+        ids = [item for item in subject_channel_user_ids if item]
+        if not ids:
+            return ()
+        stmt = (
+            select(
+                PersonSummaryRow.subject_channel_user_id,
+                PersonSummaryRow.first_conversation_id,
+                PersonSummaryRow.first_seen_at,
+                PersonSummaryRow.last_seen_at,
+                PersonSummaryRow.message_count,
+                PersonSummaryRow.first_message_id,
+                PersonSummaryRow.first_quote,
+                PersonSummaryRow.intro_kind,
+                ConversationRow.display_name,
+                ConversationRow.title,
+                ConversationRow.kind,
+            )
+            .join(
+                ConversationRow,
+                ConversationRow.conversation_id == PersonSummaryRow.first_conversation_id,
+            )
+            .where(
+                PersonSummaryRow.tenant_id == tenant_id,
+                PersonSummaryRow.channel_instance_id == channel_instance_id,
+                PersonSummaryRow.subject_channel_user_id.in_(ids),
+            )
+        )
+        return await self._to_encounters(tenant_id, channel_instance_id, stmt)
+
+    async def _to_encounters(
+        self,
+        tenant_id: str,
+        channel_instance_id: str,
+        stmt: Any,
+    ) -> tuple[Encounter, ...]:
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        names: dict[str, str] = {}
+        if self._display_names is not None and rows:
+            names = await self._display_names.names(
+                tenant_id=tenant_id,
+                channel_instance_id=channel_instance_id,
+                channel_user_ids=[str(row.subject_channel_user_id) for row in rows],
+            )
+        return tuple(
+            Encounter(
+                tenant_id=tenant_id,
+                channel_instance_id=channel_instance_id,
+                subject_channel_user_id=str(row.subject_channel_user_id),
+                conversation_id=str(row.first_conversation_id),
+                first_seen_at=row.first_seen_at,
+                last_seen_at=row.last_seen_at,
+                message_count=int(row.message_count),
+                first_message_id=str(row.first_message_id),
+                first_quote=str(row.first_quote or ""),
+                intro_kind=IntroKind(row.intro_kind),
+                conversation_name=str(row.display_name or row.title or ""),
+                conversation_kind=str(row.kind),
+                subject_display_name=names.get(str(row.subject_channel_user_id), ""),
+            )
+            for row in rows
+        )
 
 
 class SqlPersonEncounterForgetter:
