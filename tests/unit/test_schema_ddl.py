@@ -65,7 +65,6 @@ EXPECTED_TABLES = {
     # identity
     "persons",
     "channel_identities",
-    "identity_aliases",
     # knowledge
     "fact_records",
     "memory_candidates",

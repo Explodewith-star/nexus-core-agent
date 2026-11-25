@@ -650,10 +650,21 @@ class SocialDeliverySourceRow(Base):
 
 
 class RelationshipStateRow(Base):
-    """她**对某个人的**印象。一人一行，跨会话共享。
+    """**遗留**：早期按 ``(agent_id, channel_user_id)`` 存的关系状态。
 
-    按 ``channel_user_id`` 而不是按会话：同一个人在私聊和群里是同一个朋友，
-    分成两份会让"私聊很熟、群里陌生"。
+    ⚠️ **不要写入**。关系的唯一事实源是 ``social_relationships``
+    （``infrastructure/social.py``）：那张表带 ``tenant`` / ``channel_type`` /
+    ``channel_instance_id``，能区分"微信里的他"和"企微里的他"，并且实际在推进
+    （实测 197 次互动、熟悉度 1.0）。本表没有渠道维度，因此**无法与它对应**，
+    写进去就是"关系"第二次分叉。
+
+    现状（2026-11-25）：**0 行**。写入路径已删除（``AgentMindRepository.save_relationship``
+    不再存在，``MindService.observe`` 也不再写它）。读取只剩两处遗留点：
+    ``nudge`` 的冷落判断和 ``MindService.load`` 的无社会上下文回退——两者都只
+    能读到空表，是已知缺口（进度文档 TD-15：要修得给这两处补渠道维度）。
+
+    本表暂留而非删除，是因为删除要求先把上面两处读路径改到 ``social_relationships``；
+    那属于"关系层统一"，与"死表清理"分开做。
     """
 
     __tablename__ = "relationship_states"

@@ -21,7 +21,6 @@ from nexus.modules.conversation.domain.mind import (
     Mood,
     Reflection,
     ReflectionScope,
-    Relationship,
 )
 from nexus.modules.conversation.infrastructure.repositories import (
     SqlAgentMindRepository,
@@ -135,67 +134,40 @@ async def test_mood_check_constraint_rejects_out_of_range(
         await s.rollback()
 
 
-async def test_relationship_roundtrip_and_upsert(
+async def test_legacy_relationship_states_is_read_only(
     session_factory: async_sessionmaker[AsyncSession], clean: None
 ) -> None:
-    first = Relationship(familiarity=0.2, warmth=0.1, interaction_count=1, last_interaction_at=NOW)
-    second = Relationship(
-        familiarity=0.3,
-        warmth=-0.4,
-        interaction_count=2,
-        last_interaction_at=NOW + timedelta(minutes=5),
-    )
+    """``relationship_states`` 是**冻结的遗留表**：只读，不再有写入方。
+
+    关系的唯一事实源是 ``social_relationships``（带渠道维度、实际在推进）。
+    这张表没有渠道维度、无法与它对应，写进去就是"关系"第二次分叉——
+    所以 ``save_relationship`` 已从 ``AgentMindRepository`` 删除。
+
+    读路径保留，因为 ``nudge`` 的冷落判断还在读它（已知缺口 TD-15）。
+    这条测试守两件事：**读仍然可用**、**写入口真的没了**。
+    """
     async with session_factory() as s:
-        repo = SqlAgentMindRepository(s)
-        await repo.save_relationship(
-            agent_id=AGENT, channel_user_id=USER, relationship=first, now=NOW
-        )
-        await repo.save_relationship(
-            agent_id=AGENT, channel_user_id=USER, relationship=second, now=NOW
+        await s.execute(
+            text(
+                "INSERT INTO relationship_states ("
+                " agent_id, channel_user_id, familiarity, warmth, attitude,"
+                " interaction_count, last_interaction_at, updated_at, stonewalled_until"
+                ") VALUES (:a, :u, 0.4, 0.2, -0.62, 7, :t, :t, :until)"
+            ),
+            {"a": AGENT, "u": USER, "t": NOW, "until": NOW + timedelta(minutes=30)},
         )
         await s.commit()
 
     async with session_factory() as s:
-        loaded = await SqlAgentMindRepository(s).load_relationship(
-            agent_id=AGENT, channel_user_id=USER
-        )
-        count = (await s.execute(text("SELECT count(*) FROM relationship_states"))).scalar_one()
+        repo = SqlAgentMindRepository(s)
+        loaded = await repo.load_relationship(agent_id=AGENT, channel_user_id=USER)
 
-    assert count == 1
     assert loaded is not None
-    assert loaded.familiarity == pytest.approx(0.3)
-    assert loaded.warmth == pytest.approx(-0.4)
-    assert loaded.interaction_count == 2
-
-
-async def test_relationship_is_per_person(
-    session_factory: async_sessionmaker[AsyncSession], clean: None
-) -> None:
-    """同一个人在私聊和群里是同一个朋友：按人存，不按会话存。"""
-    async with session_factory() as s:
-        repo = SqlAgentMindRepository(s)
-        await repo.save_relationship(
-            agent_id=AGENT,
-            channel_user_id="u1",
-            relationship=Relationship(familiarity=0.8, interaction_count=20),
-            now=NOW,
-        )
-        await repo.save_relationship(
-            agent_id=AGENT,
-            channel_user_id="u2",
-            relationship=Relationship(familiarity=0.1, interaction_count=1),
-            now=NOW,
-        )
-        await s.commit()
-
-    async with session_factory() as s:
-        repo = SqlAgentMindRepository(s)
-        first = await repo.load_relationship(agent_id=AGENT, channel_user_id="u1")
-        second = await repo.load_relationship(agent_id=AGENT, channel_user_id="u2")
-
-    assert first is not None and second is not None
-    assert first.familiarity == pytest.approx(0.8)
-    assert second.familiarity == pytest.approx(0.1)
+    assert loaded.attitude == pytest.approx(-0.62)
+    assert loaded.stonewalled_until == NOW + timedelta(minutes=30)
+    assert not hasattr(repo, "save_relationship"), (
+        "写入必须保持删除状态：关系的唯一事实源是 social_relationships"
+    )
 
 
 async def test_thought_is_persisted(
@@ -279,42 +251,6 @@ async def test_reflection_is_scoped_per_person(
     # ``recent()`` 返回 ``Sequence``（空集是 ``()``），不是 list——写成 ``== []``
     # 会让"确实空了"这一条永远失败，且失败信息只有 ``() == []``，看不出是类型问题。
     assert not other
-
-
-async def test_attitude_and_stonewall_roundtrip(
-    session_factory: async_sessionmaker[AsyncSession], clean: None
-) -> None:
-    """态度与冷落截止时间必须真的落得下去、读得回来。
-
-    这两列是第二阶段新增的：``attitude`` 决定"这一轮该多冷"，
-    ``stonewalled_until`` 决定"要不要暂时不理他"。写丢了任何一个，
-    表现都是"她对被冒犯毫无反应"或"她被冒犯一次就永远不理人"。
-    """
-    from datetime import timedelta as _td
-
-    until = NOW + _td(minutes=30)
-    relationship = Relationship(
-        familiarity=0.4,
-        warmth=0.2,
-        attitude=-0.62,
-        interaction_count=7,
-        last_interaction_at=NOW,
-        stonewalled_until=until,
-    )
-    async with session_factory() as s:
-        await SqlAgentMindRepository(s).save_relationship(
-            agent_id=AGENT, channel_user_id=USER, relationship=relationship, now=NOW
-        )
-        await s.commit()
-
-    async with session_factory() as s:
-        loaded = await SqlAgentMindRepository(s).load_relationship(
-            agent_id=AGENT, channel_user_id=USER
-        )
-
-    assert loaded is not None
-    assert loaded.attitude == pytest.approx(-0.62)
-    assert loaded.stonewalled_until == until
 
 
 async def test_hardboiled_nudge_ledger_window_and_cap(

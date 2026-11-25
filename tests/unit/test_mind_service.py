@@ -240,7 +240,14 @@ async def test_render_of_late_night_says_so() -> None:
 # --------------------------------------------------------------------- 演化
 
 
-async def test_observe_applies_feeling_to_mood_and_relationship() -> None:
+async def test_observe_applies_feeling_to_mood_only() -> None:
+    """心情在这里推进；**关系不在这里**。
+
+    关系的唯一事实源是 ``social_relationships``（带渠道维度，实测 197 次互动
+    在推进）。``MindService`` 曾经也写一张 ``relationship_states``，但回复路径
+    总是带 social 上下文，那个分支从不触发（该表 0 行）——两张表各存一套就是
+    "关系"分叉。2026-11-25 删掉了写入，这条测试守住"别再写回去"。
+    """
     repo = FakeMindRepo()
     service = MindService(MindConfig(agent_id="whale"))
     fake = FakeUow(mind=repo)
@@ -248,9 +255,7 @@ async def test_observe_applies_feeling_to_mood_and_relationship() -> None:
     await service.observe(fake, channel_user_id="u1", appraisal=Appraisal.HURT, now=NOW)
 
     assert repo.saved_moods[0].valence < 0
-    saved = repo.saved_relationships[0]
-    assert saved.interaction_count == 1
-    assert saved.familiarity > 0
+    assert repo.saved_relationships == [], "关系推进在 social_relationships，不在这里"
 
 
 async def test_observe_without_speaking_leaves_relationship_alone() -> None:

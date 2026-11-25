@@ -319,15 +319,11 @@ class MindService:
 
         if not channel_user_id or not spoke:
             return
-        hostile = count_hostility(text) >= 2
-        stored = snapshot.relationship if snapshot is not None else None
-        base = stored if stored is not None else Relationship()
-        await uow.mind.save_relationship(
-            agent_id=self._config.agent_id,
-            channel_user_id=channel_user_id,
-            relationship=base.after_interaction(appraisal=appraisal, now=now, hostile=hostile),
-            now=now,
-        )
+        # 关系的推进**不在这里**：唯一事实源是 ``social_relationships``
+        # （``SqlSocialRepository``，带渠道维度，实测 197 次互动在推进）。
+        # 这里曾经写 ``relationship_states``，但回复路径总是带 social 上下文，
+        # 那个分支从不触发（实测该表 0 行），两张表各存一套就等于"关系"分叉。
+        # 写入已删除，见 2026-11-25 的死表处置（TD-15）。
 
 
 @dataclass(frozen=True, kw_only=True)

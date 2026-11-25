@@ -445,11 +445,23 @@ class MoodState:
 
 
 class AgentMindRepository(Protocol):
-    """心情与关系的读写。
+    """心情与**遗留**关系状态的读写。
 
     **为什么不塞进 ``ConversationState``**：那是"这段对话现在到哪了"
     （未回答的问题、话题），是每段会话一份；而心情是全局的、关系是每人一份。
     塞进会话状态会让"在群里心情好、私聊心情差"这种事凭空出现。
+
+    2026-11-25：关系的**唯一事实源**是 ``social_relationships``
+    （``infrastructure/social.py``，带 tenant/渠道维度、按人聚合）。这里的
+    ``load_relationship`` / ``save_relationship`` 指向遗留表
+    ``relationship_states``，它只按 ``(agent_id, channel_user_id)`` 存、
+    **没有渠道维度**，因此无法与 ``social_relationships`` 对应。实测该表 0 行：
+    回复路径总是带上 social 上下文（``relationship_override``），于是
+    ``MindService.observe`` 的写入分支从不触发。
+
+    现在**冻结写入**（``save_relationship`` 已从本协议删除）：留着它只会让
+    "关系"第二次分叉。读仍然保留给 ``nudge`` 的冷落判断——那是已知缺口，
+    见进度文档 TD-15（要修得给这两处补上渠道维度，否则只能读空表）。
     """
 
     async def load_mood(self, agent_id: str) -> MoodState | None:
@@ -461,10 +473,6 @@ class AgentMindRepository(Protocol):
     async def load_relationship(
         self, *, agent_id: str, channel_user_id: str
     ) -> Relationship | None: ...
-
-    async def save_relationship(
-        self, *, agent_id: str, channel_user_id: str, relationship: Relationship, now: datetime
-    ) -> None: ...
 
 
 class NudgeLedger(Protocol):

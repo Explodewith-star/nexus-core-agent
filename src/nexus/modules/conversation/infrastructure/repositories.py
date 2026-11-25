@@ -1046,43 +1046,6 @@ class SqlAgentMindRepository:
             stonewalled_until=row.stonewalled_until,
         )
 
-    async def save_relationship(
-        self,
-        *,
-        agent_id: str,
-        channel_user_id: str,
-        relationship: Relationship,
-        now: datetime,
-    ) -> None:
-        statement = pg_insert(RelationshipStateRow).values(
-            agent_id=agent_id,
-            channel_user_id=channel_user_id,
-            familiarity=relationship.familiarity,
-            warmth=relationship.warmth,
-            attitude=relationship.attitude,
-            interaction_count=relationship.interaction_count,
-            last_interaction_at=relationship.last_interaction_at,
-            stonewalled_until=relationship.stonewalled_until,
-            updated_at=now,
-        )
-        await self._session.execute(
-            statement.on_conflict_do_update(
-                index_elements=[
-                    RelationshipStateRow.agent_id,
-                    RelationshipStateRow.channel_user_id,
-                ],
-                set_={
-                    "familiarity": statement.excluded.familiarity,
-                    "warmth": statement.excluded.warmth,
-                    "attitude": statement.excluded.attitude,
-                    "interaction_count": statement.excluded.interaction_count,
-                    "last_interaction_at": statement.excluded.last_interaction_at,
-                    "stonewalled_until": statement.excluded.stonewalled_until,
-                    "updated_at": statement.excluded.updated_at,
-                },
-            )
-        )
-
 
 class SqlAgentThoughtRepository:
     def __init__(self, session: AsyncSession) -> None:

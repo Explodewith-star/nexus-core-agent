@@ -328,6 +328,15 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   366/366 条全指"来源不可用"，排查方向被带偏整整一天，而真相是 `agent_reflections` 全表 0 行。
 - **日志要能 grep**：文件 handler 必须剥 ANSI（ConsoleRenderer 无条件上色，实测 24949/24949 行
   带转义），span 事件默认降 DEBUG（占体积 96%），`NEXUS_LOG_SPAN_EVENTS=true` 才打开。
+- **一张概念只允许一张表**。`identity_aliases`（称呼）与 `relationship_states`
+  （关系）都曾被当成"正统表"留着，实际是**空表 + 没有写入方**：称呼真正落在
+  `person_aliases`，关系真正落在 `social_relationships`。代价是排查时第一反应
+  去看那张空表（11-24「她不认识少萝」就是这么绕远的）。前者已删（迁移
+  `c3d4e5f6a7b8`），后者冻结写入、模型 docstring 标了 ⚠️。
+- **删掉一个写入口之后，要顺手查"谁还在读那张表"**。`relationship_states`
+  冻结写入后暴露出真问题：`nudge` 的冷落判断和 `MindService.load` 的回退读的
+  就是它 → `stonewalled_until` 从不生效（TD-15）。**"写到 A、读到 B"在
+  单测里永远是绿的**（两边都返回 None/空），只有对着真库看行数才发现。
 - **`.importlinter` 必须是纯 ASCII**。import-linter 用系统编码读配置，中文会导致 GBK 解码失败。
 - **日志必须落盘，不能只打控制台**。`configure_logging` 曾经写完就没人调用过，平台只靠
   `cmd /k` 窗口输出——事后复盘连 HTTP 状态码都查不到（真实事故：9 条 `llm_unavailable`

@@ -8,7 +8,6 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
-    BigInteger,
     DateTime,
     ForeignKey,
     Index,
@@ -72,19 +71,9 @@ class ChannelIdentityRow(Base):
     )
 
 
-class IdentityAliasRow(Base):
-    """历史昵称。带有效区间，用于解析旧消息里的称呼。"""
-
-    __tablename__ = "identity_aliases"
-
-    alias_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    identity_id: Mapped[str] = mapped_column(
-        Text,
-        ForeignKey("channel_identities.identity_id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    alias: Mapped[str] = mapped_column(Text, nullable=False)
-    valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    valid_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-    __table_args__ = (Index("ix_identity_aliases_lookup", "identity_id", "valid_from"),)
+# 说明（2026-11-25 死表处置）：这里曾经有 ``IdentityAliasRow`` -> ``identity_aliases``。
+# 它从建表起 **0 行、也没有任何写入方**：称呼的实际落点是会话模块的
+# ``person_aliases``（带渠道实例维度、有唯一约束、有 read/write 两条路径）。
+# 于是"改称呼"这件事只会改一处，而另一处永远查不到东西——那正是
+# 2026-11-24「问少萝是谁她答不知道」的成因（当时读的是第三张表 social_names）。
+# 表已由迁移 c3d4e5f6a7b8 删除；**别再建第二张称呼表**。

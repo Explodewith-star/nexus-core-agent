@@ -130,6 +130,13 @@ class SqlSocialRepository:
         self._session = session
 
     async def _state(self, scope: SocialScope) -> SocialRelationshipRow:
+        """取（必要时先建）这个人在这套渠道坐标下的关系状态。
+
+        2026-11-25 移除了一段"从 ``relationship_states`` 迁继承度"的兜底：
+        那张遗留表**0 行且写入已冻结**，这段代码每次新建关系都白跑两条查询
+        （遗忘检查 + 跨作用域探测），永远命中不到数据。真要迁历史数据，
+        应当是一次性脚本而不是常驻在热路径里。
+        """
         key = _key(scope)
         await self._session.execute(
             pg_insert(SocialRelationshipRow)
@@ -139,36 +146,6 @@ class SqlSocialRepository:
         row = await self._session.get(SocialRelationshipRow, key, with_for_update=True)
         if row is None:
             raise InvalidValueError("社交状态初始化后未找到对应记录")
-        # Preserve legacy familiarity only when the old user's observed scope is unambiguous.
-        if row.interaction_count == 0 and row.last_interaction_at is None:
-            forgotten = await self._session.scalar(
-                select(
-                    exists().where(
-                        MessageRow.sender_channel_user_id == scope.user_id,
-                        MessageRow.conversation_id == ConversationRow.conversation_id,
-                        ConversationRow.tenant_id == scope.tenant_id,
-                        ConversationRow.channel_type == scope.channel_type,
-                        ConversationRow.channel_instance_id == scope.channel_instance_id,
-                        EpisodeSourceBlockRow.message_id == MessageRow.message_id,
-                        EpisodeSourceBlockRow.reason_code == "forgotten",
-                    )
-                )
-            )
-            legacy = await self._session.get(RelationshipStateRow, (scope.agent_id, scope.user_id))
-            if legacy is not None and not forgotten:
-                scopes = await _observed_scopes(self._session, scope.user_id)
-                if scopes == [(scope.tenant_id, scope.channel_type, scope.channel_instance_id)]:
-                    for field in (
-                        "familiarity",
-                        "warmth",
-                        "attitude",
-                        "interaction_count",
-                        "last_interaction_at",
-                        "stonewalled_until",
-                    ):
-                        setattr(row, field, getattr(legacy, field))
-                else:
-                    LOGGER.warning("social.legacy_scope_ambiguous", agent_id=scope.agent_id)
         return row
 
     async def context(
