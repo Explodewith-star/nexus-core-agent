@@ -31,7 +31,11 @@ from typing import Any
 
 from sqlalchemy import text
 
+from nexus.modules.conversation.infrastructure.encounters import (
+    SqlPersonEncounterRepository,
+)
 from nexus.modules.conversation.infrastructure.social import SqlNamedPeopleQuery
+from nexus.modules.identity.api import build_lookup_display_names
 from nexus.shared.infra.config import get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
 
@@ -143,27 +147,54 @@ async def diagnose(chat: str, question: str) -> int:
                 print("\n[3] 这一轮会注入「【X】就是你说的这个人：<画像>」")
 
             if kind == "direct":
-                rows = (
+                # **必须走生产同一份查询**（PersonDirectory/EncounterTracker 用的那个）。
+                # 这里以前是一段手写 SQL，于是探针看到的是"20 条、同一人重复 3 次、
+                # 按第一次见排序"，而模型看到的是另一套——探针成了第六个口径，
+                # 专门用来让人误判（2026-11-25 就是照着它讨论"认人"的）。
+                settings_row = (
                     await session.execute(
                         text(
-                            "SELECT e.subject_channel_user_id, ci.display_name, "
-                            "       e.first_seen_at, "
-                            "       (SELECT string_agg(a.alias, '、' ORDER BY a.valid_from) "
-                            "          FROM person_aliases a "
-                            "         WHERE a.channel_user_id = e.subject_channel_user_id "
-                            "           AND a.valid_to IS NULL) AS aliases "
-                            "FROM person_encounters e "
-                            "LEFT JOIN channel_identities ci "
-                            "       ON ci.channel_user_id = e.subject_channel_user_id "
-                            "ORDER BY e.first_seen_at DESC LIMIT 20"
-                        )
+                            "SELECT tenant_id, channel_instance_id FROM conversations "
+                            "WHERE conversation_id = :c"
+                        ),
+                        {"c": conversation_id},
                     )
-                ).all()
-                print(f"\n[4] 私聊走「熟人册」，最近 {len(rows)} 人（模型看到的就是这些名字）")
-                for user_id, display, first_seen, aliases in rows:
+                ).first()
+                tenant_id, instance_id = (
+                    (settings_row[0], settings_row[1]) if settings_row else ("t1", "wx-1")
+                )
+                repo = SqlPersonEncounterRepository(
+                    factory, display_names=build_lookup_display_names(factory)
+                )
+                roster = await repo.recent(
+                    tenant_id=tenant_id,
+                    channel_instance_id=instance_id,
+                    since=datetime.now(UTC) - timedelta(days=30),
+                    limit=15,
+                    exclude_user_ids=(get_settings().agent_channel_user_id,),
+                )
+                print(f"\n[4] 私聊走「熟人册」，最近 {len(roster)} 人（模型看到的就是这些名字）")
+                for person in roster:
+                    aliases_row = (
+                        await session.execute(
+                            text(
+                                "SELECT string_agg(alias, '、' ORDER BY valid_from) "
+                                "  FROM person_aliases "
+                                "WHERE tenant_id = :t AND channel_instance_id = :i "
+                                "  AND channel_user_id = :u AND valid_to IS NULL"
+                            ),
+                            {
+                                "t": tenant_id,
+                                "i": instance_id,
+                                "u": person.subject_channel_user_id,
+                            },
+                        )
+                    ).scalar()
+                    name = person.subject_display_name or person.subject_channel_user_id
                     print(
-                        f"    · {display or user_id}"
-                        f"（也叫 {aliases or '（无）'}）· {first_seen:%Y-%m-%d}"
+                        f"    · {name}"
+                        f"（也叫 {aliases_row or '（无）'}）"
+                        f" · 最近 {person.last_seen_at:%Y-%m-%d}"
                     )
             else:
                 print("    （群聊不走熟人册，只靠上面的名字检测）")

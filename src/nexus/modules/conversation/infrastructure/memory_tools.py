@@ -22,11 +22,16 @@ from typing import Any
 
 import structlog
 
+from nexus.modules.conversation.application.encounters import EncounterTracker
 from nexus.modules.conversation.application.knowledge import asks_to_recite
 from nexus.modules.conversation.application.memory_tools import (
     TOOL_SPECS_BY_NAME,
     ToolContext,
     parse_arguments,
+)
+from nexus.modules.conversation.application.person_directory import (
+    LocalPersonDirectory,
+    PersonDirectory,
 )
 from nexus.modules.conversation.application.ports import AgentKnowledgeStore, EpisodicRecall
 from nexus.modules.conversation.domain.knowledge import KnowledgeEntry, visible
@@ -78,6 +83,7 @@ class SqlMemoryToolRunner:
         recall: EpisodicRecall | None = None,
         commitments: Any = None,
         agent_id: str = "",
+        directory: PersonDirectory | None = None,
     ) -> None:
         self._encounters = encounters
         self._aliases = aliases
@@ -86,6 +92,13 @@ class SqlMemoryToolRunner:
         self._recall = recall
         self._commitments = commitments
         self._agent_id = agent_id
+        # 「这个人是谁」的唯一入口。没注入时按同一实现就地拼一个——
+        # 只有一份解析逻辑，两种供给方式（生产注入 / 测试用零件）。
+        self._directory = directory or LocalPersonDirectory(
+            aliases=aliases,
+            encounters=EncounterTracker(encounters, agent_channel_user_id=agent_id),
+            memory=memory,
+        )
 
     async def run(self, name: str, ctx: ToolContext, arguments: str) -> str:
         handler = {
@@ -138,48 +151,33 @@ class SqlMemoryToolRunner:
         if not isinstance(raw_alias, str) or not raw_alias.strip():
             return _failure("who_is", "missing_alias")
         alias = raw_alias.strip()
-        targets = await self._aliases.resolve(
-            tenant_id=ctx.tenant_id, channel_instance_id=ctx.channel_instance_id, alias=alias
-        )
-        encounters = await self._encounters.recent(
+        # 身份解析走**唯一入口**（PersonDirectory）：别名反查、按显示名兜底、
+        # 取接触记录这三件事以前在这里各写一遍，和熟人册/who_is/画像三处口径
+        # 各自维护，改一处漏两处就是"忽好忽坏地认人"。结构化事实仍由本工具
+        # 自己渲染（模型要的是 predicate/value，不是一段散文）。
+        person = await self._directory.by_alias(
             tenant_id=ctx.tenant_id,
+            channel_type="",
             channel_instance_id=ctx.channel_instance_id,
-            since=ctx.now - timedelta(days=365),
-            limit=50,
+            alias=alias,
+            at=ctx.now,
+            include_sensitive=False,
         )
-        by_id = {item.subject_channel_user_id: item for item in encounters}
-
-        # 别名查不到时，退一步按"显示名包含这个称呼"找——真人很少严格按别名说话。
-        if not targets:
-            targets = tuple(
-                user_id
-                for user_id, item in by_id.items()
-                if alias
-                and (alias in (item.subject_display_name or "") or alias in item.first_quote)
-            )
-        if not targets:
+        if person is None:
             return _wrap({"found": False, "alias": alias})
-
-        user_id = targets[0]
-        record = by_id.get(user_id)
-        aliases = await self._aliases.aliases_of(
-            tenant_id=ctx.tenant_id,
-            channel_instance_id=ctx.channel_instance_id,
-            channel_user_id=user_id,
-        )
         payload: dict[str, Any] = {
             "found": True,
             "alias": alias,
-            "name": (record.subject_display_name if record else "") or user_id,
-            "also_called": [binding.alias for binding in aliases if binding.alias != alias][:5],
-            "ambiguous": len(targets) > 1,
+            "name": person.name,
+            "also_called": [item for item in person.aliases if item != alias][:5],
+            # 别名能解析出多个人时，模型应当追问，而不是随便挑一个。
+            "ambiguous": person.ambiguous,
         }
-        if record is not None:
-            payload["first_seen"] = record.first_seen_at.date().isoformat()
-            payload["where"] = record.conversation_name or (
-                "私聊" if record.conversation_kind == "direct" else "某个群"
-            )
-        facts = await self._facts_for(ctx, user_id)
+        if person.first_seen_at is not None:
+            payload["first_seen"] = person.first_seen_at.date().isoformat()
+        if person.where:
+            payload["where"] = person.where
+        facts = await self._facts_for(ctx, person.channel_user_id)
         if facts:
             payload["known_facts"] = facts
         return _wrap(payload)

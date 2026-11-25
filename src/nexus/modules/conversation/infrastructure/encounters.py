@@ -197,6 +197,81 @@ class SqlPersonEncounterRepository:
             for row in ordered
         )
 
+    async def lookup(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        subject_channel_user_ids: Sequence[str],
+    ) -> Sequence[Encounter]:
+        """按人查接触记录（每人一行、取最早那条作"第一次见"的上下文）。
+
+        为什么需要它：``recent()`` 是"最近 N 个人"的窗口，用它反查一个**很久
+        没说话**的人会查不到——``who_is`` 就会答"不认识"，尽管库里明明有他。
+        这里按 id 直接取，窗口不参与判断。
+        """
+        ids = [item for item in subject_channel_user_ids if item]
+        if not ids:
+            return ()
+        stmt = (
+            select(
+                PersonEncounterRow.conversation_id,
+                PersonEncounterRow.subject_channel_user_id,
+                PersonEncounterRow.first_seen_at,
+                PersonEncounterRow.last_seen_at,
+                PersonEncounterRow.message_count,
+                PersonEncounterRow.first_message_id,
+                PersonEncounterRow.first_quote,
+                PersonEncounterRow.intro_kind,
+                ConversationRow.display_name,
+                ConversationRow.title,
+                ConversationRow.kind,
+            )
+            .join(
+                ConversationRow,
+                ConversationRow.conversation_id == PersonEncounterRow.conversation_id,
+            )
+            .where(
+                PersonEncounterRow.tenant_id == tenant_id,
+                PersonEncounterRow.channel_instance_id == channel_instance_id,
+                PersonEncounterRow.subject_channel_user_id.in_(ids),
+            )
+            .distinct(PersonEncounterRow.subject_channel_user_id)
+            .order_by(
+                PersonEncounterRow.subject_channel_user_id,
+                PersonEncounterRow.first_seen_at.asc(),
+            )
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        names: dict[str, str] = {}
+        if self._display_names is not None and rows:
+            names = await self._display_names.names(
+                tenant_id=tenant_id,
+                channel_instance_id=channel_instance_id,
+                channel_user_ids=[str(row.subject_channel_user_id) for row in rows],
+            )
+
+        return tuple(
+            Encounter(
+                tenant_id=tenant_id,
+                channel_instance_id=channel_instance_id,
+                subject_channel_user_id=str(row.subject_channel_user_id),
+                conversation_id=str(row.conversation_id),
+                first_seen_at=row.first_seen_at,
+                last_seen_at=row.last_seen_at,
+                message_count=int(row.message_count),
+                first_message_id=str(row.first_message_id),
+                first_quote=str(row.first_quote or ""),
+                intro_kind=IntroKind(row.intro_kind),
+                conversation_name=str(row.display_name or row.title or ""),
+                conversation_kind=str(row.kind),
+                subject_display_name=names.get(str(row.subject_channel_user_id), ""),
+            )
+            for row in rows
+        )
+
     async def purge(
         self,
         *,

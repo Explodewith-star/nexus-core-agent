@@ -60,6 +60,10 @@ class FakeEncounters:
     async def recent(self, **_kwargs: Any) -> Sequence[Encounter]:
         return self.items
 
+    async def lookup(self, **kwargs: Any) -> Sequence[Encounter]:
+        wanted = set(kwargs.get("subject_channel_user_ids") or ())
+        return tuple(item for item in self.items if item.subject_channel_user_id in wanted)
+
 
 class FakeAliases:
     def __init__(self, mapping: dict[str, str] | None = None) -> None:

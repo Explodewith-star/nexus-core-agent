@@ -4082,6 +4082,10 @@ class FakeEncounterStore:
     async def touch(self, **kwargs: Any) -> None:
         self.touches.append(kwargs)
 
+    async def lookup(self, **kwargs: Any) -> Sequence[Encounter]:
+        wanted = set(kwargs.get("subject_channel_user_ids") or ())
+        return tuple(item for item in self.found if item.subject_channel_user_id in wanted)
+
     async def recent(
         self,
         *,

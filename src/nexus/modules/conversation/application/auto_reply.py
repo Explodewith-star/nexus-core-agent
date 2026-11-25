@@ -46,7 +46,7 @@ from nexus.modules.access.api import (
 from nexus.modules.conversation.application.content import text_of
 from nexus.modules.conversation.application.encounters import (
     EncounterTracker,
-    render_encounters,
+    render_roster,
 )
 from nexus.modules.conversation.application.episode_memory import (
     EpisodeMemoryManager,
@@ -58,6 +58,10 @@ from nexus.modules.conversation.application.memory_tools import ToolContext
 from nexus.modules.conversation.application.mind import ReflectionRunner
 from nexus.modules.conversation.application.nudge import NudgeResponder, NudgeVerdict
 from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
+from nexus.modules.conversation.application.person_directory import (
+    LocalPersonDirectory,
+    PersonDirectory,
+)
 from nexus.modules.conversation.application.ports import (
     ChannelDisplayNames,
     CommitmentMemoryManager,
@@ -1289,6 +1293,16 @@ class ResponseProducer(Protocol):
     async def abandon(self, command: ProduceResponseCommand, *, reason_code: str) -> None: ...
 
 
+class _NullEncounters:
+    """没有接触时间线时的空实现（`None` 语义在目录里不方便表达）。"""
+
+    async def recent(self, **_: Any) -> tuple[()]:
+        return ()
+
+    async def resolve(self, **_: Any) -> tuple[()]:
+        return ()
+
+
 class AutoReplyWorker:
     """轮询未决策消息并逐条走 ``ProduceResponseHandler``。
 
@@ -1327,6 +1341,7 @@ class AutoReplyWorker:
         named_people: NamedPeopleQuery | None = None,
         display_names: ChannelDisplayNames | None = None,
         knowledge: KnowledgeService | None = None,
+        directory: PersonDirectory | None = None,
         defer_observations: bool = False,
     ) -> None:
         self._source = source
@@ -1358,6 +1373,8 @@ class AutoReplyWorker:
         self._nudge_expression = nudge_expression
         #: ``None`` = 不按名字补画像（群里被问"X 是谁"就只能说不知道）。
         self._named_people = named_people
+        #: 「这个人是谁」的唯一入口。``None`` 时按已注入的零件懒构造同一个实现。
+        self._directory = directory
         #: ``None`` = 群聊历史只有「成员N」，看不出谁是谁。
         self._display_names = display_names
         #: ``None`` = 不注入授知库（只能靠上下文硬记）。
@@ -3027,7 +3044,10 @@ class AutoReplyWorker:
         为什么不把整个会话的历史都放进去：池是"模型可以说'我依据这个'"的白名单，
         放进没喂过的材料等于允许它引用看不见的东西——那和没有核验是一回事。
 
-        本轮消息保留原 ID；历史游标仍用批首，不把当前批重复塞进历史。
+        事实那一段统一走 ``PersonDirectory.facts_of``：**被问到的第三方也算**
+        证据来源。原先只取发送者本人的事实，于是"羊驼是谁"这类问题的答案
+        （属于羊驼、不属于提问者）永远没有证据可用——门禁判它无据 → 整条删光
+        → 发一句系统话术（2026-11-25 实测 09:12/09:13 连续两次）。
         """
         pool: list[EvidenceItem] = []
         seen: set[str] = set()
@@ -3051,26 +3071,23 @@ class AutoReplyWorker:
                 pool.append(EvidenceItem(ref=ref, text=hit.text))
 
         if self._memory is not None:
-            # **必须把"被问到的第三方"也算进来**。原先只取发送者本人的事实，
-            # 于是"羊驼是谁"这类问题的答案（属于羊驼、不属于提问者）永远没有
-            # 证据可用：门禁判它无据 → 整条删光 → 发一句系统话术。
-            # 2026-11-25 实测 09:12 / 09:13 连续两次，用户只能重复问一遍。
+            include_sensitive = item.conversation_kind is ConversationKind.DIRECT
             for channel_user_id in await self._evidence_targets(item):
                 try:
-                    facts = await self._memory.evidence(
+                    person = await self._person_directory().facts_of(
                         tenant_id=item.tenant_id,
                         channel_type=item.channel_type,
                         channel_instance_id=item.channel_instance_id,
                         channel_user_id=channel_user_id,
-                        seen_at=item.occurred_at,
-                        include_sensitive=item.conversation_kind is ConversationKind.DIRECT,
+                        at=item.occurred_at,
+                        include_sensitive=include_sensitive,
                     )
                 except Exception as exc:  # pragma: no cover - Port 约定不抛
                     structlog.get_logger(__name__).warning(
                         "auto_reply.evidence_memory_failed", error=str(exc)
                     )
                     continue
-                for ref, text in facts:
+                for ref, text in person.fact_items:
                     if ref not in seen:
                         seen.add(ref)
                         pool.append(EvidenceItem(ref=ref, text=text))
@@ -3088,10 +3105,15 @@ class AutoReplyWorker:
             text = _text_of(item.content)
             if text:
                 try:
-                    named = await self._named_people.people_named_in(
+                    named = await self._person_directory().named_in(
+                        tenant_id=item.tenant_id,
+                        channel_type=item.channel_type,
+                        channel_instance_id=item.channel_instance_id,
                         conversation_id=item.conversation_id,
                         text=text,
+                        at=item.occurred_at,
                         any_conversation=item.conversation_kind is ConversationKind.DIRECT,
+                        include_sensitive=False,
                     )
                 except Exception as exc:  # pragma: no cover - 只读查询兜底
                     structlog.get_logger(__name__).warning(
@@ -3099,9 +3121,9 @@ class AutoReplyWorker:
                         error_type=type(exc).__name__,
                     )
                     named = ()
-                for _name, channel_user_id in named[:2]:
-                    if channel_user_id and channel_user_id not in targets:
-                        targets.append(channel_user_id)
+                for person in named:
+                    if person.channel_user_id not in targets:
+                        targets.append(person.channel_user_id)
         return tuple(targets)
 
     async def _index(self, item: PendingMessage, *, raise_on_failure: bool = False) -> None:
@@ -3177,47 +3199,21 @@ class AutoReplyWorker:
         if scope is not RecallScope.AGENT_WORLD:
             return ""
         try:
-            found = await self._encounters.recent(
+            found = await self._person_directory().recent(
                 tenant_id=item.tenant_id,
+                channel_type=item.channel_type,
                 channel_instance_id=item.channel_instance_id,
-                now=item.occurred_at,
+                at=item.occurred_at,
                 days=self._config.cross_session_days,
                 limit=self._config.cross_session_limit,
+                include_sensitive=item.conversation_kind is ConversationKind.DIRECT,
             )
         except Exception as exc:
             structlog.get_logger(__name__).warning(
                 "auto_reply.world_memory_failed", error_type=type(exc).__name__
             )
             return ""
-        return render_encounters(found, aliases=await self._aliases_by_person(item, found))
-
-    async def _aliases_by_person(
-        self, item: PendingMessage, found: Sequence[Any]
-    ) -> dict[str, tuple[str, ...]]:
-        """把这批人各自的称呼一次性取出来（渲染熟人册用）。
-
-        失败返回空字典：称呼是"锦上添花"，没有它熟人册照旧可用，
-        不该因为它整段不注入。
-        """
-        if self._aliases is None or not found:
-            return {}
-        result: dict[str, tuple[str, ...]] = {}
-        for encounter in found:
-            user_id = encounter.subject_channel_user_id
-            try:
-                bindings = await self._aliases.aliases_of(
-                    tenant_id=item.tenant_id,
-                    channel_instance_id=item.channel_instance_id,
-                    channel_user_id=user_id,
-                )
-            except Exception as exc:  # pragma: no cover - 只读查询兜底
-                structlog.get_logger(__name__).warning(
-                    "auto_reply.encounter_aliases_failed", error_type=type(exc).__name__
-                )
-                return {}
-            if bindings:
-                result[user_id] = tuple(binding.alias for binding in bindings)
-        return result
+        return render_roster(found)
 
     async def _learn_aliases(self, item: PendingMessage) -> None:
         """把"这位就是松洋师傅，你可以叫他孬蛋"这类介绍动作落成别名。
@@ -3331,6 +3327,23 @@ class AutoReplyWorker:
             )
             return ""
 
+    def _person_directory(self) -> PersonDirectory:
+        """「这个人是谁」的唯一入口（懒构造，按已注入的端口拼）。
+
+        生产环境由组合根注入 ``directory=``（同一个类）；测试里传的是
+        ``encounters=`` / ``named_people=`` / ``memory=`` 这些零件，这里把它们
+        拼成同一个 ``LocalPersonDirectory``——**只有一份实现，两种供给方式**，
+        不是两条并存的逻辑。
+        """
+        if self._directory is None:
+            self._directory = LocalPersonDirectory(
+                aliases=self._aliases,
+                encounters=_NullEncounters() if self._encounters is None else self._encounters,
+                named_people=self._named_people,
+                memory=self._memory,
+            )
+        return self._directory
+
     async def _describe_named_people(self, item: PendingMessage) -> str:
         """这句话里提到的**别人**，把他们"是谁"补进画像。
 
@@ -3344,12 +3357,17 @@ class AutoReplyWorker:
         if not text:
             return ""
         try:
-            named = await self._named_people.people_named_in(
+            named = await self._person_directory().named_in(
+                tenant_id=item.tenant_id,
+                channel_type=item.channel_type,
+                channel_instance_id=item.channel_instance_id,
                 conversation_id=item.conversation_id,
                 text=text,
+                at=item.occurred_at,
                 # 私聊里跨会话查：被问的人可能从没在这个私聊说过话。
                 # 群聊保持会话内——别的群的人不该被搬进这个群（R1 红线）。
                 any_conversation=item.conversation_kind is ConversationKind.DIRECT,
+                include_sensitive=False,
             )
         except Exception as exc:  # pragma: no cover - 只读查询兜底
             structlog.get_logger(__name__).warning(
@@ -3357,29 +3375,13 @@ class AutoReplyWorker:
             )
             return ""
         blocks: list[str] = []
-        for name, channel_user_id in named[:2]:
-            if not channel_user_id or channel_user_id == item.sender_channel_user_id:
+        for person in named:
+            if person.channel_user_id == item.sender_channel_user_id:
                 continue
-            try:
-                profile = await self._memory.describe(  # type: ignore[union-attr]
-                    tenant_id=item.tenant_id,
-                    channel_type=item.channel_type,
-                    channel_instance_id=item.channel_instance_id,
-                    channel_user_id=channel_user_id,
-                    seen_at=item.occurred_at,
-                    include_sensitive=False,
-                )
-            except Exception as exc:  # pragma: no cover - 单个人失败不影响其他人
-                structlog.get_logger(__name__).warning(
-                    "auto_reply.named_person_describe_failed",
-                    channel_user_id=channel_user_id,
-                    error_type=type(exc).__name__,
-                )
-                continue
-            if profile:
-                blocks.append(f"【{name}】就是你说的这个人：{profile}")
+            if person.facts:
+                blocks.append(f"【{person.name}】就是你说的这个人：{person.facts}")
             else:
-                blocks.append(f"【{name}】是你在这个群里认识的人，但你只知道名字。")
+                blocks.append(f"【{person.name}】是你在这个群里认识的人，但你只知道名字。")
         return "\n".join(blocks)
 
     async def _memory_source_refs(self, item: PendingMessage) -> tuple[str, ...]:

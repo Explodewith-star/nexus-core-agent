@@ -160,6 +160,15 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
   现在：探索轮 `json_mode=False + tools`、收尾轮回 `json_mode=True`、
   `prompt.TOOL_CONTRACT` 明确"先查再说不知道"；**空正文 + 零 tool_calls
   要识别成"模型没吃到工具"并退回纯 JSON**，否则会被当成 `empty_completion` 空转。
+- **「谁是谁」只能有一个入口**。2026-11-25 起所有读侧走
+  `application/person_directory.py` 的 `PersonDirectory`（`PersonContext` 聚合
+  名字/别名/相识场合/首见时间/事实）。**别再加第六条查表路径**：同一个问题以前
+  有五条（`who_is` / `people_named_in` / 熟人册 / 画像 / 证据池），各自决定查哪张表，
+  改一处漏两处就是"忽好忽坏地认人"；连 `scripts/probe_identity.py` 都曾手写一份
+  SQL，于是探针看到的和模型看到的不是同一批人。
+- **按人取记录不要用"最近 N 个"的窗口**。`EncounterTracker.resolve()` /
+  `SqlPersonEncounterRepository.lookup()` 是按 id 直取；用 `recent()` 反查一个很久
+  没说话的人会查不到，`who_is` 就答"不认识"——尽管库里明明有他。
 - **名字检测必须读 `person_aliases`，不是 `social_names`**。后者是"本人许可的
   称呼"（模型顺手学的），实测全表 5 行、3 行是句子碎片（「了我为啥不来」「呢」）、
   还按会话隔离。用它的症状就是"问少萝是谁答不知道"——少萝明明在 22 行的
