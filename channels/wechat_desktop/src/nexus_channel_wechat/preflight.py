@@ -249,6 +249,31 @@ def _check_uia(wx: Any) -> CheckResult:
     return CheckResult("UIA 引擎", True, INFO, f"可用，当前会话={current or '(无)'}")
 
 
+def _check_ocr(wx: Any) -> CheckResult:
+    """OCR 能不能用决定了两件事：真 @ 人、表情面板定位。
+
+    **必须是 WARNING 而不是 BLOCKER**：缺 winsdk 时通道照常收发，只是
+    @ 会退化成纯文本（"少一个 @，话能说出去"）。2026-11-25 的教训是
+    这条依赖既不在 pyproject、也不在 preflight 里，于是它只在真去 @ 的时候
+    才炸，而炸的代价是**整条已生成的回复被 ACK 掉**。
+    """
+    screen_ocr = getattr(wx, "ScreenOCR", None)
+    if screen_ocr is None:
+        return CheckResult("OCR（真 @ / 表情面板）", False, WARNING, "vendor 未导出 ScreenOCR")
+    try:
+        usable = bool(screen_ocr.usable())
+    except Exception as exc:
+        return CheckResult("OCR", False, WARNING, f"{type(exc).__name__}: {exc}")
+    if usable:
+        return CheckResult("OCR（真 @ / 表情面板）", True, INFO, "可用")
+    return CheckResult(
+        "OCR（真 @ / 表情面板）",
+        False,
+        WARNING,
+        "不可用（winsdk 未安装或 ENABLE_OCR=False），@ 会退化成纯文本",
+    )
+
+
 def run_preflight(vendor_path: str) -> PreflightReport:
     results: list[CheckResult] = []
     facts: dict[str, Any] = {}
@@ -257,6 +282,8 @@ def run_preflight(vendor_path: str) -> PreflightReport:
     results.append(import_result)
     if wx is None:
         return PreflightReport(results=tuple(results), facts=facts)
+
+    results.append(_check_ocr(wx))
 
     db_dir, dir_result = _check_db_dir(wx)
     results.append(dir_result)

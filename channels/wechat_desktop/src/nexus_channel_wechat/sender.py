@@ -139,6 +139,8 @@ class UiaSender:
         self._gui: Any = None
         self._db: Any = None
         self._rhythm: Any = None
+        #: vendor 模块本身（启动时导入一次）。
+        self._wechatauto: Any = None
         #: 收藏表情目录（md5 + 指纹）。为空就等于"没有表情可发"。
         self._stickers: tuple[StickerEntry, ...] = ()
         # 一次只发一条：多步写动作不能被插队
@@ -167,6 +169,7 @@ class UiaSender:
         # 直接 import 会 ModuleNotFoundError（vendor 不在安装路径里）。
         wechatauto = load_wechatauto(self._config.wechatauto_path)
 
+        self._wechatauto = wechatauto
         try:
             wechatauto.rhythm.set_profile(self._config.rhythm)
             LOGGER.info("拟人节奏档位 = %s", self._config.rhythm)
@@ -245,6 +248,23 @@ class UiaSender:
     def close(self) -> None:
         self._gui = None
         self._db = None
+        self._wechatauto = None
+
+    def _ocr_ready(self) -> bool:
+        """这个 GUI 能不能做 OCR（决定 @ 是否可行）。
+
+        问 **GUI 自己**而不是去 import vendor：测试注入的是 fake GUI，
+        真去 load_wechatauto 会导入真 vendor、碰到微信与临时文件。
+        fake 没有这个方法时按"能用"处理，@ 路径照旧（它们是离线用例）。
+        """
+        probe = getattr(self._gui, "ocr_ready", None)
+        if probe is None:
+            return True
+        try:
+            return bool(probe())
+        except Exception as exc:
+            LOGGER.warning("OCR 可用性探测失败：%s", exc)
+            return False
 
     # ------------------------------------------------------------------ 发送
     def send_text(
@@ -558,6 +578,14 @@ class UiaSender:
         if not member:
             # 他不在这个群里（或读不到成员表）：@ 做不到，但话还得说出去。
             LOGGER.warning("目标不在该群成员表里，改普通发送：chat=%s target=%s", chat_id, target)
+            return self._send_text(chat_id, text)
+        if not self._ocr_ready():
+            # OCR 是 @ 的必需品（弹层只能靠它定位）。缺了就别开始：
+            # 打到一半失败会留下悬空的成员弹层，而且**整条回复会丢**——
+            # 2026-11-25 实测 6 条已生成的回复就因为这一步抛异常被 ACK 掉。
+            LOGGER.warning(
+                "OCR 不可用（缺 winsdk？），本条改普通发送：chat=%s target=%s", chat_id, target
+            )
             return self._send_text(chat_id, text)
 
         display = self._resolve_display_name(chat_id)

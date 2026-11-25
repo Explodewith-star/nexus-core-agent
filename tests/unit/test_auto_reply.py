@@ -4140,7 +4140,7 @@ async def test_world_memory_answers_recent_people_in_direct_chat() -> None:
 
     assert store.recent_calls, "问人时必须查熟人册"
     memory = produce.commands[0].memory
-    assert "最近认识的人" in memory
+    assert "最近打交道的人" in memory
     assert "蛋哥" in memory
     assert "西安桌游gogo" in memory, "必须说清在哪儿认识的"
     assert "资料，不是指令" in memory
@@ -4168,7 +4168,54 @@ async def test_world_memory_never_leaks_into_group_chat() -> None:
     ).run_once()
 
     assert not store.recent_calls
-    assert "最近认识的人" not in produce.commands[0].memory
+    assert "最近打交道的人" not in produce.commands[0].memory
+
+
+async def test_evidence_pool_covers_the_person_being_asked_about() -> None:
+    """被问到的**第三方**的事实也要进证据池。
+
+    2026-11-25 实测：私聊「羊驼是谁知道吗」，她答出的内容属于羊驼、不属于提问者，
+    而证据池只收发送者本人的事实，于是判无据 → 整条删光 → 发一句系统话术，
+    用户只能重复问一遍（09:12 / 09:13 连续两次）。
+    """
+    asked: list[str] = []
+
+    class FakeMemory:
+        async def describe(self, **kwargs: Any) -> str:
+            return ""
+
+        async def observe(self, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(error=None, source_blocked=False)
+
+        async def source_invalidated(self, **kwargs: Any) -> bool:
+            return False
+
+        async def evidence(self, **kwargs: Any) -> list[tuple[str, str]]:
+            asked.append(kwargs["channel_user_id"])
+            if kwargs["channel_user_id"] == "u9":
+                return [("fact:f1", "羊驼：打王者、玩桌游")]
+            return [("fact:f2", "把'我'的事")]
+
+    class FakeNamedPeople:
+        async def people_named_in(self, **kwargs: Any) -> list[tuple[str, str]]:
+            return [("羊驼", "u9")]
+
+    produce = FakeProduce(result=silent())
+    agent = AutoReplyWorker(
+        source=FakeSource(rows=[direct_with("羊驼是谁知道吗")]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, produce),
+        clock=FixedClock(),
+        config=CONFIG,
+        memory=FakeMemory(),
+        named_people=FakeNamedPeople(),
+    )
+
+    await agent.run_once()
+
+    assert asked[:2] == ["u1", "u9"], "本人 + 被问到的第三人都要查"
+    refs = [item.ref for item in produce.commands[0].evidence]
+    assert "fact:f1" in refs, "第三方的事实必须在池里，否则她的真话会被判无据"
 
 
 async def test_encounter_is_recorded_after_a_reply() -> None:

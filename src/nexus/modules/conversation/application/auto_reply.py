@@ -316,8 +316,13 @@ class AutoReplyConfig:
     cross_session_days: int = 30
     """「最近认识谁」回看多少天。默认 30：更早的还叫"最近"就不像话了。"""
 
-    cross_session_limit: int = 8
-    """熟人册一次最多带几个人。多了会把当前对话挤出上下文。"""
+    cross_session_limit: int = 15
+    """熟人册一次最多带几个人。多了会把当前对话挤出上下文。
+
+    2026-11-25 从 8 抬到 15：8 个名额在 26 个联系人时太紧，被问到的人掉出
+    名单就会变成"我不认识他"（实测茶云、羊驼都掉在外面）。每行约 60 字，
+    15 行仍远小于当前对话本身；再大就该改成"按需查"而不是全量塞。
+    """
 
     def __post_init__(self) -> None:
         if not self.agent_channel_user_id:
@@ -2429,10 +2434,14 @@ class AutoReplyWorker:
         反思是对一个人的私密判断，在群里说出来就是泄露。
         """
         if self._config.memory_corrections_enabled:
+            # 理由码必须说实话。原来这里写的是 ``source_provenance_unavailable``，
+            # 于是一天 366 条日志全在指"来源不可用"，而实际上一条反思都没跑过
+            # （``agent_reflections`` 全表 0 行）——排查方向被这个码带偏了整整一天。
+            # 真实情况：W6-R2 拆记忆来源线时把这条路径先关了，**没有恢复条件**。
             structlog.get_logger(__name__).info(
                 "auto_reply.reflection_skipped",
                 message_id=item.message_id,
-                reason_code="source_provenance_unavailable",
+                reason_code="disabled_by_memory_corrections",
             )
             return
         if self._reflection is None:
@@ -3042,26 +3051,58 @@ class AutoReplyWorker:
                 pool.append(EvidenceItem(ref=ref, text=hit.text))
 
         if self._memory is not None:
-            try:
-                facts = await self._memory.evidence(
-                    tenant_id=item.tenant_id,
-                    channel_type=item.channel_type,
-                    channel_instance_id=item.channel_instance_id,
-                    channel_user_id=item.sender_channel_user_id,
-                    seen_at=item.occurred_at,
-                    include_sensitive=item.conversation_kind is ConversationKind.DIRECT,
-                )
-            except Exception as exc:  # pragma: no cover - Port 约定不抛
-                structlog.get_logger(__name__).warning(
-                    "auto_reply.evidence_memory_failed", error=str(exc)
-                )
-                facts = ()
-            for ref, text in facts:
-                if ref not in seen:
-                    seen.add(ref)
-                    pool.append(EvidenceItem(ref=ref, text=text))
+            # **必须把"被问到的第三方"也算进来**。原先只取发送者本人的事实，
+            # 于是"羊驼是谁"这类问题的答案（属于羊驼、不属于提问者）永远没有
+            # 证据可用：门禁判它无据 → 整条删光 → 发一句系统话术。
+            # 2026-11-25 实测 09:12 / 09:13 连续两次，用户只能重复问一遍。
+            for channel_user_id in await self._evidence_targets(item):
+                try:
+                    facts = await self._memory.evidence(
+                        tenant_id=item.tenant_id,
+                        channel_type=item.channel_type,
+                        channel_instance_id=item.channel_instance_id,
+                        channel_user_id=channel_user_id,
+                        seen_at=item.occurred_at,
+                        include_sensitive=item.conversation_kind is ConversationKind.DIRECT,
+                    )
+                except Exception as exc:  # pragma: no cover - Port 约定不抛
+                    structlog.get_logger(__name__).warning(
+                        "auto_reply.evidence_memory_failed", error=str(exc)
+                    )
+                    continue
+                for ref, text in facts:
+                    if ref not in seen:
+                        seen.add(ref)
+                        pool.append(EvidenceItem(ref=ref, text=text))
 
         return tuple(pool)
+
+    async def _evidence_targets(self, item: PendingMessage) -> tuple[str, ...]:
+        """证据池要覆盖的人：发言者本人 + 这句话里被提到的别人（最多 2 个）。
+
+        上限 2 与 ``_describe_named_people`` 一致：喂给模型多少人的资料，
+        证据池就覆盖多少人。多了既挤上下文，也让核验器难以对齐。
+        """
+        targets = [item.sender_channel_user_id]
+        if self._named_people is not None:
+            text = _text_of(item.content)
+            if text:
+                try:
+                    named = await self._named_people.people_named_in(
+                        conversation_id=item.conversation_id,
+                        text=text,
+                        any_conversation=item.conversation_kind is ConversationKind.DIRECT,
+                    )
+                except Exception as exc:  # pragma: no cover - 只读查询兜底
+                    structlog.get_logger(__name__).warning(
+                        "auto_reply.evidence_named_people_failed",
+                        error_type=type(exc).__name__,
+                    )
+                    named = ()
+                for _name, channel_user_id in named[:2]:
+                    if channel_user_id and channel_user_id not in targets:
+                        targets.append(channel_user_id)
+        return tuple(targets)
 
     async def _index(self, item: PendingMessage, *, raise_on_failure: bool = False) -> None:
         """把这条消息写进向量索引，供以后召回。

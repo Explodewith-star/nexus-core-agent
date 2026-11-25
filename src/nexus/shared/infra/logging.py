@@ -14,11 +14,15 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 import structlog
+
+#: ANSI 转义（颜色）。文件里一律剥掉，见 ``_PlainFormatter``。
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 #: 日志目录与保留天数。按天切分、留 7 天：够回溯一个"隔几天才复现"的问题，
 #: 又不至于把磁盘占满（一天约 10~30MB）。
@@ -90,12 +94,22 @@ def _file_handler(log_dir: Path) -> logging.Handler | None:
             backupCount=LOG_KEEP_DAYS,
             encoding="utf-8",
         )
-        # 与 StreamHandler 同格式：一行一个 JSON 对象，方便直接 grep / jq。
-        handler.setFormatter(logging.Formatter("%(message)s"))
+        # 一行一个 JSON 对象（json 模式）或一行一条 ConsoleRenderer 文本，
+        # **并且剥掉 ANSI**：ConsoleRenderer 会无条件上色，而文件里的
+        # ``\x1b[2m2026-11-25T…`` 会让 grep / jq / 任何按行首解析的工具失效
+        # （2026-11-25 实测 24949 行全部带转义）。控制台那份仍然有颜色。
+        handler.setFormatter(_PlainFormatter("%(message)s"))
         return handler
     except OSError as exc:  # pragma: no cover - 磁盘/权限问题
         print(f"[logging] 无法写入日志文件（{exc}），仅输出到控制台", file=sys.stderr)
         return None
+
+
+class _PlainFormatter(logging.Formatter):
+    """去掉 ANSI 转义的文件格式化器。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _ANSI.sub("", super().format(record))
 
 
 def get_logger(name: str) -> Any:

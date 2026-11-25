@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import Protocol
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -96,40 +96,73 @@ class SqlPersonEncounterRepository:
         limit: int,
         exclude_user_ids: Sequence[str] = (),
     ) -> Sequence[Encounter]:
-        """最近 ``since`` 之后**第一次见到**的人，新的在前。"""
+        """最近打过交道的**人**，按最后一次说话倒序。
+
+        **必须按人去重**：``person_encounters`` 的主键含 ``conversation_id``，
+        同一个人在每个群/私聊各有一行（实测 26 行里 ``wxid_zmc0nknlz49h22``
+        占 5 行）。不去重就有两个后果，2026-11-25 都真实发生了：
+
+        1. 一个活跃的人能把名录名额占满，别的人根本进不来；
+        2. 排序键用 ``first_seen_at``（"最近新认识"）时，聊了一个月的老熟人
+           永远排不进前 8 —— 私聊问「你现在都认识谁」，她答"茶云和羊驼我
+           真没印象"，而 20 分钟前她刚说过"茶云啊，西安桌游认识的"。
+
+        所以排序键改成 ``last_seen_at``（"最近还在说话"），并先按人聚合再截断。
+        """
         if limit <= 0:
             return ()
-        stmt = (
+        excluded = [item for item in exclude_user_ids if item]
+        person_filter = [
+            PersonEncounterRow.tenant_id == tenant_id,
+            PersonEncounterRow.channel_instance_id == channel_instance_id,
+            PersonEncounterRow.first_seen_at >= since,
+        ]
+        if excluded:
+            person_filter.append(PersonEncounterRow.subject_channel_user_id.not_in(excluded))
+
+        # 第一步：按人聚合，挑出"最近打交道"的 N 个人。
+        summary = (
             select(
-                PersonEncounterRow.conversation_id,
-                PersonEncounterRow.subject_channel_user_id,
-                PersonEncounterRow.first_seen_at,
-                PersonEncounterRow.last_seen_at,
-                PersonEncounterRow.message_count,
-                PersonEncounterRow.first_message_id,
-                PersonEncounterRow.first_quote,
-                PersonEncounterRow.intro_kind,
-                ConversationRow.display_name,
-                ConversationRow.title,
-                ConversationRow.kind,
+                PersonEncounterRow.subject_channel_user_id.label("subject"),
+                func.min(PersonEncounterRow.first_seen_at).label("first_seen_at"),
+                func.max(PersonEncounterRow.last_seen_at).label("last_seen_at"),
+                func.sum(PersonEncounterRow.message_count).label("message_count"),
             )
-            .join(
-                ConversationRow,
-                ConversationRow.conversation_id == PersonEncounterRow.conversation_id,
-            )
-            .where(
-                PersonEncounterRow.tenant_id == tenant_id,
-                PersonEncounterRow.channel_instance_id == channel_instance_id,
-                PersonEncounterRow.first_seen_at >= since,
-            )
-            .order_by(PersonEncounterRow.first_seen_at.desc())
+            .where(*person_filter)
+            .group_by(PersonEncounterRow.subject_channel_user_id)
+            .order_by(func.max(PersonEncounterRow.last_seen_at).desc())
             .limit(limit)
         )
-        excluded = [item for item in exclude_user_ids if item]
-        if excluded:
-            stmt = stmt.where(PersonEncounterRow.subject_channel_user_id.not_in(excluded))
         async with self._session_factory() as session:
-            rows = (await session.execute(stmt)).all()
+            chosen = (await session.execute(summary)).all()
+            if not chosen:
+                return ()
+            subjects = [str(row.subject) for row in chosen]
+            # 第二步：每人取**最早**那一行作为"第一次见"的上下文（在哪认识的）。
+            detail = (
+                select(
+                    PersonEncounterRow.conversation_id,
+                    PersonEncounterRow.subject_channel_user_id,
+                    PersonEncounterRow.first_seen_at,
+                    PersonEncounterRow.first_message_id,
+                    PersonEncounterRow.first_quote,
+                    PersonEncounterRow.intro_kind,
+                    ConversationRow.display_name,
+                    ConversationRow.title,
+                    ConversationRow.kind,
+                )
+                .join(
+                    ConversationRow,
+                    ConversationRow.conversation_id == PersonEncounterRow.conversation_id,
+                )
+                .where(*person_filter, PersonEncounterRow.subject_channel_user_id.in_(subjects))
+                .distinct(PersonEncounterRow.subject_channel_user_id)
+                .order_by(
+                    PersonEncounterRow.subject_channel_user_id,
+                    PersonEncounterRow.first_seen_at.asc(),
+                )
+            )
+            rows = (await session.execute(detail)).all()
 
         names: dict[str, str] = {}
         if self._display_names is not None and rows:
@@ -139,15 +172,21 @@ class SqlPersonEncounterRepository:
                 channel_user_ids=[str(row.subject_channel_user_id) for row in rows],
             )
 
+        stats = {str(row.subject): row for row in chosen}
+        ordered = sorted(
+            rows,
+            key=lambda row: stats[str(row.subject_channel_user_id)].last_seen_at,
+            reverse=True,
+        )
         return tuple(
             Encounter(
                 tenant_id=tenant_id,
                 channel_instance_id=channel_instance_id,
                 subject_channel_user_id=str(row.subject_channel_user_id),
                 conversation_id=str(row.conversation_id),
-                first_seen_at=row.first_seen_at,
-                last_seen_at=row.last_seen_at,
-                message_count=int(row.message_count),
+                first_seen_at=stats[str(row.subject_channel_user_id)].first_seen_at,
+                last_seen_at=stats[str(row.subject_channel_user_id)].last_seen_at,
+                message_count=int(stats[str(row.subject_channel_user_id)].message_count),
                 first_message_id=str(row.first_message_id),
                 first_quote=str(row.first_quote or ""),
                 intro_kind=IntroKind(row.intro_kind),
@@ -155,7 +194,7 @@ class SqlPersonEncounterRepository:
                 conversation_kind=str(row.kind),
                 subject_display_name=names.get(str(row.subject_channel_user_id), ""),
             )
-            for row in rows
+            for row in ordered
         )
 
     async def purge(

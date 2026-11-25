@@ -2214,7 +2214,7 @@ async def test_directed_repeated_redaction_has_fixed_explicit_fallback() -> None
 
     assert result.sendable
     assert result.outcome.draft is not None
-    assert result.outcome.draft.text == "这条回复里的信息我没能核实，请换个说法再告诉我。"
+    assert result.outcome.draft.text == "这个我一时想不起来了，你再提醒我一句？"
     assert result.outcome.draft.parts == ()
     assert text not in result.outcome.draft.text
     assert len(generator.requests) == len(extractor.requests) == 2
@@ -2275,7 +2275,7 @@ async def test_recovery_requires_successful_second_verification(
     )
     assert result.sendable
     assert result.outcome.draft is not None
-    assert result.outcome.draft.text == "这条回复里的信息我没能核实，请换个说法再告诉我。"
+    assert result.outcome.draft.text == "这个我一时想不起来了，你再提醒我一句？"
     assert uow.actions.rows[0].reason_code == "evidence_verification_fallback"
     assert len(generator.requests) == len(extractor.requests) == 2
 

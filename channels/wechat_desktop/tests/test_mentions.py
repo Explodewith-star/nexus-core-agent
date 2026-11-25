@@ -245,6 +245,25 @@ def test_at_path_exception_is_not_retryable() -> None:
     assert result.retryable is False
 
 
+def test_ocr_unavailable_sends_plain_text_without_touching_the_panel() -> None:
+    """OCR 不可用时**一个 @ 都别试**，直接普通发送。
+
+    2026-11-25 实测：缺 winsdk 时 ``at_member`` 会抛 ModuleNotFoundError，
+    被归成"结果不确定"ACK 掉，**6 条已生成的回复一个字都没发出去**
+    （09:29 @chiri、09:38/09:45 @李孬蛋、10:06/10:09 @茶云、11:32 @🌠）。
+    先问一句"能不能 OCR"，就只少一个 @，话还能说出去。
+    """
+    db = FakeDb(members=[{"username": TARGET, "nick_name": "李孬蛋", "remark": ""}])
+    gui = FakeGui()
+    gui.ocr_ready = lambda: False  # type: ignore[attr-defined]
+
+    result = _sender(db, gui).send_text(GROUP_ID, "出来", mention_channel_user_ids=(TARGET,))
+
+    assert gui.at_calls == [], "OCR 不可用时不该去点弹层"
+    assert gui.sent, "必须退回普通发送，不能静默丢话"
+    assert result.ok is True
+
+
 # ------------------------------------------------------- 契约字段解析
 
 

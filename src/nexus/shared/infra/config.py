@@ -24,6 +24,13 @@ class Settings(BaseSettings):
     app_env: str = Field(default="local", description="local / test / staging / prod")
     log_level: str = Field(default="INFO")
     log_json: bool = Field(default=True, description="本地调试可关闭以获得彩色输出")
+    log_span_events: bool = Field(
+        default=False,
+        description=(
+            "把 span.started/span.finished 也写进日志。默认关：实测它们占日志体积 96%"
+            "（3 小时 15.9MB/16.5MB），排查时全在噪声里翻。要用就设 NEXUS_LOG_SPAN_EVENTS=true。"
+        ),
+    )
 
     database_url: str = Field(
         default="postgresql+asyncpg://nexus:nexus@localhost:5432/nexus",

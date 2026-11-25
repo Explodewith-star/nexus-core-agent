@@ -91,6 +91,7 @@ VK_CONTROL = 0x11
 VK_SHIFT = 0x10
 VK_RETURN = 0x0D
 _OCR_OFF_LOGGED = False          # 停用 OCR 的提示只播一次
+_OCR_MISSING_LOGGED = False      # winsdk 未安装的提示只播一次
 VK_SPACE = 0x20
 VK_ESCAPE = 0x1B
 VK_DELETE = 0x2E
@@ -392,6 +393,21 @@ class WinInput:
 # OCR 封装（WinRT）
 # ---------------------------------------------------------------------------
 
+_WINSDK_STATE: List[bool] = []   # 空=未探测；[True/False]=探测结果（只探一次）
+
+
+def _winsdk_importable() -> bool:
+    """``winsdk`` 装得上吗。**必须缓存**：每次 @ 都试一次 import 太浪费。"""
+    if not _WINSDK_STATE:
+        try:
+            import winsdk.windows.media.ocr  # noqa: F401
+        except Exception:
+            _WINSDK_STATE.append(False)
+        else:
+            _WINSDK_STATE.append(True)
+    return _WINSDK_STATE[0]
+
+
 class ScreenOCR:
     """Windows 自带 OCR（WinRT Windows.Media.Ocr）封装。
 
@@ -409,6 +425,16 @@ class ScreenOCR:
         return bool(getattr(WxParam, "ENABLE_OCR", True))
 
     @staticmethod
+    def usable() -> bool:
+        """OCR 真的能用吗（开关打开 **且** winsdk 装得上）。
+
+        调用方在**开始一段依赖 OCR 的流程之前**问它一次，比"跑到一半失败再
+        退回"干净得多：@ 成员要先把 ``@`` 打进输入框、再截图找弹层，走到一半
+        发现不行会留下一个悬空的弹层。
+        """
+        return ScreenOCR.available() and _winsdk_importable()
+
+    @staticmethod
     def recognize(image: Image.Image) -> List[Tuple[str, int, int, int, int]]:
         if not ScreenOCR.available():
             global _OCR_OFF_LOGGED
@@ -417,9 +443,25 @@ class ScreenOCR:
                 wxlog.info('WxParam.ENABLE_OCR=False：OCR 全部停用，相关功能改走 UIA，'
                            '没有 UIA 等价物的操作会明确失败（不盲点坐标）')
             return []
-        from winsdk.windows.media.ocr import OcrEngine
-        from winsdk.windows.graphics.imaging import BitmapDecoder
-        from winsdk.windows.storage import StorageFile
+        # 缺 winsdk 时**必须是"找不到"，不能是异常**。
+        #
+        # 2026-11-25 实测：@ 成员的整条路径是"输入 @ → OCR 找弹层 → 点选"，
+        # 而这里的 import 是懒加载（不在 pyproject 里），于是每一次 @ 都抛
+        # ModuleNotFoundError，被 sender 归成"发送结果不确定"ACK 掉——**6 条
+        # 已生成的回复一个字都没发出去**（09:29/09:38/09:45/10:06/10:09/11:32）。
+        # 返回空列表则会落进调用方已有的"未找到 → 退回普通文本"分支，
+        # 少一个 @，但话能说出去。
+        global _OCR_MISSING_LOGGED
+        try:
+            from winsdk.windows.media.ocr import OcrEngine
+            from winsdk.windows.graphics.imaging import BitmapDecoder
+            from winsdk.windows.storage import StorageFile
+        except Exception as exc:  # ImportError / OSError（缺 Windows SDK 组件）
+            if not _OCR_MISSING_LOGGED:
+                _OCR_MISSING_LOGGED = True
+                wxlog.warning(f'OCR 不可用（{exc}）；依赖 OCR 的功能退化为"找不到"，'
+                              f'不会抛出异常。装 winsdk 可恢复真 @ / 面板定位。')
+            return []
 
         async def _run() -> List[Tuple[str, int, int, int, int]]:
             tmp = os.path.join(tempfile.gettempdir(), 'wechatauto_ocr_tmp.png')
@@ -2201,6 +2243,14 @@ class WeChatGUI:
         except Exception as e:
             _log_swallowed('发送校验解析会话', e)
             return [who] if who else []
+
+    def ocr_ready(self) -> bool:
+        """OCR 真的能用吗（开关打开 **且** winsdk 装得上）。
+
+        ``at_member``（真 @）与表情面板定位都依赖它。调用方在开始之前问一次，
+        比"打到一半抛异常"好：那样整条回复会被当成"发送结果不确定"丢弃。
+        """
+        return ScreenOCR.usable()
 
     def _send_watermark(self, who: Optional[str]) -> Optional[dict]:
         """发送**前**拍一个落库水位，交给 :meth:`_verify_sent` 当门槛。

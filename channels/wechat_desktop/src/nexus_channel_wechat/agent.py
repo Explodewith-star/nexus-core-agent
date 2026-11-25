@@ -15,13 +15,18 @@ from typing import Any
 
 from nexus_channel_wechat.media import DeferredMediaError
 from nexus_channel_wechat.messages import MessageSource, RawMessage
-from nexus_channel_wechat.sink import EventSink
+from nexus_channel_wechat.sink import EmitResult, EventSink
 
 LOGGER = logging.getLogger("nexus.channel.wechat.agent")
 
 Mapper = Callable[[RawMessage], dict[str, Any]]
 _MEDIA_RETRY_TIMEOUT_SECONDS = 15.0
 _MAX_DEFERRED_PER_CHAT = 25
+#: 投递失败的重投上限与退避基数。平台侧按 ``event_id`` 幂等，重投安全。
+_DELIVERY_MAX_ATTEMPTS = 6
+_DELIVERY_BACKOFF_SECONDS = 2.0
+_DELIVERY_MAX_BACKOFF_SECONDS = 60.0
+_MAX_PENDING_DELIVERY = 200
 
 
 @dataclass
@@ -30,6 +35,15 @@ class _DeferredMessage:
     pending_since: float | None = None
     fallback_event: dict[str, Any] | None = None
     failure_code: str | None = None
+
+
+@dataclass
+class _PendingDelivery:
+    """投递失败、等待重投的事件。"""
+
+    event: dict[str, Any]
+    attempts: int = 1
+    next_attempt_at: float = 0.0
 
 
 class ChannelAgent:
@@ -58,13 +72,19 @@ class ChannelAgent:
         self._max_deferred_per_chat = max_deferred_per_chat
         self._clock = clock
         self._deferred: dict[str, deque[_DeferredMessage]] = {}
+        #: 投递失败待重投的事件。**必须在轮询之前重投**：否则新消息会一直排在
+        #: 后面，而平台看到的时间线也会错乱（旧消息后到会被当成新消息）。
+        self._pending: deque[_PendingDelivery] = deque()
         self.polls = 0
         self.emitted = 0
+        self.dropped = 0
 
     def run_once(self) -> int:
         """轮询一次并投递。返回本次被接受的事件数。"""
         self.polls += 1
-        accepted = self._retry_deferred(self._clock())
+        now = self._clock()
+        accepted = self._retry_pending(now)
+        accepted += self._retry_deferred(now)
         messages = self._source.poll()
         if self.polls == 1:
             LOGGER.info("通道首轮轮询完成：messages=%d", len(messages))
@@ -149,11 +169,85 @@ class ChannelAgent:
         return accepted
 
     def _emit(self, event: dict[str, Any]) -> int:
-        if not self._sink.emit(event):
-            LOGGER.warning("事件未被接受：%s", event.get("event_id"))
+        """投递一条事件。可重投的失败**进待重投队列**，不是丢掉。"""
+        result = self._sink.emit(event)
+        if result is EmitResult.ACCEPTED:
+            self.emitted += 1
+            return 1
+        if result is EmitResult.REJECTED:
+            self.dropped += 1
+            LOGGER.error("事件被平台拒绝且不可重投，已丢弃：%s", event.get("event_id"))
             return 0
-        self.emitted += 1
-        return 1
+        self._queue_pending(event, self._clock())
+        return 0
+
+    def _queue_pending(self, event: dict[str, Any], now: float) -> None:
+        if len(self._pending) >= _MAX_PENDING_DELIVERY:
+            oldest = self._pending.popleft()
+            self.dropped += 1
+            LOGGER.error(
+                "待重投队列已满，丢弃最早的一条：event_id=%s attempts=%d",
+                oldest.event.get("event_id"),
+                oldest.attempts,
+            )
+        self._pending.append(
+            _PendingDelivery(
+                event=event,
+                attempts=1,
+                next_attempt_at=now + _DELIVERY_BACKOFF_SECONDS,
+            )
+        )
+        LOGGER.warning(
+            "投递失败，稍后重投：event_id=%s pending=%d",
+            event.get("event_id"),
+            len(self._pending),
+        )
+
+    def _retry_pending(self, now: float) -> int:
+        """把到点的待重投事件再试一次。**只有明确拒绝才放弃**。"""
+        accepted = 0
+        remaining: deque[_PendingDelivery] = deque()
+        while self._pending:
+            item = self._pending.popleft()
+            if item.next_attempt_at > now:
+                remaining.append(item)
+                continue
+            result = self._sink.emit(item.event)
+            if result is EmitResult.ACCEPTED:
+                self.emitted += 1
+                accepted += 1
+                continue
+            if result is EmitResult.REJECTED:
+                self.dropped += 1
+                LOGGER.error(
+                    "事件重投后被平台拒绝，放弃：event_id=%s attempts=%d",
+                    item.event.get("event_id"),
+                    item.attempts,
+                )
+                continue
+            item.attempts += 1
+            if item.attempts >= _DELIVERY_MAX_ATTEMPTS:
+                self.dropped += 1
+                LOGGER.error(
+                    "事件重投耗尽，放弃：event_id=%s attempts=%d（这条消息平台收不到）",
+                    item.event.get("event_id"),
+                    item.attempts,
+                )
+                continue
+            backoff = min(
+                _DELIVERY_MAX_BACKOFF_SECONDS,
+                _DELIVERY_BACKOFF_SECONDS * (2 ** (item.attempts - 1)),
+            )
+            item.next_attempt_at = now + backoff
+            remaining.append(item)
+            LOGGER.warning(
+                "重投仍失败，%.0fs 后再试：event_id=%s attempts=%d",
+                backoff,
+                item.event.get("event_id"),
+                item.attempts,
+            )
+        self._pending = remaining
+        return accepted
 
     def run_forever(self, stop: threading.Event | None = None) -> None:
         LOGGER.info("通道启动：source=%s interval=%.1fs", self._source.describe(), self._interval)

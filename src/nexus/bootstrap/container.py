@@ -480,7 +480,7 @@ def build_container(
         else None
     )
 
-    tracer = LoggingTracer(resolved_clock)
+    tracer = LoggingTracer(resolved_clock, log_events=settings.log_span_events)
     configured = settings.deepseek_api_key
     resolved_llm: LlmProvider = (
         llm

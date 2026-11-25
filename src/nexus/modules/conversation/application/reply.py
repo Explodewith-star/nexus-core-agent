@@ -198,7 +198,6 @@ class ReplyDraft:
     """
     sticker: str = ""
     """这一轮想配的**收藏表情 md5**（空串 = 不发表情）。
-
     只可能是 ``ReplyGenerationConfig.sticker_catalog`` 里的值：模型给别的值
     一律作废。为什么让模型挑而不是随机挑：表情是"这句话的情绪"，只有写这句话的
     人知道该配哪个；随机挑等于在聊天里掷骰子。
@@ -218,6 +217,21 @@ class ReplyDraft:
     """
     mention_display_name: str = ""
     """被 @ 的那个名字，仅供日志与降级文案；真正发出去的名字以通道成员表为准。"""
+    tool_calls: tuple[str, ...] = ()
+    """本轮**真的执行过**的工具名（``who_is`` 等），按调用顺序。
+
+    唯一目的就是审计：``outbound.payload.audit.tool_calls`` 以前是常量 ``[]``，
+    于是"她到底查过没有"这个问题永远答不出来（2026-11-24 据此误判成
+    "工具从未执行"）。它不进 Prompt、不参与决策，只是把事实记下来。
+    """
+    tool_evidence: tuple[tuple[str, str], ...] = ()
+    """工具结果当作**证据**：``(ref, text)``，ref 形如 ``doc:tool:who_is:1``。
+
+    没有它，"羊驼打王者、玩桌游"这种**从 who_is 查到的真话**在核验时找不到
+    来源，会被判无据、整条删光（2026-11-25 实测 09:12/09:13 连续两次）。
+    用 ``doc:`` 前缀而不是新造类型：它本来就是"检索到的来源"，且
+    ``verify_claims`` 对池内 ``doc:`` 不再查库——正是这里需要的语义。
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -418,6 +432,17 @@ class ReplyGenerator:
                 return Err(
                     LlmUnavailableError("模型返回空输出", retryable=True, reason="empty_completion")
                 )
+            # **样本必须落日志**。2026-11-25 一天有 6 条 `invalid_value`，库里只有
+            # 这个码、日志里什么都没有，于是"是说了人话 / 是 markdown 包裹 /
+            # 是 JSON 被截断"三种完全不同的原因无法区分，也就无法修。
+            structlog.get_logger(__name__).warning(
+                "reply.output_invalid",
+                conversation_id=command.conversation_id,
+                message_id=command.message.message_id,
+                finish_reason=response.finish_reason,
+                chars=len(response.text),
+                sample=response.text[:300],
+            )
             return Err(
                 InvalidValueError(
                     "模型输出不符合约定格式",
@@ -475,6 +500,12 @@ class ReplyGenerator:
                 quote=quote,
                 mention_channel_user_id=mention_id,
                 mention_display_name=mention_name,
+                tool_calls=tuple(outcome.name for outcome in outcomes),
+                tool_evidence=tuple(
+                    (f"doc:tool:{outcome.name}:{index}", outcome.payload)
+                    for index, outcome in enumerate(outcomes, 1)
+                    if outcome.payload
+                ),
             )
         )
 

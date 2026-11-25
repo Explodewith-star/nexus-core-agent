@@ -20,6 +20,11 @@ dependencies = [
     "pywin32>=305; sys_platform == 'win32'",
     "comtypes>=1.4; sys_platform == 'win32'",
     "uiautomation>=2.0.18; sys_platform == 'win32'",
+    # 真 @ 人与表情面板定位都靠 Windows 自带 OCR（WinRT），而 vendor 里是
+    # **懒加载**：`from winsdk...` 写在函数体内。不写进依赖清单的症状是
+    # "平时全好，一 @ 人就抛 ModuleNotFoundError"，而且那条回复会被当成
+    # "结果不确定"ACK 掉——2026-11-25 一天丢了 6 条。preflight 会报它是否可用。
+    "winsdk>=1.0.0b10; sys_platform == 'win32'",
     "python-dotenv>=1.0.1",
 ]
 

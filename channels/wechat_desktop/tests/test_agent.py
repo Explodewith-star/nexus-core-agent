@@ -6,6 +6,7 @@ from typing import Any
 from nexus_channel_wechat.agent import ChannelAgent
 from nexus_channel_wechat.media import DeferredMediaError
 from nexus_channel_wechat.messages import RawMessage
+from nexus_channel_wechat.sink import EmitResult
 
 
 class FakeSource:
@@ -23,13 +24,19 @@ class FakeSource:
 
 
 class RecordingSink:
-    def __init__(self, *, accept: bool = True) -> None:
+    """记录投递，并按预设序列返回三态结果（默认全接受）。"""
+
+    def __init__(self, *, accept: bool = True, results: list[EmitResult] | None = None) -> None:
         self.events: list[dict[str, Any]] = []
         self._accept = accept
+        self._results = list(results or [])
 
-    def emit(self, event: dict[str, Any]) -> bool:
+    def emit(self, event: dict[str, Any]) -> EmitResult:
         self.events.append(event)
-        return self._accept
+        if self._results:
+            return self._results.pop(0)
+        # 兼容老用法：``accept=False`` 表示"平台明确拒绝"（不可重投）
+        return EmitResult.ACCEPTED if self._accept else EmitResult.REJECTED
 
 
 def raw(local_id: int) -> RawMessage:
@@ -144,3 +151,85 @@ def test_deferred_image_emits_fallback_at_timeout() -> None:
     assert agent.run_once() == 1
     assert sink.events == [{"event_id": "c1:1", "unavailable": True}]
     assert agent.emitted == 1
+
+
+def test_retryable_delivery_failure_is_replayed_not_dropped() -> None:
+    """超时/409 不能丢消息。
+
+    2026-11-25 实测丢了 3 条（timeout 2 + ``409 concurrency_conflict`` 1）：
+    平台永远不知道有人说过话，而通道日志只有一行 WARNING。
+    """
+    now = [0.0]
+    sink = RecordingSink(results=[EmitResult.RETRYABLE, EmitResult.ACCEPTED])
+    agent = ChannelAgent(
+        source=FakeSource([[raw(1)], []]),
+        mapper=lambda message: {"event_id": f"c1:{message.local_id}"},
+        sink=sink,
+        poll_interval_seconds=0.01,
+        clock=lambda: now[0],
+    )
+
+    assert agent.run_once() == 0
+    assert agent.dropped == 0
+
+    now[0] = 3.0
+    assert agent.run_once() == 1
+    assert [event["event_id"] for event in sink.events] == ["c1:1", "c1:1"]
+    assert agent.emitted == 1
+
+
+def test_pending_delivery_backs_off_before_retrying() -> None:
+    now = [0.0]
+    sink = RecordingSink(results=[EmitResult.RETRYABLE, EmitResult.ACCEPTED])
+    agent = ChannelAgent(
+        source=FakeSource([[raw(1)], []]),
+        mapper=lambda message: {"event_id": f"c1:{message.local_id}"},
+        sink=sink,
+        poll_interval_seconds=0.01,
+        clock=lambda: now[0],
+    )
+
+    assert agent.run_once() == 0
+    # 退避未到：这一拍不该再打平台
+    now[0] = 0.5
+    assert agent.run_once() == 0
+    assert len(sink.events) == 1
+
+
+def test_rejected_delivery_is_dropped_immediately_with_error() -> None:
+    sink = RecordingSink(results=[EmitResult.REJECTED])
+    agent = ChannelAgent(
+        source=FakeSource([[raw(1)], []]),
+        mapper=lambda message: {"event_id": f"c1:{message.local_id}"},
+        sink=sink,
+        poll_interval_seconds=0.01,
+        clock=lambda: 0.0,
+    )
+
+    assert agent.run_once() == 0
+    assert agent.dropped == 1
+    # 不可重投：不该再出现在待重投队列里
+    assert agent.run_once() == 0
+    assert len(sink.events) == 1
+
+
+def test_retry_stops_after_max_attempts_and_reports_dropped() -> None:
+    now = [0.0]
+    sink = RecordingSink(results=[EmitResult.RETRYABLE] * 10)
+    agent = ChannelAgent(
+        source=FakeSource([[], []]),
+        mapper=lambda message: {"event_id": f"c1:{message.local_id}"},
+        sink=sink,
+        poll_interval_seconds=0.01,
+        clock=lambda: now[0],
+    )
+    agent._queue_pending({"event_id": "c1:1"}, now[0])
+
+    for _ in range(10):
+        now[0] += 100.0
+        agent.run_once()
+        if agent.dropped:
+            break
+
+    assert agent.dropped == 1
+    assert agent.emitted == 0

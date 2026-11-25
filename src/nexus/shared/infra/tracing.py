@@ -134,11 +134,20 @@ def current_trace_attributes() -> Mapping[str, AttributeValue]:
 
 
 class LoggingTracer:
-    """Local structured spans without an SDK or exporting message contents."""
+    """Local structured spans without an SDK or exporting message contents.
 
-    def __init__(self, clock: Clock) -> None:
+    **默认不把 span 写进 INFO 日志**（2026-11-25 加）。实测一天里
+    ``span.started`` + ``span.finished`` 占日志体积的 **96%**
+    （3 小时 15.9MB / 16.5MB），而且每条都带完整 attributes——真要查一条
+    消息为什么没回，得先在这堆噪声里翻。现在降为 DEBUG，需要时用
+    ``NEXUS_LOG_SPAN_EVENTS=true`` 打开（``configure_logging`` 会把级别设成
+    DEBUG 或 INFO）。传播到 OTel 的那条路不受影响。
+    """
+
+    def __init__(self, clock: Clock, *, log_events: bool = False) -> None:
         self._clock = clock
         self._logger = structlog.get_logger("nexus.observability")
+        self._log_events = log_events
 
     @contextmanager
     def span(
@@ -165,7 +174,12 @@ class LoggingTracer:
             "started_at": started_at,
         }
         try:
-            self._logger.info("span.started", **common, attributes=recorded.attributes.copy())
+            self._logger.log(
+                self._level,
+                "span.started",
+                **common,
+                attributes=recorded.attributes.copy(),
+            )
             try:
                 yield recorded
             except BaseException as exc:
@@ -174,7 +188,8 @@ class LoggingTracer:
             else:
                 recorded.set_ok()
             finally:
-                self._logger.info(
+                self._logger.log(
+                    self._level,
                     "span.finished",
                     **common,
                     finished_at=self._clock.now().isoformat(),
@@ -186,6 +201,10 @@ class LoggingTracer:
                 )
         finally:
             _LOG_CONTEXT.reset(token)
+
+    @property
+    def _level(self) -> int:
+        return logging.INFO if self._log_events else logging.DEBUG
 
     @property
     def trace_id(self) -> str | None:

@@ -69,7 +69,11 @@ def test_render_carries_where_and_when() -> None:
     assert "西安桌游gogo" in text
     assert (NOW - timedelta(days=2)).date().isoformat() in text
     assert "他自己介绍自己" in text
-    assert "没写到的就是不知道" in text
+    # 名录有上限，不能写"没写到的就是不知道"：那会让模型把漏掉的人答成"不认识"
+    # （2026-11-25 实测：问「你现在都认识谁」她答"茶云和羊驼我是真没印象"，
+    # 而 20 分钟前刚说过"茶云啊，西安桌游认识的"）。
+    assert "不是全部" in text
+    assert "没写到的就是不知道" not in text
 
 
 def test_render_falls_back_when_name_or_quote_missing() -> None:

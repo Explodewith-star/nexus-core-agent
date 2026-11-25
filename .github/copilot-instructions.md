@@ -283,6 +283,31 @@ uv run pytest -m live tests/integration/test_live_llm.py -v   # 真实 LLM（花
 - **跑集成测试前必须停掉本地平台服务**。服务的 outbox relay 每秒扫 `outbox` 表，与测试的
   `TRUNCATE outbox` 抢同一张表；自动回复 worker 还会消费测试插入的 `messages`。症状是
   "单独跑全过、`gate.py` 连跑偶发 1 failed"，很难查。
+- **懒加载的 import 等于没有依赖声明**。`vendor/wechatauto/guia.py` 的 `from winsdk...`
+  写在函数体内，所以"缺依赖由 preflight 拦下"对它无效：平时全好，一 @ 人就抛
+  `ModuleNotFoundError`，而那次异常被归成"发送结果不确定"→ ACK → **整条已生成的回复丢掉**
+  （2026-11-24/25 两天共 11 次）。两条口径：① 依赖必须同时进 `pyproject.toml` 与 preflight；
+  ② 依赖 OCR 的流程要**在开始之前**问一句 `GUI.ocr_ready()`，而不是打到一半失败再退回
+  （@ 会先往输入框打一个 `@`，中途失败会留下悬空弹层）。
+- **投放失败要分三态，不能只返回 bool**。通道 `EventSink.emit` 原来返回 `False` 就被
+  `popleft`，于是 `timeout` 和 `409 concurrency_conflict` 都等于"这条不要了"——两天丢了 4 条
+  用户消息，而平台永远不知道有人说过话。平台侧按 `event_id` 幂等，重投是安全的：
+  只有 4xx 语义错误才丢。
+- **熟人册是"最近一批"，不是全集**。`person_encounters` 主键含 `conversation_id`（同一个人
+  跨会话多行），`recent()` 不去重 + 按 `first_seen_at` 排序 + 上限 8，于是聊了一个月的老熟人
+  永远排不进名单；提示词又写"没写到的就是不知道"，她就把"表里没有"答成"我不认识他"
+  （2026-11-25 实测：问「你都认识谁」答"茶云和羊驼我真没印象"，而 20 分钟前刚说过认识茶云）。
+  现在按人聚合 + 按 `last_seen_at` 排序 + limit 15，**且提示词只说"这不是全部"**。
+- **证据池只覆盖发送者，就会把"回答别人"这件事判成编造**。`_evidence_pool` 原先只查
+  `sender_channel_user_id` 的事实；「羊驼是谁」的答案属于羊驼、不属于提问者，于是被判无据、
+  整条删光、发一句系统话术。第三方事实与**工具结果**都必须进池（`ReplyDraft.tool_evidence`
+  用 `doc:tool:<name>:<n>`，池内 `doc:` 不查库）。
+- **`audit.tool_calls` 必须写真实调用**。它一度是常量 `[]`，于是"她到底查过没有"永远答不出来
+  （2026-11-24 据此误判成"工具从未执行"）。审计字段写死等于没有审计。
+- **理由码不许撒谎**。反思被开关关掉时日志写的是 `source_provenance_unavailable`，一天
+  366/366 条全指"来源不可用"，排查方向被带偏整整一天，而真相是 `agent_reflections` 全表 0 行。
+- **日志要能 grep**：文件 handler 必须剥 ANSI（ConsoleRenderer 无条件上色，实测 24949/24949 行
+  带转义），span 事件默认降 DEBUG（占体积 96%），`NEXUS_LOG_SPAN_EVENTS=true` 才打开。
 - **`.importlinter` 必须是纯 ASCII**。import-linter 用系统编码读配置，中文会导致 GBK 解码失败。
 - **日志必须落盘，不能只打控制台**。`configure_logging` 曾经写完就没人调用过，平台只靠
   `cmd /k` 窗口输出——事后复盘连 HTTP 状态码都查不到（真实事故：9 条 `llm_unavailable`

@@ -73,11 +73,17 @@ def decision(should_reply: bool = True) -> ParticipationDecision:
     )
 
 
-def sendable_outcome(*, claims: tuple[Claim, ...] = ()) -> ReplyOutcome:
+def sendable_outcome(
+    *, claims: tuple[Claim, ...] = (), tool_calls: tuple[str, ...] = ()
+) -> ReplyOutcome:
     return ReplyOutcome(
         decision=decision(),
         draft=ReplyDraft(
-            text="先清日志再扩容。", model="deepseek-flash", usage=USAGE, latency_ms=42
+            text="先清日志再扩容。",
+            model="deepseek-flash",
+            usage=USAGE,
+            latency_ms=42,
+            tool_calls=tool_calls,
         ),
         policy=OutputPolicyDecision(allowed=True, decision=DisclosureDecision.ALLOW),
         claims=claims,
@@ -292,6 +298,21 @@ def test_audit_records_model_call_with_cached_tokens() -> None:
     assert calls[0].cached_tokens == 800
     assert calls[0].purpose.value == "reply_generation"
     assert calls[0].latency_ms == 42
+
+
+def test_audit_records_the_tool_calls_that_actually_ran() -> None:
+    """``audit.tool_calls`` 必须是真实调用，不能是常量空数组。
+
+    2026-11-24 就是照着这个字段得出"3352 条出站零调用、工具从未执行"的结论，
+    而 11-25 实际执行了 20 次 ``who_is``，出站审计依旧全是 ``[]``——只要这个
+    字段还是常量，认人一退化就完全看不见。
+    """
+    response = build_response(
+        outcome=sendable_outcome(tool_calls=("who_is", "who_is")), context=context()
+    )
+
+    assert response.audit is not None
+    assert response.audit.tool_calls == ["who_is", "who_is"]
 
 
 def test_evidence_refs_are_aggregated() -> None:

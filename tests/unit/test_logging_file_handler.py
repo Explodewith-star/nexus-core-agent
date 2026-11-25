@@ -34,3 +34,30 @@ def test_file_handler_appends_one_line_per_record(tmp_path: Path) -> None:
         assert (tmp_path / "platform.log").read_text(encoding="utf-8") == "hello\n"
     finally:
         handler.close()
+
+
+def test_file_handler_strips_ansi_escapes(tmp_path: Path) -> None:
+    """文件里不许留 ANSI：带了转义就没法 grep / jq / 按行首解析时间。
+
+    2026-11-25 实测：ConsoleRenderer 会无条件上色，一天 24949 行**全部**
+    带 ``\\x1b[2m`` 前缀，体积 16MB 而有用的记录混在里面翻不出来。
+    """
+    handler = app_logging._file_handler(tmp_path)
+    assert handler is not None
+    try:
+        record = logging.LogRecord(
+            "t",
+            logging.INFO,
+            __file__,
+            1,
+            "\x1b[2m2026-11-25T01:00:00Z\x1b[0m [\x1b[32minfo\x1b[0m] 事件",
+            None,
+            None,
+        )
+        handler.emit(record)
+        handler.flush()
+        text = (tmp_path / "platform.log").read_text(encoding="utf-8")
+        assert "\x1b[" not in text
+        assert text.startswith("2026-11-25T01:00:00Z [info] 事件")
+    finally:
+        handler.close()

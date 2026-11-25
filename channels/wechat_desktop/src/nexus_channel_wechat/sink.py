@@ -3,24 +3,41 @@
 * ``StdoutSink``：打印到标准输出（本地联调）；
 * ``HttpSink``：POST 到平台 ``/internal/events``。
 
-失败只记录并返回 False，**不重试**——重试由上层的幂等键保证安全，
-而不是由通道层盲目重发。
+**失败要分类，不能一律丢弃**（2026-11-25 加）：原先 ``emit`` 只返回 bool，
+上层拿到 ``False`` 就 ``popleft``——超时和 409 冲突都算"这条不要了"，
+于是那几条消息平台永远收不到，模型永远不知道有人说过话。当天实测丢 3 条
+（``投递失败：timed out`` 2 次 + ``平台拒绝 409 concurrency_conflict`` 1 次）。
+
+现在 ``emit`` 返回三态：``ACCEPTED`` / ``RETRYABLE`` / ``REJECTED``。
+判据与回复侧同一条规矩：网络抖动与"服务端一时忙"可以重来，
+"请求本身有问题"（4xx 语义错误）重来一万次也一样。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from enum import StrEnum
 from typing import Any, Protocol
 
 import httpx
 
 LOGGER = logging.getLogger("nexus.channel.wechat.sink")
 
+#: 值得重投的状态码。409 是平台侧"会话被其他事务修改"，等一拍就能过；
+#: 408/425 是明确的"稍后再试"；429/5xx 是限流与服务端故障。
+_RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+
+class EmitResult(StrEnum):
+    ACCEPTED = "accepted"
+    RETRYABLE = "retryable"
+    REJECTED = "rejected"
+
 
 class EventSink(Protocol):
-    def emit(self, event: dict[str, Any]) -> bool:
-        """返回是否被平台接受。"""
+    def emit(self, event: dict[str, Any]) -> EmitResult:
+        """返回投递结果（见 ``EmitResult``）。"""
         ...
 
 
@@ -28,10 +45,10 @@ class StdoutSink:
     def __init__(self) -> None:
         self.accepted = 0
 
-    def emit(self, event: dict[str, Any]) -> bool:
+    def emit(self, event: dict[str, Any]) -> EmitResult:
         print(json.dumps(event, ensure_ascii=False))
         self.accepted += 1
-        return True
+        return EmitResult.ACCEPTED
 
 
 class HttpSink:
@@ -85,23 +102,26 @@ class HttpSink:
             "height": body["height"],
         }
 
-    def emit(self, event: dict[str, Any]) -> bool:
+    def emit(self, event: dict[str, Any]) -> EmitResult:
         try:
             response = self._client.post(self._url, json=event, headers=self._headers)
         except httpx.HTTPError as exc:
             LOGGER.error("投递失败：%s（event_id=%s）", exc, event.get("event_id"))
             self.rejected += 1
-            return False
+            return EmitResult.RETRYABLE
 
         if response.status_code >= 400:
-            LOGGER.error(
-                "平台拒绝：status=%s body=%s（event_id=%s）",
+            retryable = response.status_code in _RETRYABLE_STATUS
+            LOGGER.log(
+                logging.WARNING if retryable else logging.ERROR,
+                "平台拒绝：status=%s%s body=%s（event_id=%s）",
                 response.status_code,
+                "（可重投）" if retryable else "",
                 response.text[:500],
                 event.get("event_id"),
             )
             self.rejected += 1
-            return False
+            return EmitResult.RETRYABLE if retryable else EmitResult.REJECTED
 
         self.accepted += 1
-        return True
+        return EmitResult.ACCEPTED

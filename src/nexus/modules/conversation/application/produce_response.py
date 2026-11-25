@@ -105,7 +105,13 @@ LOGGER = structlog.get_logger(__name__)
 UNSUPPORTED_CLAIMS_REASON = "unsupported_claims"
 EVIDENCE_RECOVERED_REASON = "evidence_recovered"
 EVIDENCE_FALLBACK_REASON = "evidence_verification_fallback"
-_EVIDENCE_FALLBACK = "这条回复里的信息我没能核实，请换个说法再告诉我。"
+#: 核验把整条回复删光、重生成仍不过时发的那句。
+#:
+#: 原文是「这条回复里的信息我没能核实，请换个说法再告诉我。」——那是**系统
+#: 元数据当台词**：用户并没有说什么需要"核实"的话，而且这句话还会被回采成
+#: "用户说的"，下一轮直接进上下文（2026-11-25 实测 09:13 就是这样）。改成人话：
+#: 承认自己想岔了、把话头递回去，不给用户看门禁。
+_EVIDENCE_FALLBACK = "这个我一时想不起来了，你再提醒我一句？"
 _EVIDENCE_REPAIR_INSTRUCTION = (
     "上一版回复包含无法核实的陈述，必须重新作答。只依据本轮消息和已提供的材料，"
     "不要编造对方以前说过、做过的事，也不要声称任何名单或权限操作已经完成。"
@@ -959,13 +965,20 @@ class ProduceResponseHandler:
             # 再抽一遍既多花一次调用，也会让两套 claim 打架。显式优先。
             return reply, ()
 
+        # **工具结果也是证据**。她的回答常常来自本轮 who_is / person_facts：
+        # 那些话是真的，来源是工具而不是消息或事实表，所以必须进池——
+        # 否则"羊驼打王者、玩桌游"会被判无据，整条回复被删成一句系统话术。
+        evidence = (
+            *command.evidence,
+            *(EvidenceItem(ref=ref, text=text) for ref, text in draft.tool_evidence),
+        )
         if command.images:
             extraction = await self._claim_extractor.extract(
-                reply_text=draft.text, evidence=command.evidence, images=command.images
+                reply_text=draft.text, evidence=evidence, images=command.images
             )
         else:
             extraction = await self._claim_extractor.extract(
-                reply_text=draft.text, evidence=command.evidence
+                reply_text=draft.text, evidence=evidence
             )
         # 核验也是真实模型调用，用量必须并进来——否则成本核算会少算这一趟，
         # 而 "cost_micro_usd 系统性偏低" 正是 P4-R8 要防的那种账。
@@ -989,7 +1002,7 @@ class ProduceResponseHandler:
         if not extraction.claims:
             return reply, ()
 
-        trusted = {item.ref for item in command.evidence}
+        trusted = {item.ref for item in evidence}
         verified = await verify_claims(
             extraction.claims,
             repository=repository,

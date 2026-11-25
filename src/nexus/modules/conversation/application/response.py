@@ -310,7 +310,12 @@ def _audit(
         "model_calls": model_calls,
         "memory_refs": [],
         "evidence_refs": evidence,
-        "tool_calls": [],
+        # **必须写真实调用**。以前这里是常量 ``[]``，于是"她查过 who_is 没有"
+        # 在库里永远是"没查过"——2026-11-24 据此把认人问题归因成"工具从未
+        # 执行"（真正的原因是契约没注入 + json_mode 冲突，已修）。而 11-25
+        # 实际调了 20 次，出站审计依旧全是空数组：只要这个字段还是常量，
+        # 任何回归都看不见。
+        "tool_calls": list(outcome.draft.tool_calls) if outcome.draft is not None else [],
     }
 
 
