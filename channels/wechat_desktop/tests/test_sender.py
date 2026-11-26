@@ -12,14 +12,82 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.sender import SendResult, UiaSender
+from nexus_channel_wechat.sticker_panel import PanelMatch
+from nexus_channel_wechat.stickers import StickerEntry
 
 GROUP_ID = "12345678@chatroom"
 FRIEND_ID = "wxid_friend_001"
+
+
+@pytest.mark.parametrize("clicked,echo", [(False, False), (True, False), (True, True)])
+def test_sticker_click_requires_a_matching_echo(
+    monkeypatch: pytest.MonkeyPatch, clicked: bool, echo: bool
+) -> None:
+    md5 = "a" * 32
+    sender = UiaSender(
+        ChannelConfig(sticker_send_enabled=True, sticker_dry_run=False, skip_when_fullscreen=False)
+    )
+    gui = Mock()
+    gui._get_uia.return_value = FakeUia(current=FRIEND_ID)
+    sender._gui = gui
+    sender._db = Mock(wxid="agent")
+    sender._db.get_nickname.return_value = FRIEND_ID
+    sender._db.get_messages.return_value = [{"sort_seq": 4}]
+    sender._db.chat_ids_for_display_name.return_value = [FRIEND_ID]
+    sender.use_stickers((StickerEntry(md5=md5, fingerprint=(0.0,), label=""),))
+    monkeypatch.setattr(sender, "_open_sticker_panel", lambda: True)
+    monkeypatch.setattr(sender, "_close_sticker_panel", lambda: None)
+    monkeypatch.setattr(sender, "_grab_window", object)
+    monkeypatch.setattr(sender, "_click", lambda _x, _y: clicked)
+    match = PanelMatch(row=0, col=0, x=1, y=1, score=1.0, margin=1.0)
+    monkeypatch.setattr("nexus_channel_wechat.sticker_panel.choose_cell", lambda *_args: match)
+    confirm = Mock(return_value=echo)
+    monkeypatch.setattr(sender, "_confirm_sticker", confirm)
+
+    result = sender.send_sticker(FRIEND_ID, md5)
+
+    assert result.ok is (clicked and echo)
+    assert result.confirmed is (clicked and echo)
+    assert result.skipped is (not clicked)
+    if clicked:
+        confirm.assert_called_once()
+        assert confirm.call_args.args[:4] == (FRIEND_ID, "agent", md5, 4)
+        assert confirm.call_args.args[4] > 0
+        if not echo:
+            assert not result.retryable
+    else:
+        confirm.assert_not_called()
+
+
+def test_sticker_readback_requires_new_self_sent_native_sticker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("nexus_channel_wechat.sender.time.sleep", lambda _seconds: None)
+    sender = UiaSender(ChannelConfig())
+    sender._db = Mock()
+    md5 = "a" * 32
+    match = {
+        "sort_seq": 11,
+        "create_time": 101,
+        "sender_username": "agent",
+        "type": "动画表情",
+        "content": f'<msg><emoji md5="{md5}"/></msg>',
+    }
+    sender._db.get_messages.return_value = [
+        {**match, "sort_seq": 10},
+        {**match, "create_time": 99},
+        {**match, "sender_username": "other"},
+        {**match, "type": "引用消息"},
+    ]
+    assert not sender._confirm_sticker(FRIEND_ID, "agent", md5, 10, 100)
+    sender._db.get_messages.return_value.append(match)
+    assert sender._confirm_sticker(FRIEND_ID, "agent", md5, 10, 100)
 
 
 class FakeDb:

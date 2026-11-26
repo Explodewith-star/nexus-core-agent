@@ -35,6 +35,7 @@ from nexus.modules.conversation.domain.mind import (
 )
 from nexus.modules.conversation.domain.social import (
     SOCIAL_RULES,
+    STICKER_DELIVERY_PREFIX,
     SocialScope,
     confirmed_relationship,
     introduction_name,
@@ -83,6 +84,24 @@ def _text(content: Mapping[str, Any]) -> str:
         .replace("\r", "\n")
         .strip()
     )
+
+
+def _delivery_part(content: Mapping[str, Any]) -> tuple[str, bool]:
+    body = _text(content)
+    parts = content.get("parts")
+    if body or not isinstance(parts, list):
+        return body, False
+    ids = {
+        md5.lower()
+        for part in parts
+        if isinstance(part, dict)
+        and part.get("type") == "image"
+        and part.get("is_sticker") is True
+        and isinstance(md5 := part.get("sticker_md5"), str)
+        and len(md5) == 32
+        and all(ch in "0123456789abcdefABCDEF" for ch in md5)
+    }
+    return (STICKER_DELIVERY_PREFIX + next(iter(ids)), True) if len(ids) == 1 else ("", False)
 
 
 def _key(scope: SocialScope) -> dict[str, str]:
@@ -523,7 +542,7 @@ class SqlSocialRepository:
         track_question_obligation: bool = False,
     ) -> None:
         if not parts or scope.user_id == scope.agent_id:
-            raise InvalidValueError("有效互动必须有对端和发送正文")
+            raise InvalidValueError("有效互动必须有对端和发送内容")
         source_ids = sorted({source_message_id, *source_message_ids})
         valid_sources = set(
             (
@@ -598,7 +617,7 @@ class SqlSocialRepository:
         content: Mapping[str, Any],
     ) -> None:
         await self._session.flush()
-        body = _text(content)
+        body, is_sticker = _delivery_part(content)
         if not body:
             return
         message = await self._session.get(MessageRow, message_id)
@@ -609,7 +628,7 @@ class SqlSocialRepository:
             or message.sender_channel_user_id != agent_id
             or message.conversation_id != conversation_id
             or message.occurred_at != occurred_at
-            or _text(message.content) != body
+            or _delivery_part(message.content) != (body, is_sticker)
             or (conversation.tenant_id, conversation.channel_type, conversation.channel_instance_id)
             != (tenant_id, channel_type, channel_instance_id)
         ):
@@ -643,6 +662,7 @@ class SqlSocialRepository:
             if message_id not in row.received_ids
             and len(row.received_ids) < len(row.expected_parts)
             and body == row.expected_parts[len(row.received_ids)].strip()
+            and is_sticker == body.startswith(STICKER_DELIVERY_PREFIX)
         ]
         if len(matching) > 1:
             LOGGER.warning(

@@ -910,6 +910,7 @@ class _FakeRetriever:
     def __init__(self, hits: tuple[StickerHit, ...]) -> None:
         self._hits = hits
         self.queries: list[str] = []
+        self.instances: list[str] = []
 
     @property
     def enabled(self) -> bool:
@@ -921,6 +922,7 @@ class _FakeRetriever:
 
     async def search(self, **kwargs: object) -> tuple[StickerHit, ...]:
         self.queries.append(str(kwargs.get("query")))
+        self.instances.append(str(kwargs.get("channel_instance_id")))
         return self._hits
 
 
@@ -945,19 +947,45 @@ async def test_retrieval_candidates_replace_the_full_catalog_in_the_prompt() -> 
         FakeClock(),
         ReplyGenerationConfig(
             model="deepseek-flash",
-            sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"),),
+            sticker_catalog=(
+                (STICKER_MD5, "鲸鱼娘举问号"),
+                ("a" * 32, "嘴硬"),
+                ("b" * 32, "委屈"),
+            ),
             sticker_retrieval_topk=8,
+            channel_instance_id="wx-test",
         ),
         sticker_retriever=retriever,
     )
 
-    await generator_instance.generate(command(text="你是不是傻"))
+    result = await generator_instance.generate(command(text="你是不是傻"))
 
     prompt = llm.requests[0].messages[-1].content
     assert "能替代：你骂我也没用" in prompt
     assert "场景：被指责但不想认真回应时" in prompt
     assert "sticker_intent" in prompt
     assert retriever.queries, "检索必须被调用"
+    assert retriever.instances == ["wx-test"]
+    assert isinstance(result, Ok)
+    assert result.value.sticker == ""
+
+
+async def test_complaint_with_no_eligible_sticker_keeps_the_global_limit() -> None:
+    usage = _FakeStickerUsage((StickerUse(md5=STICKER_MD5, at=NOW),) * 4)
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "", "sticker": STICKER_MD5}))
+    generator_instance = ReplyGenerator(
+        llm,
+        FakeClock(),
+        ReplyGenerationConfig(sticker_catalog=((STICKER_MD5, "鲸鱼娘举问号"),)),
+        sticker_usage=usage,
+    )
+
+    result = await generator_instance.generate(command(text="换一张，这张你发太多了"))
+
+    assert isinstance(result, Ok)
+    assert result.value.sticker == ""
+    assert result.value.text
+    assert not result.value.suppressed
 
 
 async def test_retrieval_query_carries_her_own_state() -> None:

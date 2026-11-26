@@ -38,6 +38,7 @@ from typing import Any, cast
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from redis.asyncio import Redis  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker  # noqa: E402
 
@@ -318,8 +319,13 @@ async def main() -> int:
     settings = get_settings()
     engine = create_engine(settings.database_url)
     session_factory = create_session_factory(engine)
+    redis = Redis.from_url(settings.redis_url, decode_responses=True)
     try:
-        service = ObservabilityService(session_factory=session_factory)
+        service = ObservabilityService(
+            session_factory=session_factory,
+            redis=redis,
+            sticker_channel_instance_id=settings.channel_instance_id,
+        )
         health = await service.reply_health(tenant_id=args.tenant, hours=args.hours)
         freshness = await _freshness(
             session_factory,
@@ -330,6 +336,7 @@ async def main() -> int:
         )
         fast = await _fast_path(session_factory, tenant=args.tenant, hours=args.hours)
     finally:
+        await redis.aclose()
         await engine.dispose()
 
     lag = health["decision_lag_seconds"]
@@ -355,9 +362,15 @@ async def main() -> int:
             v=_verdict(decisions["stale_ratio"], STALE_RATIO_OK),
         )
     )
-    sticker_ok = sticker["over_same_per_hour"] == 0 and sticker["under_min_gap"] == 0
+    sticker_ok = (
+        sticker["source"] == "wechat_confirmed"
+        and sticker["over_same_per_hour"] == 0
+        and sticker["under_min_gap"] == 0
+    )
     print(
-        "sticker uses={uses} over_same_per_hour={over} under_min_gap={gap} [{v}]".format(
+        "sticker source={source} uses={uses} "
+        "over_same_per_hour={over} under_min_gap={gap} [{v}]".format(
+            source=sticker["source"],
             uses=sticker["uses"],
             over=sticker["over_same_per_hour"],
             gap=sticker["under_min_gap"],

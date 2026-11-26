@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, cast
 
+from redis.asyncio import Redis
 from sqlalchemy import func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -220,56 +221,41 @@ class SqlMessageRepository:
         await self._session.execute(stmt, {"obs": observation, "message_id": message_id})
 
 
-class SqlStickerUsageQuery:
-    """从 ``outbox`` 读"这个会话真正发出过哪些表情、什么时候发的"。
+class RedisStickerUsageQuery:
+    """Read sticker sends confirmed by the desktop adapter's message readback."""
 
-    **为什么不建新表**：``outbox.payload.content_parts`` 里已经有
-    ``media_ref = sticker:<md5>``，而那张表是"真正发出去过什么"的唯一事实来源。
-    为频率统计再建一张表，等于让同一件事有两个真相（发失败/重发时会不一致）。
+    def __init__(self, redis: Redis, *, tenant_id: str, channel_instance_id: str) -> None:
+        self._redis = redis
+        scope = f"{tenant_id}:{channel_instance_id}"
+        self._key = f"nexus:sticker:confirmed:{scope}"
+        self._replies = f"nexus:reply:confirmed:{scope}"
 
-    只取 ``response.ready``：``MessageReceived`` 与回复无关。
-    ``created_at`` 而不是 ``published_at``——后者是投递时间，
-    通道重试会让它偏离"对方看到的时间"。
-    """
-
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
-        self._session_factory = session_factory
+    async def replies_since(self, conversation_id: str, since: datetime) -> int:
+        return int(
+            await self._redis.zcount(
+                f"{self._replies}:{conversation_id}", f"({since.timestamp()}", "+inf"
+            )
+        )
 
     async def recent_sticker_uses(
         self, *, conversation_id: str, since: datetime
     ) -> Sequence[StickerUse]:
-        stmt = (
-            select(OutboxRow.created_at, OutboxRow.payload)
-            .where(OutboxRow.event_type == "response.ready")
-            .where(OutboxRow.aggregate_id == conversation_id)
-            .where(OutboxRow.created_at >= since)
-            .order_by(OutboxRow.created_at)
+        return tuple(
+            use for chat, use in await self.confirmed_uses(since) if chat == conversation_id
         )
-        async with self._session_factory() as session:
-            rows = (await session.execute(stmt)).all()
-        return _sticker_uses(rows)
 
     async def recent_global_sticker_uses(self, *, since: datetime) -> Sequence[StickerUse]:
-        stmt = (
-            select(OutboxRow.created_at, OutboxRow.payload)
-            .where(OutboxRow.event_type == "response.ready")
-            .where(OutboxRow.created_at >= since)
-            .order_by(OutboxRow.created_at)
+        return tuple(use for _, use in await self.confirmed_uses(since))
+
+    async def confirmed_uses(self, since: datetime) -> list[tuple[str, StickerUse]]:
+        rows = await self._redis.zrangebyscore(
+            self._key, since.timestamp(), "+inf", withscores=True
         )
-        async with self._session_factory() as session:
-            rows = (await session.execute(stmt)).all()
-        return _sticker_uses(rows)
-
-
-def _sticker_uses(rows: Sequence[Any]) -> tuple[StickerUse, ...]:
-    uses: list[StickerUse] = []
-    for created_at, payload in rows:
-        parts = (payload or {}).get("content_parts") or ()
-        for part in parts:
-            ref = part.get("media_ref") if isinstance(part, Mapping) else None
-            if isinstance(ref, str) and ref.startswith("sticker:"):
-                uses.append(StickerUse(md5=ref.removeprefix("sticker:"), at=created_at))
-    return tuple(uses)
+        uses: list[tuple[str, StickerUse]] = []
+        for member, at in cast("list[tuple[str, float]]", rows):
+            _, chat, md5 = json.loads(member)
+            uses.append((chat, StickerUse(md5=md5, at=datetime.fromtimestamp(at, UTC))))
+        return uses
 
 
 class SqlConversationHistoryQuery:

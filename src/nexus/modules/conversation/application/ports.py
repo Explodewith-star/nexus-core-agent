@@ -266,8 +266,7 @@ class StickerUsageQuery(Protocol):
     （含被门禁打回后重生成），窗口按"条数"（活跃群里 6 条 ≈ 6 分钟），
     进程一重启就清零——三处都让闸门形同虚设，真机表现为"老是同一张"。
 
-    数据来源是 ``outbox`` 的 ``content_parts``（``media_ref = sticker:<md5>``），
-    不需要新表：那张表本来就是"真正发出去过什么"的唯一事实来源。
+    数据来源是通道回读微信消息后记录的发送确认。
     """
 
     async def recent_sticker_uses(

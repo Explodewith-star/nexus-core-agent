@@ -109,7 +109,7 @@ def _favorited_sticker_paths(account_root: Path, identifier: str) -> list[Path]:
     return []
 
 
-def _sticker_md5(row: dict[str, Any], *, group_sender_id: str | None = None) -> str:
+def sticker_md5_from_row(row: dict[str, Any], *, group_sender_id: str | None = None) -> str:
     identifiers: set[str] = set()
     for field in ("content", "source"):
         value = row.get(field)
@@ -174,7 +174,7 @@ class LocalStickerReader:
         if len(matching) != 1:
             raise ImageDecodeError("image_source_ambiguous")
 
-        identifier = _sticker_md5(
+        identifier = sticker_md5_from_row(
             matching[0],
             group_sender_id=raw.sender_id if raw.is_group else None,
         )

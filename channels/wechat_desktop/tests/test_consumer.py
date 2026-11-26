@@ -19,7 +19,7 @@ import pytest
 import redis
 from redis import Redis
 
-from nexus_channel_wechat.consumer import ResponseConsumer
+from nexus_channel_wechat.consumer import CLAIM_IDLE_MS, ResponseConsumer
 from nexus_channel_wechat.response_preflight import SourcePreflightUnavailableError
 from nexus_channel_wechat.sender import SendResult, UiaSender
 
@@ -70,6 +70,9 @@ class RecordingSender:
         if self.declined:
             return SendResult(ok=False, detail="panel_match_uncertain", declined=True)
         return SendResult(ok=self.ok, detail=self.detail, dry_run=True, retryable=self.retryable)
+
+    def favorite_sticker(self, conversation_id: str, md5: str) -> SendResult:
+        return SendResult(ok=False, detail="fixture", declined=True)
 
     def send_quote(self, conversation_id: str, text: str, target_text: str) -> SendResult:
         self.quote_calls.append((conversation_id, text, target_text))
@@ -810,7 +813,8 @@ def test_declined_sticker_is_acked_not_retried(client, names) -> None:  # type: 
 
     stats = consumer(client, sender, names).run_once()
 
-    assert stats.sent == 1
+    assert stats.sent == 0
+    assert stats.partial == 1
     assert sender.calls == [("chat-1", "先看 df -h 确认分区")]
     assert client.xpending(names[0], names[1])["pending"] == 0
 
@@ -826,6 +830,28 @@ def test_only_sticker_reply_is_still_sent(client, names) -> None:  # type: ignor
     assert stats.sent == 1
     assert sender.calls == []
     assert sender.sticker_calls == [("chat-1", STICKER_MD5)]
+
+
+def test_restart_claims_pending_sticker_without_resending_text(
+    client: Redis, names: tuple[str, str]
+) -> None:
+    stream, group = names
+    sender = RecordingSender()
+    restarted = consumer(client, sender, names)
+    body = sticker_payload()
+    entry = push(client, stream, body)
+    client.xreadgroup(group, "old-pid", {stream: ">"}, count=1)
+    client.xclaim(
+        stream, group, "old-pid", min_idle_time=0, message_ids=[entry], idle=CLAIM_IDLE_MS + 1
+    )
+    client.set(f"nexus:sent:{INSTANCE}:{body['response_id']}#0", "1")
+
+    stats = restarted.run_once()
+
+    assert stats.sent == 1
+    assert sender.calls == []
+    assert sender.sticker_calls == [("chat-1", STICKER_MD5)]
+    assert client.xpending(stream, group)["pending"] == 0
 
 
 def test_malformed_sticker_ref_is_ignored(client, names) -> None:  # type: ignore[no-untyped-def]

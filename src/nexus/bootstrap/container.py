@@ -111,12 +111,12 @@ from nexus.modules.conversation.infrastructure.models import (
 from nexus.modules.conversation.infrastructure.preference import EmbeddingPreferenceMatcher
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.conversation.infrastructure.repositories import (
+    RedisStickerUsageQuery,
     SqlConversationHistoryQuery,
     SqlPendingMessageQuery,
     SqlPersonMessageQuery,
     SqlSendLedgerQuery,
     SqlStickerInboundQuery,
-    SqlStickerUsageQuery,
 )
 from nexus.modules.conversation.infrastructure.social import SqlNamedPeopleQuery, SqlSocialForgetter
 from nexus.modules.conversation.infrastructure.stickers import SqlStickerShelf
@@ -720,6 +720,19 @@ def build_container(
     )
     # 表情架：标签的读、写、检索三件事共用同一张表与同一份向量索引。
     sticker_shelf = SqlStickerShelf(session_factory, embedding=embedding_provider)
+    sticker_usage = RedisStickerUsageQuery(
+        redis,
+        tenant_id=settings.channel_tenant_id,
+        channel_instance_id=settings.channel_instance_id,
+    )
+
+    async def _sticker_unavailable(ids: Sequence[str], now: datetime) -> frozenset[str]:
+        return await sticker_shelf.unavailable_ids(
+            tenant_id=settings.channel_tenant_id,
+            channel_instance_id=settings.channel_instance_id,
+            ids=ids,
+            now=now,
+        )
 
     def _sticker_labels_with_stamp() -> tuple[float, Any]:
         """(标签文件 mtime, 结构化标签)。mtime 不变成就不必再同步。"""
@@ -823,16 +836,17 @@ def build_container(
                 sticker_text_max_chars=settings.sticker_text_max_chars,
                 sticker_retrieval_topk=settings.sticker_retrieval_topk,
                 tenant_id=settings.channel_tenant_id,
+                channel_instance_id=settings.channel_instance_id,
             ),
-            # 同一张表情的频率要按**真正发出去的时间**算，所以查 outbox。
-            # 不传的话会退化成进程内缓存（重启即丢），实测那样同一张会占 4/7。
-            sticker_usage=SqlStickerUsageQuery(session_factory),
+            sticker_usage=sticker_usage,
+            confirmed_replies_since=sticker_usage.replies_since,
             agent_loop=memory_agent_loop,
             # 目录与标签每次现取（带 mtime 缓存）：通道给新表情补标之后，
             # 平台不需要重启就该能选到它。
             catalog_provider=lambda: load_sticker_catalog(settings.sticker_catalog_file),
             labels_provider=lambda: load_sticker_labels(settings.sticker_catalog_file),
             sticker_retriever=sticker_shelf,
+            sticker_unavailable=_sticker_unavailable,
         ),
         output_policy=OutputPolicy(allow_partially_supported=settings.claim_allow_partial),
         think_delay=think_delay,

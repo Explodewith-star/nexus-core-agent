@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import structlog
 
@@ -118,6 +118,7 @@ class ReplyGenerationConfig(ValueObject):
     #: 表情检索的作用域。空串 = 不按租户收窄（单测与调试入口）。
     #: 放 config 而不是逐条命令里：生成器是长生命周期单例，而租户是部署级常量。
     tenant_id: str = ""
+    channel_instance_id: str = ""
 
     #: 两次引用之间至少隔几条她的回复（按真正发出去的算）。
     #:
@@ -358,6 +359,9 @@ class ReplyGenerator:
         catalog_provider: Callable[[], tuple[tuple[str, str], ...]] | None = None,
         labels_provider: Callable[[], Mapping[str, StickerLabel]] | None = None,
         sticker_retriever: StickerRetriever | None = None,
+        sticker_unavailable: Callable[[Sequence[str], datetime], Awaitable[frozenset[str]]]
+        | None = None,
+        confirmed_replies_since: Callable[[str, datetime], Awaitable[int]] | None = None,
     ) -> None:
         self._llm = llm
         self._clock = clock
@@ -371,12 +375,14 @@ class ReplyGenerator:
         #: 向量检索。``None`` 或 ``enabled=False`` 时退回"全目录标签清单"——
         #: 表情是增强项，向量服务挂掉不该让整条链路报错。
         self._sticker_retriever = sticker_retriever
+        self._sticker_unavailable = sticker_unavailable
+        self._confirmed_replies_since = confirmed_replies_since
         #: 同一个会话里"距上次发表情过了几条回复"（只管**总量**频率）。
         #: 它按"条"算且只在本进程内，但用途是"别每条都配"，
         #: 本来就是会话内即时性的判断，重启丢了不影响观感。
         self._replies_since_sticker: dict[str, int] = {}
         #: 同一张表情的"1 小时几次 / 间隔几分钟"必须按**真正发出去的时间**算，
-        #: 所以走 Port 查 ``outbox``；``None`` 时退化成进程内缓存（测试与调试入口）。
+        #: 所以走 Port 查通道确认记录；``None`` 时退化成进程内缓存（测试与调试入口）。
         self._sticker_usage = sticker_usage
         self._sticker_uses: dict[str, list[StickerUse]] = {}
         self._sticker_rule = StickerRule(
@@ -430,9 +436,9 @@ class ReplyGenerator:
         try:
             hits = await retriever.search(
                 tenant_id=self._config.tenant_id,
-                channel_instance_id="",
+                channel_instance_id=self._config.channel_instance_id,
                 query=query,
-                limit=top_k,
+                limit=top_k * 3,
                 exclude=tuple(blocked),
                 now=self._clock.now(),
             )
@@ -449,7 +455,9 @@ class ReplyGenerator:
             # 候选为空说明向量库还没索引过（新环境/刚补标）。留痕：
             # "她挑的图总是差一点"与"根本没走检索"是两件完全不同的事。
             structlog.get_logger(__name__).info("reply.sticker_retrieval_empty")
-        return tuple(_dedupe_families(hits, limit=top_k))
+        catalog = {md5 for md5, _ in self._catalog()}
+        valid = [hit for hit in hits if hit.md5 in catalog and hit.md5 not in blocked]
+        return tuple(_dedupe_families(valid, limit=top_k))
 
     async def generate(self, command: GenerateReplyCommand) -> Result[ReplyDraft, DomainError]:
         config = self._config
@@ -468,7 +476,25 @@ class ReplyGenerator:
         )
         global_uses = await self._recent_global_sticker_uses() if self._catalog() else ()
         blocked = self._blocked_stickers(sticker_uses, asked=asked, global_uses=global_uses)
+        if self._sticker_unavailable is not None:
+            ids = tuple(md5 for md5, _ in self._catalog())
+            if ids:
+                try:
+                    blocked |= await self._sticker_unavailable(ids, self._clock.now())
+                except Exception:
+                    _log.warning("reply.sticker_availability_failed", exc_info=True)
+                    blocked |= frozenset(ids)
         gap_ok = self._sticker_gap_ok(command.conversation_id)
+        if self._confirmed_replies_since is not None:
+            try:
+                gap_ok = not sticker_uses or (
+                    await self._confirmed_replies_since(
+                        command.conversation_id, max(use.at for use in sticker_uses)
+                    )
+                    >= config.sticker_min_reply_gap
+                )
+            except Exception:
+                _log.warning("reply.sticker_gap_read_failed", exc_info=True)
         candidates = (
             await self._sticker_candidates(command, blocked=blocked)
             if self._catalog() and (gap_ok or asked is not StickerAsk.NONE)
@@ -579,6 +605,8 @@ class ReplyGenerator:
             asked=asked,
             uses=sticker_uses,
             blocked=blocked,
+            candidates=candidates,
+            gap_ok=gap_ok,
         )
         if sticker and len(parsed.text) > config.sticker_text_max_chars:
             # 提示词已经写了"配表情时正文必须短"，这里是兜底：真写长了就**只丢表情**
@@ -592,14 +620,15 @@ class ReplyGenerator:
             )
             sticker = ""
         if not parsed.suppressed and not parsed.text.strip() and not sticker:
-            # 只发表情 + 表情被闸门拦下（或没挑到）＝这一轮确实没话可说。
-            # 必须走 suppressed 而不是返回空正文的 draft：后者会被下游当成"要发一条空消息"。
-            _log.info(
-                "reply.sticker_only_dropped",
-                conversation_id=command.conversation_id,
-                md5=parsed.sticker,
-            )
-            parsed = replace(parsed, suppressed=True, reason="sticker_only_blocked")
+            if asked is not StickerAsk.NONE:
+                parsed = replace(parsed, text="这次没能配上表情。", parts=())
+            else:
+                _log.info(
+                    "reply.sticker_only_dropped",
+                    conversation_id=command.conversation_id,
+                    md5=parsed.sticker,
+                )
+                parsed = replace(parsed, suppressed=True, reason="sticker_only_blocked")
         if sticker:
             # 留痕三件事：挑了哪张、它自己说想表达什么、候选有几个。
             # 「她挑的图总是差一点」与「根本没走检索」是两件不同的事，
@@ -672,6 +701,8 @@ class ReplyGenerator:
         asked: StickerAsk = StickerAsk.NONE,
         uses: tuple[StickerUse, ...] | None = None,
         blocked: frozenset[str] | None = None,
+        candidates: Sequence[StickerHit] = (),
+        gap_ok: bool | None = None,
     ) -> str:
         """把模型挑的编号/前缀换算成目录里的完整 md5；不在目录里就作废。
 
@@ -682,7 +713,7 @@ class ReplyGenerator:
 
         * ``sticker_min_reply_gap``：总量频率，按"距上次发表情过了几条回复"算；
         * ``sticker_policy.blocked_ids``：**同一张** 1 小时几次、间隔几分钟，
-          按真正发出去的时间算（查 ``outbox``，重启不丢）。
+          按通道确认发出的时间算。
 
         ``asked`` 决定这一轮怎么处置（见 :class:`StickerAsk`）：
 
@@ -695,7 +726,6 @@ class ReplyGenerator:
           随便换一张等于发错情绪，宁可不发；但**要留痕**（``reply.sticker_dropped``），
           否则"这次为什么没表情"永远查不到。
         """
-        config = self._config
         catalog = tuple(md5 for md5, _label in self._catalog())
         if not catalog:
             return ""
@@ -703,14 +733,17 @@ class ReplyGenerator:
             uses = await self._recent_sticker_uses(conversation_id)
         if blocked is None:
             blocked = self._blocked_stickers(uses, asked=asked)
+        eligible = tuple(
+            md5 for md5 in (tuple(hit.md5 for hit in candidates) or catalog) if md5 not in blocked
+        )
         md5 = self._catalog_match(value)
+        if md5 not in eligible:
+            md5 = ""
 
         if asked is not StickerAsk.NONE:
             if md5 and md5 not in blocked:
                 return md5
-            substitute = least_recently_used(catalog, uses, exclude=blocked) or (
-                least_recently_used(catalog, uses)
-            )
+            substitute = least_recently_used(eligible, uses)
             if substitute:
                 _log.info(
                     "reply.sticker_substituted",
@@ -723,17 +756,16 @@ class ReplyGenerator:
 
         if not md5:
             return ""
-        gap = config.sticker_min_reply_gap
-        if gap > 0:
-            since = self._replies_since_sticker.get(conversation_id, gap)
-            if since < gap:
-                _log.info(
-                    "reply.sticker_dropped",
-                    conversation_id=conversation_id,
-                    md5=md5,
-                    reason="min_reply_gap",
-                )
-                return ""
+        if gap_ok is None:
+            gap_ok = self._sticker_gap_ok(conversation_id)
+        if not gap_ok:
+            _log.info(
+                "reply.sticker_dropped",
+                conversation_id=conversation_id,
+                md5=md5,
+                reason="min_reply_gap",
+            )
+            return ""
         if md5 in blocked:
             _log.info(
                 "reply.sticker_dropped",
@@ -815,7 +847,7 @@ class ReplyGenerator:
     async def _recent_sticker_uses(self, conversation_id: str) -> tuple[StickerUse, ...]:
         """最近 24 小时这个会话发过哪些表情。
 
-        有 Port 就查 ``outbox``（唯一事实来源，重启不丢）；
+        有 Port 就查通道确认记录；
         没有就用进程内缓存（测试与调试入口）。
         """
         window = self._clock.now() - timedelta(hours=24)
@@ -835,12 +867,12 @@ class ReplyGenerator:
         )
 
     def _catalog_match(self, value: str) -> str:
-        if not value or not self._catalog():
+        if not value:
             return ""
-        for md5, _label in self._catalog():
-            if value in {md5.lower(), md5[:8].lower()}:
-                return md5
-        return ""
+        matches = [
+            md5 for md5, _label in self._catalog() if value in {md5.lower(), md5[:8].lower()}
+        ]
+        return matches[0] if len(matches) == 1 else ""
 
     def _remember_reply(self, conversation_id: str, sticker: str) -> None:
         """记下这条回复配没配表情。
@@ -1109,22 +1141,20 @@ class ReplyGenerator:
             # 配了一张图上写着「压力一只蓝色大肥鱼？」的表情，读起来像她在喊被施压。
             # 有结构化标签就按同一个渲染器出（只是条数多），没有才退回旧的短串。
             labels = self._labels()
-            listed = [
-                labels[md5].prompt_line(md5=md5)
-                for md5, _ in (eligible or list(catalog))
+            options = "\n" + "\n".join(
+                f"- {labels[md5].prompt_line(md5=md5)}"
                 if md5 in labels
-            ]
-            options = (
-                "\n" + "\n".join(f"- {line}" for line in listed)
-                if listed
-                else "；".join(
-                    f"{md5[:8]}＝{label or '（没描述）'}"
-                    for md5, label in (eligible or list(catalog))
-                )
+                else f"- {md5[:8]}＝{label or '（没描述）'}"
+                for md5, label in eligible
             )
             ask_intent = ""
         limit = self._config.sticker_text_max_chars
-        if asked is StickerAsk.NONE and (not candidates and (not eligible or not gap_ok)):
+        if not candidates and not eligible:
+            return (
+                "这一轮没有可发的表情，sticker 必须填空字符串。"
+                "如果对方是在要表情，用一句简短文字回应，不要说已经发了表情。"
+            )
+        if asked is StickerAsk.NONE and not gap_ok:
             # 这一轮给不出候选（全在冷却 / 刚配过还不到间隔）：别问它挑哪一个。
             return (
                 "这一轮**不要**在 JSON 里挑表情：sticker 必须填空字符串"

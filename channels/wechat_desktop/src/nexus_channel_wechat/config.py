@@ -44,6 +44,7 @@ class ChannelConfig:
     #: 发表情（点表情面板）。**默认关闭**：面板不在 UIA 树里，只能按坐标点，
     #: 点错一格就是把别的表情发出去且撤不回来。
     sticker_send_enabled: bool = False
+    sticker_daily_limit: int = 4
     #: 表情 dry-run：面板照开、匹配照样算，但**不点**。默认 True，
     #: 让人先在日志里看到"本会点哪一格、置信度多少"，确认后再关掉。
     sticker_dry_run: bool = True
@@ -120,6 +121,8 @@ class ChannelConfig:
     breaker_cooldown_seconds: float = 1800.0
 
     def __post_init__(self) -> None:
+        if self.sticker_daily_limit < 0:
+            raise ValueError("NEXUS_STICKER_SAME_GLOBAL_PER_DAY 不能为负")
         if self.send_backend not in {"dry", "uia"}:
             raise ValueError(f"未知的 send_backend: {self.send_backend}")
         if self.poll_interval_seconds <= 0:
@@ -177,17 +180,21 @@ class ChannelConfig:
         rhythm = get("RHYTHM", "calm")
         if rhythm not in {"natural", "calm", "fast", "off"}:
             raise ValueError(f"未知的 rhythm 档位：{rhythm}")
+        tenant = get_or("TENANT_ID", "t1")
+        instance = get_or("INSTANCE_ID", "wx-1")
         return cls(
             platform_url=get_or("PLATFORM_URL", "http://127.0.0.1:8000"),
-            tenant_id=get_or("TENANT_ID", "t1"),
+            tenant_id=tenant,
             workspace_id=workspace or None,
-            channel_instance_id=get_or("INSTANCE_ID", "wx-1"),
+            channel_instance_id=instance,
             adapter_version=get_or("ADAPTER_VERSION", "0.1.0"),
             send_backend=get_or("SEND_BACKEND", "dry"),
             poll_interval_seconds=float(get_or("POLL_INTERVAL_SECONDS", "2.0")),
             startup_backlog_seconds=int(get_or("STARTUP_BACKLOG_SECONDS", "120")),
             timezone=get_or("TIMEZONE", "Asia/Shanghai"),
-            redis_url=get_or("REDIS_URL", "redis://127.0.0.1:6380/0"),
+            redis_url=get_or(
+                "REDIS_URL", source.get("NEXUS_REDIS_URL") or "redis://127.0.0.1:6380/0"
+            ),
             event_stream=get_or("EVENT_STREAM", "nexus.events"),
             consumer_group=get_or("CONSUMER_GROUP", "wechat"),
             rhythm=rhythm,
@@ -198,6 +205,7 @@ class ChannelConfig:
             restore_foreground=get("RESTORE_FOREGROUND", "true").lower() in {"1", "true", "yes"},
             sticker_send_enabled=get("STICKER_SEND_ENABLED", "false").lower()
             in {"1", "true", "yes"},
+            sticker_daily_limit=int(source.get("NEXUS_STICKER_SAME_GLOBAL_PER_DAY") or "4"),
             sticker_dry_run=get("STICKER_DRY_RUN", "true").lower() in {"1", "true", "yes"},
             sticker_catalog_file=get("STICKER_CATALOG_FILE").strip(),
             sticker_autolabel=get("STICKER_AUTOLABEL", "true").lower() in {"1", "true", "yes"},

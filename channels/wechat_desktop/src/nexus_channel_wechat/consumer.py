@@ -42,6 +42,7 @@ from nexus_channel_wechat.response_preflight import (
     SourcePreflightUnavailableError,
 )
 from nexus_channel_wechat.sender import OutboundSender, visible_text
+from nexus_channel_wechat.sticker_delivery import StickerDeliveryJournal
 
 LOGGER = logging.getLogger("nexus.channel.wechat.consumer")
 
@@ -49,6 +50,7 @@ DEFAULT_STREAM = "nexus.events"
 DEFAULT_GROUP = "wechat"
 DEFAULT_SENT_TTL_SECONDS = 24 * 3600
 RESPONSE_EVENT = "response.ready"
+CLAIM_IDLE_MS = 120_000
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -57,6 +59,8 @@ class ConsumeStats:
     sent: int = 0
     skipped: int = 0
     failed: int = 0
+    partial: int = 0
+    unknown: int = 0
     #: 因"现在不方便发"而被推后重试的条目数（不 ACK）
     deferred: int = 0
 
@@ -66,6 +70,8 @@ class ConsumeStats:
             sent=self.sent + other.sent,
             skipped=self.skipped + other.skipped,
             failed=self.failed + other.failed,
+            partial=self.partial + other.partial,
+            unknown=self.unknown + other.unknown,
             deferred=self.deferred + other.deferred,
         )
 
@@ -91,6 +97,8 @@ class ResponseConsumer:
         group: str = DEFAULT_GROUP,
         consumer_name: str,
         channel_instance_id: str,
+        tenant_id: str = "t1",
+        sticker_daily_limit: int = 4,
         batch: int = 10,
         block_ms: int = 1000,
         sent_ttl_seconds: int = DEFAULT_SENT_TTL_SECONDS,
@@ -107,6 +115,7 @@ class ResponseConsumer:
         self._group = group
         self._consumer = consumer_name
         self._instance = channel_instance_id
+        self._tenant_id = tenant_id
         self._batch = batch
         self._block_ms = block_ms
         self._sent_ttl = sent_ttl_seconds
@@ -121,6 +130,14 @@ class ResponseConsumer:
         self._defer_retry = defer_retry_seconds
         self._defer_max = defer_max_seconds
         self._deferred: dict[str, _Deferral] = {}
+        self._claim_cursor = "0-0"
+        self._next_claim_at = 0.0
+        self._stickers = StickerDeliveryJournal(
+            redis_client,
+            tenant=tenant_id,
+            instance=channel_instance_id,
+            daily_limit=sticker_daily_limit,
+        )
         self.consumed = ConsumeStats()
 
     # ------------------------------------------------------------------ 组管理
@@ -142,6 +159,8 @@ class ResponseConsumer:
         """先补处理上次失败/崩溃遗留的 pending，再读新消息。"""
         stats = ConsumeStats()
         for entry_id, fields in self._read("0"):
+            stats = stats.merge(self._process(entry_id, fields))
+        for entry_id, fields in self._read_abandoned():
             stats = stats.merge(self._process(entry_id, fields))
         for entry_id, fields in self._read(">"):
             stats = stats.merge(self._process(entry_id, fields))
@@ -175,6 +194,27 @@ class ResponseConsumer:
             LOGGER.info("出站消费停止：%s", self.consumed)
 
     # ------------------------------------------------------------------ 内部
+    def _read_abandoned(self) -> list[tuple[str, dict[str, Any]]]:
+        now = time.monotonic()
+        if now < self._next_claim_at:
+            return []
+        self._next_claim_at = now + 5
+        try:
+            result = self._redis.xautoclaim(
+                self._stream,
+                self._group,
+                self._consumer,
+                CLAIM_IDLE_MS,
+                start_id=self._claim_cursor,
+                count=self._batch,
+            )
+        except redis.RedisError:
+            LOGGER.warning("接管旧消费者的待处理响应失败", exc_info=True)
+            return []
+        cursor, entries = cast("tuple[str, list[tuple[str, dict[str, Any]]]]", result[:2])
+        self._claim_cursor = cursor
+        return entries
+
     def _read(self, entry_id: str) -> list[tuple[str, dict[str, Any]]]:
         try:
             batches = self._redis.xreadgroup(
@@ -264,6 +304,8 @@ class ResponseConsumer:
 
         previous = self._breaker.state
         sent_parts = 0
+        previously_sent_parts = 0
+        declined_parts = 0
         skipped_parts = 0
         defer_reason = ""
         ext = payload.get("ext")
@@ -296,6 +338,7 @@ class ResponseConsumer:
             if part_key and self._was_sent(part_key):
                 # 崩溃/重投后重进：已经发出去的段绝不再发一遍
                 LOGGER.debug("该段已发送过，跳过：%s", part_key)
+                previously_sent_parts += 1
                 continue
 
             if source_fence_required:
@@ -394,7 +437,9 @@ class ResponseConsumer:
                     str(conversation_id), value, mention_channel_user_ids=at_ids
                 )
             else:
-                result = self._sender.send_sticker(str(conversation_id), value)
+                result = self._stickers.send(
+                    self._sender, part_key=part_key, conversation=str(conversation_id), md5=value
+                )
             if result.declined:
                 # 主动放弃（表情没启用 / 面板上认不准）。既不算失败也不算待重试，
                 # 但**必须留痕**：否则"她为什么没发表情"永远查不到。
@@ -406,6 +451,7 @@ class ResponseConsumer:
                     kind,
                     result.detail,
                 )
+                declined_parts += 1
                 continue
             if result.skipped:
                 # 本轮跳过（全屏保护等）是护栏生效，不是通道坏了。
@@ -436,7 +482,12 @@ class ResponseConsumer:
                 )
                 self._deferred.pop(entry_id, None)
                 self._ack(entry_id)
-                return ConsumeStats(read=1, failed=1)
+                return ConsumeStats(
+                    read=1,
+                    failed=1,
+                    unknown=1,
+                    partial=int(sent_parts + previously_sent_parts > 0),
+                )
 
             if not result.ok:
                 LOGGER.error(
@@ -453,6 +504,8 @@ class ResponseConsumer:
 
             if part_key:
                 self._remember_sent(part_key)
+            if kind == "text" and result.confirmed and not result.dry_run:
+                self._stickers.record_reply(response_id, str(conversation_id))
             sent_parts += 1
 
         if self._breaker.state is not previous:
@@ -470,7 +523,7 @@ class ResponseConsumer:
             self._note_skip(entry_id, conversation_id, len(jobs), sent_parts, reason=defer_reason)
             return ConsumeStats(read=1, skipped=1, deferred=1)
 
-        if sent_parts == 0:
+        if sent_parts + previously_sent_parts == 0:
             LOGGER.info("本轮未发送（跳过或已发过）：conversation=%s", conversation_id)
             self._deferred.pop(entry_id, None)
             self._ack(entry_id)
@@ -483,11 +536,13 @@ class ResponseConsumer:
         self._favorite_requested(payload, conversation_id)
         self._ack(entry_id)
         LOGGER.info(
-            "已发送 -> %s（%d 段，共 %d 字）",
+            "回复发送完成 -> %s（成功 %d 段，放弃 %d 段）",
             conversation_id,
-            sent_parts,
-            sum(len(item) for item in texts),
+            sent_parts + previously_sent_parts,
+            declined_parts,
         )
+        if declined_parts:
+            return ConsumeStats(read=1, partial=1)
         return ConsumeStats(read=1, sent=1)
 
     # ------------------------------------------------------------- 推后重试
@@ -558,6 +613,9 @@ class ResponseConsumer:
         channel = payload.get("channel")
         if not isinstance(channel, dict):
             LOGGER.warning("响应缺少 channel 字段，无法路由，跳过")
+            return True
+        scope = payload.get("scope")
+        if isinstance(scope, dict) and scope.get("tenant_id") not in (None, self._tenant_id):
             return True
         return channel.get("channel_instance_id") != self._instance
 
@@ -703,6 +761,7 @@ def _extract_stickers(payload: dict[str, Any]) -> list[str]:
             continue
         ref = str(part.get("media_ref") or "")
         if not ref.startswith(STICKER_PREFIX):
+            LOGGER.info("微信通道跳过不支持的普通图片出站分段")
             continue
         md5 = ref[len(STICKER_PREFIX) :].strip().lower()
         if len(md5) == 32 and all(ch in "0123456789abcdef" for ch in md5):

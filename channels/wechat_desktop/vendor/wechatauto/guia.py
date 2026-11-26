@@ -1178,7 +1178,7 @@ class WeChatGUI:
             wxlog.debug('取消置顶失败：%s', e)
         return self.restore_blockers() if with_blockers else 0
 
-    def wx_click(self, x: int, y: int, right: bool = False):
+    def wx_click(self, x: int, y: int, right: bool = False) -> bool:
         """点击微信渲染窗口内的坐标。
 
         微信渲染子窗口（MMUIRenderSubWindow*）设置了
@@ -1189,7 +1189,7 @@ class WeChatGUI:
         """
         u = self._input._user32
         if not self.point_belongs_to_wechat(x, y):
-            return
+            return False
         GWL_EXSTYLE = -20
         WS_EX_TRANSPARENT = 0x00000020
         old_ex = u.GetWindowLongW(self.render_hwnd, GWL_EXSTYLE)
@@ -1203,6 +1203,7 @@ class WeChatGUI:
             if old_ex & WS_EX_TRANSPARENT:
                 u.SetWindowLongW(self.render_hwnd, GWL_EXSTYLE, old_ex)
                 time.sleep(0.05)
+        return True
 
     def wx_press_hold(
         self,

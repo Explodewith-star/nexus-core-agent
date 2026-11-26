@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import text
@@ -279,13 +281,11 @@ async def test_reply_health_counts_sticker_repeats(factory) -> None:  # type: ig
     而库里没有任何一处能直接看出来。
     """
     repeated = "sticker:" + "a" * 32
-    other = "sticker:" + "b" * 32
     async with factory() as session:
         for ref, offset in (
             (repeated, 600),
             (repeated, 480),
             (repeated, 240),
-            (other, 120),
         ):
             await session.execute(
                 text(
@@ -304,12 +304,21 @@ async def test_reply_health_counts_sticker_repeats(factory) -> None:  # type: ig
             )
         await session.commit()
 
-    health = await ObservabilityService(session_factory=factory).reply_health(
+    redis = AsyncMock()
+    redis.zrangebyscore.return_value = [
+        (
+            json.dumps([f"r{offset}#1", CONVERSATION, md5]),
+            (NOW - timedelta(seconds=offset)).timestamp(),
+        )
+        for offset, md5 in ((600, "a" * 32), (480, "a" * 32), (240, "a" * 32), (120, "b" * 32))
+    ]
+    health = await ObservabilityService(session_factory=factory, redis=redis).reply_health(
         tenant_id=TENANT, hours=24, now=NOW
     )
     sticker = health["sticker"]
 
     assert sticker["uses"] == 4
+    assert sticker["source"] == "wechat_confirmed"
     # 第三次（offset 240）时前 1 小时内有 2 次 → 违反"同一张 1 小时 ≤2 次"。
     assert sticker["over_same_per_hour"] >= 1
     # 第二次（offset 480 vs 600）间隔 120 秒 < 5 分钟。

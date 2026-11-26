@@ -19,13 +19,18 @@ infrastructure，是唯一能同时看见它们的地方。
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypedDict
 
 from fastapi import APIRouter, HTTPException, Query
+from redis import RedisError
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from nexus.modules.conversation.infrastructure.repositories import RedisStickerUsageQuery
 
 
 class _ProviderPurposeStats(TypedDict):
@@ -46,6 +51,8 @@ class ObservabilityService:
     monthly_budget_micro_usd: int = 0
     """0 表示不限制。单位是微美元，与 ``chat_actions.cost_micro_usd`` 一致。"""
     llm_call_ledger_enabled: bool = False
+    redis: Redis | None = None
+    sticker_channel_instance_id: str = "wx-1"
 
     async def stats(self, *, tenant_id: str, days: int) -> dict[str, Any]:
         since = datetime.now(UTC) - timedelta(days=max(1, days))
@@ -395,7 +402,7 @@ class ObservabilityService:
         任何能直接回答这三个问题的数字：日志里只有一行行"已发送"，要判断
         "她是不是在补几分钟前的消息"必须手工 join 四张表。
 
-        三个口径（都由 ``chat_actions`` / ``outbox`` 这一唯一事实来源算出）：
+        决策口径来自 ``chat_actions``；表情重复按通道确认记录计算。
 
         * **决策延迟** = ``chat_actions.occurred_at - messages.occurred_at``。
           用它而不是任务表的 ``finished_at``：后者含工期内无数次重试，
@@ -493,56 +500,7 @@ class ObservabilityService:
                 )
             ).all()
 
-            sticker = (
-                await session.execute(
-                    text("""
-                    WITH uses AS (
-                        SELECT o.aggregate_id AS conversation_id,
-                               o.created_at,
-                               part ->> 'media_ref' AS media_ref
-                        FROM outbox o
-                        JOIN conversations c
-                          ON c.conversation_id = o.aggregate_id
-                         AND c.tenant_id = :t
-                        CROSS JOIN LATERAL jsonb_array_elements(
-                            CASE
-                                WHEN jsonb_typeof(o.payload -> 'content_parts') = 'array'
-                                THEN o.payload -> 'content_parts'
-                                ELSE '[]'::jsonb
-                            END
-                        ) AS part
-                        WHERE o.event_type = 'response.ready'
-                          AND o.created_at >= :since
-                          AND part ->> 'media_ref' LIKE 'sticker:%'
-                    ), marked AS (
-                        SELECT u.conversation_id, u.media_ref, u.created_at,
-                               (
-                                   SELECT count(*) FROM uses p
-                                   WHERE p.conversation_id = u.conversation_id
-                                     AND p.media_ref = u.media_ref
-                                     AND p.created_at < u.created_at
-                                     AND p.created_at > u.created_at - INTERVAL '1 hour'
-                               ) AS prior_in_hour,
-                               (
-                                   SELECT EXTRACT(EPOCH FROM u.created_at - max(p.created_at))
-                                   FROM uses p
-                                   WHERE p.conversation_id = u.conversation_id
-                                     AND p.media_ref = u.media_ref
-                                     AND p.created_at < u.created_at
-                               ) AS gap_seconds
-                        FROM uses u
-                    )
-                    SELECT count(*) AS uses,
-                           count(*) FILTER (WHERE prior_in_hour >= 2) AS over_same_per_hour,
-                           count(*) FILTER (
-                               WHERE gap_seconds IS NOT NULL AND gap_seconds < 300
-                           ) AS under_min_gap
-                    FROM marked
-                    """),
-                    {"t": tenant_id, "since": since},
-                )
-            ).one()
-
+        sticker = await self._sticker_health(tenant_id, since)
         decided = int(lag.decided)
         stale = int(lag.stale)
         return {
@@ -572,11 +530,39 @@ class ObservabilityService:
                 }
                 for row in slowest
             ],
-            "sticker": {
-                "uses": int(sticker.uses),
-                "over_same_per_hour": int(sticker.over_same_per_hour),
-                "under_min_gap": int(sticker.under_min_gap),
-            },
+            "sticker": sticker,
+        }
+
+    async def _sticker_health(self, tenant_id: str, since: datetime) -> dict[str, int | str]:
+        stats: dict[str, int | str] = {
+            "uses": 0,
+            "over_same_per_hour": 0,
+            "under_min_gap": 0,
+            "source": "unavailable",
+        }
+        if self.redis is None:
+            return stats
+        query = RedisStickerUsageQuery(
+            self.redis, tenant_id=tenant_id, channel_instance_id=self.sticker_channel_instance_id
+        )
+        try:
+            uses = await query.confirmed_uses(since)
+        except RedisError:
+            return stats
+        windows: dict[tuple[str, str], deque[datetime]] = defaultdict(deque)
+        over_hour = under_gap = 0
+        for chat, use in uses:
+            window = windows[(chat, use.md5)]
+            while window and use.at - window[0] >= timedelta(hours=1):
+                window.popleft()
+            over_hour += int(len(window) >= 2)
+            under_gap += int(bool(window and use.at - window[-1] < timedelta(minutes=5)))
+            window.append(use.at)
+        return {
+            "uses": len(uses),
+            "over_same_per_hour": over_hour,
+            "under_min_gap": under_gap,
+            "source": "wechat_confirmed",
         }
 
     async def trace(self, *, message_id: str) -> dict[str, Any]:

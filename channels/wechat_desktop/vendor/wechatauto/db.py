@@ -2360,6 +2360,27 @@ class WeChatDB:
             break
         return user
 
+    def chat_ids_for_display_name(self, name: str) -> list[str]:
+        """Return all chat IDs that can be shown under this exact title."""
+        conn = self._contact_conn()
+        if not conn:
+            raise LookupError("contact database unavailable")
+        try:
+            rows = conn.execute(
+                "SELECT username, nick_name, remark FROM contact "
+                "WHERE username=? OR nick_name=? OR remark=?",
+                (name, name, name),
+            ).fetchall()
+        finally:
+            conn.close()
+        result = []
+        for row in rows:
+            username = row["username"]
+            remark = None if username.endswith("@chatroom") else row["remark"]
+            if name in (username, remark or row["nick_name"] or username):
+                result.append(username)
+        return result
+
     def username_by_nickname(self, nickname: str) -> Optional[str]:
         """通过昵称/备注反查微信号（contact.db）。
 

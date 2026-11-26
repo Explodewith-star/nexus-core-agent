@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, text, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.domain.sticker_shelf import (
@@ -139,6 +139,26 @@ class SqlStickerShelf:
         async with self._session_factory() as session:
             await session.execute(stmt, {"md5": md5, "at": at})
             await session.commit()
+
+    async def unavailable_ids(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        ids: Sequence[str],
+        now: datetime,
+    ) -> frozenset[str]:
+        stmt = select(AgentStickerRow.md5).where(
+            AgentStickerRow.tenant_id == tenant_id,
+            AgentStickerRow.channel_instance_id == channel_instance_id,
+            AgentStickerRow.md5.in_(ids),
+            or_(
+                AgentStickerRow.state != StickerState.FAVORITED.value,
+                AgentStickerRow.cool_until > now,
+            ),
+        )
+        async with self._session_factory() as session:
+            return frozenset(await session.scalars(stmt))
 
     async def count_favorited_since(
         self, *, tenant_id: str, channel_instance_id: str, since: datetime
@@ -367,7 +387,7 @@ class SqlStickerShelf:
                     reason_code=_reason(reason),
                 )
             )
-        return tuple(hits[:limit])
+        return tuple(sorted(hits, key=lambda hit: hit.similarity, reverse=True)[:limit])
 
     # ------------------------------------------------------------------ 组装
     @staticmethod

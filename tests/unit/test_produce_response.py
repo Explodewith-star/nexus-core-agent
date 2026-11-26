@@ -1167,6 +1167,29 @@ async def test_social_queue_uses_actual_parts_but_does_not_count_before_delivery
     assert uow.social.loaded[0].user_id == "u1"
 
 
+@pytest.mark.parametrize("social_enabled,source_fenced", [(True, False), (False, True)])
+async def test_pure_sticker_is_queued_with_social_or_source_fence(
+    social_enabled: bool, source_fenced: bool
+) -> None:
+    from nexus.modules.conversation.domain.social import STICKER_DELIVERY_PREFIX
+
+    md5 = "a" * 32
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(json.dumps({"should_send": True, "reply": "", "sticker": md5}))
+    producer = handler(uow, llm, social_enabled=social_enabled)
+    producer._pipeline._generator._config = ReplyGenerationConfig(sticker_catalog=((md5, "收到"),))
+    result = value_of(
+        await producer.handle(
+            command(channel_user_id="u1", memory_source_fence_required=source_fenced)
+        )
+    )
+    assert result.sendable and uow.committed
+    assert uow.social.queued[0][1] == (STICKER_DELIVERY_PREFIX + md5,)
+    parts = result.response["content_parts"]
+    assert len(parts) == 1
+    assert (parts[0]["type"], parts[0]["media_ref"]) == ("image", f"sticker:{md5}")
+
+
 async def test_conversation_segment_flag_is_attached_to_delivery_for_question_tracking() -> None:
     uow = FakeUnitOfWork()
     llm = FakeLlm(ok_reply("你平时喜欢露营吗？"))

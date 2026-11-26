@@ -269,6 +269,8 @@ def create_app(
                 session_factory=app_container.session_factory,
                 monthly_budget_micro_usd=app_container.settings.monthly_budget_micro_usd,
                 llm_call_ledger_enabled=app_container.settings.llm_call_ledger_enabled,
+                redis=app_container.redis,
+                sticker_channel_instance_id=app_container.settings.channel_instance_id,
             )
         ),
         prefix="/internal",

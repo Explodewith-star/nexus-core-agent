@@ -206,6 +206,12 @@ def build_response(
         # 契约的 ``media_ref`` 本来就是自由字符串，而通道要的是"哪张表情"，
         # 不是"一个上传过的媒体引用"。不新增跨语言字段。
         payload["content_parts"].append({"type": "image", "media_ref": f"sticker:{draft.sticker}"})
+    if not parts:
+        payload.pop("mentions", None)
+        payload["reply_to"]["quote"] = False
+        if "ext" in payload:
+            payload["ext"].pop("quote_target_text", None)
+            payload["ext"].pop("voice", None)
     payload["delivery"] = _delivery(context.delivery, negotiation)
     payload["render"] = _render(context, negotiation)
     payload["audit"] = _audit(outcome, usage, latency_ms, provider, model, at=context.created_at)

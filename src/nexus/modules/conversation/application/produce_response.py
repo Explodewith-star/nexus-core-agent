@@ -77,7 +77,11 @@ from nexus.modules.conversation.domain.participation import (
     is_continuation,
 )
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
-from nexus.modules.conversation.domain.social import SocialScope, developer_context
+from nexus.modules.conversation.domain.social import (
+    STICKER_DELIVERY_PREFIX,
+    SocialScope,
+    developer_context,
+)
 from nexus.modules.conversation.domain.tasks import (
     ENHANCEMENT_MAX_ATTEMPTS,
     TaskLease,
@@ -796,11 +800,10 @@ class ProduceResponseHandler:
                         source_message_ids=tuple(sorted(source_message_ids)),
                         parts=tuple(
                             part.root.text
-                            for part in response.content_parts
+                            for part in response.content_parts or ()
                             if isinstance(part.root, OutboundPart1)
                         )
-                        if response.content_parts is not None
-                        else (reply.draft.text,),
+                        or (f"{STICKER_DELIVERY_PREFIX}{reply.draft.sticker}",),
                         appraisal=reply.draft.feeling,
                         queued_at=now,
                         track_relationship=social is not None,

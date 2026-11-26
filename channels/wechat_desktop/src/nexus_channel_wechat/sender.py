@@ -58,6 +58,7 @@ def visible_text(content: str) -> str:
 class SendResult:
     ok: bool
     detail: str = ""
+    confirmed: bool = False
     dry_run: bool = False
     skipped: bool = False
     declined: bool = False
@@ -478,7 +479,7 @@ class UiaSender:
             LOGGER.warning("表情不在目录里，放弃：%s", md5[:8])
             return SendResult(ok=False, detail="sticker_not_in_catalog", declined=True)
         if self._gui is None:
-            return SendResult(ok=False, detail="发送后端未就绪", declined=True)
+            return SendResult(ok=False, detail="发送后端未就绪", retryable=True)
 
         if self._config.sticker_dry_run:
             # **dry 一律不碰界面**：曾经为了"自检"在 dry 里开面板再按 Esc 收起，
@@ -501,15 +502,35 @@ class UiaSender:
         if not display:
             return SendResult(ok=False, detail="无法解析会话显示名", retryable=True)
         if self._config.verify_target_chat:
+            if chat_id not in _FILE_HELPER_IDS:
+                try:
+                    known_ids = set(self._db.chat_ids_for_display_name(display))
+                except Exception:
+                    return SendResult(ok=False, detail="sticker_target_identity_unavailable")
+                if known_ids != {chat_id}:
+                    return SendResult(
+                        ok=False, detail="sticker_target_identity_uncertain", declined=True
+                    )
             ok_target, detail = self._ensure_target_chat(display)
             if not ok_target:
                 return SendResult(ok=False, detail=f"目标会话校验失败：{detail}", retryable=True)
+
+        self_id = str(getattr(self._db, "wxid", "") or "")
+        if not self_id:
+            return SendResult(ok=False, detail="sticker_confirmation_unavailable")
+        try:
+            before = self._sticker_message_watermark(chat_id)
+        except Exception:
+            LOGGER.exception("读取表情发送前的消息位置失败")
+            return SendResult(ok=False, detail="sticker_confirmation_unavailable")
 
         from nexus_channel_wechat.sticker_panel import choose_cell
 
         catalog = [(entry.md5, entry.fingerprint) for entry in self._stickers]
         match = None
         opened = False
+        attempting_click = False
+        clicked_after = 0
         try:
             # **表情路径必须 keep_topmost=False**。``ensure_visible`` 默认把微信设成
             # HWND_TOPMOST，而 2026-11-10 真机实测：窗口处于 TOPMOST 时右侧聊天区的
@@ -517,7 +538,8 @@ class UiaSender:
             # 文字走 UIA 不受影响，所以只有这一条路径需要放宽置顶。
             if not self._gui.ensure_visible(keep_topmost=False):
                 return SendResult(ok=False, detail="微信窗口不可见", retryable=True)
-            self._open_sticker_panel()
+            if not self._open_sticker_panel():
+                return SendResult(ok=False, detail="sticker_panel_click_blocked", skipped=True)
             opened = True
             match = choose_cell(self._grab_window(), catalog, md5)
             if match is None:
@@ -527,21 +549,64 @@ class UiaSender:
             again = choose_cell(self._grab_window(), catalog, md5)
             if again is None or (again.x, again.y) != (match.x, match.y):
                 return SendResult(ok=False, detail="panel_moved", declined=True)
-            self._click(match.x, match.y)
+            if self._config.verify_target_chat:
+                current = self._gui._get_uia().current_chat()
+                if current != display:
+                    opened = False
+                    return SendResult(ok=False, detail="sticker_target_changed", skipped=True)
+            attempting_click = True
+            clicked_after = int(time.time())
+            if not self._click(match.x, match.y):
+                return SendResult(ok=False, detail="sticker_click_blocked", skipped=True)
             # 微信点表情即发、面板随之收起；**不要再点按钮**，那会把面板又打开。
             opened = False
         except Exception as exc:
             # 已经点过就说不清了：绝不重试。
             LOGGER.error("表情发送异常：%s", exc)
-            return SendResult(ok=False, detail=f"表情发送异常：{exc}", retryable=False)
+            return SendResult(
+                ok=False, detail="sticker_click_failed", retryable=not attempting_click
+            )
         finally:
             if opened:
                 self._close_sticker_panel()
             self._restore_foreground()
 
+        if not self._confirm_sticker(chat_id, self_id, md5, before, clicked_after):
+            return SendResult(ok=False, detail="sticker_click_unconfirmed", retryable=False)
         self.sent += 1
         LOGGER.info("已发表情 → %s（cell=(%d,%d)）", display, match.row, match.col)
-        return SendResult(ok=True, detail=f"sticker cell=({match.row},{match.col})")
+        return SendResult(ok=True, confirmed=True, detail=f"sticker cell=({match.row},{match.col})")
+
+    def _sticker_message_watermark(self, chat_id: str) -> int:
+        rows = self._db.get_messages(chat_id, limit=1)
+        return max((int(row["sort_seq"]) for row in rows), default=-1)
+
+    def _confirm_sticker(
+        self, chat_id: str, self_id: str, md5: str, after: int, clicked_after: int
+    ) -> bool:
+        from nexus_channel_wechat.local_stickers import sticker_md5_from_row
+        from nexus_channel_wechat.media_codec import ImageDecodeError
+
+        for delay in (0.0, 0.25, 0.5, 1.0):
+            time.sleep(delay)
+            try:
+                rows = self._db.get_messages(chat_id, limit=12)
+                for row in rows:
+                    if (
+                        int(row["sort_seq"]) <= after
+                        or int(row["create_time"]) < clicked_after
+                        or row.get("sender_username") != self_id
+                        or row.get("type") != "动画表情"
+                    ):
+                        continue
+                    try:
+                        if sticker_md5_from_row(row, group_sender_id=self_id) == md5:
+                            return True
+                    except ImageDecodeError:
+                        continue
+            except Exception:
+                LOGGER.debug("回读表情发送结果失败", exc_info=True)
+        return False
 
     def _grab_window(self) -> Any:
         box = (
@@ -552,7 +617,7 @@ class UiaSender:
         )
         return self._gui._grab_screen(box)
 
-    def _open_sticker_panel(self) -> None:
+    def _open_sticker_panel(self) -> bool:
         from nexus_channel_wechat.sticker_panel import (
             FAVORITES_TAB,
             SMILEY_BUTTON,
@@ -561,10 +626,14 @@ class UiaSender:
 
         # 坐标是按 960 高量的，实际窗口高度不同时必须换算（实测 1154）。
         height = self._gui.render_h
-        self._click(*panel_point(SMILEY_BUTTON, height))
+        if not self._click(*panel_point(SMILEY_BUTTON, height)):
+            return False
         time.sleep(self._jitter.uniform(0.8, 1.2))
-        self._click(*panel_point(FAVORITES_TAB, height))
+        if not self._click(*panel_point(FAVORITES_TAB, height)):
+            self._close_sticker_panel()
+            return False
         time.sleep(self._jitter.uniform(0.6, 0.9))
+        return True
 
     def _close_sticker_panel(self) -> None:
         """把面板收起来：**点同一个按钮切换**，绝不发全局按键。
@@ -583,7 +652,7 @@ class UiaSender:
         except Exception as exc:
             LOGGER.debug("收起表情面板失败：%s", exc)
 
-    def _click(self, rel_x: int, rel_y: int) -> None:
+    def _click(self, rel_x: int, rel_y: int) -> bool:
         """点渲染窗口内的相对坐标。**必须走 ``wx_click``**。
 
         微信渲染子窗口 ``MMUIRenderSubWindowHW`` 带 ``WS_EX_TRANSPARENT``，
@@ -594,7 +663,7 @@ class UiaSender:
         8 个收藏表情全部 ``panel_not_confident``。``wx_click`` 会在点击前后
         临时摘掉该样式，这是唯一可靠的路径。
         """
-        self._gui.wx_click(self._gui.origin_x + rel_x, self._gui.origin_y + rel_y)
+        return self._gui.wx_click(self._gui.origin_x + rel_x, self._gui.origin_y + rel_y) is True
 
     def _send_text(self, chat_id: str, text: str) -> SendResult:
         started = time.time()
@@ -656,7 +725,9 @@ class UiaSender:
         else:
             self.failed += 1
             LOGGER.warning("发送失败 → %s：%s（retryable=%s）", display, detail, retryable)
-        return SendResult(ok=ok, detail=detail, retryable=retryable)
+        return SendResult(
+            ok=ok, detail=detail, retryable=retryable, confirmed=ok and self._config.send_verify
+        )
 
     def _send_with_mention(self, chat_id: str, text: str, targets: tuple[str, ...]) -> SendResult:
         """在群里**真 @ 一个人**再发正文。
@@ -754,7 +825,9 @@ class UiaSender:
                     time.time() - started,
                     "n/a" if confirmed is None else "yes",
                 )
-            return SendResult(ok=True, detail=detail, retryable=False)
+            return SendResult(
+                ok=True, detail=detail, retryable=False, confirmed=self._config.send_verify
+            )
         self.failed += 1
         LOGGER.warning("@ 发送失败 → %s：%s（retryable=%s）", display, detail, retryable)
         return SendResult(ok=False, detail=detail, retryable=retryable)
@@ -856,7 +929,9 @@ class UiaSender:
         else:
             self.failed += 1
             LOGGER.warning("引用发送失败 → %s：%s（retryable=%s）", display, detail, retryable)
-        return SendResult(ok=ok, detail=detail, retryable=retryable)
+        return SendResult(
+            ok=ok, detail=detail, retryable=retryable, confirmed=ok and self._config.send_verify
+        )
 
     # ------------------------------------------------------------------ 内部
     def _resolve_display_name(self, chat_id: str) -> str:

@@ -338,6 +338,8 @@ def _build_consumer(
         group=config.consumer_group,
         consumer_name=f"{config.channel_instance_id}-{os.getpid()}",
         channel_instance_id=config.channel_instance_id,
+        tenant_id=config.tenant_id,
+        sticker_daily_limit=config.sticker_daily_limit,
         breaker=CircuitBreaker(
             failure_threshold=config.breaker_failures,
             cooldown_seconds=config.breaker_cooldown_seconds,
