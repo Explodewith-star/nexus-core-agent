@@ -84,20 +84,6 @@ uv run alembic upgrade head
 不会修改微信节奏、白名单、发送配额，不自动启动通道。
 新记忆从启用后的消息开始写入；**不扫描真实微信历史、不自动回填旧消息**。
 
-## 7. 验证
-
-```powershell
-uv run python scripts/gate.py
-uv run python scripts/eval_reply.py --synthetic-only
-uv run python scripts/eval_episode_memory.py
-```
-
-新 SQL 验收在 `nexus_episode_verify_*` 独立测试库执行，覆盖短答、跨会话、
-隐私收紧/解除、同秒定序、重复计费保护、向量故障、遗忘防复活、成本与旧召回。
-真实模型评估仅发送合成语料，检查写入、披露、日期和实际回复归属。
-首轮发现短答被当成无自指、第三人经历被说成 Agent 自己的；修正的是分类约束与来源标签，
-没有放宽测试断言。验证数字见进度文档。
-
 ## 8. 取长补短而非替换依赖
 
 - [Zep/Graphiti](https://arxiv.org/abs/2501.13956)：事件、来源与时间分离。
@@ -106,3 +92,8 @@ uv run python scripts/eval_episode_memory.py
 - [Microsoft AIM](https://www.microsoft.com/en-us/research/publication/aim-a-privacy-aware-interoperable-memory-framework-for-multi-agent-multi-user-llm-systems/)：模型提议可见性，代码执行访问边界；研究结果不是零泄露保证。
 - [Nomi Mind Map](https://nomi.ai/updates/mind-map-2-0-bringing-nomi-memory-into-view/)：经历与概览分开；
   它的房间记忆是私有的，不作为跨群自动公开的成功证据。
+
+
+## 计划与承诺
+
+计划取消／替代要能定位原事件、记录新来源并阻止旧计划继续召回。承诺用独立账本记录开放、完成及来源失效；一次取消计划不能自动结束所有同人承诺。现有精确引用纠正和未闭合场景见 [交付台账](../全渠道智能会话Agent平台_开发进度追踪.md)。

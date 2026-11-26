@@ -3,7 +3,7 @@
 > 文档性质：表结构设计（v1 初版，随领域模型演进）  
 > 适用范围：PostgreSQL 17 + pgvector  
 > 上游依据：《开发设计思路》数据模型章节、《技术栈决策记录》DR-005  
-> 当前已建：`inbound_events` / `conversations` / `messages` / `outbox`（migration 0001）
+> 本文保留逐表设计和删除语义。部署库版本需查询其 Alembic revision；仓库实现见 [迁移目录](../alembic/versions)。
 
 ---
 
@@ -56,11 +56,11 @@ P3  JSONB 只承载"结构不稳定或仅整体读写"的数据，不承载需�
 
 ```text
 conversation（会话）
-├─ inbound_events         ✅ 已建
-├─ conversations          ✅ 已建
-├─ messages               ✅ 已建
-├─ autonomy_budgets       ⬜ 0002
-├─ chat_actions           ⬜ 0002   决策与行为的审计流
+├─ inbound_events         0001
+├─ conversations          0001
+├─ messages               0001
+├─ autonomy_budgets       0002
+├─ chat_actions           0002   决策与行为的审计流
 ├─ social_deliveries      21c045e7ae9f / 092e4f70c0cd   回采确认与回复来源
 ├─ social_delivery_sources 092e4f70c0cd   一条回复所用的消息来源集合
 ├─ agent_preference_sources 97e45914627e  学习偏好的消息来源
@@ -74,59 +74,67 @@ conversation（情节记忆扩展，64bbce645b21）
 └─ episode_usage          不含正文的实际分类调用用量与成本
 
 knowledge（知识）
-├─ fact_records           ⬜ 0003
-├─ memory_candidates      ⬜ 0003
-├─ forget_requests        ⬜ 0003
-├─ embeddings             ⬜ 0003
-└─ commitment_records     ⬜ fdf0c3a9615b / 1d014271ae20  当前会话内确认的承诺账本
+├─ fact_records           0003
+├─ memory_candidates      0003
+├─ forget_requests        0003
+├─ embeddings             0003
+└─ commitment_records     fdf0c3a9615b / 1d014271ae20  当前会话内确认的承诺账本
 
 identity（身份）
-├─ persons                ⬜ 0004
-├─ channel_identities     ⬜ 0004
-└─ identity_aliases       ⬜ 0004
+├─ persons                0002
+├─ channel_identities     0002
+└─ identity_aliases       0002 创建，c3d4e5f6a7b8 移除
 
 access（权限与准入）
-├─ access_roles           ⬜ 0008   谁有资格下指令（creator / operator；缺席即 member）
-├─ chat_grants            ⬜ 0008   她能跟谁说话（allow / deny，同一会话至多一条 active）
-├─ admin_commands         ⬜ 0008   指令提议与确认（单次消费，见《权限与准入 AC1–AC8》）
-└─ access_policy_state    ⬜ 0008   初始化标记、allowlist_enabled、频率熔断与策略版本/ETag
+├─ access_roles           0008   谁有资格下指令（creator / operator；缺席即 member）
+├─ chat_grants            0008   她能跟谁说话（allow / deny，同一会话至多一条 active）
+├─ admin_commands         0008   指令提议与确认（单次消费，见《权限与准入 AC1–AC8》）
+└─ access_policy_state    0008   初始化标记、allowlist_enabled、频率熔断与策略版本/ETag
 
 governance（治理）
-├─ consent_ledger         ⬜ 0004
-└─ audit_log              ⬜ 0004
+├─ consent_ledger         目标设计
+└─ audit_log              0003
 
 platform（平台）
-├─ channel_instances      ⬜ 0004
-├─ external_resource_mapping ⬜ 0005
-└─ cost_ledger            ⬜ 0005
+├─ channel_instances      目标设计
+├─ external_resource_mapping 目标设计
+└─ cost_ledger            目标设计
 
 shared（跨模块）
-└─ outbox                 ✅ 已建
+└─ outbox                 0001
 ```
 
 W6-R2 加入来源谱系与回采因果扩展，详见 §4「W6-R2 来源谱系补充」；它们不改变跨语言契约。
 
-### 2.2 实施分批
+### 2.2 已落库设计对应的仓库迁移
 
-| 迁移 | 内容 | 解封的欠账 |
-|---|---|---|
-| `0001_init` | 4 张管道表 | — ✅ |
-| `0002_conversation` | `autonomy_budgets` / `chat_actions` | P4-R1、P4-R2 |
-| `0003_knowledge` | `fact_records` / `memory_candidates` / `forget_requests` / `embeddings` | P5-R1、P5-R4 |
-| `0004_reason_code_and_indexes` | `chat_actions.model_reason` + 两个扫描索引 | P4-R13 ✅ |
-| `0004_identity_governance` | `persons` / `channel_identities` / `identity_aliases` / `consent_ledger` / `audit_log` / `channel_instances` | P4-R4、P7-R5 |
-| `0005_platform` | `external_resource_mapping` / `cost_ledger` | P4-R8、P6-R3 |
-| `0008_access_control` | `access_roles` / `chat_grants` / `admin_commands` / `access_policy_state` | AC-1（见《权限与准入 AC1–AC8》） |
-| `fdf0c3a9615b` | 候选来源消息 + 会话内承诺账本 | 记忆归属与欠账记录 |
-| `1d014271ae20` | 承诺完成来源 | 承诺状态可追溯 |
-| `fdf0c3a9615b` | 候选来源消息 + 会话内承诺账本 | 记忆归属与欠账记录 |
-| `1d014271ae20` | 承诺完成来源 | 承诺状态可追溯 |
+| 创建迁移 | 表（按版本归组） |
+|---|---|
+| [0001_init](../alembic/versions/0001_init.py) | `conversations`、`inbound_events`、`messages`、`outbox` |
+| [0002_identity_conversation_runtime](../alembic/versions/0002_identity_conversation_runtime.py) | `persons`、`channel_identities`、`identity_aliases`、`autonomy_budgets`、`chat_actions` |
+| [0003_knowledge_audit](../alembic/versions/0003_knowledge_audit.py) | `fact_records`、`memory_candidates`、`forget_requests`、`embeddings`、`audit_log` |
+| [0005_mind_state](../alembic/versions/0005_mind_state.py) | `agent_moods`、`relationship_states`、`agent_thoughts`、`agent_reflections` |
+| [0006_mind_dynamics](../alembic/versions/0006_mind_dynamics.py) | `nudge_log` |
+| [0007_agent_preferences](../alembic/versions/0007_agent_preferences.py) | `agent_preferences` |
+| [0008_access_control](../alembic/versions/0008_access_control.py) | `access_policy_state`、`access_roles`、`admin_commands`、`chat_grants` |
+| [092e4f70c0cd_w6_r2_response_source_links](../alembic/versions/092e4f70c0cd_w6_r2_response_source_links.py) | `social_delivery_sources` |
+| [21c045e7ae9f_source_backed_social_names_and_](../alembic/versions/21c045e7ae9f_source_backed_social_names_and_.py) | `social_relationships`、`social_deliveries`、`social_names` |
+| [64bbce645b21_source_backed_episode_memory](../alembic/versions/64bbce645b21_source_backed_episode_memory.py) | `episode_usage`、`episode_privacy`、`episode_records`、`episode_source_blocks`、`episode_sources` |
+| [7f9cbbbf694e_w6_r2_persistent_conversation_tasks](../alembic/versions/7f9cbbbf694e_w6_r2_persistent_conversation_tasks.py) | `conversation_task_lanes`、`conversation_tasks` |
+| [97e45914627e_w6_r2_memory_source_lineage](../alembic/versions/97e45914627e_w6_r2_memory_source_lineage.py) | `agent_preference_sources`、`agent_reflection_sources` |
+| [b2c3d4e5f6a7_person_summaries](../alembic/versions/b2c3d4e5f6a7_person_summaries.py) | `person_summaries` |
+| [c0a1b2c3d4e5_c0_cross_session_memory](../alembic/versions/c0a1b2c3d4e5_c0_cross_session_memory.py) | `person_encounters` |
+| [d1a2b3c4e5f6_d1_agent_knowledge](../alembic/versions/d1a2b3c4e5f6_d1_agent_knowledge.py) | `agent_knowledge` |
+| [d4e5f6a7b8c9_agent_stickers](../alembic/versions/d4e5f6a7b8c9_agent_stickers.py) | `agent_stickers` |
+| [f4c5d6e7f8a9_f4_person_aliases](../alembic/versions/f4c5d6e7f8a9_f4_person_aliases.py) | `person_aliases` |
+| [fb05aa999fd4_w6_r2_llm_ledger_and_memory_source_](../alembic/versions/fb05aa999fd4_w6_r2_llm_ledger_and_memory_source_.py) | `llm_calls`、`memory_source_invalidations` |
+| [fdf0c3a9615b_memory_provenance_and_commitments](../alembic/versions/fdf0c3a9615b_memory_provenance_and_commitments.py) | `commitment_records` |
 
-**先做 0002 与 0003** —— 它们对应已写完的领域代码，边写边验证。
-
----
+上述列出建表版本。字段变更、删除及索引以完整迁移链为准。人物别名现存 person_aliases；熟人接触事件派生 person_summaries。逐表说明保留初版目标，实施状态以本节为准。
 
 ## 3. 逐表设计
+
+SQL 示例保留初版字段与删除设计。§3.3 的早期事实唯一键后来引入 scope 与集合值。§3.7 的身份表在 0002 建立，identity_aliases 后经迁移删除。§3.8 的 audit_log 在 0003 建立，consent_ledger 和 §3.9 的 channel_instances 属于目标设计。核对实际索引和级联删除时，应以 §2.2 的创建迁移及其后续修订为准。
 
 ### 3.1 `autonomy_budgets`（0002）
 

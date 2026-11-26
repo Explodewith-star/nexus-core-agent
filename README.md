@@ -211,8 +211,7 @@ uv run python scripts/describe_stickers.py --out ../../.state/sticker_labels.jso
 所以默认 `NEXUS_CHANNEL_STICKER_DRY_RUN=true`：面板照开、匹配照样算，**只是不点**，
 日志会写「本会点击 cell=(r,c) score=… margin=…」。确认格子无误后再改 `false`。
 
-细节与实测数据见[图片识别与原生收藏表情 P3-R2](docs/20-会话能力/全渠道智能会话Agent平台_图片识别与原生收藏表情实施方案_P3-R2.md)
-（§37 多帧、§38 看图记忆、§41 语音、§43–44 引用、§45 出站表情）。
+入站行为见[媒体入站规范](docs/20-会话能力/全渠道智能会话Agent平台_图片理解与文字接话_P3-R2.md)。原始样本及 §37–45 见 [媒体验证记录](docs/40-验证记录/图片识别与原生收藏表情实施方案_P3-R2（记录）.md)，收藏行为见 [表情 V2.0](docs/20-会话能力/图片标签识别与发送V2.0升级.md)。
 
 ### 可信身份与微信社交学习
 
