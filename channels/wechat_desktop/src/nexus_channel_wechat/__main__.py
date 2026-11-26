@@ -325,9 +325,7 @@ def _build_consumer(
     try:
         client.ping()
     except redis.RedisError as exc:
-        LOGGER.warning(
-            "Redis 不可用，出站消费禁用（入站不受影响）：%s（%s）", exc, config.redis_url
-        )
+        LOGGER.warning("Redis 不可用，出站消费禁用（入站不受影响）：%s", exc)
         client.close()
         return None
 
@@ -433,11 +431,10 @@ def main() -> int:
     sticker_refresher = _load_sticker_catalog(config, sender, source)
     voice_sender = _build_voice_sender(config, sender)
     LOGGER.info(
-        "配置：instance=%s backend=%s platform=%s redis=%s",
+        "配置：instance=%s backend=%s platform=%s",
         config.channel_instance_id,
         config.send_backend,
         config.platform_url,
-        config.redis_url,
     )
 
     mapper = ImageEventMapper(

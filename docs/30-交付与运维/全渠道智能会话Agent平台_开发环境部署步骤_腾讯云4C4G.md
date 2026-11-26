@@ -1,4 +1,101 @@
-# 全渠道智能会话 Agent 平台：开发环境部署步骤（腾讯云 4C4G / Windows Server 2025 中文版）
+# Nexus 开发环境接入手册（腾讯云 Ubuntu 4C4G）
+
+2026-11-26 更新。腾讯云 Ubuntu 24.04 上的 `/opt/nexus-data` 运行 PostgreSQL 17（独立库 `nexus_dev`，含 pgvector）和 Redis 7.4（DB 0，启用 AOF）。Windows 开发机继续在本地运行 Nexus 平台和微信桌面通道。
+
+| 服务 | Windows 连接地址 | 服务器 Docker 网络 |
+| --- | --- | --- |
+| PostgreSQL | `127.0.0.1:15433` | `172.30.77.2:5432` |
+| Redis | `127.0.0.1:16380` | `172.30.77.3:6379` |
+| Nexus 平台 | `http://127.0.0.1:8000` | 在开发电脑运行 |
+
+云端的数据库和 Redis 端口只在服务器 Docker 网络内使用。开发机通过 SSH 接入。
+
+## 1. 在公司电脑取得代码和连接配置
+
+在 PowerShell 进入 Nexus 仓库，更新代码并确认已准备本机的 `.env`。模型密钥、微信身份和发送开关沿用开发机配置。
+
+```powershell
+git pull --ff-only
+$NexusSsh = 'ubuntu@<腾讯云实例公网 IPv4>'
+scp ($NexusSsh + ':nexus-cloud.env') .env.cloud
+```
+
+公网 IPv4 可在腾讯云轻量应用服务器的实例详情中查看。`.env.cloud` 提供数据库和 Redis 连接，启动时用它覆盖本机 `.env` 中的连接。这个文件含凭据，已被 Git 忽略。
+
+## 2. 打开 SSH 隧道
+
+在同一个 PowerShell 窗口运行，登录后保持窗口打开。
+
+```powershell
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 127.0.0.1:15433:172.30.77.2:5432 -L 127.0.0.1:16380:172.30.77.3:6379 $NexusSsh
+```
+
+登录成功后，`ssh -N` 会保持运行。Windows 休眠或换网后如果掉线，重新建立隧道。若提示本地端口已被占用，先确认是否已有一条 Nexus 隧道。
+
+## 3. 验证连接并切换服务
+
+另开一个 PowerShell，进入项目目录，直接检查数据库版本和 Redis 认证。
+
+```powershell
+uv run --env-file .env.cloud -- alembic current
+uv run --env-file .env.cloud -- python -c "from nexus.shared.infra.config import get_settings; from redis import Redis; print(Redis.from_url(get_settings().redis_url).ping())"
+```
+
+当前基线应显示 Alembic `d4e5f6a7b8c9 (head)`，Redis 应返回 `True`。如果这台电脑还在运行旧的本地 Nexus，停止它和本地依赖容器。
+
+```powershell
+.\stop-nexus.bat
+docker compose stop postgres redis
+docker compose ps --all
+```
+
+两项本地容器的状态应为 `Exited`，数据卷保留。只有云端依赖的开发机可以直接运行下列命令。
+
+```powershell
+uv run --env-file .env.cloud -- cmd.exe /d /c start-nexus.bat platform
+Invoke-RestMethod 'http://127.0.0.1:8000/health' | Select-Object status,llm_ready
+```
+
+`/health` 应返回 `status=ok`。其中 `llm_ready` 表示平台已配置模型连接，数据库和 Redis 的实际连通性以上面的认证命令为准。要启用微信通道，先登录本机的桌面微信，再运行：
+
+```powershell
+uv run --env-file .env.cloud -- cmd.exe /d /c start-nexus.bat channel
+```
+
+日常可省略 `platform` 或 `channel` 参数，一次启动两者。启动脚本收到进程环境里的 PostgreSQL 和 Redis URL 后会跳过本地 Docker。从家里切到公司时，先停止家里的平台和通道，确保共享环境只有一套自动回复和出站消费者在运行。
+
+## 4. 测试与切回本地
+
+日常联调用云端 `nexus_dev`。集成测试会清表，执行 `pytest -m integration` 前根据[仓库测试指南](../../README.md#质量闸门)设置独立的 `NEXUS_TEST_DATABASE_URL` 与测试 Redis。代码新增迁移时，先约好共享环境的维护时间，再从目标版本运行 `uv run --env-file .env.cloud -- alembic upgrade head`。
+
+切回本地时，先停止正在使用云端服务的平台和通道，再启动本地依赖和项目。切换连接不会合并两边新增的数据。
+
+```powershell
+.\stop-nexus.bat
+docker compose start postgres redis
+.\start-nexus.bat
+```
+
+## 5. 云主机例行检查
+
+在服务器通过 SSH 执行：
+
+```bash
+sudo docker compose -f /opt/nexus-data/compose.yaml ps
+sudo docker compose -f /opt/nexus-data/compose.yaml logs --tail 50 postgres redis
+df -h /
+```
+
+Nexus 的两个容器应显示 `healthy`。服务器上的 MuseSpace 使用独立的 PostgreSQL 16。2026-11-26 已移除故障的 fishTest Linux 微信服务和崩溃转储，系统盘恢复至约 27 GB 可用。
+
+### 2026-11-26 切换验收
+
+停掉本机写入后，按最后一次快照补迁。PostgreSQL 的 45 张表、127,416 行与快照逐表一致，其中有 15,400 条消息。Redis 的 4,551 条事件及消费组进度也校验通过。本机依赖容器停止后，通过 SSH 隧道启动了平台，`/health`、`/internal/stats` 和 `/internal/tasks/backlog` 均返回 HTTP 200。Windows 微信通道通过了 Redis 认证与 9 项启动自检。
+
+<details>
+<summary>历史部署记录（Windows Server 2025）</summary>
+
+## 全渠道智能会话 Agent 平台：开发环境部署步骤（腾讯云 4C4G / Windows Server 2025 中文版）
 
 > 文档性质：可执行部署手册（断点可续）  
 > 目标机器：腾讯云轻量应用服务器，4 核 / 4 GB / 40 GB SSD / 3 Mbps / 无 GPU  
@@ -391,3 +488,5 @@ Compress-Archive -Path C:\work\nexus\src, C:\work\nexus\contracts, C:\work\nexus
 3. **系统盘剩余空间**（`Get-PSDrive C` 的 FreeGB）。
 
 有这三条，我就能判断这台机器还能承担什么角色，以及是否需要调整 DR-003 的部署划分。
+
+</details>

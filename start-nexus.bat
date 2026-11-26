@@ -55,22 +55,28 @@ if errorlevel 1 (
     for /f "tokens=2" %%v in ('uv --version 2^>nul') do echo [OK] uv %%v
 )
 
-rem -------------------------------------------------------------- 3. Docker
-docker info >nul 2>&1
-if errorlevel 1 (
-    echo [!] Docker 未运行 —— 数据库和 Redis 起不来
-    echo     平台会在连库时崩。先打开 Docker Desktop 再重跑本脚本。
-    set "FAILED=1"
+rem -------------------------------------------------------------- 3. 数据服务
+set "EXTERNAL_DATA=0"
+if defined NEXUS_DATABASE_URL if defined NEXUS_REDIS_URL set "EXTERNAL_DATA=1"
+if "%EXTERNAL_DATA%"=="1" (
+    echo [OK] 使用进程环境指定的 PostgreSQL 和 Redis，跳过本地 Docker
 ) else (
-    docker ps --format "{{.Names}}" 2>nul | findstr /C:"nexus-postgres" >nul
+    docker info >nul 2>&1
     if errorlevel 1 (
-        echo [!] nexus-postgres 没在跑，正在启动容器...
-        pushd "%ROOT%"
-        docker compose up -d
-        popd
-        timeout /t 8 /nobreak >nul
+        echo [!] Docker 未运行 —— 数据库和 Redis 起不来
+        echo     平台会在连库时崩。先打开 Docker Desktop 再重跑本脚本。
+        set "FAILED=1"
     ) else (
-        echo [OK] postgres / redis 容器在跑
+        docker ps --format "{{.Names}}" 2>nul | findstr /C:"nexus-postgres" >nul
+        if errorlevel 1 (
+            echo [!] nexus-postgres 没在跑，正在启动容器...
+            pushd "%ROOT%"
+            docker compose up -d
+            popd
+            timeout /t 8 /nobreak >nul
+        ) else (
+            echo [OK] postgres / redis 容器在跑
+        )
     )
 )
 
@@ -97,16 +103,18 @@ if not errorlevel 1 (
 )
 
 rem ------------------------------------------------------- 5. 微信（通道要用）
-tasklist /FI "IMAGENAME eq Weixin.exe" 2>nul | findstr /I "Weixin.exe" >nul
-if errorlevel 1 (
-    tasklist /FI "IMAGENAME eq WeChat.exe" 2>nul | findstr /I "WeChat.exe" >nul
-)
-if errorlevel 1 (
-    echo [!] 微信没在运行 —— 通道要靠 UIA 读写微信窗口，会直接启动失败
-    echo     请先登录微信再重跑。
-    set "FAILED=1"
-) else (
-    echo [OK] 微信在运行
+if /I not "%MODE%"=="platform" (
+    tasklist /FI "IMAGENAME eq Weixin.exe" 2>nul | findstr /I "Weixin.exe" >nul
+    if errorlevel 1 (
+        tasklist /FI "IMAGENAME eq WeChat.exe" 2>nul | findstr /I "WeChat.exe" >nul
+    )
+    if errorlevel 1 (
+        echo [!] 微信没在运行 —— 通道要靠 UIA 读写微信窗口，会直接启动失败
+        echo     请先登录微信再重跑。
+        set "FAILED=1"
+    ) else (
+        echo [OK] 微信在运行
+    )
 )
 
 rem ---------------------------------------------- 6. 种子偏好（她会"没有口味"）
