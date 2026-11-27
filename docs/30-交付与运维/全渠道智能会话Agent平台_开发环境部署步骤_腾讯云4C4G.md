@@ -1,6 +1,6 @@
 # Nexus 开发环境接入手册（腾讯云 Ubuntu 4C4G）
 
-2026-11-26 更新。腾讯云 Ubuntu 24.04 上的 `/opt/nexus-data` 运行 PostgreSQL 17（独立库 `nexus_dev`，含 pgvector）和 Redis 7.4（DB 0，启用 AOF）。Windows 开发机继续在本地运行 Nexus 平台和微信桌面通道。
+2026-11-27 更新。腾讯云 Ubuntu 24.04 上的 `/opt/nexus-data` 运行 PostgreSQL 17（独立库 `nexus_dev`，含 pgvector）和 Redis 7.4（DB 0，启用 AOF）。Windows 开发机继续在本地运行 Nexus 平台和微信桌面通道。
 
 | 服务 | Windows 连接地址 | 服务器 Docker 网络 |
 | --- | --- | --- |
@@ -18,13 +18,34 @@
 git pull --ff-only
 $NexusSsh = 'ubuntu@<腾讯云实例公网 IPv4>'
 scp ($NexusSsh + ':nexus-cloud.env') .env.cloud
+if ($LASTEXITCODE -ne 0) { throw 'Could not download .env.cloud' }
+Add-Content -LiteralPath .env.cloud -Encoding ascii -Value ('NEXUS_CLOUD_SSH_TARGET=' + $NexusSsh)
 ```
 
 公网 IPv4 可在腾讯云轻量应用服务器的实例详情中查看。`.env.cloud` 提供数据库和 Redis 连接，启动时用它覆盖本机 `.env` 中的连接。这个文件含凭据，已被 Git 忽略。
 
-## 2. 打开 SSH 隧道
+如果开发机正在运行旧的本地 Nexus，先停止它和本地依赖容器。
 
-在同一个 PowerShell 窗口运行，登录后保持窗口打开。
+```powershell
+.\stop-nexus.bat
+docker compose stop postgres redis
+docker compose ps --all
+```
+
+两项本地容器的状态应为 `Exited`，数据卷保留。只使用云端依赖的开发机可跳过这一段。
+
+## 2. 启动 Nexus
+
+双击仓库里的 `start-nexus.bat` 即可。脚本会读取 `.env.cloud`。需要连接时，脚本会另开 SSH 窗口，完成登录后保持该窗口打开。平台和通道会在 PostgreSQL 与 Redis 均通过认证后启动。
+
+也可从 PowerShell 启动单个进程：
+
+```powershell
+.\start-nexus.bat platform
+.\start-nexus.bat channel
+```
+
+如果未在 `.env.cloud` 里填写 `NEXUS_CLOUD_SSH_TARGET`，可手动打开隧道：
 
 ```powershell
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 127.0.0.1:15433:172.30.77.2:5432 -L 127.0.0.1:16380:172.30.77.3:6379 $NexusSsh
@@ -32,7 +53,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCount
 
 登录成功后，`ssh -N` 会保持运行。Windows 休眠或换网后如果掉线，重新建立隧道。若提示本地端口已被占用，先确认是否已有一条 Nexus 隧道。
 
-## 3. 验证连接并切换服务
+## 3. 验证连接和运行状态
 
 另开一个 PowerShell，进入项目目录，直接检查数据库版本和 Redis 认证。
 
@@ -41,28 +62,15 @@ uv run --env-file .env.cloud -- alembic current
 uv run --env-file .env.cloud -- python -c "from nexus.shared.infra.config import get_settings; from redis import Redis; print(Redis.from_url(get_settings().redis_url).ping())"
 ```
 
-当前基线应显示 Alembic `d4e5f6a7b8c9 (head)`，Redis 应返回 `True`。如果这台电脑还在运行旧的本地 Nexus，停止它和本地依赖容器。
+当前基线应显示 Alembic `d4e5f6a7b8c9 (head)`，Redis 应返回 `True`。平台启动后检查健康接口。
 
 ```powershell
-.\stop-nexus.bat
-docker compose stop postgres redis
-docker compose ps --all
-```
-
-两项本地容器的状态应为 `Exited`，数据卷保留。只有云端依赖的开发机可以直接运行下列命令。
-
-```powershell
-uv run --env-file .env.cloud -- cmd.exe /d /c start-nexus.bat platform
 Invoke-RestMethod 'http://127.0.0.1:8000/health' | Select-Object status,llm_ready
 ```
 
-`/health` 应返回 `status=ok`。其中 `llm_ready` 表示平台已配置模型连接，数据库和 Redis 的实际连通性以上面的认证命令为准。要启用微信通道，先登录本机的桌面微信，再运行：
+`/health` 应返回 `status=ok`。其中 `llm_ready` 表示平台已配置模型连接。要启用微信通道，先登录本机的桌面微信。
 
-```powershell
-uv run --env-file .env.cloud -- cmd.exe /d /c start-nexus.bat channel
-```
-
-日常可省略 `platform` 或 `channel` 参数，一次启动两者。启动脚本收到进程环境里的 PostgreSQL 和 Redis URL 后会跳过本地 Docker。从家里切到公司时，先停止家里的平台和通道，确保共享环境只有一套自动回复和出站消费者在运行。
+日常可省略 `platform` 或 `channel` 参数，一次启动两者。SSH 隧道已打开时，可运行 `.\start-nexus.bat check` 检查启动条件。从家里切到公司时，先停止家里的平台和通道，确保共享环境只有一套自动回复和出站消费者在运行。
 
 ## 4. 测试与切回本地
 
@@ -73,7 +81,7 @@ uv run --env-file .env.cloud -- cmd.exe /d /c start-nexus.bat channel
 ```powershell
 .\stop-nexus.bat
 docker compose start postgres redis
-.\start-nexus.bat
+.\start-nexus.bat local
 ```
 
 ## 5. 云主机例行检查

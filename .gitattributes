@@ -10,6 +10,7 @@
 *.md        text eol=lf
 *.cfg       text eol=lf
 *.ini       text eol=lf
+*.bat       text eol=crlf
 .importlinter text eol=lf
 .gitignore    text eol=lf
 .gitattributes text eol=lf
