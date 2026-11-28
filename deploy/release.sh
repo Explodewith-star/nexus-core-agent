@@ -35,6 +35,9 @@ prepare)
   mkdir "$tmp/runtime"
   tar --no-same-owner --no-same-permissions -xzf "$tmp/archive" -C "$tmp/runtime"
   (cd "$tmp/runtime"; sha256sum --quiet -c SHA256SUMS)
+  # The Jenkins agent can archive directories with mode 0700. The runtime user
+  # needs read and traversal access to the verified package and its venv.
+  chmod -R u=rwX,go=rX "$tmp/runtime"
   sha=$(cat "$tmp/runtime/commit"); commit_id "$sha"
   release="$base/releases/$sha"
   if [[ -f "$release/installed-digest" ]]; then
@@ -46,9 +49,9 @@ prepare)
   runtime="$base/releases/.install-$sha-$(basename "$tmp")"
   trap 'rm -rf -- "$tmp" "$runtime"' EXIT
   python3.12 -m venv "$runtime/venv"
-  "$runtime/venv/bin/pip" install --no-index --find-links "$runtime/wheels" \
+  "$runtime/venv/bin/pip" install --quiet --no-index --find-links "$runtime/wheels" \
     --require-hashes -r "$runtime/requirements.txt"
-  "$runtime/venv/bin/pip" install --no-index --no-deps "$runtime"/nexus-*.whl
+  "$runtime/venv/bin/pip" install --quiet --no-index --no-deps "$runtime"/nexus-*.whl
   "$runtime/venv/bin/pip" check
   (cd "$runtime"; "$runtime/venv/bin/python" -c 'from nexus.bootstrap.api import create_app')
   ln -s "$config/releases/$sha.env" "$runtime/platform.env"
