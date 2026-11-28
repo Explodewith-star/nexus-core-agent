@@ -593,7 +593,12 @@ def build_container(
         llm
         if llm is not None
         else (
-            DeepSeekProvider(configured, default_model=settings.llm_model, tracer=tracer)
+            DeepSeekProvider(
+                configured,
+                base_url=settings.deepseek_base_url,
+                default_model=settings.llm_model,
+                tracer=tracer,
+            )
             if configured
             else _UnconfiguredLlm()
         )

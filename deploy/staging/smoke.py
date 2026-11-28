@@ -17,8 +17,11 @@ async def main() -> None:
     tenant = os.environ["NEXUS_CHANNEL_TENANT_ID"]
     if tenant != "ci-staging":
         raise RuntimeError("Expected the staging tenant")
-    conversation = f"ci-{uuid4().hex}"
-    message = f"{conversation}:1"
+    # A real WeChat direct chat uses the sender as its conversation ID.
+    conversation = "ci-tester"
+    sequence = time.time_ns()
+    message = f"{conversation}:{sequence}"
+    group = f"ci-{uuid4().hex}"
     event = {
         "schema_version": "1.0",
         "event_id": message,
@@ -27,8 +30,8 @@ async def main() -> None:
         "scope": {"tenant_id": tenant, "workspace_id": "staging"},
         "channel": {"channel_type": "wechat_desktop", "channel_instance_id": "ci-stage"},
         "conversation": {"conversation_id": conversation, "kind": "direct"},
-        "message": {"message_id": message, "channel_sequence": 1},
-        "sender": {"channel_user_id": "ci-tester"},
+        "message": {"message_id": message, "channel_sequence": sequence},
+        "sender": {"channel_user_id": conversation},
         "mentions": [{"kind": "user", "channel_user_id": "ci-agent"}],
         "content_parts": [{"type": "text", "text": "能收到这条测试消息吗？"}],
         "idempotency_key": message,
@@ -42,7 +45,7 @@ async def main() -> None:
                 raise RuntimeError("Expected the staging database")
         if await redis.get("nexus:staging-marker") != tenant:
             raise RuntimeError("Expected a dedicated staging Redis instance")
-        await redis.xgroup_create(stream, conversation, id="$", mkstream=True)
+        await redis.xgroup_create(stream, group, id="$", mkstream=True)
         try:
             headers = {"Authorization": "Bearer " + os.environ["NEXUS_INTERNAL_API_TOKEN"]}
             async with httpx.AsyncClient(
@@ -55,7 +58,7 @@ async def main() -> None:
                         raise RuntimeError("Event deduplication failed")
             deadline = time.monotonic() + 90
             while time.monotonic() < deadline:
-                batches = await redis.xreadgroup(conversation, "dry", {stream: ">"}, block=1000)
+                batches = await redis.xreadgroup(group, "dry", {stream: ">"}, block=1000)
                 for _, entries in batches:
                     for entry, fields in entries:
                         payload = json.loads(fields["payload"])
@@ -66,17 +69,17 @@ async def main() -> None:
                             continue
                         if payload["content_parts"][0]["text"] != "收到测试消息。":
                             raise RuntimeError("Unexpected model reply")
-                        if await redis.xack(stream, conversation, entry) != 1:
+                        if await redis.xack(stream, group, entry) != 1:
                             raise RuntimeError("Redis acknowledgement failed")
                         async with engine.connect() as db:
                             for sql in (
                                 "SELECT count(*) FROM messages WHERE message_id=:id",
                                 "SELECT count(*) FROM chat_actions WHERE target_message_id=:id",
-                                "SELECT count(*) FROM outbox WHERE aggregate_id=:conversation "
-                                "AND event_type='response.ready'",
+                                "SELECT count(*) FROM outbox WHERE event_type='response.ready' "
+                                "AND payload->>'response_id'=:response",
                             ):
                                 count = await db.scalar(
-                                    text(sql), {"id": message, "conversation": conversation}
+                                    text(sql), {"id": message, "response": payload["response_id"]}
                                 )
                                 if count != 1:
                                     raise RuntimeError(f"Unexpected count {count} for {sql}")
@@ -84,7 +87,7 @@ async def main() -> None:
                         return
             raise RuntimeError(f"No matching response before timeout for {message}")
         finally:
-            await redis.xgroup_destroy(stream, conversation)
+            await redis.xgroup_destroy(stream, group)
     finally:
         await redis.aclose()
         await engine.dispose()

@@ -48,6 +48,19 @@ class Llm:
         return LlmResponse(text="unused", model=request.model, usage=LlmUsage())
 
 
+def test_container_uses_configured_deepseek_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    endpoint = "http://127.0.0.1:18101"
+
+    def provider(api_key: str, *, base_url: str, default_model: str, tracer: Tracer) -> Llm:
+        assert base_url == endpoint
+        return Llm()
+
+    monkeypatch.setattr("nexus.bootstrap.container.DeepSeekProvider", provider)
+    build_container(
+        Settings(_env_file=None, deepseek_api_key="fixture", deepseek_base_url=endpoint)
+    )
+
+
 async def test_composition_root_observes_each_model_purpose_without_external_sdk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
