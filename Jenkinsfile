@@ -12,6 +12,23 @@ pipeline {
                 deleteDir()
                 checkout scm
                 sh 'git rev-parse HEAD'
+                script {
+                    env.NEEDS_CHANNEL = sh(returnStdout: true, script: '''#!/bin/sh
+                        set -eu
+                        base=${GIT_PREVIOUS_SUCCESSFUL_COMMIT:-}
+                        if [ -z "$base" ] && ! git diff --quiet origin/main HEAD; then
+                            base=$(git merge-base origin/main HEAD)
+                        fi
+                        if [ -z "$base" ] || ! git rev-parse --verify "$base^{commit}" >/dev/null 2>&1; then
+                            echo yes
+                        elif git diff --quiet "$base" HEAD -- channels/wechat_desktop contracts src/nexus/contracts src/nexus/modules/conversation/interface src/nexus/bootstrap/access.py src/nexus/bootstrap/api.py; then
+                            echo no
+                        else
+                            echo yes
+                        fi
+                    ''').trim()
+                    env.CHECKED_SHA = sh(returnStdout: true, script: 'git rev-parse HEAD').trim()
+                }
             }
         }
         stage('Platform checks') {
@@ -24,6 +41,20 @@ pipeline {
         stage('Integration') {
             steps { sh 'uv run --locked python scripts/ci_integration.py' }
             post { always { junit testResults: 'reports/ci/*.xml', allowEmptyResults: false } }
+        }
+        stage('Windows channel') {
+            when { expression { env.NEEDS_CHANNEL == 'yes' } }
+            steps {
+                timeout(time: 20, unit: 'MINUTES') {
+                    node('nexus-windows') {
+                        deleteDir()
+                        checkout scm
+                        bat 'git checkout --detach %CHECKED_SHA%'
+                        bat 'uv run --locked python scripts/ci_integration.py --channel'
+                        junit 'reports/ci/channel.xml'
+                    }
+                }
+            }
         }
         stage('Offline package') {
             steps {

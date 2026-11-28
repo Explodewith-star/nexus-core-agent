@@ -6,6 +6,12 @@ Linux 作业只构建维护者控制的分支。控制器执行槽为零，独�
 
 首轮作业轮询维护者功能分支。合入后将 Compose 的 `NEXUS_CI_BRANCH` 设为 `main`，重建控制器并停用旧分支作业。轮询通路适合内网控制器；启用 Gitee Webhook 与 PR 状态回写时，在 Gitee 配置仅用于本仓库的凭据和可达的 HTTPS Webhook 路径，保持 Jenkins 管理入口只对运维开放。
 
+## 预发布验收
+
+隔离环境使用 [staging 数据服务](staging/compose.yaml)、回环端口 18101 上的[模型替身](staging/model_stub.py)及独立的测试凭据。`nexus-ci-runner` 的 rootless 网络使用 198.18/15 中的专用子网。若云端无法访问镜像源，运维可将 CI 指定版本的 PG、Redis 和 Ryuk 镜像导入这个 daemon，再验证实际运行的镜像摘要。
+
+首轮演练的主机工作目录为 `/opt/nexus-ci/staging`。其中的发布和验收脚本由 root 管理。已有成功构建后，由发布负责人运行 [promote.sh](staging/promote.sh)，传入作业名、成功的构建号、完整 Git SHA 与预期当前版本。脚本从该 Jenkins 构建取归档，使用仅限 staging 的密钥签名并离线安装，验证系统服务和带令牌的 API，然后重复投递同一合成消息并核对数据库、Outbox、Redis ACK。[消息验收脚本](staging/smoke.py)
+
 ## 制品晋级
 
 1. 从通过 CI 的构建下载归档，核对 Git SHA、JUnit 报告和 Jenkins 构建号。发布负责人在受信任环境用 `ssh-keygen -Y sign -f <签名私钥> -n nexus-release <归档>` 签名，记下 `sha256sum` 输出。私钥保存在构建用户权限范围以外。目标机的 `release-signers` 采用 OpenSSH allowed_signers 格式，每行以 `nexus-release` 和公钥开头。

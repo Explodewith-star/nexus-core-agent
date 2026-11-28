@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import Table, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from testcontainers.core.container import DockerContainer
-from testcontainers.core.waiting_utils import wait_for_logs
+from testcontainers.core.wait_strategies import ExecWaitStrategy
 
 from nexus.shared.application.embedding import (
     EmbeddingRequest,
@@ -46,9 +46,9 @@ def ledger_database_url() -> Iterator[str]:
         .with_env("POSTGRES_PASSWORD", "isolated_test_only")
         .with_env("POSTGRES_DB", "ledger_test")
         .with_exposed_ports(5432)
+        .waiting_for(ExecWaitStrategy(["pg_isready", "-h", "127.0.0.1"]))
     )
     with container:
-        wait_for_logs(container, "database system is ready to accept connections", timeout=60)
         yield (
             f"postgresql+asyncpg://ledger_test:isolated_test_only@"
             f"{container.get_container_host_ip()}:{container.get_exposed_port(5432)}/ledger_test"

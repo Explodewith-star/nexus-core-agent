@@ -14,7 +14,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from testcontainers.core.container import DockerContainer
-from testcontainers.core.waiting_utils import wait_for_logs
+from testcontainers.core.wait_strategies import ExecWaitStrategy
 
 from nexus.bootstrap.observability import ObservabilityService
 from nexus.modules.conversation.application.ports import InboundEventRecord, PendingMessage
@@ -83,9 +83,9 @@ def task_database_url() -> Iterator[str]:
         .with_env("POSTGRES_PASSWORD", "isolated_test_only")
         .with_env("POSTGRES_DB", "task_test")
         .with_exposed_ports(5432)
+        .waiting_for(ExecWaitStrategy(["pg_isready", "-h", "127.0.0.1"]))
     )
     with container:
-        wait_for_logs(container, "database system is ready to accept connections", timeout=60)
         host = container.get_container_host_ip()
         port = container.get_exposed_port(5432)
         yield f"postgresql+asyncpg://task_test:isolated_test_only@{host}:{port}/task_test"

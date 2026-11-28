@@ -33,8 +33,11 @@ as_runner() {
 }
 as_runner mkdir -p "$home/work" "$home/.config/docker" "$home/.config/systemd/user"
 if [[ ! -f "$home/.config/docker/daemon.json" ]]; then
-  echo '{"ip":"127.0.0.1","log-driver":"local"}' | as_runner tee "$home/.config/docker/daemon.json" >/dev/null
+  echo '{"ip":"127.0.0.1","bip":"198.18.1.1/24","default-address-pools":[{"base":"198.19.0.0/16","size":24}],"log-driver":"local"}' | as_runner tee "$home/.config/docker/daemon.json" >/dev/null
 fi
+as_runner mkdir -p "$home/.config/systemd/user/docker.service.d"
+printf '%s\n' '[Service]' 'Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--cidr=198.18.0.0/24' \
+  | as_runner tee "$home/.config/systemd/user/docker.service.d/network.conf" >/dev/null
 if [[ ! -f "$home/.config/systemd/user/docker.service" ]]; then
   as_runner dockerd-rootless-setuptool.sh install --force
 fi
