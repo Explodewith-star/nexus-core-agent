@@ -77,6 +77,8 @@ activate|rollback)
   if [[ $action == activate ]]; then
     systemd-run --quiet --wait --pipe --collect -p User="$unit" -p WorkingDirectory="$target" \
       -p EnvironmentFile="$target/platform.env" "$target/venv/bin/alembic" upgrade head
+    systemd-run --quiet --wait --pipe --collect -p User="$unit" -p WorkingDirectory="$target" \
+      -p EnvironmentFile="$target/platform.env" "$target/venv/bin/alembic" current --check-heads
   fi
   ln -sT "$target" "$base/.current-$$"
   mv -Tf "$base/.current-$$" "$base/current"

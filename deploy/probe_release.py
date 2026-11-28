@@ -20,7 +20,11 @@ async def main(port: int) -> None:
         if health.json()["status"] != "ok":
             raise RuntimeError("API health failed")
         for path in ("/internal/stats", "/internal/tasks/backlog"):
-            response = await client.get(path, headers={"Authorization": f"Bearer {token}"})
+            response = await client.get(
+                path,
+                params={"tenant_id": os.environ.get("NEXUS_CHANNEL_TENANT_ID", "t1")},
+                headers={"Authorization": f"Bearer {token}"},
+            )
             response.raise_for_status()
 
 

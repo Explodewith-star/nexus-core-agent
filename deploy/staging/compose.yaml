@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: ${CI_PG_IMAGE:-pgvector/pgvector:pg17}
+    environment:
+      POSTGRES_USER: nexus_stage
+      POSTGRES_DB: nexus_stage
+      POSTGRES_PASSWORD: ${STAGING_PASSWORD:?set an independent staging password}
+    command: ["postgres", "-c", "shared_buffers=48MB", "-c", "max_connections=45"]
+    volumes:
+      - pg:/var/lib/postgresql/data
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "nexus_stage", "-h", "127.0.0.1"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+  redis:
+    image: ${CI_REDIS_IMAGE:-redis:7.4-alpine}
+    environment:
+      STAGING_PASSWORD: ${STAGING_PASSWORD:?set an independent staging password}
+    command: ["sh", "-ec", "exec redis-server --requirepass \"$$STAGING_PASSWORD\""]
+    mem_limit: 64m
+    cpus: 0.25
+networks:
+  default:
+    internal: true
+volumes:
+  pg:
