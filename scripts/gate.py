@@ -1,8 +1,6 @@
 """本地全量闸门。
 
-托管 CI 不可用（见技术债 TD-6：Gitee Go 的 build@python 上限 Python 3.9，
-且共享 runner 无 Docker），本脚本是「本地 CI」：把原先写在 .workflow/ci.yml
-里的检查全部落地成一条命令，避免靠人记忆而漏项。
+本地和 Jenkins 共用快速检查。完整检查额外创建作业专用的 PostgreSQL 和 Redis。
 
 与 pre-commit 的分工：
 - pre-commit 在每次提交时跑快速钩子（只检查改动文件）
@@ -11,7 +9,7 @@
 用法::
 
     uv run python scripts/gate.py              # 不含集成测试
-    uv run python scripts/gate.py --full       # 含集成测试（需 docker compose up -d）
+    uv run python scripts/gate.py --full       # 含集成测试（需要 Docker）
 """
 
 from __future__ import annotations
@@ -37,15 +35,8 @@ FAST_STEPS: tuple[tuple[str, Sequence[str]], ...] = (
 
 INTEGRATION_STEP: tuple[str, Sequence[str]] = (
     "integration",
-    # 排除 live：真实 LLM 要花钱且不稳定，只做人工验收，不进自动闸门
-    ("-m", "pytest", "tests/integration", "-m", "integration and not live"),
+    ("scripts/ci_integration.py",),
 )
-
-#: 集成测试与真实运行共用同一个库，用例只在开头 TRUNCATE，跑完会留下
-#: ``outbox``/``chat_actions`` 里的构造数据。残留的 ``response.ready``
-#: 会被 relay 发布、通道消费后**真的去发**（`uia` 后端会打开会话打字），
-#: 所以在闸门末尾清一次，把"跑完 gate 之后的库状态"变成确定的空。
-CLEANUP_STEP: tuple[str, Sequence[str]] = ("db cleanup", ("scripts/db_clean.py",))
 
 
 @dataclass(frozen=True)
@@ -79,7 +70,6 @@ def main(argv: list[str]) -> int:
     steps = list(FAST_STEPS)
     if "--full" in argv:
         steps.append(INTEGRATION_STEP)
-        steps.append(CLEANUP_STEP)
 
     results: list[StepResult] = []
     for name, args in steps:

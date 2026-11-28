@@ -11,6 +11,9 @@
 *.cfg       text eol=lf
 *.ini       text eol=lf
 *.bat       text eol=crlf
+*.sh        text eol=lf
+*.service   text eol=lf
+Jenkinsfile text eol=lf
 .importlinter text eol=lf
 .gitignore    text eol=lf
 .gitattributes text eol=lf

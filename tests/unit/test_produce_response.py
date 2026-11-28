@@ -1186,6 +1186,7 @@ async def test_pure_sticker_is_queued_with_social_or_source_fence(
     assert result.sendable and uow.committed
     assert uow.social.queued[0][1] == (STICKER_DELIVERY_PREFIX + md5,)
     parts = result.response["content_parts"]
+    assert isinstance(parts, list)
     assert len(parts) == 1
     assert (parts[0]["type"], parts[0]["media_ref"]) == ("image", f"sticker:{md5}")
 

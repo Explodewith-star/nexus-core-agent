@@ -1,0 +1,17 @@
+[Unit]
+Description=Nexus Jenkins build agent
+After=docker.service
+Requires=docker.service
+
+[Service]
+WorkingDirectory=%h/work
+Environment=DOCKER_HOST=unix://%t/docker.sock
+Environment=TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=%t/docker.sock
+Environment=PATH=/opt/nexus-ci/tools/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/java -Xms32m -Xmx128m -jar /opt/nexus-ci/tools/agent.jar -url http://127.0.0.1:18080/ -name nexus-linux -secret @%h/.agent-secret -webSocket -workDir %h/work
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

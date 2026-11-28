@@ -88,13 +88,13 @@ async def _insert_fact(
 
 
 async def test_second_active_fact_for_same_key_is_rejected(session: AsyncSession) -> None:
-    """部分唯一索引：同一 (tenant, subject, predicate) 至多一条 active。"""
+    """同一作用域中的同一个值只能有一条 active 记录。"""
     await _seed_identity(session)
     await _insert_fact(session, fact_id="f1")
     await session.flush()
 
     with pytest.raises(IntegrityError):
-        await _insert_fact(session, fact_id="f2", value="上海")
+        await _insert_fact(session, fact_id="f2", value="北京")
         await session.flush()
     await session.rollback()
 

@@ -218,7 +218,11 @@ async def test_legacy_fact_without_source_message_is_not_injected(factory) -> No
     refreshed = await describe(memory, NOW + timedelta(minutes=2))
     assert "喜欢火锅" in refreshed
     assert "偏爱鸳鸯锅" not in refreshed
-    assert await active_facts(factory) == [("favorite_food", "喜欢火锅")]
+    # The legacy alias is retained in storage. Disclosure requires a sourced canonical fact.
+    assert set(await active_facts(factory)) == {
+        ("favorite_food", "偏爱鸳鸯锅"),
+        ("food_preference", "喜欢火锅"),
+    }
 
 
 async def test_identity_is_stable_across_observations(factory) -> None:  # type: ignore[no-untyped-def]
@@ -276,11 +280,7 @@ async def test_changed_scalar_supersedes_and_profile_follows(factory) -> None:  
 
 
 async def test_partial_unique_index_forbids_two_active_rows(factory) -> None:  # type: ignore[no-untyped-def]
-    """``uq_fact_records_active`` 必须真的拦住第二行 ACTIVE。
-
-    这条约束是"集合谓词只能更新成并集"的物理依据，失效了就会出现同一人
-    同一谓词两条同时有效的事实。
-    """
+    """同一个集合成员在同一 scope 下只允许一条 ACTIVE。"""
     llm = QueueLlm([{"predicate": "interest", "value": "摄影", "snippet": "我最近在学摄影"}])
     memory = memory_for(factory, llm)
     await observe(memory, "我最近在学摄影", NOW)
@@ -294,7 +294,7 @@ async def test_partial_unique_index_forbids_two_active_rows(factory) -> None:  #
                 text(
                     "INSERT INTO fact_records (fact_id, tenant_id, subject_identity_id, predicate, "
                     "value, status, valid_from, source_candidate_id, sensitivity, confidence) "
-                    "VALUES ('fact_dup', :t, :s, 'interest', '骑行', 'active', :now, "
+                    "VALUES ('fact_dup', :t, :s, 'interest', '摄影', 'active', :now, "
                     "'cand_dup', 'internal', 1.0)"
                 ),
                 {"t": TENANT_ID, "s": identity_id, "now": NOW + timedelta(hours=1)},
@@ -304,7 +304,7 @@ async def test_partial_unique_index_forbids_two_active_rows(factory) -> None:  #
 
 
 async def test_set_predicate_grows_by_union(factory) -> None:  # type: ignore[no-untyped-def]
-    """新增爱好要并进同一行，历史里只留一条被取代的旧并集。"""
+    """每个爱好有独立来源，两条有效记录共同构成集合。"""
     llm = QueueLlm(
         [{"predicate": "interest", "value": "摄影", "snippet": "我最近在学摄影"}],
         [{"predicate": "interest", "value": "骑行", "snippet": "我还喜欢骑行"}],
@@ -314,7 +314,7 @@ async def test_set_predicate_grows_by_union(factory) -> None:  # type: ignore[no
     await observe(memory, "我最近在学摄影", NOW)
     await observe(memory, "对了我还喜欢骑行", NOW + timedelta(minutes=2))
 
-    assert await active_facts(factory) == [("interest", "摄影、骑行")]
+    assert set(await active_facts(factory)) == {("interest", "摄影"), ("interest", "骑行")}
     async with factory() as session:
         count = (
             await session.execute(

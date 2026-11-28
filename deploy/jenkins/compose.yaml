@@ -1,0 +1,25 @@
+services:
+  controller:
+    image: jenkins/jenkins@sha256:161ec15b027ea80911256552191034bf2aaede1aa39dd06ca1fef60d9b585be5
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - home:/var/jenkins_home
+      - ./controller.groovy:/usr/share/jenkins/ref/init.groovy.d/controller.groovy:ro
+      - ./agent.groovy:/usr/share/jenkins/ref/init.groovy.d/agent.groovy:ro
+      - ./job.groovy:/usr/share/jenkins/ref/init.groovy.d/job.groovy:ro
+    environment:
+      JAVA_OPTS: "-Xms96m -Xmx320m -XX:ActiveProcessorCount=1"
+      NEXUS_CI_BRANCH: "${NEXUS_CI_BRANCH:-main}"
+    mem_limit: 608m
+    cpus: 0.75
+    pids_limit: 220
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  home:

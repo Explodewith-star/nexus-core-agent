@@ -46,7 +46,8 @@ from nexus.shared.infra.config import get_settings
 from nexus.shared.infra.db import create_engine, create_session_factory
 
 pytestmark = pytest.mark.integration
-NOW = datetime(2026, 11, 1, 12, tzinfo=UTC)
+# The observability query measures a rolling seven-day window against wall time.
+NOW = datetime.now(UTC).replace(microsecond=0)
 TENANT = "episode-integration"
 
 

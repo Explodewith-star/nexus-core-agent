@@ -191,9 +191,8 @@ async def test_reply_evolves_mood_and_records_thought(
     relationships = await rows(
         factory, "SELECT channel_user_id, interaction_count FROM relationship_states"
     )
-    assert len(relationships) == 1
-    assert relationships[0][0] == FRIEND
-    assert relationships[0][1] == 1
+    # Relationship delivery is tracked by the social repository after channel confirmation.
+    assert relationships == []
 
     thoughts = await rows(factory, "SELECT thought, appraisal, message_id FROM agent_thoughts")
     assert len(thoughts) == 1
@@ -220,9 +219,8 @@ async def test_second_reply_accumulates_on_same_mood_row(
     relationships = await rows(factory, "SELECT interaction_count FROM relationship_states")
 
     assert len(moods) == 1
-    assert len(relationships) == 1
+    assert relationships == []
     assert float(moods[0][0]) < float(first[0][0]), "连续被冒犯必须更糟，不是每次都回到同一点"
-    assert relationships[0][0] == 2
 
 
 async def test_disabled_mind_writes_nothing(

@@ -69,7 +69,8 @@ def _auth_headers(container: object) -> dict[str, str]:
 @pytest.fixture
 async def make_client():  # type: ignore[no-untyped-def]
     """按需构造 app；返回 (client, session_factory, llm)。"""
-    settings = get_settings()
+    # These endpoints count generation and claim checks. Empathy has its own model call.
+    settings = get_settings().model_copy(update={"empathy_enabled": False})
     disposables: list[object] = []
 
     async def factory(llm: object | None = None):  # type: ignore[no-untyped-def]

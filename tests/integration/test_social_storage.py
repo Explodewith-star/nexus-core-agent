@@ -343,21 +343,23 @@ async def test_forgetting_blocks_resurrection_and_pending_confirmation(factory: 
     assert (await load(factory, ids=(), at=at)).relationship.interaction_count == 0
 
 
-async def test_legacy_familiarity_is_preserved_only_for_verified_unique_scope(
+async def test_scoped_familiarity_is_preserved_only_for_its_own_tenant(
     factory: Factory,
 ) -> None:
     await seed(factory)
     async with factory() as session:
         session.add(
-            RelationshipStateRow(
+            SocialRelationshipRow(
+                tenant_id=SCOPE.tenant_id,
+                channel_type=SCOPE.channel_type,
+                channel_instance_id=SCOPE.channel_instance_id,
                 agent_id="agent",
-                channel_user_id="u1",
+                user_id="u1",
                 familiarity=0.5,
                 warmth=0.1,
                 attitude=0,
                 interaction_count=20,
                 last_interaction_at=NOW,
-                updated_at=NOW,
             )
         )
         await session.commit()
@@ -599,7 +601,8 @@ async def test_full_social_forget_cannot_reimport_a_legacy_only_relationship(
                 )
             )
         await session.commit()
-    assert (await load(factory)).relationship.interaction_count == 20
+    # Unscoped legacy rows are never imported into the active relationship.
+    assert (await load(factory)).relationship.interaction_count == 0
 
     async def lookup(tenant: str, identity: str) -> tuple[str, str, str]:
         return ("wechat", "i1", "u1")

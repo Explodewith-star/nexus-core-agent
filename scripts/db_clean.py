@@ -38,7 +38,6 @@ _TABLES = (
     "forget_requests",
     "messages",
     "conversations",
-    "identity_aliases",
     "persons",
     "channel_identities",
     "autonomy_budgets",
