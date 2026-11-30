@@ -109,9 +109,17 @@ class FakeRedis:
     def exists(self, key: str) -> int:
         return 1 if key in self.kv else 0
 
-    def set(self, key: str, value: str, ex: int | None = None) -> bool:
+    def get(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    def set(self, key: str, value: str, ex: int | None = None, *, nx: bool = False) -> bool:
+        if nx and key in self.kv:
+            return False
         self.kv[key] = value
         return True
+
+    def delete(self, key: str) -> None:
+        self.kv.pop(key, None)
 
     def xack(self, stream: str, group: str, entry_id: str) -> int:
         self.acked.append(entry_id)
@@ -145,6 +153,9 @@ class TextOnlySender:
 
     def send_quote(self, conversation_id: str, text: str, target_text: str) -> SendResult:
         raise AssertionError("不该引用")
+
+    def favorite_sticker(self, conversation_id: str, md5: str) -> SendResult:
+        raise AssertionError("不该收藏")
 
     def quote_target(self, message_id: str) -> str:
         return ""

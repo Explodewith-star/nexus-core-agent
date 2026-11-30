@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import uuid
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,7 @@ import pytest
 import redis
 from redis import Redis
 
-from nexus_channel_wechat.consumer import CLAIM_IDLE_MS, ResponseConsumer
+from nexus_channel_wechat.consumer import CLAIM_IDLE_MS, ConsumeStats, ResponseConsumer
 from nexus_channel_wechat.response_preflight import SourcePreflightUnavailableError
 from nexus_channel_wechat.sender import SendResult, UiaSender
 
@@ -449,6 +450,108 @@ def test_same_response_id_is_sent_once(client, names) -> None:  # type: ignore[n
     consumer_.run_once()
 
     assert len(sender.calls) == 1, "同一 response_id 不能发两次"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_crash_after_text_submission_is_not_sent_again(
+    client: Redis, names: tuple[str, str], legacy: bool
+) -> None:
+    class InterruptedSender(RecordingSender):
+        def send_text(
+            self,
+            conversation_id: str,
+            text: str,
+            *,
+            mention_channel_user_ids: tuple[str, ...] = (),
+        ) -> SendResult:
+            super().send_text(
+                conversation_id, text, mention_channel_user_ids=mention_channel_user_ids
+            )
+            raise SystemExit("process exited before recording delivery")
+
+    stream, group = names
+    original = InterruptedSender()
+    started = consumer(client, original, names)
+    body = payload()
+    if legacy:
+        body.pop("response_id")
+        body.pop("idempotency_key")
+    entry = push(client, stream, body)
+    with pytest.raises(SystemExit):
+        started.run_once()
+    assert len(original.calls) == 1
+    assert client.xpending(stream, group)["pending"] == 1
+    client.xclaim(stream, group, "c1", min_idle_time=0, message_ids=[entry], idle=CLAIM_IDLE_MS + 1)
+
+    after_restart = RecordingSender()
+    restarted = ResponseConsumer(
+        client,
+        after_restart,
+        stream=stream,
+        group=group,
+        consumer_name="new-pid",
+        channel_instance_id=INSTANCE,
+        block_ms=10,
+    )
+    stats = restarted.run_once()
+
+    assert stats.unknown == 1
+    assert after_restart.calls == []
+    assert client.xpending(stream, group)["pending"] == 0
+
+
+def test_redis_write_failure_keeps_response_pending_without_submission(
+    client: Redis, names: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise redis.ConnectionError("fixture Redis unavailable")
+
+    sender = RecordingSender()
+    worker = consumer(client, sender, names)
+    push(client, names[0], payload())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "set", unavailable)
+        assert worker.run_once().deferred == 1
+        assert sender.calls == []
+        assert client.xpending(names[0], names[1])["pending"] == 1
+
+    assert worker.run_once().sent == 1
+    assert len(sender.calls) == 1
+    assert client.xpending(names[0], names[1])["pending"] == 0
+
+
+def test_worker_recovers_when_redis_is_unavailable_at_startup(
+    client: Redis, names: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sender = RecordingSender()
+    worker = consumer(client, sender, names)
+    push(client, names[0], payload())
+    stop = threading.Event()
+    ensure_group = worker.ensure_group
+    run_once = worker.run_once
+    attempts = 0
+
+    def reconnect() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise redis.ConnectionError("fixture Redis unavailable at startup")
+        ensure_group()
+
+    def consume_once() -> ConsumeStats:
+        try:
+            return run_once()
+        finally:
+            stop.set()
+
+    monkeypatch.setattr(worker, "ensure_group", reconnect)
+    monkeypatch.setattr(worker, "run_once", consume_once)
+    worker.run_forever(stop, idle_wait_seconds=0)
+
+    assert attempts == 2
+    assert len(sender.calls) == 1
+    assert client.xpending(names[0], names[1])["pending"] == 0
 
 
 def test_malformed_payload_is_acked_not_stuck(client, names) -> None:  # type: ignore[no-untyped-def]

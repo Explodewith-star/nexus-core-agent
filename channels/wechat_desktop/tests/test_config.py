@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from nexus_channel_wechat.config import ChannelConfig
 
 
@@ -112,19 +114,20 @@ def test_media_key_auto_refresh_is_opt_in() -> None:
     assert config.media_key_sample_file == ""
 
 
-def test_media_key_auto_refresh_requires_a_fixed_absolute_sample() -> None:
+def test_media_key_auto_refresh_requires_a_fixed_absolute_sample(tmp_path: Path) -> None:
+    sample = str(tmp_path / "approved.dat")
     env = {
         "NEXUS_VISION_ENABLED": "true",
         "NEXUS_INTERNAL_API_TOKEN": "x" * 32,
         "NEXUS_CHANNEL_MEDIA_KEY_FILE": r"C:\keys\media.dpapi",
         "NEXUS_CHANNEL_MEDIA_KEY_AUTO_REFRESH": "true",
-        "NEXUS_CHANNEL_MEDIA_KEY_SAMPLE_FILE": r"C:\images\approved.dat",
+        "NEXUS_CHANNEL_MEDIA_KEY_SAMPLE_FILE": sample,
     }
 
     config = ChannelConfig.from_env(env)
 
     assert config.media_key_auto_refresh is True
-    assert config.media_key_sample_file == r"C:\images\approved.dat"
+    assert config.media_key_sample_file == sample
 
     try:
         ChannelConfig.from_env({**env, "NEXUS_CHANNEL_MEDIA_KEY_SAMPLE_FILE": "relative.dat"})

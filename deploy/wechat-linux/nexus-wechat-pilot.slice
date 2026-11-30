@@ -1,0 +1,9 @@
+[Unit]
+Description=Resource limits for the Linux WeChat pilot
+
+[Slice]
+MemoryHigh=768M
+MemoryMax=850M
+MemorySwapMax=128M
+CPUQuota=80%
+TasksMax=512

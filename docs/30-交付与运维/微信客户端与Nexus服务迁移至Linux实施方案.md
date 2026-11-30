@@ -1,10 +1,10 @@
 # 微信客户端与 Nexus 服务迁移至 Linux 实施方案
 
-编制于 2026-11-27，依据仓库版本 `1ebf27e`。状态为拟实施，文中的服务布局、工期和放行指标是本次建议。已核对代码和既有部署记录，目标机上的 Linux 微信收发、登录恢复和整机容量仍待验证。
+编制于 2026-11-27，依据仓库版本 `1ebf27e`。截至 2026-11-30，Nexus 平台已迁云，Linux 微信官方客户端已通过人工双向收发和文件传输助手的停机补同步试验。通道的故障恢复已在隔离环境验证。获准的自动化接入、业务会话验收和生产通道切换仍待完成。[持续交付验收](../40-验证记录/2026-11-28-Nexus持续交付验收.md) · [Linux 微信试点](../40-验证记录/2026-11-29-Linux微信试点.md)
 
 ## 1. 目标与现状
 
-最终目标是关闭 Windows 工作电脑后，服务器上的个人微信仍能接收消息，Nexus 能识别原有联系人、沿用权限与记忆，并在正确的会话中回复一次。将 **Nexus 平台迁云** 和 **微信通道切换** 安排为两次发布，分别验收和回退。首个 Linux 微信版本先交付私聊与群聊文本；现网依赖的媒体或群聊能力须逐项验收，或由业务负责人明确接受临时降级，再切换相关会话。
+最终目标是 Windows 工作电脑完全关机时，大肥鱼仍由服务器上的 Nexus 和个人微信通道独立运行。私聊和群聊消息能正常收发，Nexus 能识别原有联系人、沿用权限与记忆，并在正确的会话中回复一次。将 **Nexus 平台迁云** 和 **微信通道切换** 安排为两次发布，分别验收和回退。首个 Linux 微信版本先交付私聊与群聊文本；现网依赖的媒体或群聊能力须逐项验收，或由业务负责人明确接受临时降级，再切换相关会话。
 
 | 运行单元 | 手册记录的现状 | 目标 |
 |---|---|---|
@@ -40,6 +40,41 @@
 
 代码入口见 [平台依赖](../../pyproject.toml)、[镜像定义](../../Dockerfile)、[通道装配](../../channels/wechat_desktop/src/nexus_channel_wechat/__main__.py)、[消息采集](../../channels/wechat_desktop/src/nexus_channel_wechat/source.py)、[出站结果处理](../../channels/wechat_desktop/src/nexus_channel_wechat/consumer.py) 和 [GNOME AT-SPI 接口](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/)。
 
+个人微信的客户端自动化接入须先核对腾讯的授权范围。授权未确认时，登录账号用于官方客户端人工验证，消息处理与发送链路使用合成数据在隔离环境联调。涉及测试账号重启、重新扫码或实际发送时，由账号持有人确认操作。[微信软件许可及服务协议](https://oper.my-qcloud.com/cgi-bin/readtemplate?lang=zh_CN&s=default&t=weixin_agreement)
+
+2026-11-30 核对腾讯官方 ClawBot 接入。用户在单独的 ClawBot 对话页与机器人聊天，官方插件声明的会话能力为一对一。现有好友私聊与普通微信群的自动收发仍需确认符合范围的获准接入方式，作为生产通道的放行条件。[腾讯云接入说明](https://cloud.tencent.com/document/product/1291/129132) · [腾讯官方插件能力声明](https://github.com/Tencent/openclaw-weixin/blob/main/src/channel.ts#L223-L227)
+
+### Linux 微信社区案例
+
+| 案例 | 证据和可采纳部分 |
+| --- | --- |
+| ChisBread 的 wechat-ai | 项目文档列出 Linux 微信 `4.1.13` 的语音适配条件，也描述了面向联系人和群聊的文本、真实 `@`、发送前核对草稿、发送后回读和未确认时停止重发。优先借鉴发送前后校验；`4.1.13.29` 的私聊和群聊端到端能力待单独实测。该仓库采用 GPL-3.0，直接引入代码前需核对许可证。[项目源代码与许可证](https://github.com/ChisBread/wechat-ai) · [固定版本接口说明](https://github.com/ChisBread/wechat-ai/blob/5798de6cadbffb269eafeaf8b268c6cdb1d7e1b3/docs/mcp.md) |
+| CharRic 的 weixin-group-ai-bot | 项目报告按真 `@` 触发 Linux 群聊回复。隔离执行 4 项模拟目标选择测试均通过；另加的双候选模拟中，命名群搜索仍会选中一项。Nexus 的发送门禁需要验证稳定会话 ID，无法确认目标时应暂停该条发送。[项目说明](https://github.com/CharRic/weixin-group-ai-bot) · [固定版本模拟测试](https://github.com/CharRic/weixin-group-ai-bot/blob/f75282be427f4c42e57d2d545a6c834131b9b96b/test_ui_selection.py) |
+| djasdh 的 wechat-bridge-linux | 可参考通过 AT-SPI 检查官方客户端的窗口与文本控件。项目把群聊列为开发中，当前用途限于界面技术验证。[项目能力表](https://github.com/djasdh/wechat-bridge-linux) |
+
+优先保留现有 Linux 官方客户端与 Nexus，评估通道层的身份识别、发送前校验和回执。断网且未登录的 `4.1.13.29` 空白环境已验证可访问控件接口。实际会话的稳定 ID、成员身份、真 `@` 和回执仍需在获准场景中观察。实号试验前先向账号持有人说明微信的账号限制风险，并确认测试范围。[Linux 微信试点](../40-验证记录/2026-11-29-Linux微信试点.md)
+
+#### 入站字段离线核对
+
+| 候选接口 | 已核实的字段 | 接入前需要补齐的能力 |
+| --- | --- | --- |
+| wechat-ai 的 `get_recent_messages` | 返回 `contact.username`、`sender_username`、字符串 `server_id`、`local_id`、`sort_seq` 和时间。发言人解析失败时可能得到空 ID | 每次最多返回最近 200 条，缺少可续取游标、分片标识和入站真 `@` 元数据。同名解析有取首条匹配的路径。请求须使用已核实的会话 ID，并检查返回会话 ID 一致。[固定版本接口源码](https://github.com/ChisBread/wechat-ai/blob/5798de6cadbffb269eafeaf8b268c6cdb1d7e1b3/src/wechat_ai_bot/mcp/app.py) |
+| CharRic 的群聊实现 | 按群和分片保存游标，通过成员标识识别发言人，从消息元数据读取 `atuserlist`。历史去重优先取非零 `server_id`，缺失时使用分片和本地序号 | 已核对范围为群聊，需要另外验证私聊来源。群待回复项按群、分片和本地序号去重，仍需实测跨端或跨分片的重复记录。[固定版本实现](https://github.com/CharRic/weixin-group-ai-bot/blob/f75282be427f4c42e57d2d545a6c834131b9b96b/bot.py) |
+
+Windows 与隔离 Linux 通道用同一组 7 条合成消息验证了同名私聊、同名群、同名成员、同文同秒、结构化提及和本人消息。重启后输出一致。反例表明，现有映射会让同一会话中两个分片复用的本地序号发生键碰撞，也会为本地序号变化的同一来源消息生成新键。现有 Windows 来源会用正文中的昵称补判提及，Linux 群聊触发条件须保留结构化成员 ID。[验证结果](../40-验证记录/2026-11-29-Linux微信试点.md) · [Windows 来源映射](../../channels/wechat_desktop/src/nexus_channel_wechat/source.py)
+
+接入前需在获准来源中核实会话与成员 ID 的稳定性、`server_id` 的有效范围和缺失情况、跨端重复样本、分片游标的补采范围和真实提及。通过后再确定消息身份如何映射到既有事件键，以及会话顺序如何连续。当前两个候选均未达到完整接管的验收条件。
+
+### 接管路径复核
+
+| 路径 | 当前结论 | 后续验收 |
+| --- | --- | --- |
+| 现有 Linux 主机和普通微信会话 | 腾讯官网下载的 amd64 deb 控制元数据仍为 `4.1.13.29`，尺寸和首尾字节样本与试点包一致。试点已启用 Qt 的 AT-SPI 开关。新增社区案例 linux-wechat-agent 的同步依赖本地微信数据库，其变更记录也描述过切群后回复可能发到上一群的问题。[Linux 微信官网](https://linux.weixin.qq.com/) · [Qt 无障碍接口文档](https://doc.qt.io/qt-6/qaccessible.html) · [社区项目固定版本](https://github.com/xiaoguiwucan/linux-wechat-agent/blob/58b2c43ff18597c6d0c9ec47270eb40e4fb0b2bb/README.md) | 先确认获准来源，再验证稳定身份、补采、真 `@`、发送目标和回执。现有证据不足以放行 Linux 自动收发。 |
+| 现有 Linux 主机和官方微信客服 | 微信用户从客服入口发起新会话。官方 API 支持收发、增量游标及 `msgid`，读取范围为最近 3 天。普通好友私聊和普通群仍需原通道。[客服入口](https://developer.work.weixin.qq.com/document/path/94665) · [消息接收](https://developer.work.weixin.qq.com/document/path/94670) · [消息发送](https://developer.work.weixin.qq.com/document/path/94677) | Nexus 已包含 `wecom_kf` 事件类型。合成样本验证了空页续取和部分提交后的重复投递。若启用新入口，再实现客服适配器并验收真实收发。 |
+| 云端 Windows 桌面和普通微信会话 | 可评估把现有 Windows 微信通道搬到独立云桌面，Linux 继续承载 Nexus。保留原会话仍依赖客户端兼容性、微信的授权范围和实号验收。腾讯云标准 CVM 文档不支持二次虚拟化，现有 4 核 4 GB Linux 主机不纳入嵌套 Windows 方案。[现有主机规格](全渠道智能会话Agent平台_开发环境部署步骤_腾讯云4C4G.md) · [腾讯云 CVM 限制](https://cloud.tencent.com/document/product/213/15379) | 先在隔离桌面验证重启、远程断开及锁定期间的 UI Automation 可用性。指定私聊和群验收覆盖稳定会话 ID、停机补采、真 `@`、错发保护、回执、回切及本机完全关机。微软文档确认 RDP 断开可保留会话，通道能否操作微信仍要实测。[微软会话说明](https://learn.microsoft.com/en-us/troubleshoot/windows-server/remote/troubleshoot-unexpected-rds-session-locks-or-disconnections) |
+
+默认继续按保留普通微信好友私聊和群聊推进。官方客服可作为新入口独立试点。独立 Windows 云桌面属于备用拓扑，需单独确认资源与费用，迁移验收仍按本机完全关机后服务器独立收发执行。
+
 ## 4. 数据连续性与队列处理
 
 1. **先确定消息身份，再选择切入点。** 当前入站去重键取“通道实例、会话 ID、本地序号”，消息 ID 取“会话 ID、本地序号”，排序也使用本地序号。保留既有业务租户、联系人和逻辑实例。用同一测试账号在两端核对可重叠的样本，覆盖同秒、同文、群成员、自发及引用消息。记录可用的稳定标识和两端本地序号；仅凭昵称、正文或时间不能自动合并。登录安排须允许两端先后采样。[事件映射](../../channels/wechat_desktop/src/nexus_channel_wechat/mapper.py)
@@ -47,6 +82,8 @@
 3. **将“看见消息”与“平台已接收”分别记录。** 当前采集游标、延迟媒体和部分待投递状态位于内存，启动回看有时限。Linux 端需能从每个会话最后被平台接受的位置恢复，或有等价的持久待投递记录；在平台提交成功、响应丢失时用同一事件键重投。验证离线超过回看窗、进程在提交前后退出、重复启动三种情形。迁移窗口的历史补录走已有历史回填语义，抑制过时回复。[通道主循环](../../channels/wechat_desktop/src/nexus_channel_wechat/agent.py) · [历史回填说明](../../README.md)
 4. **队列沿用现有进度。** 登记实际 stream、group、消费者、待确认项（PEL）、组延迟、Outbox 水位及每个在途 response ID；仓库默认值为 `nexus.events` 和 `wechat`。保留 `nexus:sent:…` 幂等键及分条状态。dry 消费也可能 ACK 并推进进度，所有演练使用独立 PG 和 Redis 实例。对“点击发送后、记录幂等键前”崩溃的情形，接管者须能回读确认或将其隔离；仅依靠 Redis 键不能保证跨进程不重发。[消费与认领实现](../../channels/wechat_desktop/src/nexus_channel_wechat/consumer.py) · [Redis XPENDING](https://redis.io/docs/latest/commands/xpending/)
 5. **把试点放量限制在生成回复之前。** 保留各获准会话的入站采集和水位；在平台决策端只为已放行会话生成新回复。切换前排清其余会话已生成的响应，或逐条登记并暂挂。若当前配置无法同时做到完整采集和按会话停发，先补齐此能力或在隔离环境完成试点后整窗切换。用发送白名单过滤正式队列可能造成响应被跳过并确认，后续无法按预期送达。
+
+切换或回退前登记分段发送状态。新的消费者会保留结果未决的 `in_flight` 记录，日志可用 Stream 条目和分段 ID 对账。交给旧版消费者前先逐条确认这类记录以及后续未发的分段。[消费与认领实现](../../channels/wechat_desktop/src/nexus_channel_wechat/consumer.py)
 
 ## 5. 分阶段执行计划
 
@@ -61,6 +98,14 @@
 | ⑤ Linux 文本适配与演练 · 通道、平台、验证 | ③ 通过，初估 3–7 人日，ID 映射工作另依实测重估 | 完成第 3、4 节文本改造；在隔离环境运行双向 ID 对账、重启和队列故障演练。真实测试号覆盖私聊、群、重复正文和并发窗口切换 | 第 6 节文本与恢复标准通过，Windows→Linux→Windows 演练成功；生成拟切会话清单和每项能力的降级决定 |
 | ⑥ 切微信通道并值守 · 发布负责人、通道、账号持有人 | ④⑤通过，安排一次维护窗口，另留 24 小时观察 | 依第 7 节切账号与消费者，先开放一个已同意的私聊和一个测试群，通过后按原有准入范围逐步放量。实测资源不够时将桌面与通道一起移到另一台 Linux 主机复验 | Windows 端关闭后正常收发；覆盖一个业务高峰，持续 24 小时无错发、重复发送、未解释漏收或宿主机内存耗尽 |
 | ⑦ 完成高级功能 · 各模块负责人 | 可与⑤部分并行；依逐项样本定排期 | 对照原功能逐项恢复，优先处理业务必需的群 @、引用和媒体。复验媒体失效、重新登录、客户端升级后恢复 | 每项有接收端证据和回退开关。实际启用能力全部通过后，更新部署手册、架构决策及交付台账，结束 Windows 兜底 |
+
+### 当前进度与执行顺序
+
+截至 2026-11-30，按验收里程碑粗估整体约 65%。Nexus 平台已迁云，Linux 微信已通过人工双向收发和测试号停机补同步，通道已完成合成消息的故障恢复验证。Windows 上两条 SSH 登录任务已改为后台启动。生产隧道继续用于 Windows 微信过渡接入和回切，Jenkins 隧道继续用于本机 Windows 构建节点。后续按以下顺序推进。
+
+1. **完成 Linux 微信通道接管。** 测试号的停机补同步已通过，社区候选字段与 Nexus 合成映射已核对。下一步确认涵盖现有好友私聊和普通微信群的获准接入方式，先在指定测试私聊和群里只读核实标识、真 `@` 与补采，再验收自动回复、去重和回切。
+2. **完成本机关机验收，再取消生产隧道自启。** 按窗口 B 切至服务器通道，保留回切配置。关闭 Windows 工作电脑后，从手机发起已获准的私聊和群聊测试，确认服务器独立完成收发，并覆盖第 6 节的业务高峰和 24 小时观察条件。通过后取消 `Nexus Production SSH Tunnel` 的登录自启。
+3. **退役本机 Jenkins 节点及隧道。** 把 Windows 测试迁到独立构建节点，或确认结束 Windows 版本测试后，取消 `Nexus Jenkins Windows Agent` 和 `Nexus Jenkins SSH Tunnel` 的登录自启。
 
 ## 6. 验收与观测
 
@@ -96,4 +141,4 @@ curl --fail --silent --show-error http://127.0.0.1:8000/health
 
 窗口 A 和 B 均以每个会话对账恢复为目标，涉及微信客户端离线时须从测试中确认可补采范围。先停妥原发送端再登录业务账号，避免新登录提前中断旧会话。若在最晚回退时刻仍无法判定身份、水位或送达结果，按对应窗口恢复，必要时暂挂有歧义的会话交给值守人核对。
 
-发布负责人完成最终对账后登记本次版本、两次切换时间、每个会话水位、恢复用时、已启用功能和仍需值守的登录步骤。**Windows 设备关机后仍通过真实收发验证，且目标能力均有验收记录**，作为联合迁移完成条件。
+发布负责人完成最终对账后登记本次版本、两次切换时间、每个会话水位、恢复用时、已启用功能和仍需值守的登录步骤。**Windows 工作电脑完全关机期间，服务器仍独立完成真实私聊和群聊的收发，且各项上线能力均有验收记录**，作为生产迁移完成条件。记录两条本机 SSH 隧道的退役时间以及 Windows 构建测试的去向，完成本机自启任务收尾。

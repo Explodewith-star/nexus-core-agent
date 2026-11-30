@@ -1,0 +1,21 @@
+[Unit]
+Description=Official Linux WeChat pilot client
+Requires=nexus-wechat-pilot-desktop.service
+After=nexus-wechat-pilot-desktop.service
+PartOf=nexus-wechat-pilot-desktop.service
+StartLimitIntervalSec=180
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=nexus-wechat
+Group=nexus-wechat
+WorkingDirectory=/var/lib/nexus-wechat
+Environment=XDG_RUNTIME_DIR=/run/nexus-wechat-pilot
+Environment=XDG_SESSION_TYPE=x11
+Environment=QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+Slice=nexus-wechat-pilot.slice
+UMask=0077
+LimitCORE=0
+ExecStart=/opt/nexus-wechat-pilot/client-session.sh
+Restart=no

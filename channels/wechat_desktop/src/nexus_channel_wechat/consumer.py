@@ -41,7 +41,7 @@ from nexus_channel_wechat.response_preflight import (
     SourcePreflightRejectedError,
     SourcePreflightUnavailableError,
 )
-from nexus_channel_wechat.sender import OutboundSender, visible_text
+from nexus_channel_wechat.sender import OutboundSender, SendResult, visible_text
 from nexus_channel_wechat.sticker_delivery import StickerDeliveryJournal
 
 LOGGER = logging.getLogger("nexus.channel.wechat.consumer")
@@ -51,6 +51,7 @@ DEFAULT_GROUP = "wechat"
 DEFAULT_SENT_TTL_SECONDS = 24 * 3600
 RESPONSE_EVENT = "response.ready"
 CLAIM_IDLE_MS = 120_000
+_IN_FLIGHT = "in_flight"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -105,7 +106,7 @@ class ResponseConsumer:
         breaker: CircuitBreaker | None = None,
         rate_guard: ConversationRateGuard | None = None,
         source_preflight: Callable[[dict[str, Any]], bool] | None = None,
-        voice_sender: Callable[[str, str], Any] | None = None,
+        voice_sender: Callable[[str, str], SendResult] | None = None,
         defer_retry_seconds: float = 15.0,
         defer_max_seconds: float = 300.0,
     ) -> None:
@@ -180,10 +181,18 @@ class ResponseConsumer:
             self._group,
             self._instance,
         )
+        group_ready = False
         try:
-            self.ensure_group()
             while not stopper.is_set():
-                stats = self.run_once()
+                try:
+                    if not group_ready:
+                        self.ensure_group()
+                        group_ready = True
+                    stats = self.run_once()
+                except redis.RedisError as exc:
+                    LOGGER.warning("出站 Redis 暂不可用，将重试：%s", type(exc).__name__)
+                    stopper.wait(idle_wait_seconds)
+                    continue
                 # read == deferred 说明这一轮只读到"还没到重试时间"的条目，
                 # 没有实际进展，照常歇一下，避免空转。
                 if stats.read == 0 or stats.read == stats.deferred:
@@ -243,6 +252,13 @@ class ResponseConsumer:
         return entries
 
     def _process(self, entry_id: str, fields: dict[str, Any]) -> ConsumeStats:
+        try:
+            return self._process_entry(entry_id, fields)
+        except redis.RedisError:
+            LOGGER.warning("发送状态存储不可用，保留待处理响应：entry=%s", entry_id, exc_info=True)
+            return ConsumeStats(read=1, skipped=1, deferred=1)
+
+    def _process_entry(self, entry_id: str, fields: dict[str, Any]) -> ConsumeStats:
         if fields.get("type") != RESPONSE_EVENT:
             self._ack(entry_id)
             return ConsumeStats(read=1, skipped=1)
@@ -319,7 +335,7 @@ class ResponseConsumer:
                 conversation_id,
             )
         # 文字在前、表情在后：一条"文字 + 表情"的回复里，表情是收尾的那个动作。
-        jobs: list[tuple[str, str]] = [(("text"), text) for text in texts]
+        jobs: list[tuple[str, str]] = [("text", text) for text in texts]
         jobs += [("sticker", md5) for md5 in stickers]
         # 引用只在**第一段文字**上生效：微信的引用是"带着那张卡片发一条"，
         # 分条时把它挂在第一条上最符合阅读顺序，后续几条就是接着说。
@@ -333,9 +349,21 @@ class ResponseConsumer:
         mention_ids = _mention_targets(payload)
         for index, (kind, value) in enumerate(jobs):
             part_key = f"{response_id}#{index}" if response_id else ""
+            if not part_key and kind == "text":
+                # 旧事件可能没有 response_id，仍可按原 Stream 条目保护重放。
+                part_key = f"stream:{self._stream}:{entry_id}#{index}"
+            status_key = self._sent_key(part_key) if part_key else ""
             # 真 @ 只挂第一段文字：分条时后续几条是"接着说"，每条都 @ 一遍就成了刷屏。
             at_ids = mention_ids if (kind == "text" and index == 0) else ()
-            if part_key and self._was_sent(part_key):
+            prior = self._redis.get(status_key) if status_key else None
+            if prior in (_IN_FLIGHT, _IN_FLIGHT.encode()):
+                return self._report_unknown(
+                    entry_id,
+                    part_key,
+                    sent_parts + previously_sent_parts,
+                    detail="previous_attempt_unresolved",
+                )
+            if prior is not None:
                 # 崩溃/重投后重进：已经发出去的段绝不再发一遍
                 LOGGER.debug("该段已发送过，跳过：%s", part_key)
                 previously_sent_parts += 1
@@ -386,56 +414,22 @@ class ResponseConsumer:
                 self._ack(entry_id)
                 return ConsumeStats(read=1, skipped=1)
 
-            if kind == "text" and index == 0 and quote_text:
-                result = self._sender.send_quote(str(conversation_id), value, quote_text)
-                if not result.ok and result.retryable and not result.skipped:
-                    # 引用是个增强项：找不到目标 / 菜单没弹出来，就老老实实普通发。
-                    # **只有"确定没发出去"才会走到这里**（_judge 把"已操作发送"
-                    # 判成不可重试），所以退回重发不会发两遍。
-                    LOGGER.warning("引用发送失败，退回普通发送：%s", result.detail)
-                    result = self._sender.send_text(
-                        str(conversation_id), value, mention_channel_user_ids=at_ids
+            if kind == "text":
+                # 先登记发送意图，进程中断后凭该记录将此段交由人工核对。
+                if not self._redis.set(status_key, _IN_FLIGHT, nx=True):
+                    self._note_skip(
+                        entry_id, conversation_id, len(jobs), sent_parts, reason="attempt_reserved"
                     )
-            elif kind == "text":
-                # 平台说这一段「用语音回」，且通道开了语音发送：先试语音，
-                # **任何不成功都退回文字**。语音是增强项，不能因为它丢了这句话。
-                # 只给**第一段**试语音：分条的其余几段如果也念出来，
-                # 就成了一段话连发三条语音，比全发文字还吵。
-                voice_result = None
-                if voice_requested and self._voice is not None and index == 0:
-                    try:
-                        voice_result = self._voice(str(conversation_id), value)
-                    except Exception as exc:
-                        LOGGER.error("语音发送器异常：%s", type(exc).__name__)
-                        voice_result = None
-                    if voice_result is not None and voice_result.ok:
-                        self._breaker.record_success()
-                        self._rate_guard.record(str(conversation_id))
-                        if part_key:
-                            self._remember_sent(part_key)
-                        sent_parts += 1
-                        continue
-                    if voice_result is not None and voice_result.skipped:
-                        skipped_parts += 1
-                        defer_reason = voice_result.detail
-                        break
-                    if voice_result is not None and not voice_result.retryable:
-                        # 已经按过长按并松开，只是本地库没确认：绝不再发一遍文字，
-                        # 否则对方会同时收到一条语音和一条一模一样的文字。
-                        LOGGER.error(
-                            "语音结果不确定，已 ACK 防止重复（请人工确认）：%s",
-                            voice_result.detail,
-                        )
-                        self._deferred.pop(entry_id, None)
-                        self._ack(entry_id)
-                        return ConsumeStats(read=1, failed=1)
-                    LOGGER.info(
-                        "本段改发文字（语音未发出）：%s",
-                        "" if voice_result is None else voice_result.detail,
-                    )
-                result = self._sender.send_text(
-                    str(conversation_id), value, mention_channel_user_ids=at_ids
+                    return ConsumeStats(read=1, skipped=1, deferred=1)
+                result = self._send_text_part(
+                    str(conversation_id),
+                    value,
+                    quote_text=quote_text if index == 0 else "",
+                    voice_requested=voice_requested and index == 0,
+                    at_ids=at_ids,
                 )
+                if not result.ok and (result.declined or result.skipped or result.retryable):
+                    self._redis.delete(status_key)
             else:
                 result = self._stickers.send(
                     self._sender, part_key=part_key, conversation=str(conversation_id), md5=value
@@ -470,23 +464,8 @@ class ResponseConsumer:
                 self._breaker.record_failure()
 
             if not result.ok and not result.retryable:
-                # 已操作发送但结果不明：ACK 掉，宁可少发一次也不发两遍。
-                # 必须 ERROR 级别留痕，这是一条需要人工核对的消息。
-                LOGGER.error(
-                    "发送结果不确定，已 ACK 防止重复（请人工确认是否送达）："
-                    "conversation=%s part=%d/%d detail=%s",
-                    conversation_id,
-                    index + 1,
-                    len(jobs),
-                    result.detail,
-                )
-                self._deferred.pop(entry_id, None)
-                self._ack(entry_id)
-                return ConsumeStats(
-                    read=1,
-                    failed=1,
-                    unknown=1,
-                    partial=int(sent_parts + previously_sent_parts > 0),
+                return self._report_unknown(
+                    entry_id, part_key, sent_parts + previously_sent_parts, detail=result.detail
                 )
 
             if not result.ok:
@@ -544,6 +523,44 @@ class ResponseConsumer:
         if declined_parts:
             return ConsumeStats(read=1, partial=1)
         return ConsumeStats(read=1, sent=1)
+
+    def _send_text_part(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        quote_text: str,
+        voice_requested: bool,
+        at_ids: tuple[str, ...],
+    ) -> SendResult:
+        try:
+            if quote_text:
+                result = self._sender.send_quote(conversation_id, text, quote_text)
+                if result.ok or result.skipped or not result.retryable:
+                    return result
+                LOGGER.warning("引用发送失败，退回普通发送：%s", result.detail)
+            elif voice_requested and self._voice is not None:
+                result = self._voice(conversation_id, text)
+                if result.ok or result.skipped or not result.retryable:
+                    return result
+                LOGGER.info("本段改发文字（语音未发出）：%s", result.detail)
+            return self._sender.send_text(conversation_id, text, mention_channel_user_ids=at_ids)
+        except Exception as exc:
+            LOGGER.error("发送后端报错：error_type=%s", type(exc).__name__)
+            return SendResult(ok=False, retryable=False, detail="text_sender_exception")
+
+    def _report_unknown(
+        self, entry_id: str, part_key: str, earlier_parts: int, *, detail: str
+    ) -> ConsumeStats:
+        LOGGER.error(
+            "发送结果不确定，需要人工核对：entry=%s part=%s detail=%s",
+            entry_id,
+            part_key,
+            detail,
+        )
+        self._deferred.pop(entry_id, None)
+        self._ack(entry_id)
+        return ConsumeStats(read=1, failed=1, unknown=1, partial=int(earlier_parts > 0))
 
     # ------------------------------------------------------------- 推后重试
     def _deferral_gate(self, entry_id: str, conversation_id: Any) -> ConsumeStats | None:
@@ -620,17 +637,15 @@ class ResponseConsumer:
         return channel.get("channel_instance_id") != self._instance
 
     def _was_sent(self, response_id: str) -> bool:
-        try:
-            return bool(self._redis.exists(self._sent_key(response_id)))
-        except redis.RedisError as exc:
-            LOGGER.warning("幂等检查失败，按未发送处理：%s", exc)
-            return False
+        return bool(self._redis.exists(self._sent_key(response_id)))
 
     def _remember_sent(self, response_id: str) -> None:
         try:
             self._redis.set(self._sent_key(response_id), "1", ex=self._sent_ttl)
         except redis.RedisError as exc:
-            LOGGER.warning("幂等标记写入失败（可能重发一次）：%s", exc)
+            LOGGER.warning(
+                "发送确认标记写入失败：id=%s error_type=%s", response_id, type(exc).__name__
+            )
 
     def _sent_key(self, response_id: str) -> str:
         return f"nexus:sent:{self._instance}:{response_id}"

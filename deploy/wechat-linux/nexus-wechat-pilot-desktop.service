@@ -1,0 +1,19 @@
+[Unit]
+Description=Loopback desktop for the Linux WeChat pilot
+StartLimitIntervalSec=180
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=nexus-wechat
+Group=nexus-wechat
+WorkingDirectory=/var/lib/nexus-wechat
+Environment=XDG_RUNTIME_DIR=/run/nexus-wechat-pilot
+RuntimeDirectory=nexus-wechat-pilot
+RuntimeDirectoryMode=0700
+Slice=nexus-wechat-pilot.slice
+UMask=0077
+NoNewPrivileges=true
+ExecStart=/usr/bin/tigervncserver :5 -fg -localhost yes -geometry 1280x800 -depth 24 -SecurityTypes VncAuth -PasswordFile /var/lib/nexus-wechat/.vnc/passwd -xstartup /opt/nexus-wechat-pilot/desktop-session.sh -nolisten tcp
+Restart=on-failure
+RestartSec=10
