@@ -110,6 +110,9 @@ class MessageRow(Base):
     sender_channel_user_id: Mapped[str] = mapped_column(Text, nullable=False)
     content: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    memory_learning_blocked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
     __table_args__ = (
         Index("ix_messages_conversation_sequence", "conversation_id", "channel_sequence"),
@@ -189,6 +192,7 @@ class AgentKnowledgeRow(Base):
     taught_by: Mapped[str] = mapped_column(Text, nullable=False)
     source_message_id: Mapped[str] = mapped_column(Text, nullable=False)
     source_conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    instruction_message_id: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
     #: 自引用且 DEFERRABLE：supersede 与插入要在同一事务里完成。
     superseded_by_id: Mapped[str | None] = mapped_column(
@@ -245,6 +249,19 @@ class AgentKnowledgeRow(Base):
         ),
         Index("ix_agent_knowledge_source", "source_message_id"),
     )
+
+
+class PendingTeachingRow(Base):
+    __tablename__ = "agent_teaching_pending"
+    tenant_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    channel_instance_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    taught_by: Mapped[str] = mapped_column(Text, primary_key=True)
+    message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class PersonAliasRow(Base):

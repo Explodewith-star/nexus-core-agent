@@ -183,6 +183,8 @@ class ProduceResponseCommand:
     """
     system_action_code: str = ""
     """Closed audit code for a deterministic system reply."""
+    use_old_memory: bool = True
+    allow_memory_learning: bool = True
     conversation_segments_enabled: bool = False
     """Allow a recent unanswered explicit group question to authorize one follow-up."""
     memory_source_fence_required: bool = False
@@ -578,7 +580,8 @@ class ProduceResponseHandler:
                     )
                     promoted_question = pending_questions[0]
                 social = None
-                if self._social_enabled and self._agent_channel_user_id:
+                social_enabled = self._social_enabled and bool(self._agent_channel_user_id)
+                if command.use_old_memory and social_enabled:
                     social = await uow.social.context(
                         social_scope,
                         message_ids=(*command.merged_message_ids, command.message.message_id),
@@ -614,7 +617,7 @@ class ProduceResponseHandler:
                         relationship_override=social.relationship if social is not None else None,
                         reflections_override=social.reflections if social is not None else None,
                     )
-                    if self._mind is not None
+                    if command.use_old_memory and self._mind is not None
                     else None
                 )
                 if snapshot is not None and command.memory_source_fence_required:
@@ -777,7 +780,10 @@ class ProduceResponseHandler:
                     sendable
                     and response.action.value == "reply"
                     and reply.draft is not None
-                    and (social is not None or command.memory_source_fence_required)
+                    and (
+                        (command.allow_memory_learning and social_enabled)
+                        or command.memory_source_fence_required
+                    )
                 ):
                     source_message_ids = {
                         command.message.message_id,
@@ -806,12 +812,17 @@ class ProduceResponseHandler:
                         or (f"{STICKER_DELIVERY_PREFIX}{reply.draft.sticker}",),
                         appraisal=reply.draft.feeling,
                         queued_at=now,
-                        track_relationship=social is not None,
+                        track_relationship=command.allow_memory_learning and social_enabled,
                         track_question_obligation=command.conversation_segments_enabled,
                     )
                 await _record_merged(uow, command, now)
 
-                if self._stickers is not None and reply.draft is not None and not shadowed:
+                if (
+                    command.allow_memory_learning
+                    and self._stickers is not None
+                    and reply.draft is not None
+                    and not shadowed
+                ):
                     favorites = await self._collect_stickers(command, reply, now)
                     if favorites:
                         ext = dict(response.ext or {})
@@ -829,8 +840,12 @@ class ProduceResponseHandler:
                     )
 
                 # 独白与状态**在 outbox 之后**：它们再重要也不能让回复发不出去。
-                await _record_thought(uow, command, reply, now, enabled=self._mind is not None)
-                if self._mind is not None and reply.draft is not None:
+                if (
+                    command.allow_memory_learning
+                    and self._mind is not None
+                    and reply.draft is not None
+                ):
+                    await _record_thought(uow, command, reply, now)
                     await self._mind.observe(
                         uow,
                         channel_user_id=command.channel_user_id,
@@ -839,7 +854,7 @@ class ProduceResponseHandler:
                         snapshot=snapshot,
                         # 只有真的说了话才算一次互动。沉默时心情照样变，
                         # 但关系不前进——见 ``MindService.observe``。
-                        spoke=sendable and social is None,
+                        spoke=sendable and not social_enabled,
                         text=command.signal.text,
                     )
                 await self._learn_preference(command, reply, now)
@@ -850,7 +865,8 @@ class ProduceResponseHandler:
         except DomainError as error:
             return Err(error)
 
-        await self._record_image_observation(command, reply)
+        if command.allow_memory_learning:
+            await self._record_image_observation(command, reply)
         return Ok(
             ProduceResponseResult(
                 outcome=reply,
@@ -877,7 +893,7 @@ class ProduceResponseHandler:
         她自己的消息根本进不到这条路径（她的回复走通道回采，那时
         ``sender == agent``，``PreferenceService.observe`` 会直接拒绝）。
         """
-        if self._preferences is None or reply.draft is None:
+        if not command.allow_memory_learning or self._preferences is None or reply.draft is None:
             return
         candidate = reply.draft.noticed.strip()
         if not candidate:
@@ -1341,18 +1357,8 @@ async def _record_thought(
     command: ProduceResponseCommand,
     reply: ReplyOutcome,
     now: datetime,
-    *,
-    enabled: bool,
 ) -> None:
-    """把内心独白落库。
-
-    ``enabled=False``（心智模型总开关关掉）时**不写**：那时候提示词里根本没要求
-    产出 thought，硬写只会写空行；更重要的是关掉之后要能做到"库里一个字都不多"，
-    否则"关掉心智模型"这件事在数据上就不可验证。
-    空独白同样不落行——占位空行只会让"她想过什么"变成噪音。
-    """
-    if not enabled:
-        return
+    """只保存有内容的内心独白。"""
     draft = reply.draft
     if draft is None or not draft.thought.strip():
         return

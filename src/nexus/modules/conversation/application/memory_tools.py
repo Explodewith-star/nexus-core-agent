@@ -42,6 +42,7 @@ class ToolContext:
     direct: bool
     now: datetime
     agent_id: str = ""
+    channel_type: str = ""
 
 
 class MemoryToolRunner(Protocol):
@@ -93,7 +94,8 @@ MEMORY_TOOL_SPECS: tuple[ToolSpec, ...] = (
             "「X 什么时候认识的」时必须调用——**包括你觉得不认识的称呼**，"
             "先查再说不知道。\n"
             "返回：这个人叫什么、有哪些称呼、在哪见过、什么时候第一次见、"
-            "以及可以公开的画像摘要。查不到会明确告诉你 found=false。"
+            "以及可以公开的画像摘要。ambiguous=true 时请对方补充称呼或场合。"
+            "查不到会明确告诉你 found=false。"
         ),
         parameters={
             "type": "object",

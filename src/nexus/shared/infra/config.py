@@ -385,6 +385,10 @@ class Settings(BaseSettings):
         default=True,
         description="是否从对话中抽取「关于对方的稳定事实」。关闭则只读已有画像不写。",
     )
+    memory_privacy_controls_enabled: bool = Field(
+        default=False,
+        description="本轮记忆停读/停写与群聊长期学习资格。启用前先验证现有部署的记忆策略。",
+    )
     memory_corrections_enabled: bool = Field(
         default=False,
         description="仅对明确自我纠正且唯一匹配的本人引用，封锁旧记忆来源并学习纠正内容。",

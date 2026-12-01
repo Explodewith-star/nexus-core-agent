@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
@@ -86,6 +86,7 @@ class EncounterLookup(Protocol):
         days: int = ...,
         limit: int = ...,
         exclude_user_ids: Sequence[str] = ...,
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]: ...
 
     async def resolve(
@@ -94,6 +95,7 @@ class EncounterLookup(Protocol):
         tenant_id: str,
         channel_instance_id: str,
         channel_user_ids: Sequence[str],
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]: ...
 
 
@@ -109,6 +111,7 @@ class PersonDirectory(Protocol):
         alias: str,
         at: datetime,
         include_sensitive: bool = True,
+        conversation_id: str | None = None,
     ) -> PersonContext | None:
         """按称呼找人。查不到返回 ``None``（**不要伪造一个人**）。"""
         ...
@@ -191,13 +194,19 @@ class LocalPersonDirectory:
         alias: str,
         at: datetime,
         include_sensitive: bool = True,
+        conversation_id: str | None = None,
     ) -> PersonContext | None:
         alias = alias.strip()
         if not alias or self._aliases is None:
             return None
         targets = await self._aliases.resolve(
-            tenant_id=tenant_id, channel_instance_id=channel_instance_id, alias=alias
+            tenant_id=tenant_id,
+            channel_instance_id=channel_instance_id,
+            alias=alias,
+            conversation_id=conversation_id,
         )
+        if len(set(targets)) > 1:
+            return PersonContext(channel_user_id="", ambiguous=True)
         records: dict[str, Encounter] = {}
         if targets:
             records = {
@@ -206,7 +215,9 @@ class LocalPersonDirectory:
                     tenant_id=tenant_id,
                     channel_instance_id=channel_instance_id,
                     channel_user_ids=tuple(targets),
+                    conversation_id=conversation_id,
                 )
+                if conversation_id is None or item.conversation_id == conversation_id
             }
         if not records:
             # 别名查不到时退一步按"显示名包含这个称呼"找——真人很少严格按别名说话。
@@ -217,21 +228,20 @@ class LocalPersonDirectory:
                 now=at,
                 days=self._lookback_days,
                 limit=50,
+                conversation_id=conversation_id,
             )
             records = {
                 item.subject_channel_user_id: item
                 for item in recent
-                if alias in (item.subject_display_name or "") or alias in item.first_quote
+                if (conversation_id is None or item.conversation_id == conversation_id)
+                and (alias in (item.subject_display_name or "") or alias in item.first_quote)
             }
         if not records:
             return None
-        # 多个候选时取最近说话的那个：同名/近名的人里，最近被打交道的更可能是所指。
-        best = max(
-            records.values(),
-            key=lambda item: item.last_seen_at or item.first_seen_at,
-        )
-        context = await self._context(
-            best,
+        if len(records) > 1:
+            return PersonContext(channel_user_id="", ambiguous=True)
+        return await self._context(
+            next(iter(records.values())),
             tenant_id=tenant_id,
             channel_type=channel_type,
             channel_instance_id=channel_instance_id,
@@ -240,8 +250,8 @@ class LocalPersonDirectory:
             # ``who_is`` 自己会渲染结构化事实（predicate/value），这里只要"是谁"。
             # 多查一次画像既浪费，也让"只有 facts_for 的旧实现"直接报错。
             with_facts=False,
+            conversation_id=conversation_id,
         )
-        return replace(context, ambiguous=len(records) > 1)
 
     async def named_in(
         self,
@@ -370,6 +380,7 @@ class LocalPersonDirectory:
         at: datetime,
         include_sensitive: bool,
         with_facts: bool = True,
+        conversation_id: str | None = None,
     ) -> PersonContext:
         user_id = record.subject_channel_user_id
         with_facts_result = (
@@ -389,6 +400,7 @@ class LocalPersonDirectory:
                 tenant_id=tenant_id,
                 channel_instance_id=channel_instance_id,
                 channel_user_id=user_id,
+                conversation_id=conversation_id,
             )
             if self._aliases is not None
             else ()

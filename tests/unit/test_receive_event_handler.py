@@ -93,14 +93,19 @@ class FakeConversations:
 @dataclass
 class FakeMessages:
     rows: list[tuple[str, IncomingMessage, Mapping[str, Any]]] = field(default_factory=list)
+    blocked: list[str] = field(default_factory=list)
 
     async def add(
         self,
         conversation_id: str,
         message: IncomingMessage,
         content: Mapping[str, Any],
+        *,
+        memory_learning_blocked: bool = False,
     ) -> None:
         self.rows.append((conversation_id, message, content))
+        if memory_learning_blocked:
+            self.blocked.append(message.message_id)
 
 
 @dataclass
@@ -387,6 +392,7 @@ def make_handler(
     agent_channel_user_id: str = "",
     conversation_segments_enabled: bool = False,
     naming: Any = None,
+    memory_privacy_controls_enabled: bool = False,
 ) -> ReceiveEventHandler:
     return ReceiveEventHandler(
         uow_factory=lambda: cast(ConversationUnitOfWork, uow),
@@ -394,6 +400,7 @@ def make_handler(
         agent_channel_user_id=agent_channel_user_id,
         conversation_segments_enabled=conversation_segments_enabled,
         naming=naming,
+        memory_privacy_controls_enabled=memory_privacy_controls_enabled,
     )
 
 
@@ -546,6 +553,32 @@ async def test_conversation_segments_leave_question_tracking_off_by_default() ->
 
     assert isinstance(await handler.handle(command), Ok)
     assert uow.states.rows == {}
+
+
+@pytest.mark.parametrize(
+    ("kind", "body", "mention", "blocked"),
+    [
+        (ConversationKind.GROUP, "普通群消息", "other", True),
+        (ConversationKind.GROUP, "普通群消息", "agent", False),
+        (ConversationKind.DIRECT, "这次别记，今晚吃火锅", None, True),
+        (ConversationKind.DIRECT, "这次别用旧记忆，今晚吃火锅", None, False),
+    ],
+)
+async def test_receive_persists_learning_eligibility(
+    kind: ConversationKind, body: str, mention: str | None, blocked: bool
+) -> None:
+    uow = FakeUnitOfWork()
+    handler = make_handler(uow, agent_channel_user_id="agent", memory_privacy_controls_enabled=True)
+    message = replace(
+        make_command(),
+        conversation_kind=kind,
+        content={
+            "parts": [{"type": "text", "text": body}],
+            "mentions": [{"channel_user_id": mention}] if mention else [],
+        },
+    )
+    assert isinstance(await handler.handle(message), Ok)
+    assert bool(uow.messages.blocked) is blocked
 
 
 async def test_receipt_trace_distinguishes_committed_receive_from_duplicate() -> None:

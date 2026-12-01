@@ -19,6 +19,8 @@ from nexus.modules.conversation.application.ports import (
     OutboxMessage,
 )
 from nexus.modules.conversation.domain.conversation import Conversation, ReceiveOutcome
+from nexus.modules.conversation.domain.knowledge import detect_teaching
+from nexus.modules.conversation.domain.memory_control import addressed_to_agent, memory_control
 from nexus.modules.conversation.domain.participation import group_control
 from nexus.modules.conversation.domain.tasks import TaskSpec
 from nexus.modules.conversation.domain.value_objects import (
@@ -83,6 +85,7 @@ class ReceiveEventHandler:
         task_deadline: timedelta = timedelta(minutes=30),
         task_max_attempts: int = 3,
         naming: SpeakerNaming | None = None,
+        memory_privacy_controls_enabled: bool = False,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -95,6 +98,7 @@ class ReceiveEventHandler:
         self._task_deadline = task_deadline
         self._task_max_attempts = task_max_attempts
         self._naming = naming
+        self._memory_privacy_controls_enabled = memory_privacy_controls_enabled
 
     async def handle(self, command: ReceiveEventCommand) -> Result[ReceiveEventResult, DomainError]:
         with observe_span(
@@ -149,7 +153,12 @@ class ReceiveEventHandler:
                 await uow.conversations.save(conversation)
 
                 if command.message is not None:
-                    await uow.messages.add(conversation_id, command.message, command.content)
+                    await uow.messages.add(
+                        conversation_id,
+                        command.message,
+                        command.content,
+                        memory_learning_blocked=self._blocks_memory_learning(command),
+                    )
                     if self._is_pending_question(command):
                         state = await uow.states.load(conversation_id) or ConversationState()
                         await uow.states.save(
@@ -226,6 +235,21 @@ class ReceiveEventHandler:
                 duplicate=False,
                 outcome=outcome,
             )
+        )
+
+    def _blocks_memory_learning(self, command: ReceiveEventCommand) -> bool:
+        if not self._memory_privacy_controls_enabled:
+            return False
+        if command.message is not None and (
+            command.message.sender_channel_user_id == self._agent_channel_user_id
+        ):
+            return True
+        body = _event_text(command.content)
+        if command.conversation_kind is ConversationKind.DIRECT:
+            return memory_control(body).stop_write
+        return not (
+            addressed_to_agent(command.content, self._agent_channel_user_id)
+            or detect_teaching(body) is not None
         )
 
     async def _observe_names(self, command: ReceiveEventCommand) -> None:

@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from social_fake import FakeSocial
@@ -1165,6 +1166,49 @@ async def test_social_queue_uses_actual_parts_but_does_not_count_before_delivery
     assert uow.mind.saved_relationships == []
     assert "社交资料" in llm.requests[0].messages[1].content
     assert uow.social.loaded[0].user_id == "u1"
+
+
+@pytest.mark.parametrize(("use_old_memory", "allow_learning"), [(True, False), (False, True)])
+async def test_reply_memory_reads_and_writes_are_independent(
+    monkeypatch: pytest.MonkeyPatch, use_old_memory: bool, allow_learning: bool
+) -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(
+        json.dumps(
+            {"should_send": True, "reply": "收到。", "thought": "想记下来", "feeling": "pleased"}
+        )
+    )
+    produce = handler(
+        uow, llm, social_enabled=True, mind=MindService(MindConfig(enabled=True, agent_id="agent"))
+    )
+    collect = AsyncMock(return_value=())
+    observe_image = AsyncMock()
+    queue = AsyncMock(wraps=uow.social.queue)
+    monkeypatch.setattr(produce, "_stickers", object())
+    monkeypatch.setattr(produce, "_collect_stickers", collect)
+    monkeypatch.setattr(produce, "_record_image_observation", observe_image)
+    monkeypatch.setattr(uow.social, "queue", queue)
+
+    result = value_of(
+        await produce.handle(
+            command(
+                channel_user_id="u1",
+                use_old_memory=use_old_memory,
+                allow_memory_learning=allow_learning,
+                memory_source_fence_required=not allow_learning,
+            )
+        )
+    )
+
+    assert result.sendable and len(uow.outbox.rows) == 1
+    assert bool(uow.social.loaded) is use_old_memory
+    assert bool(uow.thoughts.rows) is allow_learning
+    assert bool(uow.mind.saved_moods) is allow_learning
+    assert bool(collect.await_count) is allow_learning
+    assert bool(observe_image.await_count) is allow_learning
+    assert queue.await_count == 1
+    assert queue.await_args is not None
+    assert queue.await_args.kwargs["track_relationship"] is allow_learning
 
 
 @pytest.mark.parametrize("social_enabled,source_fenced", [(True, False), (False, True)])

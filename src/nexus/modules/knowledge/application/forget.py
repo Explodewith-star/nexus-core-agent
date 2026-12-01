@@ -20,7 +20,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from typing import Protocol, runtime_checkable
 
@@ -168,6 +169,7 @@ class ForgetExecutor:
         episodes: EpisodeForgetter | None = None,
         social: SubjectForgetter | None = None,
         encounters: SubjectForgetter | None = None,
+        request_guard: Callable[[int, str], AbstractAsyncContextManager[bool]] | None = None,
     ) -> None:
         self._store = store
         self._vectors = vectors
@@ -179,6 +181,7 @@ class ForgetExecutor:
         #: 跨会话记忆的接触时间线（C1）。漏了它，"忘掉这个人"之后
         #: 「最近认识谁」还是能把他说出来。
         self._encounters = encounters
+        self._request_guard = request_guard
 
     async def execute(
         self,
@@ -197,10 +200,10 @@ class ForgetExecutor:
             requested_by=request.requested_by,
             status=status,
         )
-        run = await self._requests.begin(request_id=request_id, tenant_id=tenant_id)
-        if run is None:
+        result = await self.resume(request_id=request_id, tenant_id=tenant_id)
+        if result is None:
             raise RuntimeError("新登记的遗忘请求无法开始")
-        return await self._run(request_id=request_id, run=run, tenant_id=tenant_id)
+        return result
 
     async def resume(self, *, request_id: int, tenant_id: str) -> ForgetOutcome | None:
         """执行一条**已登记**的请求（用户确认后走这里）。
@@ -209,6 +212,14 @@ class ForgetExecutor:
         "请求 A 等确认""请求 B 执行完毕"两条，看不出它们是一件事。
         读不到行时返回 ``None``。
         """
+        if self._request_guard is not None:
+            async with self._request_guard(request_id, tenant_id) as acquired:
+                if not acquired:
+                    return None
+                return await self._resume(request_id, tenant_id)
+        return await self._resume(request_id, tenant_id)
+
+    async def _resume(self, request_id: int, tenant_id: str) -> ForgetOutcome | None:
         run = await self._requests.begin(request_id=request_id, tenant_id=tenant_id)
         if run is None:
             LOGGER.warning("forget.resume_not_available", request_id=request_id)
@@ -217,23 +228,33 @@ class ForgetExecutor:
 
     async def _run(self, *, request_id: int, run: ForgetRun, tenant_id: str) -> ForgetOutcome:
         request = run.request
-        progress = _Progress()
+        progress = _Progress(completed=list(run.completed_targets))
         fact_targets = (ForgetTarget.STRUCTURED_FACT, ForgetTarget.FACT_HISTORY)
         targets = sorted(request.targets, key=lambda item: (item not in fact_targets, item.value))
         recovery_requires_review = run.previous_status == "partial" or any(
             target.value in run.completed_targets for target in fact_targets
         )
+        replaying = self._request_guard is not None and run.previous_status != "pending"
 
         for target in targets:
+            if target.value in progress.completed and target not in fact_targets:
+                continue
             try:
                 await self._run_target(
                     target,
                     request=request,
                     tenant_id=tenant_id,
                     progress=progress,
+                    request_id=request_id,
+                    run=run,
+                    replaying=replaying,
                 )
                 if (
-                    recovery_requires_review
+                    (
+                        recovery_requires_review
+                        or (replaying and progress.facts.fact_ids)
+                        or (progress.facts.recovered and progress.facts.fact_ids)
+                    )
                     and target.value not in run.completed_targets
                     and (
                         target is ForgetTarget.VECTOR_INDEX
@@ -282,7 +303,7 @@ class ForgetExecutor:
                     or (target is ForgetTarget.SOCIAL and self._social is None)
                 ):
                     progress.not_applicable.append(target.value)
-                else:
+                elif target.value not in progress.completed:
                     progress.completed.append(target.value)
 
             # 每完成一个目标就落一次状态：中途崩溃时，重跑能看出做到了哪一步。
@@ -356,11 +377,19 @@ class ForgetExecutor:
         request: ForgetRequest,
         tenant_id: str,
         progress: _Progress,
+        request_id: int,
+        run: ForgetRun,
+        replaying: bool,
     ) -> None:
         if target in NOT_APPLICABLE:
             return
         if target is ForgetTarget.SOCIAL:
             if self._social is not None:
+                if replaying and (
+                    not request.predicates
+                    or bool({"nickname", "social", "relationship"}.intersection(request.predicates))
+                ):
+                    raise _ManualReviewRequiredError("缺少社交记忆恢复清单，需要人工核验")
                 progress.deleted_social = await self._social.forget(
                     tenant_id=tenant_id,
                     subject_identity_id=request.subject_identity_id,
@@ -368,19 +397,21 @@ class ForgetExecutor:
                 )
             return
         if target is ForgetTarget.EPISODE:
+            wide_scope = not request.predicates or "episode" in request.predicates
+            if replaying and (
+                (self._episodes is not None and wide_scope)
+                or (self._encounters is not None and not request.predicates)
+            ):
+                raise _ManualReviewRequiredError("缺少情节恢复清单，需要人工核验")
             if self._episodes is not None:
-                if (
-                    request.predicates
-                    and "episode" not in request.predicates
-                    and not progress.facts_done
-                ):
+                if not wide_scope and not progress.facts_done:
                     raise _MissingPrerequisiteError("缺少事实来源，无法确认相关情节已清理")
                 episodes, vectors = await self._episodes.forget_with_counts(
                     tenant_id=tenant_id,
                     subject_identity_id=request.subject_identity_id,
                     predicates=request.predicates,
                     source_message_ids=progress.facts.source_message_ids,
-                    fragments=_fragments_of(progress.facts.values),
+                    fragments=() if replaying else _fragments_of(progress.facts.values),
                 )
                 progress.deleted_episodes += episodes
                 progress.deleted_vectors += vectors
@@ -400,23 +431,30 @@ class ForgetExecutor:
                     tenant_id=tenant_id,
                     subject_identity_id=request.subject_identity_id,
                     predicates=request.predicates,
+                    request_id=request_id if self._request_guard is not None else None,
                 )
                 progress.facts_done = True
             return
 
         if target is ForgetTarget.PENDING_CANDIDATE:
+            if replaying and run.target_plan is None:
+                raise _ManualReviewRequiredError("缺少候选记忆恢复清单，需要人工核验")
             progress.deleted_candidates = await self._store.delete_candidates(
                 tenant_id=tenant_id,
                 subject_identity_id=request.subject_identity_id,
                 predicates=request.predicates,
+                candidate_ids=run.target_plan.candidate_ids if run.target_plan else None,
             )
             return
 
         if target is ForgetTarget.COMMITMENT:
+            if replaying and run.target_plan is None:
+                raise _ManualReviewRequiredError("缺少承诺记忆恢复清单，需要人工核验")
             progress.deleted_commitments = await self._store.delete_commitments(
                 tenant_id=tenant_id,
                 subject_identity_id=request.subject_identity_id,
                 predicates=request.predicates,
+                commitment_ids=run.target_plan.commitment_ids if run.target_plan else None,
             )
             return
 
@@ -427,11 +465,12 @@ class ForgetExecutor:
                 tenant_id=tenant_id,
                 subject_identity_id=request.subject_identity_id,
                 progress=progress,
+                replaying=replaying,
             )
             return
 
     async def _purge_vectors(
-        self, *, tenant_id: str, subject_identity_id: str, progress: _Progress
+        self, *, tenant_id: str, subject_identity_id: str, progress: _Progress, replaying: bool
     ) -> int:
         """清两处向量：事实自身的、以及包含被遗忘值的消息。
 
@@ -453,7 +492,7 @@ class ForgetExecutor:
                 tenant_id=tenant_id, source_message_ids=progress.facts.source_message_ids
             )
 
-        fragments = _fragments_of(progress.facts.values)
+        fragments = () if replaying else _fragments_of(progress.facts.values)
         if fragments:
             deleted += await self._vectors.purge_containing_text(
                 tenant_id=tenant_id, subject_identity_id=subject_identity_id, fragments=fragments

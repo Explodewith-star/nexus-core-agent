@@ -189,6 +189,8 @@ class SqlMessageRepository:
         conversation_id: str,
         message: IncomingMessage,
         content: Mapping[str, Any],
+        *,
+        memory_learning_blocked: bool = False,
     ) -> None:
         stmt = (
             pg_insert(MessageRow)
@@ -199,6 +201,7 @@ class SqlMessageRepository:
                 sender_channel_user_id=message.sender_channel_user_id,
                 content=dict(content),
                 occurred_at=message.occurred_at,
+                memory_learning_blocked=memory_learning_blocked,
             )
             .on_conflict_do_nothing(index_elements=["message_id"])
         )
@@ -256,6 +259,36 @@ class RedisStickerUsageQuery:
             _, chat, md5 = json.loads(member)
             uses.append((chat, StickerUse(md5=md5, at=datetime.fromtimestamp(at, UTC))))
         return uses
+
+
+class SqlMemoryLearningPolicyStore:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def block(self, *, conversation_id: str, message_ids: Sequence[str]) -> None:
+        if message_ids:
+            async with self._session_factory.begin() as session:
+                await session.execute(
+                    update(MessageRow)
+                    .where(
+                        MessageRow.conversation_id == conversation_id,
+                        MessageRow.message_id.in_(message_ids),
+                    )
+                    .values(memory_learning_blocked=True)
+                )
+
+    async def blocked(self, *, conversation_id: str, message_ids: Sequence[str]) -> frozenset[str]:
+        if not message_ids:
+            return frozenset()
+        async with self._session_factory() as session:
+            allowed = await session.scalars(
+                select(MessageRow.message_id).where(
+                    MessageRow.conversation_id == conversation_id,
+                    MessageRow.message_id.in_(message_ids),
+                    MessageRow.memory_learning_blocked.is_(False),
+                )
+            )
+            return frozenset(message_ids).difference(allowed)
 
 
 class SqlConversationHistoryQuery:
@@ -1353,6 +1386,7 @@ class SqlPersonMessageQuery:
                 ConversationRow.channel_type == channel_type,
                 ConversationRow.channel_instance_id == channel_instance_id,
                 EpisodeSourceBlockRow.message_id.is_(None),
+                MessageRow.memory_learning_blocked.is_(False),
                 or_(
                     MessageRow.sender_channel_user_id == channel_user_id,
                     MessageRow.sender_channel_user_id == exclude_sender,

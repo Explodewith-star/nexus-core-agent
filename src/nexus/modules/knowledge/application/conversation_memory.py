@@ -256,6 +256,8 @@ class FactView:
     scope: str
     value: str
     label: str
+    fact_id: str = ""
+    recorded_at: datetime | None = None
 
 
 class ConversationMemory:
@@ -360,6 +362,7 @@ class ConversationMemory:
         value: str,
         at: datetime,
         source_message_id: str,
+        raise_on_failure: bool = False,
     ) -> bool:
         """把一条已判定的事务事实写进画像（F4）。
 
@@ -380,6 +383,7 @@ class ConversationMemory:
             value=value,
             at=at,
             source_message_id=source_message_id,
+            raise_on_failure=raise_on_failure,
         )
 
     async def facts_for(
@@ -432,6 +436,8 @@ class ConversationMemory:
                     scope=fact.scope,
                     value=fact.value,
                     label=label_of(fact.predicate),
+                    fact_id=fact.fact_id,
+                    recorded_at=fact.valid_from,
                 )
             )
         return tuple(views)

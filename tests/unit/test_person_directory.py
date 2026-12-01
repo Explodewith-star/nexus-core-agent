@@ -173,7 +173,7 @@ async def test_by_alias_returns_none_instead_of_inventing_someone() -> None:
     assert person is None
 
 
-async def test_by_alias_marks_ambiguity_and_picks_the_most_recent() -> None:
+async def test_by_alias_marks_ambiguity_without_picking_a_person() -> None:
     """同名的人不止一个时必须能被上层看出来（该追问而不是随便挑）。"""
     older = replace(encounter("wxid_old", name="洋哥"), last_seen_at=NOW - timedelta(days=1))
     newer = encounter("wxid_new", name="洋哥")
@@ -187,7 +187,8 @@ async def test_by_alias_marks_ambiguity_and_picks_the_most_recent() -> None:
     )
 
     assert person is not None
-    assert person.channel_user_id == "wxid_new", "同名时取最近说话的那个"
+    assert person.channel_user_id == ""
+    assert person.display_name == ""
     assert person.ambiguous is True
 
 

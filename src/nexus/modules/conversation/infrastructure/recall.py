@@ -126,6 +126,7 @@ _NEIGHBOURS_SQL = text(
     "WHERE e.tenant_id = :t AND e.object_type = :o "
     "AND e.model_id = :mi AND e.model_revision = :mr "
     "AND m.conversation_id = :c "
+    "AND NOT m.memory_learning_blocked "
     "AND NOT EXISTS (SELECT 1 FROM episode_source_blocks b WHERE b.message_id=m.message_id) "
     "AND NOT EXISTS (SELECT 1 FROM social_deliveries d "
     "WHERE d.tenant_id=:t AND d.conversation_id=m.conversation_id "
@@ -148,8 +149,7 @@ _EXISTING_SQL = text(
     "AND object_id = ANY(CAST(:ids AS text[]))"
 )
 
-#: 跨会话近邻查询（C3）。与 ``_NEIGHBOURS_SQL`` 的差别只有两条：
-#: ``m.conversation_id <> :c``（不看当前这条）和 ``sender`` 收窄（**只看他自己说的**）。
+#: 跨会话近邻查询（C3）。从当前私聊绑定渠道坐标，再对同一实例中本人的原话排序。
 #:
 #: 为什么必须收窄到"他自己"：把 A 群别人说的话搬进私聊，等于让第三方的话
 #: 进入证据池——模型会把别人的处境安到他头上，核验还会误判通过（R2）。
@@ -161,9 +161,14 @@ _CROSS_NEIGHBOURS_SQL = text(
     "FROM embeddings e "
     "JOIN messages m ON m.message_id = e.object_id "
     "JOIN conversations c ON c.conversation_id = m.conversation_id "
+    "JOIN conversations origin ON origin.conversation_id = :c "
     "WHERE e.tenant_id = :t AND e.object_type = :o "
     "AND e.model_id = :mi AND e.model_revision = :mr "
+    "AND c.tenant_id = :t AND origin.tenant_id = :t AND origin.kind = 'direct' "
+    "AND c.channel_type = origin.channel_type "
+    "AND c.channel_instance_id = origin.channel_instance_id "
     "AND m.conversation_id <> :c "
+    "AND NOT m.memory_learning_blocked "
     "AND m.sender_channel_user_id = :sender "
     "AND NOT EXISTS (SELECT 1 FROM episode_source_blocks b WHERE b.message_id=m.message_id) "
     "AND NOT (m.message_id = ANY(CAST(:exclude AS text[]))) "
@@ -243,9 +248,16 @@ class SqlEpisodicRecall:
                         await session.execute(
                             text(
                                 "SELECT message_id FROM episode_source_blocks WHERE tenant_id=:t "
+                                "AND message_id=ANY(CAST(:ids AS text[])) "
+                                "UNION SELECT message_id FROM messages "
+                                "WHERE conversation_id=:c AND memory_learning_blocked "
                                 "AND message_id=ANY(CAST(:ids AS text[]))"
                             ),
-                            {"t": tenant_id, "ids": [message_id for message_id, _ in candidates]},
+                            {
+                                "t": tenant_id,
+                                "c": conversation_id,
+                                "ids": [message_id for message_id, _ in candidates],
+                            },
                         )
                     )
                     .scalars()

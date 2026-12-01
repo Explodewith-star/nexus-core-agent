@@ -19,12 +19,14 @@ from nexus.modules.conversation.application.knowledge import (
     KnowledgeService,
     asks_to_recite,
 )
+from nexus.modules.conversation.application.ports import PendingMessage
 from nexus.modules.conversation.domain.knowledge import (
     Consent,
     KnowledgeEntry,
     KnowledgeKind,
     LockState,
 )
+from nexus.modules.conversation.domain.value_objects import ConversationKind
 
 NOW = datetime(2026, 11, 17, 11, 1, tzinfo=UTC)
 
@@ -81,6 +83,55 @@ def _close(row: KnowledgeEntry, new: KnowledgeEntry) -> KnowledgeEntry:
     return replace(row, valid_to=new.valid_from)
 
 
+async def test_enhancement_can_retry_deriving_a_fact_from_a_committed_teaching() -> None:
+    store = FakeStore()
+    saved = await teach(service(store), "我教你一段话：这是用来验证原文保存的内容")
+    assert saved is not None
+    entry = replace(saved, body="我是高贵的龙王大人")
+    calls: list[dict[str, Any]] = []
+
+    class Sources:
+        async def fact_sources(
+            self, item: PendingMessage, *, agent_id: str
+        ) -> Sequence[tuple[KnowledgeEntry, str]]:
+            assert item.message_id == "m1"
+            return ((entry, "需要你记住我永劫无间的段位"),)
+
+    class Recorder:
+        async def record_fact(self, **kwargs: Any) -> bool:
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise RuntimeError("temporary write failure")
+            return True
+
+    worker = KnowledgeService(
+        store,
+        agent_id="agent",
+        forbidden=lambda _: False,
+        config=KnowledgeConfig(enabled=True),
+        facts=Recorder(),
+        fact_source=Sources(),
+    )
+    item = PendingMessage(
+        message_id="m1",
+        conversation_id="conv-dm",
+        tenant_id="t1",
+        workspace_id=None,
+        channel_type="wechat_desktop",
+        channel_instance_id="w1",
+        conversation_kind=ConversationKind.DIRECT,
+        sender_channel_user_id="wxid_owner",
+        occurred_at=NOW,
+        content={},
+    )
+    with pytest.raises(RuntimeError, match="temporary write failure"):
+        await worker.repair_derived_facts(item, raise_on_failure=True)
+    await worker.repair_derived_facts(item, raise_on_failure=True)
+    assert calls[0] == calls[1]
+    assert calls[1]["source_message_id"] == "m1"
+    assert calls[1]["scope"] == "永劫无间"
+
+
 def service(store: FakeStore, **config: Any) -> KnowledgeService:
     return KnowledgeService(
         store,
@@ -99,6 +150,7 @@ async def teach(
     message: str = "m1",
     at: datetime = NOW,
     quoted: str = "",
+    quoted_message_id: str | None = None,
 ) -> KnowledgeEntry | None:
     return await svc.learn(
         tenant_id="t1",
@@ -109,6 +161,7 @@ async def teach(
         text=text,
         now=at,
         quoted=quoted,
+        quoted_message_id=quoted_message_id,
     )
 
 
@@ -179,9 +232,14 @@ class TestHandoff:
             svc,
             "你给我记住吗",
             quoted="床前明月光，疑是地上霜，举头望明月，低头思故乡",
+            quoted_message_id="original-poem",
         )
         assert learned is not None
         assert learned.body.startswith("床前明月光")
+        assert (learned.source_message_id, learned.instruction_message_id) == (
+            "original-poem",
+            "m1",
+        )
 
     async def test_quoted_body_drops_its_own_instruction_tail(self) -> None:
         """被引用的那段话**自己带着指令尾行**时要剥掉。
@@ -194,6 +252,7 @@ class TestHandoff:
         learned = await teach(
             svc,
             "我教你的这段背会了吗",
+            quoted_message_id="original-poem",
             quoted=(
                 "历经九十四次劫，劫云仍旧漫遮天。\n"
                 "胸中魂光压众生，拳里剑气纵北原。\n"
@@ -239,6 +298,30 @@ class TestHandoff:
         svc = service(store)
         await teach(svc, "我教你一段话")
         assert await teach(svc, "嗯嗯", message="m2", at=NOW + timedelta(seconds=4)) is None
+
+    async def test_another_sender_cannot_fill_or_clear_pending_teaching(self) -> None:
+        store = FakeStore()
+        svc = service(store)
+        await teach(svc, "我教你一段话", conversation="group", sender="alice")
+        unrelated = await teach(
+            svc,
+            "这个周末我们一起出去爬山吧",
+            conversation="group",
+            sender="bob",
+            message="bob-1",
+        )
+        assert unrelated is None
+        learned = await teach(
+            svc,
+            "床前明月光，疑是地上霜，举头望明月",
+            conversation="group",
+            sender="alice",
+            message="alice-2",
+        )
+        assert learned is not None
+        assert [(entry.taught_by, entry.source_message_id) for entry in store.rows] == [
+            ("alice", "alice-2")
+        ]
 
     async def test_stale_pending_is_dropped(self) -> None:
         store = FakeStore()

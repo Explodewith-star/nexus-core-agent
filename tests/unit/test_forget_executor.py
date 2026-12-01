@@ -48,7 +48,12 @@ class FakeStore:
     error: Exception | None = None
 
     async def delete_facts(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        request_id: int | None = None,
     ) -> ForgotFacts:
         self.fact_calls.append(tuple(predicates))
         if self.error is not None:
@@ -56,7 +61,12 @@ class FakeStore:
         return self.facts
 
     async def delete_candidates(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        candidate_ids: Sequence[str] | None = None,
     ) -> int:
         self.candidate_calls.append(tuple(predicates))
         if self.error is not None:
@@ -64,7 +74,12 @@ class FakeStore:
         return self.deleted_candidates
 
     async def delete_commitments(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        commitment_ids: Sequence[str] | None = None,
     ) -> int:
         self.commitment_calls.append(tuple(predicates))
         if predicates and "commitment" not in predicates:

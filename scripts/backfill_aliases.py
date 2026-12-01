@@ -69,6 +69,7 @@ async def load_rows(url: str, days: int) -> list[dict[str, Any]]:
                    occurred_at, content
             FROM messages
             WHERE occurred_at >= $1
+              AND NOT memory_learning_blocked
             ORDER BY occurred_at
             """,
             datetime.now(UTC) - timedelta(days=max(1, days)),

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import ExecWaitStrategy
 
+from nexus.modules.conversation.application.knowledge import KnowledgeConfig, KnowledgeService
 from nexus.modules.conversation.domain.knowledge import (
     Consent,
     KnowledgeEntry,
@@ -25,7 +27,10 @@ from nexus.modules.conversation.domain.knowledge import (
     SensitivitySource,
     topic_of,
 )
-from nexus.modules.conversation.infrastructure.knowledge import SqlAgentKnowledgeRepository
+from nexus.modules.conversation.infrastructure.knowledge import (
+    SqlAgentKnowledgeRepository,
+    SqlPendingTeachingStore,
+)
 from nexus.shared.infra.db import Base
 
 NOW = datetime(2026, 11, 17, 11, 1, tzinfo=UTC)
@@ -60,7 +65,14 @@ async def factory(knowledge_database_url: str) -> AsyncIterator[async_sessionmak
         async with engine.begin() as connection:
             await connection.run_sync(
                 lambda sync: Base.metadata.create_all(
-                    sync, tables=[Base.metadata.tables["agent_knowledge"]]
+                    sync,
+                    tables=[
+                        Base.metadata.tables["agent_knowledge"],
+                        Base.metadata.tables["agent_teaching_pending"],
+                        Base.metadata.tables["conversations"],
+                        Base.metadata.tables["messages"],
+                        Base.metadata.tables["episode_source_blocks"],
+                    ],
                 )
             )
         yield async_sessionmaker(engine, expire_on_commit=False)
@@ -69,6 +81,184 @@ async def factory(knowledge_database_url: str) -> AsyncIterator[async_sessionmak
         async with admin.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         await admin.dispose()
+
+
+async def test_pending_teaching_survives_restart_and_replay(factory) -> None:  # type: ignore[no-untyped-def]
+    repo = SqlAgentKnowledgeRepository(factory)
+    async with factory.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO conversations (conversation_id, tenant_id, channel_type, "
+                "channel_instance_id, kind, title) VALUES ('c1', 't1', 'test', 'w1', 'group', 'c1')"
+            )
+        )
+        for message_id, sender in (("i1", "alice"), ("b1", "bob"), ("a1", "alice")):
+            await session.execute(
+                text(
+                    "INSERT INTO messages (message_id, conversation_id, sender_channel_user_id, "
+                    "occurred_at, content) VALUES (:m, 'c1', :sender, :at, '{}')"
+                ),
+                {"m": message_id, "sender": sender, "at": NOW},
+            )
+
+    def service() -> KnowledgeService:
+        return KnowledgeService(
+            repo,
+            agent_id="agent",
+            forbidden=lambda _: False,
+            config=KnowledgeConfig(enabled=True),
+            pending_store=SqlPendingTeachingStore(factory, agent_id="agent", verify_sources=True),
+        )
+
+    scope = {"tenant_id": "t1", "channel_instance_id": "w1", "conversation_id": "c1"}
+    first = service()
+    assert (
+        await first.learn(
+            **scope, sender_channel_user_id="alice", message_id="i1", text="我教你一段话", now=NOW
+        )
+        is None
+    )
+    second = service()
+    assert (
+        await second.learn(
+            **scope,
+            sender_channel_user_id="bob",
+            message_id="b1",
+            text="这是另一位群成员发来的一条合成测试文本",
+            now=NOW + timedelta(seconds=1),
+        )
+        is None
+    )
+    learned = await second.learn(
+        **scope,
+        sender_channel_user_id="alice",
+        message_id="a1",
+        text="床前明月光，疑是地上霜，举头望明月",
+        now=NOW + timedelta(seconds=2),
+    )
+    assert learned is not None
+    assert (learned.taught_by, learned.source_message_id, learned.instruction_message_id) == (
+        "alice",
+        "a1",
+        "i1",
+    )
+    assert (
+        await first.learn(
+            **scope, sender_channel_user_id="alice", message_id="i1", text="我教你一段话", now=NOW
+        )
+        is None
+    )
+    assert (
+        await SqlPendingTeachingStore(factory, agent_id="agent").pending(
+            ("t1", "w1", "c1", "alice"), at=NOW + timedelta(seconds=3)
+        )
+        is None
+    )
+    rows = await repo.owned(
+        tenant_id="t1",
+        channel_instance_id="w1",
+        agent_id="agent",
+        taught_by="alice",
+        offset=0,
+        limit=5,
+    )
+    assert [(row.knowledge_id, row.version) for row in rows] == [(learned.knowledge_id, 1)]
+    async with factory.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO episode_source_blocks (message_id, tenant_id, reason_code) "
+                "VALUES ('i1', 't1', 'forgotten')"
+            )
+        )
+        await repo.fence_sources(session, "t1", ("i1",))
+    assert not await repo.active(tenant_id="t1", channel_instance_id="w1", agent_id="agent")
+    assert (
+        await service().learn(
+            **scope, sender_channel_user_id="alice", message_id="i1", text="我教你一段话", now=NOW
+        )
+        is None
+    )
+    assert (
+        await SqlPendingTeachingStore(factory, agent_id="agent").pending(
+            ("t1", "w1", "c1", "alice"), at=NOW
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("with_quote_id", [False, True])
+async def test_quoted_teaching_tracks_and_rechecks_body_source(
+    factory: async_sessionmaker[AsyncSession], with_quote_id: bool
+) -> None:
+    repo = SqlAgentKnowledgeRepository(factory)
+    service = KnowledgeService(
+        repo,
+        agent_id="agent",
+        forbidden=lambda _: False,
+        config=KnowledgeConfig(enabled=True),
+        pending_store=SqlPendingTeachingStore(factory, agent_id="agent", verify_sources=True),
+    )
+    quote = "合成测试语录，仅供验证原消息被撤销后的教学状态。"
+    instruction = "你给我记住吗"
+    async with factory.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO conversations (conversation_id, tenant_id, channel_type, "
+                "channel_instance_id, kind, title) VALUES ('c1', 't1', 'test', 'w1', 'direct', '')"
+            )
+        )
+        for seq, (message_id, body) in enumerate((("source", quote), ("command", instruction))):
+            await session.execute(
+                text(
+                    "INSERT INTO messages (message_id, conversation_id, channel_sequence, "
+                    "sender_channel_user_id, occurred_at, content) "
+                    "VALUES (:id, 'c1', :seq, 'alice', :at, CAST(:content AS jsonb))"
+                ),
+                {
+                    "id": message_id,
+                    "seq": seq,
+                    "at": NOW,
+                    "content": json.dumps({"parts": [{"type": "text", "text": body}]}),
+                },
+            )
+
+    async def teach_quote() -> KnowledgeEntry | None:
+        return await service.learn_batch(
+            tenant_id="t1",
+            channel_instance_id="w1",
+            conversation_id="c1",
+            sender_channel_user_id="alice",
+            messages=[("command", instruction, quote)],
+            quoted_message_ids={"command": "source"} if with_quote_id else {},
+            now=NOW,
+        )
+
+    entry = await teach_quote()
+    assert entry is not None
+    assert (entry.body, entry.source_message_id, entry.instruction_message_id) == (
+        quote,
+        "source",
+        "command",
+    )
+
+    async with factory.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO episode_source_blocks (message_id, tenant_id, reason_code) "
+                "VALUES ('source', 't1', 'forgotten')"
+            )
+        )
+        await repo.fence_sources(session, "t1", ("source",))
+        await session.execute(
+            text(
+                "INSERT INTO messages (message_id, conversation_id, channel_sequence, "
+                "sender_channel_user_id, occurred_at, content) "
+                "SELECT 'copy', conversation_id, channel_sequence, sender_channel_user_id, "
+                "occurred_at, content FROM messages WHERE message_id = 'source'"
+            )
+        )
+    assert not await repo.active(tenant_id="t1", channel_instance_id="w1", agent_id="agent")
+    assert await teach_quote() is None
 
 
 def make_entry(

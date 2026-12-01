@@ -62,6 +62,7 @@ from nexus.modules.conversation.application.person_directory import (
     LocalPersonDirectory,
     PersonDirectory,
 )
+from nexus.modules.conversation.application.personal_memory import PersonalMemory
 from nexus.modules.conversation.application.ports import (
     ChannelDisplayNames,
     CommitmentMemoryManager,
@@ -72,6 +73,7 @@ from nexus.modules.conversation.application.ports import (
     HistoryCursor,
     HistoryMessage,
     MemoryForgetGate,
+    MemoryLearningPolicyStore,
     MemorySourceCorrector,
     NamedPeopleQuery,
     PendingMessage,
@@ -109,6 +111,7 @@ from nexus.modules.conversation.domain.correction import (
     normalize_correction_quote,
 )
 from nexus.modules.conversation.domain.hanging import detect, follow_up_instruction
+from nexus.modules.conversation.domain.memory_control import MemoryControl, memory_control
 from nexus.modules.conversation.domain.participation import (
     CONTINUATION_MAX_TURNS,
     CONTINUATION_WINDOW,
@@ -317,6 +320,8 @@ class AutoReplyConfig:
     硬指向消息的漏回率 = 0，且被 supersede 的消息里没有一条是 @ 她的。
     """
 
+    memory_privacy_controls_enabled: bool = False
+    cross_session_memory_enabled: bool = True
     cross_session_days: int = 30
     """「最近认识谁」回看多少天。默认 30：更早的还叫"最近"就不像话了。"""
 
@@ -1151,6 +1156,8 @@ def to_produce_command(
     recalled: str = "",
     forced_reply: str = "",
     system_action_code: str = "",
+    use_old_memory: bool = True,
+    allow_memory_learning: bool = True,
     evidence: tuple[EvidenceItem, ...] = (),
     memory_source_refs: tuple[str, ...] = (),
     preference_source_messages: tuple[tuple[str, str], ...] = (),
@@ -1251,6 +1258,7 @@ def to_produce_command(
         tool_context=(
             ToolContext(
                 tenant_id=pending.tenant_id,
+                channel_type=pending.channel_type,
                 channel_instance_id=pending.channel_instance_id,
                 conversation_id=pending.conversation_id,
                 asker_channel_user_id=pending.sender_channel_user_id,
@@ -1258,9 +1266,11 @@ def to_produce_command(
                 now=pending.occurred_at,
                 agent_id=agent_id,
             )
-            if config.memory_tools_enabled
+            if config.memory_tools_enabled and use_old_memory
             else None
         ),
+        use_old_memory=use_old_memory,
+        allow_memory_learning=allow_memory_learning,
         max_chars=(
             config.proactive_max_chars
             if proactive
@@ -1324,6 +1334,8 @@ class AutoReplyWorker:
         produce: ResponseProducer,
         clock: Clock,
         config: AutoReplyConfig,
+        learning_policy: MemoryLearningPolicyStore | None = None,
+        personal_memory: PersonalMemory | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         memory: ConversationMemory | None = None,
         memory_corrector: MemorySourceCorrector | None = None,
@@ -1383,6 +1395,8 @@ class AutoReplyWorker:
         self._display_names = display_names
         #: ``None`` = 不注入授知库（只能靠上下文硬记）。
         self._knowledge = knowledge
+        self._learning_policy = learning_policy
+        self._personal_memory = personal_memory
         self._defer_observations = defer_observations
         #: ``None`` = 她没有偏好（不主动插话）。
         self._preferences = preferences
@@ -1398,6 +1412,14 @@ class AutoReplyWorker:
         if message.conversation_kind is ConversationKind.DIRECT:
             return True
         return _is_directed(message, self._config.agent_channel_user_id)
+
+    def _memory_control(self, item: PendingMessage) -> MemoryControl:
+        if (
+            self._config.memory_privacy_controls_enabled
+            and item.conversation_kind is ConversationKind.DIRECT
+        ):
+            return memory_control(_text_of(item.content) or "")
+        return MemoryControl()
 
     def _record_llm_failure(self, now: datetime) -> None:
         self._llm_failures += 1
@@ -1541,6 +1563,13 @@ class AutoReplyWorker:
                 covered=(head.message_id,),
             )
 
+        if self._personal_memory is not None:
+            personal = await self._personal_memory.intercept(
+                head, text=_text_of(head.content) or ""
+            )
+            if personal is not None:
+                return await self._handle_forced(head, personal, scanned=len(pending))
+
         if not budget_allowed:
             return AutoReplyTick(error="budget_exhausted")
 
@@ -1554,7 +1583,7 @@ class AutoReplyWorker:
             return await self._handle_forced(head, commitment_intercept, scanned=len(pending))
 
         interest_burst = self._uses_interest_burst(head)
-        if await self._covered_by_turn(head):
+        if not self._memory_control(head).command_only and await self._covered_by_turn(head):
             # 她在打字期间到达的消息：已经属于上一轮，只留痕、不再生成一遍。
             # 放在确定性拦截（遗忘/承诺/群控）**之后**：那些是命令，不能因为
             # "她刚说过话"就被吞掉。
@@ -1601,13 +1630,50 @@ class AutoReplyWorker:
 
         item = turn.tail
         merged = turn.merged
+        controls = tuple(self._memory_control(member) for member in turn.items)
+        stop_write = any(control.stop_write for control in controls)
+        use_old_memory = not any(control.stop_read for control in controls)
+        turn_ids = tuple(member.message_id for member in turn.items)
+        blocked = frozenset(turn_ids) if stop_write else frozenset()
+        with observe_span(
+            self._tracer,
+            "conversation.memory_policy",
+            {"old_memory_allowed": use_old_memory},
+        ) as span:
+            if self._learning_policy is not None:
+                if stop_write:
+                    await self._learning_policy.block(
+                        conversation_id=item.conversation_id,
+                        message_ids=(*turn_ids, *turn.dropped),
+                    )
+                blocked |= await self._learning_policy.blocked(
+                    conversation_id=item.conversation_id, message_ids=turn_ids
+                )
+            learning_items = tuple(
+                member
+                for member, control in zip(turn.items, controls, strict=True)
+                if member.message_id not in blocked and not control.command_only
+            )
+            if span is not None:
+                span.set_attribute("learning_allowed_sources", len(learning_items))
+                span.set_attribute("learning_blocked_sources", len(blocked))
+        ack = ""
+        if all(control.command_only for control in controls):
+            if stop_write and not use_old_memory:
+                ack = "好，这轮不记，也不使用旧记忆。"
+            elif stop_write:
+                ack = "好，这轮不记。"
+            else:
+                ack = "好，这轮只看你现在说的。"
         with observe_span(self._tracer, "conversation.knowledge_learn"):
             # 授知学习是**增强项**：它只影响"她以后能不能背出来"，
             # 所以失败只留 warning，不能让一条能正常发出的回复因此消失。
-            await self._learn_knowledge(turn.items, now=now)
+            await self._learn_knowledge(learning_items, now=now)
         with observe_span(self._tracer, "conversation.history"):
-            history, history_messages, speaker_names = await self._load_history(
-                item, cursor_message=turn.head
+            history, history_messages, speaker_names = (
+                await self._load_history(item, cursor_message=turn.head)
+                if use_old_memory
+                else ("", (), {})
             )
         if self._config.memory_corrections_enabled:
             history_messages = tuple(
@@ -1632,7 +1698,8 @@ class AutoReplyWorker:
             )
         )
         if (
-            self._config.memory_corrections_enabled
+            use_old_memory
+            and self._config.memory_corrections_enabled
             and self._memory_corrector is not None
             and len(turn.items) == 1
         ):
@@ -1678,7 +1745,7 @@ class AutoReplyWorker:
                     names=speaker_names,
                 )
         memory_source_refs_before: tuple[str, ...] = ()
-        if self._config.memory_corrections_enabled:
+        if use_old_memory and self._config.memory_corrections_enabled:
             try:
                 memory_source_refs_before = await self._memory_source_refs(item)
             except Exception as exc:
@@ -1702,7 +1769,7 @@ class AutoReplyWorker:
             )
         history_ids = tuple(message.message_id for message in history_messages)
         episode_recall = EpisodeRecall()
-        if self._episodes is not None:
+        if use_old_memory and self._episodes is not None:
             # Protect all members before any memory enters the model, not just the batch tail.
             for member in turn.items:
                 await self._episodes.protect(member)
@@ -1714,19 +1781,23 @@ class AutoReplyWorker:
                     "auto_reply.episode_recall_failed", error=str(exc)
                 )
         with observe_span(self._tracer, "conversation.memory_read"):
-            memory = await self._describe_memory(item)
+            memory = await self._describe_memory(item) if use_old_memory else ""
         with observe_span(self._tracer, "conversation.world_memory"):
-            world_memory = await self._world_memory(item)
+            world_memory = await self._world_memory(item) if use_old_memory else ""
         if world_memory:
             memory = "\n\n".join(part for part in (memory, world_memory) if part)
-        commitment_memory = await self._describe_commitments(item)
+        commitment_memory = await self._describe_commitments(item) if use_old_memory else ""
         if commitment_memory:
             memory = "\n\n".join(part for part in (memory, commitment_memory) if part)
-        knowledge_memory = await self._knowledge_memory(item)
+        knowledge_memory = await self._knowledge_memory(item) if use_old_memory else ""
         if knowledge_memory:
             memory = "\n\n".join(part for part in (memory, knowledge_memory) if part)
         with observe_span(self._tracer, "conversation.message_recall"):
-            recalled, recalled_hits = await self._recall_messages(item, history_ids=history_ids)
+            recalled, recalled_hits = (
+                await self._recall_messages(item, history_ids=history_ids)
+                if use_old_memory
+                else ("", ())
+            )
         if episode_recall.text:
             recalled = "\n\n".join(part for part in (recalled, episode_recall.text) if part)
         evidence = await self._evidence_pool(
@@ -1734,10 +1805,11 @@ class AutoReplyWorker:
             current_messages=turn.items,
             history_messages=history_messages,
             recalled_hits=recalled_hits,
+            include_memory=use_old_memory,
         )
         evidence = (*evidence, *episode_recall.evidence)
         memory_source_refs: tuple[str, ...] = ()
-        if self._config.memory_corrections_enabled:
+        if use_old_memory and self._config.memory_corrections_enabled:
             try:
                 memory_source_refs_after = await self._memory_source_refs(item)
             except Exception as exc:
@@ -1873,11 +1945,13 @@ class AutoReplyWorker:
             )
         )
         quota = await self._quota_decision(item, now, continuation=continuation)
-        snapshot = (
-            await self._preference_snapshot_for_turn(turn)
-            if interest_burst
-            else await self._preference_snapshot(item)
-        )
+        snapshot = PreferenceSnapshot()
+        if use_old_memory:
+            snapshot = (
+                await self._preference_snapshot_for_turn(turn)
+                if interest_burst
+                else await self._preference_snapshot(item)
+            )
         if self._config.memory_corrections_enabled and snapshot.source_message_ids:
             if self._memory is None:
                 structlog.get_logger(__name__).warning(
@@ -2024,6 +2098,10 @@ class AutoReplyWorker:
             recalled=recalled,
             evidence=evidence,
             memory_source_refs=memory_source_refs,
+            forced_reply=ack,
+            system_action_code="memory_turn_control" if ack else "",
+            use_old_memory=use_old_memory,
+            allow_memory_learning=len(learning_items) == len(turn.items),
             preference_source_messages=tuple(
                 (member.message_id, _text_of(member.content) or "") for member in turn.items
             ),
@@ -2081,7 +2159,7 @@ class AutoReplyWorker:
         # 只处理批尾等于把同批其他消息的内容挡在记忆之外。
         self._record_llm_success()
         if not self._defer_observations:
-            for member in turn.items:
+            for member in learning_items:
                 await self.observe_persisted_message(
                     member,
                     history_messages=history_messages,
@@ -2089,12 +2167,16 @@ class AutoReplyWorker:
                     now=now,
                 )
             # 反思放在最后：回复已经在 outbox 里了，通道会自己取走。
-            with observe_span(
-                self._tracer,
-                "conversation.reflect",
-                {"message_id": item.message_id},
-            ):
-                await self._reflect(item, history_messages, history)
+            if item in learning_items:
+                learning_history_messages, learning_history = await self._learning_history(
+                    item, history_messages, history
+                )
+                with observe_span(
+                    self._tracer,
+                    "conversation.reflect",
+                    {"message_id": item.message_id},
+                ):
+                    await self._reflect(item, learning_history_messages, learning_history)
 
         return AutoReplyTick(
             scanned=len(pending),
@@ -2116,6 +2198,21 @@ class AutoReplyWorker:
         raise_on_failure: bool = False,
     ) -> None:
         """Run the idempotent post-decision observers for a durable enhancement task."""
+        control = self._memory_control(item)
+        if (
+            control.stop_write
+            or control.command_only
+            or (
+                self._learning_policy is not None
+                and await self._learning_policy.blocked(
+                    conversation_id=item.conversation_id, message_ids=(item.message_id,)
+                )
+            )
+        ):
+            structlog.get_logger(__name__).info(
+                "auto_reply.memory_learning_blocked", message_id=item.message_id
+            )
+            return
         if history_messages is None or history is None:
             if self._config.history_limit > 0:
                 history_messages = tuple(
@@ -2133,6 +2230,7 @@ class AutoReplyWorker:
                 )
             else:
                 history_messages, history = (), ""
+        history_messages, history = await self._learning_history(item, history_messages, history)
         if self._memory is not None:
             try:
                 blocked = await self._memory.source_invalidated(
@@ -2160,6 +2258,8 @@ class AutoReplyWorker:
                 )
             return
         observed_at = now or self._clock.now()
+        if self._knowledge is not None:
+            await self._knowledge.repair_derived_facts(item, raise_on_failure=raise_on_failure)
         with observe_span(
             self._tracer, "conversation.memory_observe", {"message_id": item.message_id}
         ):
@@ -2230,6 +2330,25 @@ class AutoReplyWorker:
                     raise_on_failure=raise_on_failure,
                 )
 
+    async def _learning_history(
+        self, item: PendingMessage, messages: Sequence[HistoryMessage], rendered: str
+    ) -> tuple[Sequence[HistoryMessage], str]:
+        if self._learning_policy is None or not messages:
+            return messages, rendered
+        blocked = await self._learning_policy.blocked(
+            conversation_id=item.conversation_id,
+            message_ids=tuple(message.message_id for message in messages),
+        )
+        if not blocked:
+            return messages, rendered
+        safe = tuple(message for message in messages if message.message_id not in blocked)
+        return safe, render_history(
+            safe,
+            agent_id=self._config.agent_channel_user_id,
+            conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+            names=await self._speaker_names(item, safe),
+        )
+
     async def _handle_forced(
         self, item: PendingMessage, intercept: Any, *, scanned: int
     ) -> AutoReplyTick:
@@ -2243,6 +2362,8 @@ class AutoReplyWorker:
             config=self._config,
             forced_reply=intercept.reply,
             system_action_code=intercept.action,
+            use_old_memory=not intercept.action.startswith("memory_"),
+            allow_memory_learning=not intercept.action.startswith("memory_"),
         )
         forced_result = await self._produce.handle(forced)
         if isinstance(forced_result, Err):
@@ -2736,7 +2857,8 @@ class AutoReplyWorker:
         返回 ``None`` 表示与遗忘无关。门**约定不抛异常**，这里仍兜一层：
         门坏了最多是"这句话没被当成遗忘请求"，不该让消息卡在 pending。
         """
-        if self._forget_gate is None:
+        control = self._memory_control(item)
+        if self._forget_gate is None or control.stop_read or control.stop_write:
             return None
         text = _text_of(item.content)
         if not text:
@@ -3003,13 +3125,13 @@ class AutoReplyWorker:
     ) -> tuple[RecalledMessage, ...]:
         """跨会话召回他自己说过的话（C3）。
 
-        **三条前置条件，缺一条都不查**：
+        **开启跨会话记忆后，还须满足以下条件**：
         1. 私聊——群里不跨（R1）；
         2. 这句话在问"别处发生过什么"（``scope_for`` 的规则触发，不是每轮都查）；
         3. 仓储实现了 ``recall_across``——旧替身没有这个方法时按"没有"处理，
            不能因为增强项缺失就不回消息。
         """
-        if self._recall is None:
+        if not self._config.cross_session_memory_enabled or self._recall is None:
             return ()
         if item.conversation_kind is not ConversationKind.DIRECT:
             return ()
@@ -3042,6 +3164,7 @@ class AutoReplyWorker:
         current_messages: tuple[PendingMessage, ...],
         history_messages: tuple[HistoryMessage, ...],
         recalled_hits: tuple[RecalledMessage, ...],
+        include_memory: bool = True,
     ) -> tuple[EvidenceItem, ...]:
         """构造本轮证据池：只有**真的喂给过模型**的材料才进池。
 
@@ -3074,8 +3197,7 @@ class AutoReplyWorker:
                 seen.add(ref)
                 pool.append(EvidenceItem(ref=ref, text=hit.text))
 
-        if self._memory is not None:
-            include_sensitive = item.conversation_kind is ConversationKind.DIRECT
+        if include_memory and self._memory is not None:
             for channel_user_id in await self._evidence_targets(item):
                 try:
                     person = await self._person_directory().facts_of(
@@ -3084,7 +3206,10 @@ class AutoReplyWorker:
                         channel_instance_id=item.channel_instance_id,
                         channel_user_id=channel_user_id,
                         at=item.occurred_at,
-                        include_sensitive=include_sensitive,
+                        include_sensitive=(
+                            item.conversation_kind is ConversationKind.DIRECT
+                            and channel_user_id == item.sender_channel_user_id
+                        ),
                     )
                 except Exception as exc:  # pragma: no cover - Port 约定不抛
                     structlog.get_logger(__name__).warning(
@@ -3116,7 +3241,8 @@ class AutoReplyWorker:
                         conversation_id=item.conversation_id,
                         text=text,
                         at=item.occurred_at,
-                        any_conversation=item.conversation_kind is ConversationKind.DIRECT,
+                        any_conversation=self._config.cross_session_memory_enabled
+                        and item.conversation_kind is ConversationKind.DIRECT,
                         include_sensitive=False,
                     )
                 except Exception as exc:  # pragma: no cover - 只读查询兜底
@@ -3196,7 +3322,7 @@ class AutoReplyWorker:
 
         失败降级为空串：跨会话回忆是增强项，读不到不该让她不回消息。
         """
-        if self._encounters is None:
+        if not self._config.cross_session_memory_enabled or self._encounters is None:
             return ""
         text = _text_of(item.content)
         scope = scope_for(text, direct=item.conversation_kind is ConversationKind.DIRECT)
@@ -3210,7 +3336,7 @@ class AutoReplyWorker:
                 at=item.occurred_at,
                 days=self._config.cross_session_days,
                 limit=self._config.cross_session_limit,
-                include_sensitive=item.conversation_kind is ConversationKind.DIRECT,
+                include_sensitive=False,
             )
         except Exception as exc:
             structlog.get_logger(__name__).warning(
@@ -3288,14 +3414,28 @@ class AutoReplyWorker:
         if self._knowledge is None or not items:
             return
         head = items[0]
-        batch = tuple(
-            (
-                message.message_id,
-                _text_of(message.content) or "",
-                "\n".join(_quoted_texts(message.content)),
-            )
-            for message in items
-        )
+        batch: list[tuple[str, str, str]] = []
+        quoted_message_ids: dict[str, str] = {}
+        for message in items:
+            if message.sender_channel_user_id != head.sender_channel_user_id:
+                continue
+            quoted = ""
+            parts = message.content.get("parts")
+            if isinstance(parts, list):
+                quotes = [
+                    part for part in parts if isinstance(part, dict) and part.get("type") == "quote"
+                ]
+                if len(quotes) == 1:
+                    quote = quotes[0]
+                    source_id = quote.get("quoted_message_id")
+                    sender = quote.get("quoted_sender_id")
+                    if sender == message.sender_channel_user_id or (
+                        sender is None and isinstance(source_id, str) and source_id
+                    ):
+                        quoted = next(iter(_quoted_texts(message.content)), "")
+                        if isinstance(source_id, str) and source_id:
+                            quoted_message_ids[message.message_id] = source_id
+            batch.append((message.message_id, _text_of(message.content) or "", quoted))
         try:
             await self._knowledge.learn_batch(
                 tenant_id=head.tenant_id,
@@ -3305,6 +3445,7 @@ class AutoReplyWorker:
                 sender_channel_user_id=head.sender_channel_user_id,
                 messages=batch,
                 now=head.occurred_at or now,
+                quoted_message_ids=quoted_message_ids,
             )
         except Exception as exc:  # pragma: no cover - 兜底，已有更细的日志
             structlog.get_logger(__name__).warning(
@@ -3370,7 +3511,8 @@ class AutoReplyWorker:
                 at=item.occurred_at,
                 # 私聊里跨会话查：被问的人可能从没在这个私聊说过话。
                 # 群聊保持会话内——别的群的人不该被搬进这个群（R1 红线）。
-                any_conversation=item.conversation_kind is ConversationKind.DIRECT,
+                any_conversation=self._config.cross_session_memory_enabled
+                and item.conversation_kind is ConversationKind.DIRECT,
                 include_sensitive=False,
             )
         except Exception as exc:  # pragma: no cover - 只读查询兜底

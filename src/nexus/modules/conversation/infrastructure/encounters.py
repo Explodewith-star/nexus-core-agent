@@ -25,6 +25,14 @@ from nexus.modules.conversation.infrastructure.models import (
 )
 
 
+async def _lock_projection(
+    session: AsyncSession, tenant_id: str, channel_instance_id: str, channel_user_id: str
+) -> None:
+    key = f"{tenant_id}:{channel_instance_id}:{channel_user_id}"
+    namespace = func.hashtext("nexus.person_summary")
+    await session.execute(select(func.pg_advisory_xact_lock(namespace, func.hashtext(key))))
+
+
 class DisplayNames(Protocol):
     """身份模块提供的批量显示名查询（组合根注入，避免跨模块读表）。"""
 
@@ -96,6 +104,7 @@ class SqlPersonEncounterRepository:
         since: datetime,
         limit: int,
         exclude_user_ids: Sequence[str] = (),
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]:
         """最近打过交道的**人**，按最后一次说话倒序。
 
@@ -120,6 +129,8 @@ class SqlPersonEncounterRepository:
         ]
         if excluded:
             person_filter.append(PersonEncounterRow.subject_channel_user_id.not_in(excluded))
+        if conversation_id is not None:
+            person_filter.append(PersonEncounterRow.conversation_id == conversation_id)
 
         # 第一步：按人聚合，挑出"最近打交道"的 N 个人。
         summary = (
@@ -204,6 +215,7 @@ class SqlPersonEncounterRepository:
         tenant_id: str,
         channel_instance_id: str,
         subject_channel_user_ids: Sequence[str],
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]:
         """按人查接触记录（每人一行、取最早那条作"第一次见"的上下文）。
 
@@ -243,6 +255,8 @@ class SqlPersonEncounterRepository:
                 PersonEncounterRow.first_seen_at.asc(),
             )
         )
+        if conversation_id is not None:
+            stmt = stmt.where(PersonEncounterRow.conversation_id == conversation_id)
         async with self._session_factory() as session:
             rows = (await session.execute(stmt)).all()
 
@@ -280,9 +294,7 @@ class SqlPersonEncounterRepository:
         channel_instance_id: str,
         subject_channel_user_id: str,
     ) -> int:
-        """遗忘某个人的时候把接触记录一起清掉，否则"忘了"还能被 `encounters` 召回。"""
-        from sqlalchemy import delete
-
+        """在同一事务清除一个人的接触事件及熟人册投影。"""
         stmt = (
             delete(PersonEncounterRow)
             .where(
@@ -293,7 +305,15 @@ class SqlPersonEncounterRepository:
             .returning(PersonEncounterRow.subject_channel_user_id)
         )
         async with self._session_factory() as session, session.begin():
+            await _lock_projection(session, tenant_id, channel_instance_id, subject_channel_user_id)
             removed = (await session.execute(stmt)).all()
+            await session.execute(
+                delete(PersonSummaryRow).where(
+                    PersonSummaryRow.tenant_id == tenant_id,
+                    PersonSummaryRow.channel_instance_id == channel_instance_id,
+                    PersonSummaryRow.subject_channel_user_id == subject_channel_user_id,
+                )
+            )
         return len(removed)
 
 
@@ -333,6 +353,7 @@ class SqlPersonSummaryRepository:
             PersonSummaryRow.subject_channel_user_id == subject_channel_user_id,
         )
         async with self._session_factory() as session, session.begin():
+            await _lock_projection(session, tenant_id, channel_instance_id, subject_channel_user_id)
             earliest = (
                 await session.execute(
                     select(
@@ -529,7 +550,7 @@ class SqlPersonEncounterForgetter:
         session_factory: async_sessionmaker[AsyncSession],
         identity_lookup: Callable[[str, str], Awaitable[tuple[str, str, str] | None]],
     ) -> None:
-        self._session_factory = session_factory
+        self._encounters = SqlPersonEncounterRepository(session_factory)
         self._identity_lookup = identity_lookup
 
     async def forget(
@@ -539,18 +560,14 @@ class SqlPersonEncounterForgetter:
         subject_identity_id: str,
         predicates: Sequence[str],
     ) -> int:
-        del predicates
+        if predicates:
+            return 0
         resolved = await self._identity_lookup(tenant_id, subject_identity_id)
         if resolved is None:
             return 0
         _channel_type, channel_instance_id, channel_user_id = resolved
-        async with self._session_factory() as session, session.begin():
-            result = await session.execute(
-                delete(PersonEncounterRow).where(
-                    PersonEncounterRow.tenant_id == tenant_id,
-                    PersonEncounterRow.channel_instance_id == channel_instance_id,
-                    PersonEncounterRow.subject_channel_user_id == channel_user_id,
-                )
-            )
-            removed = result.rowcount  # type: ignore[attr-defined]
-        return int(removed or 0)
+        return await self._encounters.purge(
+            tenant_id=tenant_id,
+            channel_instance_id=channel_instance_id,
+            subject_channel_user_id=channel_user_id,
+        )

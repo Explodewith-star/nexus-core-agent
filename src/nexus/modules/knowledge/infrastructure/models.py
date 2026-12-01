@@ -25,7 +25,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from nexus.shared.infra.db import Base
@@ -268,6 +268,8 @@ class ForgetRequestRow(Base):
     completed_targets: Mapped[list[str]] = mapped_column(
         ARRAY(Text), nullable=False, server_default=text("'{}'::text[]")
     )
+    fact_cleanup_plan: Mapped[dict[str, list[str]] | None] = mapped_column(JSONB)
+    target_cleanup_plan: Mapped[dict[str, list[str]] | None] = mapped_column(JSONB)
     requested_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

@@ -16,7 +16,12 @@ from nexus.modules.conversation.domain.alias import AliasBinding
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget
 from nexus.modules.conversation.domain.conversation import Conversation
 from nexus.modules.conversation.domain.evidence import EvidenceRef
-from nexus.modules.conversation.domain.knowledge import Consent, KnowledgeEntry, LockState
+from nexus.modules.conversation.domain.knowledge import (
+    Consent,
+    KnowledgeEntry,
+    KnowledgeKind,
+    LockState,
+)
 from nexus.modules.conversation.domain.mind import (
     Habituation,
     Mood,
@@ -114,6 +119,8 @@ class MessageRepository(Protocol):
         conversation_id: str,
         message: IncomingMessage,
         content: Mapping[str, Any],
+        *,
+        memory_learning_blocked: bool = False,
     ) -> None: ...
 
     async def attach_observation(self, message_id: str, note: str) -> None:
@@ -124,6 +131,14 @@ class MessageRepository(Protocol):
         等于让"她记得"这件事绕开所有已有的边界，将来清理时要再补一遍。
         """
         ...
+
+
+class MemoryLearningPolicyStore(Protocol):
+    async def block(self, *, conversation_id: str, message_ids: Sequence[str]) -> None: ...
+
+    async def blocked(
+        self, *, conversation_id: str, message_ids: Sequence[str]
+    ) -> frozenset[str]: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1087,6 +1102,35 @@ class EpisodicRecall(Protocol):
         ...
 
 
+class PendingTeachingStore(Protocol):
+    async def resolve_quote(
+        self,
+        scope: tuple[str, str, str, str],
+        *,
+        quoting_message_id: str,
+        quoted_message_id: str | None,
+        quoted_text: str,
+    ) -> tuple[str, str] | None: ...
+
+    async def begin(
+        self,
+        scope: tuple[str, str, str, str],
+        *,
+        kind: KnowledgeKind,
+        message_id: str,
+        opened_at: datetime,
+        expires_at: datetime,
+    ) -> None: ...
+
+    async def pending(
+        self, scope: tuple[str, str, str, str], *, at: datetime
+    ) -> tuple[KnowledgeKind, str] | None: ...
+
+    async def capture(
+        self, entry: KnowledgeEntry, *, pending_message_id: str | None
+    ) -> KnowledgeEntry | None: ...
+
+
 class AgentKnowledgeStore(Protocol):
     """授知库仓储（D1）。**按主题去重**：
 
@@ -1160,6 +1204,7 @@ class FactRecorder(Protocol):
         value: str,
         at: datetime,
         source_message_id: str,
+        raise_on_failure: bool = False,
     ) -> bool: ...
 
 
@@ -1198,11 +1243,21 @@ class PersonAliasStore(Protocol):
     ) -> int: ...
 
     async def resolve(
-        self, *, tenant_id: str, channel_instance_id: str, alias: str
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        alias: str,
+        conversation_id: str | None = None,
     ) -> tuple[str, ...]: ...
 
     async def aliases_of(
-        self, *, tenant_id: str, channel_instance_id: str, channel_user_id: str
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str | None = None,
     ) -> Sequence[AliasBinding]:
         """这个人所有的现用称呼（按绑定先后）。
 

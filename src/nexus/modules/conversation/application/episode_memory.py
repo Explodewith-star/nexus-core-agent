@@ -77,6 +77,7 @@ class EpisodeStore(Protocol):
         subjects: Sequence[str],
         query: str,
         limit: int,
+        current_conversation_only: bool = False,
     ) -> Sequence[tuple[Episode, float]]: ...
 
     async def privatize(self, *, item: PendingMessage) -> None: ...
@@ -150,12 +151,14 @@ class EpisodeMemory:
         model: str,
         agent_channel_user_id: str,
         utc_offset_hours: int = 8,
+        cross_session_memory_enabled: bool = True,
     ) -> None:
         self._store = store
         self._identity = identity
         self._llm = llm
         self._model = model
         self._agent = agent_channel_user_id
+        self._cross_session_memory_enabled = cross_session_memory_enabled
         self._timezone = timezone(timedelta(hours=utc_offset_hours))
 
     async def protect(self, item: PendingMessage) -> None:
@@ -362,7 +365,13 @@ class EpisodeMemory:
                         and user_id not in subjects
                     ):
                         subjects.append(user_id)
-        found = await self._store.candidates(item=item, subjects=subjects, query=query, limit=60)
+        found = await self._store.candidates(
+            item=item,
+            subjects=subjects,
+            query=query,
+            limit=60,
+            current_conversation_only=not self._cross_session_memory_enabled,
+        )
         ranked: list[tuple[float, Episode]] = []
         for episode, semantic in found:
             if (
@@ -370,6 +379,10 @@ class EpisodeMemory:
                 or episode.channel_instance_id != item.channel_instance_id
                 or episode.channel_type != item.channel_type
                 or episode.subject_channel_user_id not in subjects
+                or (
+                    not self._cross_session_memory_enabled
+                    and episode.conversation_id != item.conversation_id
+                )
                 or episode.source_message_id == item.message_id
                 or not disclosure(
                     episode,

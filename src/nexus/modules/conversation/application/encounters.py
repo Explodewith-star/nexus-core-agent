@@ -48,6 +48,7 @@ class EncounterStore(Protocol):
         since: datetime,
         limit: int,
         exclude_user_ids: Sequence[str] = (),
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]: ...
 
     async def lookup(
@@ -56,6 +57,7 @@ class EncounterStore(Protocol):
         tenant_id: str,
         channel_instance_id: str,
         subject_channel_user_ids: Sequence[str],
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]:
         """按人取接触记录：不受"最近 N 个"窗口限制。"""
         ...
@@ -175,13 +177,25 @@ class EncounterTracker:
         days: int = 30,
         limit: int = 8,
         exclude_user_ids: Sequence[str] = (),
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]:
         from datetime import timedelta
 
+        since = now - timedelta(days=max(1, days))
+        if conversation_id is not None:
+            # 全实例的熟人投影只保留最早场合，会话范围要查接触事件。
+            return await self._store.recent(
+                tenant_id=tenant_id,
+                channel_instance_id=channel_instance_id,
+                since=since,
+                limit=max(1, limit),
+                exclude_user_ids=(self._agent, *exclude_user_ids),
+                conversation_id=conversation_id,
+            )
         return await self._reader.recent(
             tenant_id=tenant_id,
             channel_instance_id=channel_instance_id,
-            since=now - timedelta(days=max(1, days)),
+            since=since,
             limit=max(1, limit),
             exclude_user_ids=(self._agent, *exclude_user_ids),
         )
@@ -192,8 +206,16 @@ class EncounterTracker:
         tenant_id: str,
         channel_instance_id: str,
         channel_user_ids: Sequence[str],
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]:
         """按人取接触记录（不受"最近 N 个"窗口限制）。"""
+        if conversation_id is not None:
+            return await self._store.lookup(
+                tenant_id=tenant_id,
+                channel_instance_id=channel_instance_id,
+                subject_channel_user_ids=channel_user_ids,
+                conversation_id=conversation_id,
+            )
         return await self._reader.lookup(
             tenant_id=tenant_id,
             channel_instance_id=channel_instance_id,

@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from nexus.modules.conversation.application.ports import HistoryMessage
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.knowledge.application.forget import ForgetExecutor
-from nexus.modules.knowledge.domain.forget import ForgetRequest
+from nexus.modules.knowledge.domain.forget import ForgetRequest, ForgetTarget
 from nexus.modules.knowledge.infrastructure.repositories import (
     SqlForgetRequestLog,
     SqlForgetStore,
@@ -238,6 +238,153 @@ def _executor(
         audit=SqlAuditTrail(factory),
         clock=FixedClock(),
     )
+
+
+async def test_interrupted_forget_reuses_the_committed_cleanup_plan(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed(factory)
+    requests = SqlForgetRequestLog(factory, recover_interrupted=True)
+    store = SqlForgetStore(factory, source_fence=SqlEpisodicRecall.fence_forgotten_sources)
+    request = ForgetRequest(
+        subject_identity_id=IDENTITY,
+        predicates=("city", "commitment"),
+        targets=frozenset(
+            {
+                ForgetTarget.STRUCTURED_FACT,
+                ForgetTarget.FACT_HISTORY,
+                ForgetTarget.PENDING_CANDIDATE,
+                ForgetTarget.COMMITMENT,
+            }
+        ),
+    )
+    commitment_sql = text(
+        "INSERT INTO commitment_records (commitment_id, tenant_id, conversation_id, "
+        "created_by_identity_id, created_by_channel_user_id, debtor_label, creditor_label, "
+        "obligation, source_message_id, source_quote, status, requested_at) VALUES "
+        "(:id, :t, :c, :i, 'wxid_x', '我', '你', '示例事项', :src, '示例', 'open', :at)"
+    )
+    async with factory.begin() as session:
+        await session.execute(
+            commitment_sql,
+            {
+                "id": "before",
+                "t": TENANT,
+                "c": CONVERSATION,
+                "i": IDENTITY,
+                "src": f"{CONVERSATION}:1",
+                "at": NOW,
+            },
+        )
+    request_id = await requests.open(tenant_id=TENANT, request=request, requested_by=IDENTITY)
+    async with requests.guard(request_id, TENANT) as acquired:
+        assert acquired
+        assert await requests.begin(request_id=request_id, tenant_id=TENANT) is not None
+        before_interrupt = await store.delete_facts(
+            tenant_id=TENANT,
+            subject_identity_id=IDENTITY,
+            predicates=request.predicates,
+            request_id=request_id,
+        )
+        assert before_interrupt.fact_ids
+
+    fresh_source = f"{CONVERSATION}:new"
+    async with factory.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO messages (message_id, conversation_id, sender_channel_user_id, "
+                "content, occurred_at) VALUES (:src, :c, 'wxid_x', '{}', :at)"
+            ),
+            {"src": fresh_source, "c": CONVERSATION, "at": NOW},
+        )
+        # Even a newly inserted candidate with an older event timestamp must survive.
+        await session.execute(
+            text(
+                "INSERT INTO memory_candidates (candidate_id, tenant_id, subject_identity_id, "
+                "predicate, value, source_kind, trust_level, occurred_at, validation_status, "
+                "source_message_id) VALUES "
+                "('late_candidate', :t, :i, 'city', '苏州', 'message', 2, :at, 'accepted', :src)"
+            ),
+            {"t": TENANT, "i": IDENTITY, "at": NOW - timedelta(days=1), "src": fresh_source},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO fact_records (fact_id, tenant_id, subject_identity_id, predicate, "
+                "value, status, valid_from, source_candidate_id, sensitivity, confidence) VALUES "
+                "('late_fact', :t, :i, 'city', '苏州', 'active', :at, "
+                "'late_candidate', 'internal', 1.0)"
+            ),
+            {"t": TENANT, "i": IDENTITY, "at": NOW},
+        )
+        await session.execute(
+            commitment_sql,
+            {
+                "id": "after",
+                "t": TENANT,
+                "c": CONVERSATION,
+                "i": IDENTITY,
+                "src": fresh_source,
+                "at": NOW,
+            },
+        )
+
+    executor = ForgetExecutor(
+        store=store,
+        vectors=None,
+        requests=requests,
+        audit=SqlAuditTrail(factory),
+        clock=FixedClock(),
+        request_guard=requests.guard,
+    )
+    outcome = await executor.resume(request_id=request_id, tenant_id=TENANT)
+    assert outcome is not None and outcome.status == "completed"
+    assert outcome.deleted_facts == len(before_interrupt.fact_ids)
+    assert outcome.deleted_candidates == outcome.deleted_commitments == 1
+    assert await _count(factory, "SELECT count(*) FROM fact_records WHERE fact_id='late_fact'") == 1
+    assert (
+        await _count(
+            factory, "SELECT count(*) FROM memory_candidates WHERE candidate_id='late_candidate'"
+        )
+        == 1
+    )
+    assert (
+        await _count(factory, "SELECT count(*) FROM commitment_records WHERE commitment_id='after'")
+        == 1
+    )
+    assert (
+        await _count(
+            factory,
+            "SELECT count(*) FROM episode_source_blocks WHERE message_id=:src",
+            src=fresh_source,
+        )
+        == 0
+    )
+    async with factory() as session:
+        manifest = await session.scalar(
+            text("SELECT fact_cleanup_plan FROM forget_requests WHERE request_id=:id"),
+            {"id": request_id},
+        )
+    assert manifest == {
+        "fact_ids": list(before_interrupt.fact_ids),
+        "source_message_ids": list(before_interrupt.source_message_ids),
+    }
+
+
+async def test_forget_request_guard_excludes_a_concurrent_executor(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    requests = SqlForgetRequestLog(factory, recover_interrupted=True)
+    request_id = await requests.open(
+        tenant_id=TENANT,
+        request=ForgetRequest(subject_identity_id=IDENTITY),
+        requested_by=IDENTITY,
+    )
+    async with requests.guard(request_id, TENANT) as first:
+        assert first
+        async with requests.guard(request_id, TENANT) as second:
+            assert not second
+    async with requests.guard(request_id, TENANT) as recovered:
+        assert recovered
 
 
 async def test_forget_removes_facts_candidates_and_vectors(factory) -> None:  # type: ignore[no-untyped-def]

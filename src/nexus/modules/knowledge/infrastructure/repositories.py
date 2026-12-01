@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, cast
 
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.knowledge.application.ports import (
     ForgetRun,
+    ForgetTargetPlan,
     ForgotFacts,
     MemoryCandidateWrite,
     ObservationCommitStatus,
@@ -729,7 +731,12 @@ class SqlForgetStore:
         self._source_fence = source_fence
 
     async def delete_facts(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        request_id: int | None = None,
     ) -> ForgotFacts:
         if self._source_fence is None:
             raise RuntimeError("Transactional forget source fence is not configured")
@@ -752,41 +759,74 @@ class SqlForgetStore:
             await _lock_subject(
                 session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
             )
+            request = None
+            target_plan = None
+            if request_id is not None:
+                request = await session.scalar(
+                    select(ForgetRequestRow)
+                    .where(
+                        ForgetRequestRow.request_id == request_id,
+                        ForgetRequestRow.tenant_id == tenant_id,
+                        ForgetRequestRow.subject_identity_id == subject_identity_id,
+                        ForgetRequestRow.status == "executing",
+                    )
+                    .with_for_update()
+                )
+                if request is None:
+                    raise InvalidValueError("Forget request is not executing for this subject")
+                plan = request.fact_cleanup_plan
+                if plan is not None:
+                    return ForgotFacts(
+                        fact_ids=tuple(plan["fact_ids"]),
+                        source_message_ids=tuple(plan["source_message_ids"]),
+                        recovered=True,
+                    )
+                target_plan = request.target_cleanup_plan
+                if target_plan is None:
+                    raise InvalidValueError("Forget request has no saved target plan")
+                conditions.append(FactRecordRow.fact_id.in_(target_plan["fact_ids"]))
             rows = (
                 await session.execute(
                     select(FactRecordRow.fact_id, FactRecordRow.value).where(*conditions)
                 )
             ).all()
-            source_rows = (
-                await session.scalars(
-                    select(MemoryCandidateRow.source_message_id)
-                    .where(*candidate_conditions)
-                    .distinct()
-                )
-            ).all()
+            if target_plan is None:
+                source_rows = (
+                    await session.scalars(
+                        select(MemoryCandidateRow.source_message_id)
+                        .where(*candidate_conditions)
+                        .distinct()
+                    )
+                ).all()
+                sources = sorted({source for source in source_rows if source is not None})
+            else:
+                sources = target_plan["source_message_ids"]
             await self._insert_forgotten_source_blocks(
                 session,
                 tenant_id=tenant_id,
                 subject_identity_id=subject_identity_id,
-                source_message_ids=[source for source in source_rows if source is not None],
+                source_message_ids=sources,
             )
             if rows:
                 await session.execute(delete(FactRecordRow).where(*conditions))
-            sources = (
-                await session.scalars(
-                    select(MemorySourceInvalidationRow.source_message_id)
-                    .where(
-                        MemorySourceInvalidationRow.tenant_id == tenant_id,
-                        MemorySourceInvalidationRow.subject_identity_id == subject_identity_id,
-                        MemorySourceInvalidationRow.reason_code == "forgotten",
+            if target_plan is None:
+                sources = list(
+                    await session.scalars(
+                        select(MemorySourceInvalidationRow.source_message_id)
+                        .where(
+                            MemorySourceInvalidationRow.tenant_id == tenant_id,
+                            MemorySourceInvalidationRow.subject_identity_id == subject_identity_id,
+                            MemorySourceInvalidationRow.reason_code == "forgotten",
+                        )
+                        .order_by(MemorySourceInvalidationRow.source_message_id)
                     )
-                    .order_by(MemorySourceInvalidationRow.source_message_id)
                 )
-            ).all()
-            candidate_sources = {source for source in source_rows if source is not None}
-            if not candidate_sources.issubset(sources):
-                raise ValueError("Forgotten memory source belongs to a different subject")
             await self._source_fence(session, tenant_id, sources)
+            if request is not None:
+                request.fact_cleanup_plan = {
+                    "fact_ids": [row[0] for row in rows],
+                    "source_message_ids": list(sources),
+                }
             await session.commit()
         return ForgotFacts(
             fact_ids=tuple(row[0] for row in rows),
@@ -795,8 +835,15 @@ class SqlForgetStore:
         )
 
     async def delete_candidates(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        candidate_ids: Sequence[str] | None = None,
     ) -> int:
+        if candidate_ids is not None and not candidate_ids:
+            return 0
         if self._source_fence is None:
             raise RuntimeError("Transactional forget source fence is not configured")
         conditions = [
@@ -805,6 +852,8 @@ class SqlForgetStore:
         ]
         if predicates:
             conditions.append(MemoryCandidateRow.predicate.in_(list(predicates)))
+        if candidate_ids is not None:
+            conditions.append(MemoryCandidateRow.candidate_id.in_(candidate_ids))
         async with self._session_factory() as session:
             await _lock_subject(
                 session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
@@ -886,7 +935,12 @@ class SqlForgetStore:
                 raise ValueError("Forgotten memory source belongs to a different subject")
 
     async def delete_commitments(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        commitment_ids: Sequence[str] | None = None,
     ) -> int:
         if predicates and "commitment" not in predicates:
             return 0
@@ -894,6 +948,10 @@ class SqlForgetStore:
             CommitmentRow.tenant_id == tenant_id,
             CommitmentRow.created_by_identity_id == subject_identity_id,
         )
+        if commitment_ids is not None:
+            if not commitment_ids:
+                return 0
+            stmt = stmt.where(CommitmentRow.commitment_id.in_(commitment_ids))
         async with self._session_factory() as session:
             result = cast(CursorResult[Any], await session.execute(stmt))
             await session.commit()
@@ -903,8 +961,27 @@ class SqlForgetStore:
 class SqlForgetRequestLog:
     """``forget_requests`` 的三步写入。行本身永不删除。"""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        recover_interrupted: bool = False,
+    ) -> None:
         self._session_factory = session_factory
+        self._recover_interrupted = recover_interrupted
+
+    @asynccontextmanager
+    async def guard(self, request_id: int, tenant_id: str) -> AsyncIterator[bool]:
+        key = f"{len(tenant_id)}:{tenant_id}{request_id}"
+        async with self._session_factory.begin() as session:
+            acquired = await session.scalar(
+                select(
+                    func.pg_try_advisory_xact_lock(
+                        func.hashtext("nexus.forget_request"), func.hashtext(key)
+                    )
+                )
+            )
+            yield bool(acquired)
 
     async def open(
         self,
@@ -939,28 +1016,47 @@ class SqlForgetRequestLog:
 
     async def begin(self, *, request_id: int, tenant_id: str) -> ForgetRun | None:
         async with self._session_factory() as session:
-            row = (
-                await session.execute(
-                    select(ForgetRequestRow)
-                    .where(
-                        ForgetRequestRow.request_id == request_id,
-                        ForgetRequestRow.tenant_id == tenant_id,
-                    )
-                    .with_for_update()
+            scope = (
+                ForgetRequestRow.request_id == request_id,
+                ForgetRequestRow.tenant_id == tenant_id,
+            )
+            if self._recover_interrupted:
+                subject = await session.scalar(
+                    select(ForgetRequestRow.subject_identity_id).where(*scope)
                 )
+                if subject is None:
+                    return None
+                await _lock_subject(session, tenant_id=tenant_id, subject_identity_id=subject)
+            row = (
+                await session.execute(select(ForgetRequestRow).where(*scope).with_for_update())
             ).scalar_one_or_none()
-            if row is None or row.status not in {"pending", "partial"}:
+            allowed = {"pending", "partial"}
+            if self._recover_interrupted:
+                allowed.add("executing")
+            if row is None or row.status not in allowed:
                 return None
+            targets = _targets_from(row.targets or ())
+            if self._recover_interrupted and row.status == "pending":
+                row.target_cleanup_plan = await _snapshot_forget_targets(session, row, targets)
+            plan = row.target_cleanup_plan
             result = ForgetRun(
                 request=ForgetRequest(
                     subject_identity_id=row.subject_identity_id,
                     reason=row.reason,
                     predicates=tuple(row.predicates or ()),
-                    targets=_targets_from(row.targets or ()),
+                    targets=targets,
                     requested_by=row.requested_by,
                 ),
                 previous_status=row.status,
                 completed_targets=tuple(row.completed_targets or ()),
+                target_plan=(
+                    ForgetTargetPlan(
+                        candidate_ids=tuple(plan["candidate_ids"]),
+                        commitment_ids=tuple(plan["commitment_ids"]),
+                    )
+                    if plan is not None
+                    else None
+                ),
             )
             row.status = "executing"
             row.completed_at = None
@@ -1050,6 +1146,49 @@ class SqlForgetRequestLog:
             if result is None:
                 raise InvalidValueError("Forget request is not executing")
             await session.commit()
+
+
+async def _snapshot_forget_targets(
+    session: AsyncSession, row: ForgetRequestRow, targets: frozenset[ForgetTarget]
+) -> dict[str, list[str]]:
+    plan: dict[str, list[str]] = {
+        "fact_ids": [],
+        "candidate_ids": [],
+        "commitment_ids": [],
+        "source_message_ids": [],
+    }
+    predicates = row.predicates or ()
+    deletes_facts = bool(targets & {ForgetTarget.STRUCTURED_FACT, ForgetTarget.FACT_HISTORY})
+    if deletes_facts:
+        facts = select(FactRecordRow.fact_id).where(
+            FactRecordRow.tenant_id == row.tenant_id,
+            FactRecordRow.subject_identity_id == row.subject_identity_id,
+        )
+        if predicates:
+            facts = facts.where(FactRecordRow.predicate.in_(predicates))
+        plan["fact_ids"] = list(await session.scalars(facts))
+    if deletes_facts or ForgetTarget.PENDING_CANDIDATE in targets:
+        candidates = select(
+            MemoryCandidateRow.candidate_id, MemoryCandidateRow.source_message_id
+        ).where(
+            MemoryCandidateRow.tenant_id == row.tenant_id,
+            MemoryCandidateRow.subject_identity_id == row.subject_identity_id,
+        )
+        if predicates:
+            candidates = candidates.where(MemoryCandidateRow.predicate.in_(predicates))
+        rows = (await session.execute(candidates)).all()
+        plan["candidate_ids"] = [candidate for candidate, _ in rows]
+        plan["source_message_ids"] = sorted({source for _, source in rows if source is not None})
+    if ForgetTarget.COMMITMENT in targets and (not predicates or "commitment" in predicates):
+        plan["commitment_ids"] = list(
+            await session.scalars(
+                select(CommitmentRow.commitment_id).where(
+                    CommitmentRow.tenant_id == row.tenant_id,
+                    CommitmentRow.created_by_identity_id == row.subject_identity_id,
+                )
+            )
+        )
+    return plan
 
 
 def _targets_from(values: Sequence[str]) -> frozenset[ForgetTarget]:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -104,8 +105,12 @@ class FakeKnowledge:
 class FakeMemory:
     def __init__(self, views: Sequence[FactView] = ()) -> None:
         self.views = tuple(views)
+        self.queried: list[str] = []
 
-    async def facts_for(self, *, include_sensitive: bool, **_kwargs: Any) -> tuple[FactView, ...]:
+    async def facts_for(
+        self, *, include_sensitive: bool, channel_user_id: str, **_kwargs: Any
+    ) -> tuple[FactView, ...]:
+        self.queried.append(channel_user_id)
         if include_sensitive:
             return self.views
         return tuple(view for view in self.views if view.predicate not in {"city", "plan"})
@@ -186,6 +191,27 @@ class TestRecentAcquaintances:
         assert "first_impression" not in person
         assert person["where"] == "工作群"
 
+    async def test_group_only_lists_current_conversation_encounters(self) -> None:
+        local = encounter("本群成员")
+        external = replace(
+            encounter("外群成员"),
+            subject_channel_user_id="wxid_other",
+            conversation_id="conv-2",
+            conversation_name="另一个群",
+        )
+        private = replace(
+            encounter("私聊联系人", kind="direct"),
+            subject_channel_user_id="wxid_private",
+            conversation_id="conv-3",
+        )
+        result = payload(
+            await runner(encounters=FakeEncounters((external, local, private))).run(
+                "recent_acquaintances", ctx(direct=False), "{}"
+            )
+        )
+        assert result["count"] == 1
+        assert [person["name"] for person in result["people"]] == ["本群成员"]
+
     async def test_direct_can_get_a_first_impression(self) -> None:
         result = payload(
             await runner().run("recent_acquaintances", ctx(direct=True), '{"days": 7}')
@@ -204,6 +230,23 @@ class TestRecentAcquaintances:
 
 
 class TestWhoIs:
+    async def test_ambiguous_name_does_not_read_or_return_candidate_details(self) -> None:
+        first = encounter("小舟")
+        second = replace(
+            encounter("小舟（另一个人）"),
+            subject_channel_user_id="wxid_other",
+            conversation_id="conv-2",
+            conversation_name="另一个群",
+        )
+        memory = FakeMemory((FactView("city", "", "深圳", "城市"),))
+        result = payload(
+            await runner(
+                encounters=FakeEncounters((first, second)), aliases=FakeAliases(), memory=memory
+            ).run("who_is", ctx(direct=True), '{"alias": "小舟"}')
+        )
+        assert result == {"found": True, "alias": "小舟", "ambiguous": True}
+        assert memory.queried == []
+
     async def test_resolves_alias_and_lists_other_names(self) -> None:
         result = payload(await runner().run("who_is", ctx(direct=False), '{"alias": "孬蛋"}'))
         assert result["found"] is True
@@ -222,12 +265,12 @@ class TestWhoIs:
         )
         assert "known_facts" not in result
 
-    async def test_direct_call_can_see_those_facts(self) -> None:
+    async def test_direct_call_does_not_return_third_party_sensitive_facts(self) -> None:
         memory = FakeMemory((FactView("city", "", "深圳", "城市"),))
         result = payload(
             await runner(memory=memory).run("who_is", ctx(direct=True), '{"alias": "孬蛋"}')
         )
-        assert result["known_facts"][0]["value"] == "深圳"
+        assert "known_facts" not in result
 
 
 def quote_entry(*, body: str, lock: LockState = LockState.OPEN) -> KnowledgeEntry:

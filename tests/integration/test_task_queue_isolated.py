@@ -118,6 +118,8 @@ async def task_factory(
             "social_deliveries",
             "social_delivery_sources",
             "person_encounters",
+            "person_summaries",
+            "person_aliases",
         )
     ]
     try:
@@ -1875,17 +1877,71 @@ async def test_encounter_query_excludes_agent_and_orders_by_first_seen(
     assert [item.subject_channel_user_id for item in found] == ["u3", "u2"], "新的在前"
     assert all(item.conversation_name for item in found)
 
+    scoped = await repo.recent(
+        tenant_id="t1",
+        channel_instance_id="wx-1",
+        since=NOW - timedelta(days=7),
+        limit=1,
+        exclude_user_ids=("agent",),
+        conversation_id="group-1",
+    )
+    assert [item.subject_channel_user_id for item in scoped] == ["u2"]
 
-async def test_forgetting_a_person_also_drops_his_encounter(task_factory: Factory) -> None:
-    """只删事实/情节的话，「最近认识谁」还是会把这个人报出来。"""
+
+async def test_alias_scope_requires_a_source_in_the_current_conversation(
+    task_factory: Factory,
+) -> None:
+    from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepository
+
+    repo = SqlPersonAliasRepository(task_factory)
+    await _conversation(task_factory, "group-1", display_name="A 群")
+    await _conversation(task_factory, "group-2", display_name="B 群")
+    for group, user, inputs in (
+        ("group-1", "u1", ("小舟", "本群称呼")),
+        ("group-2", "u2", ("小舟",)),
+        ("group-2", "u1", ("外群称呼",)),
+    ):
+        message_id = f"{group}:{user}"
+        async with task_factory.begin() as session:
+            await session.execute(
+                text(
+                    "INSERT INTO messages (message_id, conversation_id, channel_sequence, "
+                    "sender_channel_user_id, content, occurred_at) "
+                    "VALUES (:m, :c, :seq, :u, '{}', :at)"
+                ),
+                {"m": message_id, "c": group, "seq": int(user[-1]), "u": user, "at": NOW},
+            )
+        await repo.bind(
+            tenant_id="t1",
+            channel_instance_id="wx-1",
+            aliases=inputs,
+            channel_user_id=user,
+            source_message_id=message_id,
+            at=NOW,
+        )
+    assert await repo.resolve(
+        tenant_id="t1", channel_instance_id="wx-1", alias="小舟", conversation_id="group-1"
+    ) == ("u1",)
+    aliases = await repo.aliases_of(
+        tenant_id="t1", channel_instance_id="wx-1", channel_user_id="u1", conversation_id="group-1"
+    )
+    assert {item.alias for item in aliases} == {"小舟", "本群称呼"}
+
+
+@pytest.mark.parametrize("predicates", [("food_preference",), ()])
+async def test_encounter_forget_respects_scope_and_clears_projection(
+    task_factory: Factory, predicates: tuple[str, ...]
+) -> None:
     from nexus.modules.conversation.domain.encounter import IntroKind
     from nexus.modules.conversation.infrastructure.encounters import (
         SqlPersonEncounterForgetter,
         SqlPersonEncounterRepository,
+        SqlPersonSummaryRepository,
     )
 
     await _conversation(task_factory, "group-1", display_name="A 群")
     repo = SqlPersonEncounterRepository(task_factory)
+    projection = SqlPersonSummaryRepository(task_factory)
     await repo.touch(
         tenant_id="t1",
         channel_instance_id="wx-1",
@@ -1900,12 +1956,28 @@ async def test_forgetting_a_person_also_drops_his_encounter(task_factory: Factor
     async def lookup(tenant_id: str, identity_id: str) -> tuple[str, str, str] | None:
         return ("test", "wx-1", "u2") if identity_id == "identity-u2" else None
 
-    forgetter = SqlPersonEncounterForgetter(task_factory, lookup)
-    assert (
-        await forgetter.forget(tenant_id="t1", subject_identity_id="identity-u2", predicates=())
-        == 1
+    await projection.refresh(
+        tenant_id="t1", channel_instance_id="wx-1", subject_channel_user_id="u2", at=NOW
+    )
+    assert await projection.lookup(
+        tenant_id="t1", channel_instance_id="wx-1", subject_channel_user_ids=("u2",)
     )
 
-    assert not await repo.recent(
-        tenant_id="t1", channel_instance_id="wx-1", since=NOW - timedelta(days=1), limit=10
+    forgetter = SqlPersonEncounterForgetter(task_factory, lookup)
+    deleted = await forgetter.forget(
+        tenant_id="t1", subject_identity_id="identity-u2", predicates=predicates
     )
+    assert deleted == (0 if predicates else 1)
+    for reader in (repo, projection):
+        remaining = await reader.lookup(
+            tenant_id="t1", channel_instance_id="wx-1", subject_channel_user_ids=("u2",)
+        )
+        assert bool(remaining) == bool(predicates)
+
+    await projection.refresh(
+        tenant_id="t1", channel_instance_id="wx-1", subject_channel_user_id="u2", at=NOW
+    )
+    rebuilt = await projection.lookup(
+        tenant_id="t1", channel_instance_id="wx-1", subject_channel_user_ids=("u2",)
+    )
+    assert bool(rebuilt) == bool(predicates)

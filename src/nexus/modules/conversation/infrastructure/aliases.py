@@ -18,7 +18,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.domain.alias import AliasBinding, normalize_alias
-from nexus.modules.conversation.infrastructure.models import PersonAliasRow
+from nexus.modules.conversation.infrastructure.models import MessageRow, PersonAliasRow
 
 
 class SqlPersonAliasRepository:
@@ -90,7 +90,12 @@ class SqlPersonAliasRepository:
         return len([row for row in rows if row["alias"] not in existing])
 
     async def resolve(
-        self, *, tenant_id: str, channel_instance_id: str, alias: str
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        alias: str,
+        conversation_id: str | None = None,
     ) -> tuple[str, ...]:
         """给一个称呼，返回它可能指向的渠道用户（ACTIVE）。
 
@@ -100,38 +105,47 @@ class SqlPersonAliasRepository:
         needle = normalize_alias(alias)
         if not needle:
             return ()
+        stmt = (
+            select(PersonAliasRow.channel_user_id)
+            .where(
+                PersonAliasRow.tenant_id == tenant_id,
+                PersonAliasRow.channel_instance_id == channel_instance_id,
+                PersonAliasRow.alias == needle,
+                PersonAliasRow.valid_to.is_(None),
+            )
+            .order_by(PersonAliasRow.valid_from.desc())
+        )
+        if conversation_id is not None:
+            stmt = stmt.join(MessageRow, MessageRow.message_id == PersonAliasRow.source_message_id)
+            stmt = stmt.where(MessageRow.conversation_id == conversation_id)
         async with self._session_factory() as session:
-            rows = (
-                await session.execute(
-                    select(PersonAliasRow.channel_user_id)
-                    .where(
-                        PersonAliasRow.tenant_id == tenant_id,
-                        PersonAliasRow.channel_instance_id == channel_instance_id,
-                        PersonAliasRow.alias == needle,
-                        PersonAliasRow.valid_to.is_(None),
-                    )
-                    .order_by(PersonAliasRow.valid_from.desc())
-                )
-            ).all()
+            rows = (await session.execute(stmt)).all()
         return tuple(dict.fromkeys(row[0] for row in rows))
 
     async def aliases_of(
-        self, *, tenant_id: str, channel_instance_id: str, channel_user_id: str
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str | None = None,
     ) -> tuple[AliasBinding, ...]:
         """给一个人，列出他所有现用称呼。"""
+        stmt = (
+            select(PersonAliasRow.alias, PersonAliasRow.channel_user_id)
+            .where(
+                PersonAliasRow.tenant_id == tenant_id,
+                PersonAliasRow.channel_instance_id == channel_instance_id,
+                PersonAliasRow.channel_user_id == channel_user_id,
+                PersonAliasRow.valid_to.is_(None),
+            )
+            .order_by(PersonAliasRow.valid_from)
+        )
+        if conversation_id is not None:
+            stmt = stmt.join(MessageRow, MessageRow.message_id == PersonAliasRow.source_message_id)
+            stmt = stmt.where(MessageRow.conversation_id == conversation_id)
         async with self._session_factory() as session:
-            rows = (
-                await session.execute(
-                    select(PersonAliasRow.alias, PersonAliasRow.channel_user_id)
-                    .where(
-                        PersonAliasRow.tenant_id == tenant_id,
-                        PersonAliasRow.channel_instance_id == channel_instance_id,
-                        PersonAliasRow.channel_user_id == channel_user_id,
-                        PersonAliasRow.valid_to.is_(None),
-                    )
-                    .order_by(PersonAliasRow.valid_from)
-                )
-            ).all()
+            rows = (await session.execute(stmt)).all()
         return tuple(AliasBinding(alias=row[0], channel_user_id=row[1]) for row in rows)
 
     async def retire(

@@ -113,6 +113,7 @@ class SqlMemoryToolRunner:
         agent_id: str = "",
         directory: PersonDirectory | None = None,
         stickers: Any = None,
+        cross_session_memory_enabled: bool = True,
     ) -> None:
         self._encounters = encounters
         self._aliases = aliases
@@ -123,6 +124,7 @@ class SqlMemoryToolRunner:
         #: 表情架（V2.0）。``None`` = 不提供 sticker_history 工具。
         self._stickers = stickers
         self._agent_id = agent_id
+        self._cross_session_memory_enabled = cross_session_memory_enabled
         # 「这个人是谁」的唯一入口。没注入时按同一实现就地拼一个——
         # 只有一份解析逻辑，两种供给方式（生产注入 / 测试用零件）。
         self._directory = directory or LocalPersonDirectory(
@@ -153,15 +155,22 @@ class SqlMemoryToolRunner:
     async def _recent_acquaintances(self, ctx: ToolContext, args: dict[str, Any]) -> str:
         days = args.get("days")
         window = days if isinstance(days, int) and 1 <= days <= 365 else 30
+        conversation_id = (
+            None if ctx.direct and self._cross_session_memory_enabled else ctx.conversation_id
+        )
         found = await self._encounters.recent(
             tenant_id=ctx.tenant_id,
             channel_instance_id=ctx.channel_instance_id,
             since=ctx.now - timedelta(days=window),
             limit=10,
+            exclude_user_ids=(self._agent_id,),
+            conversation_id=conversation_id,
         )
         people: list[dict[str, Any]] = []
         for item in found:
-            if item.subject_channel_user_id == self._agent_id:
+            if item.subject_channel_user_id == self._agent_id or (
+                conversation_id is not None and item.conversation_id != conversation_id
+            ):
                 continue
             entry: dict[str, Any] = {
                 "name": item.subject_display_name or item.subject_channel_user_id,
@@ -188,21 +197,25 @@ class SqlMemoryToolRunner:
         # 自己渲染（模型要的是 predicate/value，不是一段散文）。
         person = await self._directory.by_alias(
             tenant_id=ctx.tenant_id,
-            channel_type="",
+            channel_type=ctx.channel_type,
             channel_instance_id=ctx.channel_instance_id,
             alias=alias,
             at=ctx.now,
             include_sensitive=False,
+            conversation_id=(
+                None if ctx.direct and self._cross_session_memory_enabled else ctx.conversation_id
+            ),
         )
         if person is None:
             return _wrap({"found": False, "alias": alias})
+        if person.ambiguous:
+            return _wrap({"found": True, "alias": alias, "ambiguous": True})
         payload: dict[str, Any] = {
             "found": True,
             "alias": alias,
             "name": person.name,
             "also_called": [item for item in person.aliases if item != alias][:5],
-            # 别名能解析出多个人时，模型应当追问，而不是随便挑一个。
-            "ambiguous": person.ambiguous,
+            "ambiguous": False,
         }
         if person.first_seen_at is not None:
             payload["first_seen"] = person.first_seen_at.date().isoformat()
@@ -356,11 +369,11 @@ class SqlMemoryToolRunner:
             return []
         views: Sequence[FactView] = await self._memory.facts_for(
             tenant_id=ctx.tenant_id,
-            channel_type="",
+            channel_type=ctx.channel_type,
             channel_instance_id=ctx.channel_instance_id,
             channel_user_id=channel_user_id,
             seen_at=ctx.now,
-            include_sensitive=ctx.direct,
+            include_sensitive=ctx.direct and channel_user_id == ctx.asker_channel_user_id,
         )
         return [
             {

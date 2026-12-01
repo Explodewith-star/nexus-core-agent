@@ -43,13 +43,23 @@ class FakeAliases:
         return len(aliases)
 
     async def resolve(
-        self, *, tenant_id: str, channel_instance_id: str, alias: str
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        alias: str,
+        conversation_id: str | None = None,
     ) -> tuple[str, ...]:
         found = self.known.get(alias)
         return (found,) if found else ()
 
     async def aliases_of(
-        self, *, tenant_id: str, channel_instance_id: str, channel_user_id: str
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str | None = None,
     ) -> Sequence[AliasBinding]:
         return tuple(
             AliasBinding(alias=alias, channel_user_id=user_id)

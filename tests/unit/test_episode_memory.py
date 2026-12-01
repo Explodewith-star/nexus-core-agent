@@ -75,6 +75,7 @@ class Store:
         subjects: Sequence[str],
         query: str,
         limit: int,
+        current_conversation_only: bool = False,
     ) -> Sequence[tuple[Episode, float]]:
         self.scopes.append(tuple(subjects))
         return tuple((item, 0.0) for item in self.items)
@@ -147,13 +148,16 @@ class Classifier:
         )
 
 
-def memory(store: Store, classifier: Classifier) -> EpisodeMemory:
+def memory(
+    store: Store, classifier: Classifier, *, cross_session_memory_enabled: bool = True
+) -> EpisodeMemory:
     return EpisodeMemory(
         store=store,
         identity=Identity(),
         llm=classifier,
         model="deepseek-flash",
         agent_channel_user_id="agent",
+        cross_session_memory_enabled=cross_session_memory_enabled,
     )
 
 
@@ -195,6 +199,19 @@ async def test_short_answer_with_question_is_recalled_across_sessions() -> None:
     assert "晚上吃什么" in result.evidence[0].text
     assert result.evidence[0].ref.startswith("episode:")
     assert store.usage_calls == 1
+
+
+async def test_cross_session_switch_preserves_local_episode_recall() -> None:
+    store = Store()
+    service = memory(store, Classifier(), cross_session_memory_enabled=False)
+    await service.observe(message("火锅"), history=[QUESTION], now=NOW)
+    followup = message("我晚上吃的什么？", local_id="g1")
+
+    local = await service.recall(followup, now=NOW)
+    external = await service.recall(replace(followup, conversation_id="group"), now=NOW)
+
+    assert "火锅" in local.text
+    assert not external.evidence
 
 
 async def test_unknown_short_answer_is_rejected() -> None:

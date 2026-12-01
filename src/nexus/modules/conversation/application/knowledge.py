@@ -3,8 +3,7 @@
 这一层只做三件脏活，判定逻辑都在 ``domain/knowledge.py`` 里（可重放）：
 
 1. **跨消息接力**：「我教你一段话」和正文是两条消息，中间隔着几秒。
-   这里用一个带 TTL 的进程内提示记住"刚才有人在教她"，下一条长消息就当作正文。
-   刻意不落库：这个状态的有效期只有几十秒，丢了等价于今天的行为，不会更糟。
+   生产环境按发起人保存带有效期的意图，正文与指令可独立追溯。
 2. **敏感度**：隐私黑名单在 knowledge 模块（``knowledge.api``），这里只把结果传进去，
    让"先判什么"的顺序固定在领域层，不随调用点漂移。
 3. **可见性过滤**：谁问的、在哪个会话问的、是不是教她的人——三件事凑齐才能决定
@@ -14,13 +13,19 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Protocol
 
 import structlog
 
-from nexus.modules.conversation.application.ports import AgentKnowledgeStore, FactRecorder
+from nexus.modules.conversation.application.ports import (
+    AgentKnowledgeStore,
+    FactRecorder,
+    PendingMessage,
+    PendingTeachingStore,
+)
 from nexus.modules.conversation.domain.knowledge import (
     Consent,
     KnowledgeEntry,
@@ -113,6 +118,12 @@ class KnowledgeConfig:
     render_limit: int = 3
 
 
+class TeachingFactSource(Protocol):
+    async def fact_sources(
+        self, item: PendingMessage, *, agent_id: str
+    ) -> Sequence[tuple[KnowledgeEntry, str]]: ...
+
+
 class KnowledgeService:
     def __init__(
         self,
@@ -122,6 +133,8 @@ class KnowledgeService:
         forbidden: Callable[[str], bool],
         config: KnowledgeConfig | None = None,
         facts: FactRecorder | None = None,
+        pending_store: PendingTeachingStore | None = None,
+        fact_source: TeachingFactSource | None = None,
     ) -> None:
         self._store = store
         self._agent_id = agent_id
@@ -129,7 +142,9 @@ class KnowledgeService:
         #: 非 ``None`` 时，"记住我永劫不式的段位 + 我是龙王大人"这类教学会**同时**落成事实（F4）。
         self._facts = facts
         self._config = config or KnowledgeConfig()
-        self._pending: dict[str, tuple[KnowledgeKind, datetime]] = {}
+        self._pending_store = pending_store
+        self._fact_source = fact_source
+        self._pending: dict[tuple[str, str, str, str], tuple[KnowledgeKind, datetime]] = {}
 
     async def learn(
         self,
@@ -142,6 +157,8 @@ class KnowledgeService:
         text: str,
         now: datetime,
         quoted: str = "",
+        quoted_message_id: str | None = None,
+        instruction_message_id: str | None = None,
     ) -> KnowledgeEntry | None:
         """识别并记下"她在教她"。返回落库的那条，没有教学意图时返回 ``None``。
 
@@ -153,19 +170,48 @@ class KnowledgeService:
         """
         if not self._config.enabled:
             return None
+        pending_key = (tenant_id, channel_instance_id, conversation_id, sender_channel_user_id)
+        pending_message_id = None
+        source_message_id = message_id
         intent = detect_teaching(text)
-        if intent is not None and intent.pending and quoted.strip():
+        if intent is not None and intent.pending and (quoted.strip() or quoted_message_id):
+            resolved_quote = await self._resolve_quote(
+                pending_key, message_id, quoted, quoted_message_id
+            )
+            if resolved_quote is None:
+                return None
+            source_message_id, quote_body = resolved_quote
             # 「你给我记住吗」+ 被引用的那段话：教的就是那段话。
             # 但引用内容**可能自带指令尾行**（对方引用自己那条"诗 + 记住这段"再问
             # "背会了吗"），不剥掉她会连那句指令一起背出来。
-            body = body_before_instruction(quoted.strip()) or quoted.strip()
+            body = body_before_instruction(quote_body) or quote_body
             intent = TeachingIntent(kind=intent.kind, body=body, topic=topic_of(body, intent.kind))
         if intent is None:
-            intent = self._take_pending(conversation_id, text, now)
+            if self._pending_store is None:
+                intent = self._take_pending(pending_key, text, now)
+            elif _can_use_teaching_body(text):
+                waiting = await self._pending_store.pending(pending_key, at=now)
+                if waiting is not None:
+                    kind, pending_message_id = waiting
+                    body = text.strip()
+                    intent = TeachingIntent(kind=kind, body=body, topic=topic_of(body, kind))
             if intent is None:
                 return None
         if intent.pending:
-            self._pending[conversation_id] = (intent.kind, now)
+            if self._pending_store is not None:
+                await self._pending_store.begin(
+                    pending_key,
+                    kind=intent.kind,
+                    message_id=message_id,
+                    opened_at=now,
+                    expires_at=now + timedelta(seconds=self._config.pending_ttl_seconds),
+                )
+                return None
+            cutoff = now - timedelta(seconds=self._config.pending_ttl_seconds)
+            self._pending = {
+                key: value for key, value in self._pending.items() if value[1] >= cutoff
+            }
+            self._pending[pending_key] = (intent.kind, now)
             return None
         try:
             body = require_body(intent.body)
@@ -175,10 +221,14 @@ class KnowledgeService:
             body, intent.kind, forbidden=self._forbidden(body)
         )
         lock_state, consent = decide_lock(sensitivity, Consent.PENDING)
-        version = await self._next_version(
-            tenant_id=tenant_id,
-            channel_instance_id=channel_instance_id,
-            topic=intent.topic,
+        version = (
+            await self._next_version(
+                tenant_id=tenant_id,
+                channel_instance_id=channel_instance_id,
+                topic=intent.topic,
+            )
+            if self._pending_store is None
+            else 1
         )
         entry = KnowledgeEntry(
             tenant_id=tenant_id,
@@ -193,25 +243,52 @@ class KnowledgeService:
             lock_state=lock_state,
             consent=consent,
             taught_by=sender_channel_user_id,
-            source_message_id=message_id,
+            source_message_id=source_message_id,
             source_conversation_id=conversation_id,
+            instruction_message_id=instruction_message_id or pending_message_id or message_id,
             version=version,
             valid_from=now,
         )
         try:
-            await self._store.supersede_and_add(entry)
+            if self._pending_store is None:
+                await self._store.supersede_and_add(entry)
+            else:
+                captured = await self._pending_store.capture(
+                    entry, pending_message_id=pending_message_id
+                )
+                if captured is None:
+                    return None
+                entry = captured
         except Exception as exc:
-            _log.warning("knowledge.learn_failed", topic=entry.topic, error_type=type(exc).__name__)
+            _log.warning("knowledge.learn_failed", error_type=type(exc).__name__)
             return None
         _log.info(
             "knowledge.learned",
-            topic=entry.topic,
             kind=entry.kind.value,
             sensitivity=entry.sensitivity.value,
             lock=entry.lock_state.value,
             version=entry.version,
         )
         return entry
+
+    async def _resolve_quote(
+        self,
+        scope: tuple[str, str, str, str],
+        message_id: str,
+        quoted: str,
+        quoted_message_id: str | None,
+    ) -> tuple[str, str] | None:
+        text = quoted.strip()
+        if self._pending_store is not None:
+            return await self._pending_store.resolve_quote(
+                scope,
+                quoting_message_id=message_id,
+                quoted_message_id=quoted_message_id,
+                quoted_text=text,
+            )
+        if text and quoted_message_id and quoted_message_id != message_id:
+            return quoted_message_id, text
+        return None
 
     async def learn_batch(
         self,
@@ -223,6 +300,7 @@ class KnowledgeService:
         sender_channel_user_id: str,
         messages: Sequence[tuple[str, str, str]],
         now: datetime,
+        quoted_message_ids: Mapping[str, str] | None = None,
     ) -> KnowledgeEntry | None:
         """一轮里的多条消息一起看：**正文和指令常常是分开发的**。
 
@@ -240,8 +318,9 @@ class KnowledgeService:
         """
         if not self._config.enabled:
             return None
-        entries = [(mid, text, quoted) for mid, text, quoted in messages]
-        for message_id, text, quoted in entries:
+        pending_key = (tenant_id, channel_instance_id, conversation_id, sender_channel_user_id)
+        quote_ids = quoted_message_ids or {}
+        for message_id, text, quoted in messages:
             entry = await self.learn(
                 tenant_id=tenant_id,
                 channel_instance_id=channel_instance_id,
@@ -251,6 +330,7 @@ class KnowledgeService:
                 text=text,
                 now=now,
                 quoted=quoted,
+                quoted_message_id=quote_ids.get(message_id),
             )
             if entry is not None:
                 await self._record_fact(
@@ -260,20 +340,27 @@ class KnowledgeService:
                     channel_instance_id=channel_instance_id,
                     conversation_id=conversation_id,
                     sender_channel_user_id=sender_channel_user_id,
-                    message_id=message_id,
+                    message_id=entry.source_message_id,
                     now=now,
                 )
                 # G5：成功落库就清掉待配对标记。不清的话下一条提问会被
                 # 当成"要背的正文"存进去（实测 11 字的问句被存成了 fact）。
-                self._pending.pop(conversation_id, None)
+                self._pending.pop(pending_key, None)
                 return entry
         # 一条都没成：检查是不是"正文 + 指令"分开发的。
-        for index, (_message_id, text, _) in enumerate(entries):
-            if _instruction_only(text) is None:
+        for index, (instruction_id, text, quoted) in enumerate(messages):
+            if _instruction_only(text) is None or quoted or instruction_id in quote_ids:
                 continue
             for back in range(index - 1, -1, -1):
-                candidate_id, candidate, candidate_quoted = entries[back]
-                body = candidate.strip() or candidate_quoted.strip()
+                candidate_id, candidate, candidate_quoted = messages[back]
+                body = candidate.strip()
+                if not body and (candidate_quoted or candidate_id in quote_ids):
+                    source = await self._resolve_quote(
+                        pending_key, candidate_id, candidate_quoted, quote_ids.get(candidate_id)
+                    )
+                    if source is None:
+                        continue
+                    candidate_id, body = source
                 # 太短的不是正文（"嗯""好的"）；已经有自己指令的那条也不当正文。
                 if len(body) < 10 or detect_teaching(candidate) is not None:
                     continue
@@ -285,6 +372,7 @@ class KnowledgeService:
                     message_id=candidate_id,
                     text=f"{body}\n{text}",
                     now=now,
+                    instruction_message_id=instruction_id,
                 )
                 if paired is not None:
                     await self._record_fact(
@@ -299,9 +387,35 @@ class KnowledgeService:
                         instruction=text,
                     )
                 # 一样要清：对配路径没走 `learn()` 的成功分支。
-                self._pending.pop(conversation_id, None)
+                self._pending.pop(pending_key, None)
                 return paired
         return None
+
+    async def repair_derived_facts(
+        self, item: PendingMessage, *, raise_on_failure: bool = False
+    ) -> None:
+        if not self._config.enabled or self._facts is None or self._fact_source is None:
+            return
+        try:
+            for entry, instruction in await self._fact_source.fact_sources(
+                item, agent_id=self._agent_id
+            ):
+                await self._record_fact(
+                    entry,
+                    tenant_id=item.tenant_id,
+                    channel_type=item.channel_type,
+                    channel_instance_id=item.channel_instance_id,
+                    conversation_id=item.conversation_id,
+                    sender_channel_user_id=item.sender_channel_user_id,
+                    message_id=item.message_id,
+                    now=item.occurred_at,
+                    instruction=instruction,
+                    raise_on_failure=True,
+                )
+        except Exception as exc:
+            if raise_on_failure:
+                raise
+            _log.warning("knowledge.fact_repair_failed", error_type=type(exc).__name__)
 
     async def _record_fact(
         self,
@@ -315,6 +429,7 @@ class KnowledgeService:
         message_id: str,
         now: datetime,
         instruction: str = "",
+        raise_on_failure: bool = False,
     ) -> None:
         """教学内容能映射成事务事实时，一并写进画像（F4）。
 
@@ -339,8 +454,11 @@ class KnowledgeService:
                 value=intent.value,
                 at=now,
                 source_message_id=message_id,
+                raise_on_failure=raise_on_failure,
             )
         except Exception as exc:  # pragma: no cover - 增强项兜底
+            if raise_on_failure:
+                raise
             _log.warning("knowledge.fact_record_failed", error_type=type(exc).__name__)
 
     async def block(
@@ -450,24 +568,19 @@ class KnowledgeService:
     # ── 内部 ────────────────────────────────────────────────���────────────────
 
     def _take_pending(
-        self, conversation_id: str, text: str, now: datetime
+        self, key: tuple[str, str, str, str], text: str, now: datetime
     ) -> TeachingIntent | None:
-        pending = self._pending.get(conversation_id)
+        pending = self._pending.get(key)
         if pending is None:
             return None
         kind, recorded_at = pending
         if now - recorded_at > timedelta(seconds=self._config.pending_ttl_seconds):
-            self._pending.pop(conversation_id, None)
+            self._pending.pop(key, None)
             return None
-        body = (text or "").strip()
-        # 太短的不当正文（"嗯""好的"），否则会把一句应答存成"要背的东西"。
-        if len(body) < 10:
+        if not _can_use_teaching_body(text):
             return None
-        # G5：**提问不是要背的东西**。"你还记得那段吗？"被当成正文存进去之后，
-        # 她就会把自己的问题当知识背出来。
-        if _looks_like_question(body):
-            return None
-        self._pending.pop(conversation_id, None)
+        body = text.strip()
+        self._pending.pop(key, None)
         return TeachingIntent(kind=kind, body=body, topic=topic_of(body, kind))
 
     async def _next_version(self, *, tenant_id: str, channel_instance_id: str, topic: str) -> int:
@@ -484,6 +597,11 @@ class KnowledgeService:
             if entry.topic == topic:
                 return entry.version + 1
         return 1
+
+
+def _can_use_teaching_body(text: str) -> bool:
+    body = text.strip()
+    return len(body) >= 10 and not _looks_like_question(body)
 
 
 def asks_to_recite(text: str) -> bool:

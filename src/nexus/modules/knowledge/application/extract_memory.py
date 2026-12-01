@@ -245,6 +245,7 @@ class MemoryExtractor:
         value: str,
         at: datetime,
         source_message_id: str,
+        raise_on_failure: bool = False,
     ) -> bool:
         """把一条**已经判定好的**事务事实写进账本（F4）。
 
@@ -322,11 +323,15 @@ class MemoryExtractor:
                 ),
                 validated_at=at,
             )
+            if raise_on_failure and status is ObservationCommitStatus.LEDGER_CHANGED:
+                raise RuntimeError("Teaching fact ledger changed before commit")
             if status is not ObservationCommitStatus.COMMITTED:
                 LOGGER.warning("memory.taught_fact_not_committed", status=str(status))
                 return False
             return True
         except Exception as exc:  # pragma: no cover - 授知不得拖垮回复
+            if raise_on_failure:
+                raise
             LOGGER.warning("memory.taught_fact_failed", error_type=type(exc).__name__)
             return False
 

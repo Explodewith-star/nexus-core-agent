@@ -50,6 +50,7 @@ EXPECTED_TABLES = {
     "person_aliases",
     # conversation · 授知与分寸（D1/D2）
     "agent_knowledge",
+    "agent_teaching_pending",
     # conversation · 心智状态（M1-M6）
     "agent_moods",
     "agent_preferences",

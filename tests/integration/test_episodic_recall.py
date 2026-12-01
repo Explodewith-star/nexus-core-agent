@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from nexus.modules.conversation.application.auto_reply import render_recalled
 from nexus.modules.conversation.application.ports import HistoryMessage
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
+from nexus.modules.conversation.infrastructure.repositories import SqlMemoryLearningPolicyStore
 from nexus.shared.application.embedding import (
     EmbeddingCallError,
     EmbeddingRequest,
@@ -130,10 +131,15 @@ class RerankHitError(RuntimeError):
 
 
 def message(
-    local_id: int, body: str, *, seconds: int = 0, sender: str = "wxid_friend"
+    local_id: int,
+    body: str,
+    *,
+    seconds: int = 0,
+    sender: str = "wxid_friend",
+    conversation_id: str = CONVERSATION,
 ) -> HistoryMessage:
     return HistoryMessage(
-        message_id=f"{CONVERSATION}:{local_id}",
+        message_id=f"{conversation_id}:{local_id}",
         sender_channel_user_id=sender,
         occurred_at=NOW + timedelta(seconds=seconds),
         content={"parts": [{"type": "text", "text": body}]},
@@ -175,7 +181,9 @@ async def _cleanup(session_factory: async_sessionmaker[AsyncSession]) -> None:
 
 
 async def _seed_messages(
-    session_factory: async_sessionmaker[AsyncSession], *items: HistoryMessage
+    session_factory: async_sessionmaker[AsyncSession],
+    *items: HistoryMessage,
+    conversation_id: str = CONVERSATION,
 ) -> None:
     async with session_factory() as session:
         for index, item in enumerate(items):
@@ -187,7 +195,7 @@ async def _seed_messages(
                 ),
                 {
                     "m": item.message_id,
-                    "c": CONVERSATION,
+                    "c": conversation_id,
                     "s": index + 1,
                     "u": item.sender_channel_user_id,
                     "body": _json(item.content),
@@ -280,6 +288,80 @@ async def test_recall_returns_nearest_message_first(factory) -> None:  # type: i
     assert [hit.message_id for hit in hits] == ["conv-recall:1"]
     assert hits[0].score > 0.99
     assert hits[0].text == "我最近在学摄影"
+
+
+async def test_cross_session_recall_filters_instance_channel_and_tenant(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    sources = (
+        ("recall-local-group", TENANT, "wechat_desktop", "wx-1", "最近在学摄影和跑步"),
+        ("recall-other-instance", TENANT, "wechat_desktop", "wx-2", "我最近在学摄影"),
+        ("recall-other-channel", TENANT, "wechat_kf", "wx-1", "我最近在学摄影"),
+        ("recall-other-tenant", "recall-foreign", "wechat_desktop", "wx-1", "我最近在学摄影"),
+    )
+    recall = SqlEpisodicRecall(factory, embedding=KeywordEmbedding())
+    try:
+        for conversation, tenant, channel, instance, body in sources:
+            async with factory.begin() as session:
+                await session.execute(
+                    text(
+                        "INSERT INTO conversations (conversation_id, tenant_id, channel_type, "
+                        "channel_instance_id, kind, title) "
+                        "VALUES (:c, :t, :channel, :instance, 'group', :c)"
+                    ),
+                    {"c": conversation, "t": tenant, "channel": channel, "instance": instance},
+                )
+            item = message(1, body, conversation_id=conversation)
+            await _seed_messages(factory, item, conversation_id=conversation)
+            assert (
+                await recall.index(tenant_id=tenant, conversation_id=conversation, messages=(item,))
+                == 1
+            )
+
+        hits = await recall.recall_across(
+            tenant_id=TENANT,
+            conversation_id=CONVERSATION,
+            query="你还在摄影吗",
+            sender="wxid_friend",
+            limit=1,
+        )
+        assert [hit.message_id for hit in hits] == ["recall-local-group:1"]
+    finally:
+        async with factory.begin() as session:
+            for conversation, *_ in sources:
+                await session.execute(
+                    text("DELETE FROM embeddings WHERE object_id = :m"),
+                    {"m": f"{conversation}:1"},
+                )
+                await session.execute(
+                    text("DELETE FROM messages WHERE conversation_id = :c"), {"c": conversation}
+                )
+                await session.execute(
+                    text("DELETE FROM conversations WHERE conversation_id = :c"),
+                    {"c": conversation},
+                )
+
+
+async def test_blocked_learning_survives_replay_and_disables_existing_recall(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    items = (
+        message(1, "我最近在学摄影"),
+        message(2, "我最近在学摄影和跑步"),
+        message(3, "周末一起去跑步"),
+    )
+    await _seed_messages(factory, *items)
+    recall = SqlEpisodicRecall(factory, embedding=KeywordEmbedding())
+    assert await recall.index(tenant_id=TENANT, conversation_id=CONVERSATION, messages=items[:1])
+    await SqlMemoryLearningPolicyStore(factory).block(
+        conversation_id=CONVERSATION, message_ids=tuple(row.message_id for row in items[:2])
+    )
+    assert await SqlMemoryLearningPolicyStore(factory).blocked(
+        conversation_id=CONVERSATION, message_ids=tuple(row.message_id for row in items)
+    ) == frozenset(row.message_id for row in items[:2])
+    assert await recall.index(tenant_id=TENANT, conversation_id=CONVERSATION, messages=items) == 1
+    hits = await recall.recall(tenant_id=TENANT, conversation_id=CONVERSATION, query="摄影")
+    assert all(hit.message_id not in {row.message_id for row in items[:2]} for hit in hits)
 
 
 async def test_recall_excludes_recent_window(factory) -> None:  # type: ignore[no-untyped-def]

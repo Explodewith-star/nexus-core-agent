@@ -89,6 +89,7 @@ class KnowledgeEntry:
     version: int
     valid_from: datetime
     valid_to: datetime | None = None
+    instruction_message_id: str | None = None
 
     @property
     def verbatim(self) -> bool:
@@ -100,8 +101,7 @@ class TeachingIntent:
     """从一句话里识别出的"她在教我"。
 
     ``pending`` 为真表示只说了一句"我教你一段话"、正文还没来。实践里用户就是
-    分两条发的，所以这个状态必须能跨消息延续——但只需要延续**几秒**，放进程内存足够
-    （丢了等价于今天的行为，不会更糟）。
+    分两条发的，所以这个状态须在有限时间内按发起人跨消息延续。
     """
 
     kind: KnowledgeKind

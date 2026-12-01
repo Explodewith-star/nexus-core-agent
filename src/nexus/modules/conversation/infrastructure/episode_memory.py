@@ -314,8 +314,9 @@ class SqlEpisodeStore:
         subjects: Sequence[str],
         query: str,
         limit: int,
+        current_conversation_only: bool = False,
     ) -> Sequence[tuple[Episode, float]]:
-        scope = (
+        scope: tuple[ColumnElement[bool], ...] = (
             EpisodeRow.tenant_id == item.tenant_id,
             EpisodeRow.channel_type == item.channel_type,
             EpisodeRow.channel_instance_id == item.channel_instance_id,
@@ -343,6 +344,8 @@ class SqlEpisodeStore:
                 & (item.conversation_kind is ConversationKind.DIRECT),
             ),
         )
+        if current_conversation_only:
+            scope += (EpisodeRow.conversation_id == item.conversation_id,)
         async with self._factory() as session:
             # Lexical candidates and a recent safety net work without an embedding service.
             grams = {

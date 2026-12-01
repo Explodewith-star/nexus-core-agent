@@ -566,6 +566,9 @@ def worker(
     episodes: Any = None,
     encounters: Any = None,
     display_names: Any = None,
+    knowledge: Any = None,
+    learning_policy: Any = None,
+    personal_memory: Any = None,
 ) -> AutoReplyWorker:
     return AutoReplyWorker(
         source=source,
@@ -582,6 +585,9 @@ def worker(
         episodes=episodes,
         encounters=encounters,
         display_names=display_names,
+        knowledge=knowledge,
+        learning_policy=learning_policy,
+        personal_memory=personal_memory,
     )
 
 
@@ -4094,6 +4100,7 @@ class FakeEncounterStore:
         since: datetime,
         limit: int,
         exclude_user_ids: Sequence[str] = (),
+        conversation_id: str | None = None,
     ) -> Sequence[Encounter]:
         self.recent_calls.append(
             {
@@ -4104,7 +4111,11 @@ class FakeEncounterStore:
                 "exclude": tuple(exclude_user_ids),
             }
         )
-        return tuple(self.found)
+        return tuple(
+            item
+            for item in self.found
+            if conversation_id is None or item.conversation_id == conversation_id
+        )
 
 
 def encounter() -> Encounter:
@@ -4281,6 +4292,153 @@ async def test_cross_session_recall_is_disabled_in_groups() -> None:
     ).run_once()
 
     assert not recall.across_calls
+
+
+async def test_cross_session_switch_leaves_local_semantic_recall_available() -> None:
+    recall = FakeRecall(
+        hits=[recalled("这个私聊聊过的火锅店")],
+        across_hits=[recalled("别处聊过的火锅店")],
+    )
+    produce = FakeProduce(result=silent())
+
+    await worker(
+        FakeSource(rows=[direct_with("上次你说过的那家火锅店叫什么来着")]),
+        produce,
+        config=replace(CONFIG, cross_session_memory_enabled=False),
+        recall=recall,
+    ).run_once()
+
+    assert recall.recall_calls
+    assert not recall.across_calls
+    assert "这个私聊聊过的火锅店" in produce.commands[0].recalled_messages
+    assert "别处聊过的火锅店" not in produce.commands[0].recalled_messages
+
+
+async def test_knowledge_batch_only_passes_the_current_speakers_messages() -> None:
+    received: list[tuple[str, tuple[str, ...]]] = []
+    quote_sources: list[dict[str, str]] = []
+
+    class Knowledge:
+        async def learn_batch(
+            self,
+            *,
+            sender_channel_user_id: str,
+            messages: Sequence[tuple[str, str, str]],
+            quoted_message_ids: dict[str, str],
+            **_: Any,
+        ) -> None:
+            received.append((sender_channel_user_id, tuple(row[0] for row in messages)))
+            quote_sources.append(quoted_message_ids)
+
+    agent = worker(FakeSource(rows=[]), FakeProduce(result=silent()), knowledge=Knowledge())
+    await agent._learn_knowledge(
+        (
+            pending(message_id="alice-1", sender_channel_user_id="alice"),
+            pending(message_id="bob-1", sender_channel_user_id="bob"),
+            replace(
+                pending(message_id="alice-2", sender_channel_user_id="alice"),
+                content={
+                    "parts": [
+                        {"type": "text", "text": "你给我记住吗"},
+                        {
+                            "type": "quote",
+                            "quoted_sender_id": "alice",
+                            "quoted_message_id": "alice-1",
+                            "quoted_text": "一段用于验证的正文",
+                        },
+                    ]
+                },
+            ),
+        ),
+        now=NOW,
+    )
+
+    assert received == [("alice", ("alice-1", "alice-2"))]
+    assert quote_sources == [{"alice-2": "alice-1"}]
+
+
+@pytest.mark.parametrize(
+    ("body", "stop_read", "stop_write"),
+    [
+        ("这次别记，当前的问题", False, True),
+        ("这次别用旧记忆，当前的问题", True, False),
+        ("这次别记，也别用旧记忆", True, True),
+    ],
+)
+async def test_turn_memory_controls_are_independent_and_bound_to_the_turn(
+    body: str, stop_read: bool, stop_write: bool
+) -> None:
+    class LearningPolicy:
+        def __init__(self) -> None:
+            self.blocked_ids: set[str] = set()
+
+        async def block(self, *, conversation_id: str, message_ids: Sequence[str]) -> None:
+            self.blocked_ids.update(message_ids)
+
+        async def blocked(
+            self, *, conversation_id: str, message_ids: Sequence[str]
+        ) -> frozenset[str]:
+            return frozenset(self.blocked_ids.intersection(message_ids))
+
+    source = FakeSource(rows=[direct_with(body)])
+    produce = FakeProduce(result=silent())
+    recall = FakeRecall(hits=[recalled("之前那件事")])
+    policy = LearningPolicy()
+    agent = worker(
+        source,
+        produce,
+        config=replace(CONFIG, memory_privacy_controls_enabled=True, memory_tools_enabled=True),
+        recall=recall,
+        learning_policy=policy,
+    )
+    await agent.run_once()
+
+    command = produce.commands[0]
+    assert command.use_old_memory is not stop_read
+    assert bool(command.tool_context) is not stop_read
+    assert bool(command.recalled_messages) is not stop_read
+    assert command.allow_memory_learning is not stop_write
+    assert bool(policy.blocked_ids) is stop_write
+    if stop_write:
+        before = list(recall.indexed)
+        await agent.observe_persisted_message(source.rows[0])
+        assert recall.indexed == before
+
+    source.rows[:] = [replace(direct_with("下一轮的正常问题"), message_id="conv-1:next")]
+    await agent.run_once()
+    assert produce.commands[-1].use_old_memory
+    assert produce.commands[-1].allow_memory_learning
+
+
+async def test_personal_catalog_only_queries_the_private_message_sender() -> None:
+    from nexus.modules.conversation.application.personal_memory import PersonalMemory
+    from nexus.modules.knowledge.api import FactView
+
+    class Facts:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def facts_for(self, **kwargs: Any) -> tuple[FactView, ...]:
+            self.calls.append(kwargs)
+            return (FactView("city", "", "深圳", "所在城市"),)
+
+    facts = Facts()
+    catalog = PersonalMemory(cast(Any, facts), cast(Any, None), agent_id="agent")
+    for message in (
+        pending(content={"parts": [{"type": "text", "text": "查看我的记忆"}]}),
+        direct_with("查看我的记忆"),
+    ):
+        produce = FakeProduce(result=silent())
+        await worker(FakeSource(rows=[message]), produce, personal_memory=catalog).run_once()
+        command = produce.commands[0]
+        assert command.system_action_code == "memory_catalog"
+        assert not command.use_old_memory and not command.allow_memory_learning
+        assert ("深圳" in command.forced_reply) is (
+            message.conversation_kind is ConversationKind.DIRECT
+        )
+    assert len(facts.calls) == 1
+    assert facts.calls[0]["channel_user_id"] == "u1"
+    assert facts.calls[0]["channel_instance_id"] == "wx-1"
 
 
 def test_select_turn_merges_same_sender_burst_even_when_not_directed() -> None:

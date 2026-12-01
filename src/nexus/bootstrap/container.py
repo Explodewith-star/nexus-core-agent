@@ -56,6 +56,7 @@ from nexus.modules.conversation.application.mind import (
 from nexus.modules.conversation.application.naming import SpeakerNaming
 from nexus.modules.conversation.application.nudge import NudgeConfig, NudgeResponder
 from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
+from nexus.modules.conversation.application.personal_memory import PersonalMemory
 from nexus.modules.conversation.application.ports import PendingMessageQuery
 from nexus.modules.conversation.application.preference import (
     PreferenceConfig,
@@ -100,6 +101,7 @@ from nexus.modules.conversation.infrastructure.encounters import (
 from nexus.modules.conversation.infrastructure.episode_memory import SqlEpisodeStore
 from nexus.modules.conversation.infrastructure.knowledge import (
     SqlAgentKnowledgeRepository,
+    SqlPendingTeachingStore,
 )
 from nexus.modules.conversation.infrastructure.memory_tools import SqlMemoryToolRunner
 from nexus.modules.conversation.infrastructure.models import (
@@ -113,6 +115,7 @@ from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.conversation.infrastructure.repositories import (
     RedisStickerUsageQuery,
     SqlConversationHistoryQuery,
+    SqlMemoryLearningPolicyStore,
     SqlPendingMessageQuery,
     SqlPersonMessageQuery,
     SqlSendLedgerQuery,
@@ -372,6 +375,19 @@ def _make_ensure_conversation(
             await session.commit()
 
     return ensure_conversation
+
+
+async def _fence_memory_sources(
+    session: AsyncSession, tenant_id: str, source_ids: Sequence[str], reason_code: str
+) -> None:
+    await SqlEpisodicRecall.fence_memory_sources(session, tenant_id, source_ids, reason_code)
+    await SqlAgentKnowledgeRepository.fence_sources(session, tenant_id, source_ids)
+
+
+async def _fence_forgotten_sources(
+    session: AsyncSession, tenant_id: str, source_ids: Sequence[str]
+) -> None:
+    await _fence_memory_sources(session, tenant_id, source_ids, "forgotten")
 
 
 def _make_response_source_validity(
@@ -636,7 +652,7 @@ def build_container(
         model=settings.llm_model,
         extractor_enabled=settings.memory_enabled,
         scoped_names=settings.social_memory_enabled,
-        source_fence=SqlEpisodicRecall.fence_memory_sources,
+        source_fence=_fence_memory_sources,
     )
     commitment_memory = build_commitment_memory(
         session_factory,
@@ -770,6 +786,7 @@ def build_container(
         llm=traced_llm("episode_classification") if (bool(configured) or llm is not None) else None,
         model=settings.llm_model,
         agent_channel_user_id=settings.agent_channel_user_id,
+        cross_session_memory_enabled=settings.cross_session_memory_enabled,
     )
 
     # G1：记忆查询工具。开关关掉时循环不生效（``enabled`` 为 False），
@@ -792,6 +809,7 @@ def build_container(
                 commitments=commitment_memory,
                 agent_id=settings.agent_channel_user_id or "",
                 stickers=sticker_shelf,
+                cross_session_memory_enabled=settings.cross_session_memory_enabled,
             ),
             config=AgentLoopConfig(enabled=True),
             tracer=tracer,
@@ -865,7 +883,7 @@ def build_container(
         vectors=episodic_recall,
         audit=SqlAuditTrail(session_factory),
         clock=resolved_clock,
-        source_fence=SqlEpisodicRecall.fence_forgotten_sources,
+        source_fence=_fence_forgotten_sources,
         episodes=episode_memory,
         social=SqlSocialForgetter(session_factory, forget_identity_lookup),
         # 接触时间线（C1）也要一起清：只删事实/情节的话，"最近认识谁"
@@ -1053,6 +1071,10 @@ def build_container(
                     match_limit=settings.agent_knowledge_match_limit,
                     render_limit=settings.agent_knowledge_render_limit,
                 ),
+                pending_store=SqlPendingTeachingStore(
+                    session_factory, agent_id=settings.agent_channel_user_id, verify_sources=True
+                ),
+                fact_source=SqlAgentKnowledgeRepository(session_factory),
             )
             if settings.agent_knowledge_enabled and settings.agent_channel_user_id
             else None
@@ -1070,6 +1092,8 @@ def build_container(
             recall_limit=settings.recall_limit,
             max_chars=settings.auto_reply_max_chars,
             group_max_chars=settings.auto_reply_group_max_chars,
+            memory_privacy_controls_enabled=settings.memory_privacy_controls_enabled,
+            cross_session_memory_enabled=settings.cross_session_memory_enabled,
             cross_session_days=settings.cross_session_days,
             cross_session_limit=settings.cross_session_limit,
             interest_open=settings.interest_open,
@@ -1129,6 +1153,16 @@ def build_container(
             reflection=reflection_runner,
             nudge=nudge_responder,
             config=auto_reply_config,
+            learning_policy=SqlMemoryLearningPolicyStore(session_factory),
+            personal_memory=(
+                PersonalMemory(
+                    conversation_memory,
+                    SqlAgentKnowledgeRepository(session_factory),
+                    agent_id=settings.agent_channel_user_id,
+                )
+                if settings.memory_privacy_controls_enabled
+                else None
+            ),
             defer_observations=defer_observations,
             # 群里被问「洋哥是谁」时，按称呼把那个人的画像也带上（P7-R4）。
             named_people=SqlNamedPeopleQuery(session_factory),
@@ -1215,10 +1249,11 @@ def build_container(
             task_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
             task_deadline=timedelta(seconds=settings.conversation_task_deadline_seconds),
             task_max_attempts=settings.conversation_task_max_attempts,
+            memory_privacy_controls_enabled=settings.memory_privacy_controls_enabled,
             # 认人跟着消息落库走，不跟回复走：今天 1602 条消息里她只回了 106 条，
             # 而介绍恰好落在"没回"或"生成失败"的那一条上。
             naming=SpeakerNaming(
-                aliases=person_aliases,
+                aliases=None if settings.memory_privacy_controls_enabled else person_aliases,
                 identities=build_resolve_identity(session_factory),
                 agent_channel_user_id=settings.agent_channel_user_id,
             ),

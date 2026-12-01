@@ -123,7 +123,7 @@ def build_forget_executor(
     ``source_fence`` 必须使用传入的事务写会话侧屏障，失败时连事实删除一起回滚。
     """
     store: ForgetStore = SqlForgetStore(session_factory, source_fence=source_fence)
-    requests: ForgetRequestLog = SqlForgetRequestLog(session_factory)
+    requests = SqlForgetRequestLog(session_factory, recover_interrupted=True)
     return ForgetExecutor(
         store=store,
         vectors=vectors,
@@ -133,6 +133,7 @@ def build_forget_executor(
         episodes=episodes,
         social=social,
         encounters=encounters,
+        request_guard=requests.guard,
     )
 
 

@@ -145,19 +145,34 @@ class ForgetStore(Protocol):
     """
 
     async def delete_facts(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        request_id: int | None = None,
     ) -> ForgotFacts:
         """删除该主体的事实（含历史版本）。``predicates`` 为空表示全部。"""
         ...
 
     async def delete_candidates(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        candidate_ids: Sequence[str] | None = None,
     ) -> int:
         """删除该主体的候选，返回行数。``predicates`` 为空表示全部。"""
         ...
 
     async def delete_commitments(
-        self, *, tenant_id: str, subject_identity_id: str, predicates: Sequence[str]
+        self,
+        *,
+        tenant_id: str,
+        subject_identity_id: str,
+        predicates: Sequence[str],
+        commitment_ids: Sequence[str] | None = None,
     ) -> int:
         """删除该主体创建的会话内承诺。"""
         ...
@@ -170,6 +185,7 @@ class ForgotFacts:
     fact_ids: tuple[str, ...] = ()
     values: tuple[str, ...] = ()
     source_message_ids: tuple[str, ...] = ()
+    recovered: bool = False
 
     @property
     def count(self) -> int:
@@ -190,10 +206,17 @@ class PendingForget:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ForgetTargetPlan:
+    candidate_ids: tuple[str, ...]
+    commitment_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
 class ForgetRun:
     request: ForgetRequest
     previous_status: str
     completed_targets: tuple[str, ...] = ()
+    target_plan: ForgetTargetPlan | None = None
 
 
 class ForgetRequestLog(Protocol):

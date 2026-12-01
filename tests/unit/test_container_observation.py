@@ -6,11 +6,13 @@ from typing import cast
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.bootstrap.api import create_app
 from nexus.bootstrap.container import build_container
 from nexus.modules.conversation.application.auto_reply import AutoReplyWorker
 from nexus.modules.conversation.application.task_scheduler import PersistentTaskScheduler
+from nexus.modules.conversation.infrastructure.knowledge import SqlAgentKnowledgeRepository
 from nexus.modules.conversation.infrastructure.recall import SqlEpisodicRecall
 from nexus.modules.knowledge.infrastructure.repositories import SqlForgetStore
 from nexus.shared.application.clock import Clock
@@ -165,12 +167,31 @@ async def test_conversation_segments_flag_is_wired_to_receive_and_defaults_off()
         await enabled.aclose()
 
 
-async def test_container_wires_transactional_forget_source_fence() -> None:
+async def test_container_wires_transactional_forget_source_fence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = cast(AsyncSession, object())
+    calls: list[str] = []
+
+    async def messages(
+        transaction: AsyncSession, tenant: str, sources: tuple[str, ...], reason: str
+    ) -> None:
+        assert (transaction, tenant, sources, reason) == (session, "tenant", ("m1",), "forgotten")
+        calls.append("messages")
+
+    async def teaching(transaction: AsyncSession, tenant: str, sources: tuple[str, ...]) -> None:
+        assert (transaction, tenant, sources) == (session, "tenant", ("m1",))
+        calls.append("teaching")
+
+    monkeypatch.setattr(SqlEpisodicRecall, "fence_memory_sources", staticmethod(messages))
+    monkeypatch.setattr(SqlAgentKnowledgeRepository, "fence_sources", staticmethod(teaching))
     container = build_container(Settings(_env_file=None), llm=Llm())
     try:
         store = container.forget_executor._store
         assert isinstance(store, SqlForgetStore)
-        assert store._source_fence is SqlEpisodicRecall.fence_forgotten_sources
+        assert store._source_fence is not None
+        await store._source_fence(session, "tenant", ("m1",))
+        assert calls == ["messages", "teaching"]
     finally:
         await container.aclose()
 

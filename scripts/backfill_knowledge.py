@@ -128,6 +128,7 @@ async def main() -> None:
                         FROM messages m
                         JOIN conversations c ON c.conversation_id = m.conversation_id
                         WHERE m.sender_channel_user_id <> :agent
+                          AND NOT m.memory_learning_blocked
                           AND m.occurred_at > now() - make_interval(days => :days)
                         ORDER BY m.occurred_at ASC
                         """
@@ -255,6 +256,7 @@ async def _pair(factory: async_sessionmaker, *, settings: object, apply: bool, d
                            m.occurred_at, m.content
                     FROM messages m
                     WHERE m.sender_channel_user_id <> :agent
+                      AND NOT m.memory_learning_blocked
                       AND m.occurred_at > now() - make_interval(days => :days)
                     ORDER BY m.conversation_id, m.occurred_at
                     """
