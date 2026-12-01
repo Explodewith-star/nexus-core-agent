@@ -111,6 +111,7 @@ from nexus.modules.conversation.domain.correction import (
     normalize_correction_quote,
 )
 from nexus.modules.conversation.domain.hanging import detect, follow_up_instruction
+from nexus.modules.conversation.domain.knowledge import detect_teaching
 from nexus.modules.conversation.domain.memory_control import MemoryControl, memory_control
 from nexus.modules.conversation.domain.participation import (
     CONTINUATION_MAX_TURNS,
@@ -130,6 +131,7 @@ from nexus.modules.conversation.domain.send_quota import (
 )
 from nexus.modules.conversation.domain.turn_plan import TurnCandidate, plan_turn
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
+from nexus.modules.knowledge.api import FactAudience
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.content import semantic_text
 from nexus.shared.application.llm import LlmImage
@@ -1160,6 +1162,7 @@ def to_produce_command(
     allow_memory_learning: bool = True,
     evidence: tuple[EvidenceItem, ...] = (),
     memory_source_refs: tuple[str, ...] = (),
+    delivery_source_message_ids: tuple[str, ...] = (),
     preference_source_messages: tuple[tuple[str, str], ...] = (),
     quota: SendQuotaDecision | None = None,
     addressed_to: str = "",
@@ -1243,6 +1246,7 @@ def to_produce_command(
         system_action_code=system_action_code,
         conversation_segments_enabled=config.conversation_segments_enabled,
         evidence=evidence,
+        delivery_source_message_ids=delivery_source_message_ids,
         memory_source_refs=tuple(
             dict.fromkeys(
                 (
@@ -1276,7 +1280,9 @@ def to_produce_command(
             if proactive
             else config.max_chars_for(pending.conversation_kind)
         ),
-        memory_source_fence_required=config.memory_corrections_enabled,
+        memory_source_fence_required=(
+            config.memory_corrections_enabled or config.memory_privacy_controls_enabled
+        ),
         quota=quota,
         addressed_to=addressed_to,
         merged_message_ids=tuple(item.message_id for item in batch),
@@ -1565,7 +1571,7 @@ class AutoReplyWorker:
 
         if self._personal_memory is not None:
             personal = await self._personal_memory.intercept(
-                head, text=_text_of(head.content) or ""
+                head, text=_text_of(head.content) or "", now=now
             )
             if personal is not None:
                 return await self._handle_forced(head, personal, scanned=len(pending))
@@ -1619,6 +1625,12 @@ class AutoReplyWorker:
         if self._config.reconcile_shadow:
             await self._log_reconcile_shadow(head, turn, now=now)
         if turn.tail.message_id != head.message_id:
+            if self._personal_memory is not None:
+                personal = await self._personal_memory.intercept(
+                    turn.tail, text=_text_of(turn.tail.content) or "", now=now
+                )
+                if personal is not None:
+                    return await self._handle_forced(turn.tail, personal, scanned=len(pending))
             tail_intercept = await self._intercept_forget(turn.tail)
             if tail_intercept is not None:
                 # 批尾才是遗忘请求/确认：只处理它，前面几条留给下一轮。
@@ -1633,6 +1645,18 @@ class AutoReplyWorker:
         controls = tuple(self._memory_control(member) for member in turn.items)
         stop_write = any(control.stop_write for control in controls)
         use_old_memory = not any(control.stop_read for control in controls)
+        if (
+            self._personal_memory is not None
+            and item.conversation_kind is ConversationKind.DIRECT
+            and use_old_memory
+            and not stop_write
+            and len(turn) == 1
+            and (question := _text_of(item.content))
+            and detect_teaching(question) is None
+        ):
+            confirmation = await self._personal_memory.confirmation_prompt(item, now=now)
+            if confirmation is not None:
+                return await self._handle_forced(item, confirmation, scanned=len(pending))
         turn_ids = tuple(member.message_id for member in turn.items)
         blocked = frozenset(turn_ids) if stop_write else frozenset()
         with observe_span(
@@ -1674,19 +1698,6 @@ class AutoReplyWorker:
                 await self._load_history(item, cursor_message=turn.head)
                 if use_old_memory
                 else ("", (), {})
-            )
-        if self._config.memory_corrections_enabled:
-            history_messages = tuple(
-                message
-                for message in history_messages
-                if message.sender_channel_user_id != self._config.agent_channel_user_id
-                or message.source_message_ids
-            )
-            history = render_history(
-                history_messages,
-                agent_id=self._config.agent_channel_user_id,
-                conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
-                names=speaker_names,
             )
         history_source_message_ids = tuple(
             sorted(
@@ -1780,8 +1791,21 @@ class AutoReplyWorker:
                 structlog.get_logger(__name__).warning(
                     "auto_reply.episode_recall_failed", error=str(exc)
                 )
-        with observe_span(self._tracer, "conversation.memory_read"):
-            memory = await self._describe_memory(item) if use_old_memory else ""
+        profile_evidence: tuple[EvidenceItem, ...] = ()
+        profile_sources: tuple[str, ...] = ()
+        memory = ""
+        with observe_span(self._tracer, "conversation.memory_read") as span:
+            if use_old_memory and self._config.memory_privacy_controls_enabled:
+                memory, profile_evidence, profile_sources = await self._authorized_profile(item)
+            elif use_old_memory:
+                memory = await self._describe_memory(item)
+            if span is not None:
+                span.set_attributes(
+                    {
+                        "scoped_profile_facts": len(profile_evidence),
+                        "scoped_profile_sources": len(profile_sources),
+                    }
+                )
         with observe_span(self._tracer, "conversation.world_memory"):
             world_memory = await self._world_memory(item) if use_old_memory else ""
         if world_memory:
@@ -1789,7 +1813,18 @@ class AutoReplyWorker:
         commitment_memory = await self._describe_commitments(item) if use_old_memory else ""
         if commitment_memory:
             memory = "\n\n".join(part for part in (memory, commitment_memory) if part)
-        knowledge_memory = await self._knowledge_memory(item) if use_old_memory else ""
+        knowledge_refs: set[str] = set()
+        knowledge_delivery_sources: set[str] = set()
+        knowledge_memory = (
+            await self._knowledge_memory(
+                item,
+                record_sources=knowledge_refs.update,
+                record_delivery_sources=knowledge_delivery_sources.update,
+                allow_confirmation=not stop_write,
+            )
+            if use_old_memory
+            else ""
+        )
         if knowledge_memory:
             memory = "\n\n".join(part for part in (memory, knowledge_memory) if part)
         with observe_span(self._tracer, "conversation.message_recall"):
@@ -1805,10 +1840,11 @@ class AutoReplyWorker:
             current_messages=turn.items,
             history_messages=history_messages,
             recalled_hits=recalled_hits,
-            include_memory=use_old_memory,
+            include_memory=use_old_memory and not self._config.memory_privacy_controls_enabled,
+            profile_evidence=profile_evidence,
         )
         evidence = (*evidence, *episode_recall.evidence)
-        memory_source_refs: tuple[str, ...] = ()
+        memory_source_refs = tuple(sorted(knowledge_refs))
         if use_old_memory and self._config.memory_corrections_enabled:
             try:
                 memory_source_refs_after = await self._memory_source_refs(item)
@@ -1845,6 +1881,7 @@ class AutoReplyWorker:
                 sorted(
                     {
                         *history_source_message_ids,
+                        *profile_sources,
                         *(
                             source_id
                             for recalled_hit in recalled_hits
@@ -1854,7 +1891,8 @@ class AutoReplyWorker:
                 )
             )
             memory_reader = self._memory
-            if causal_source_ids:
+            verify_source_ids = {*causal_source_ids, *profile_sources}
+            if verify_source_ids:
                 if memory_reader is None:
                     structlog.get_logger(__name__).warning(
                         "auto_reply.causal_sources_unverifiable",
@@ -1866,7 +1904,7 @@ class AutoReplyWorker:
                         error="causal_sources_unverifiable",
                     )
                 try:
-                    for source_id in causal_source_ids:
+                    for source_id in sorted(verify_source_ids):
                         if await memory_reader.source_invalidated(
                             tenant_id=item.tenant_id,
                             source_message_id=source_id,
@@ -1894,7 +1932,13 @@ class AutoReplyWorker:
             memory_source_refs = tuple(
                 sorted(
                     {
-                        *memory_source_refs_after,
+                        *(
+                            ref
+                            for ref in memory_source_refs_after
+                            if not self._config.memory_privacy_controls_enabled
+                            or not ref.startswith("msg:")
+                        ),
+                        *knowledge_refs,
                         *(f"msg:{source_id}" for source_id in causal_source_ids),
                     }
                 )
@@ -2098,6 +2142,9 @@ class AutoReplyWorker:
             recalled=recalled,
             evidence=evidence,
             memory_source_refs=memory_source_refs,
+            delivery_source_message_ids=tuple(
+                sorted({*profile_sources, *knowledge_delivery_sources})
+            ),
             forced_reply=ack,
             system_action_code="memory_turn_control" if ack else "",
             use_old_memory=use_old_memory,
@@ -2215,12 +2262,13 @@ class AutoReplyWorker:
             return
         if history_messages is None or history is None:
             if self._config.history_limit > 0:
-                history_messages = tuple(
+                history_messages = await self._eligible_echoes(
+                    item,
                     await self._history.recent_messages(
                         conversation_id=item.conversation_id,
                         cursor=HistoryCursor.of(item),
                         limit=self._config.history_limit,
-                    )
+                    ),
                 )
                 history = render_history(
                     history_messages,
@@ -2984,10 +3032,13 @@ class AutoReplyWorker:
         if self._config.history_limit <= 0:
             return "", (), {}
         try:
-            messages = await self._history.recent_messages(
-                conversation_id=item.conversation_id,
-                cursor=HistoryCursor.of(cursor_message or item),
-                limit=self._config.history_limit,
+            messages = await self._eligible_echoes(
+                item,
+                await self._history.recent_messages(
+                    conversation_id=item.conversation_id,
+                    cursor=HistoryCursor.of(cursor_message or item),
+                    limit=self._config.history_limit,
+                ),
             )
         except Exception as exc:
             structlog.get_logger(__name__).warning(
@@ -3003,7 +3054,7 @@ class AutoReplyWorker:
                 conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
                 names=names,
             ),
-            tuple(messages),
+            messages,
             names,
         )
 
@@ -3087,6 +3138,42 @@ class AutoReplyWorker:
             )
             return {}
 
+    async def _eligible_echoes[Hit: (HistoryMessage, RecalledMessage)](
+        self, item: PendingMessage, hits: Sequence[Hit]
+    ) -> tuple[Hit, ...]:
+        privacy = self._config.memory_privacy_controls_enabled
+        if not (privacy or self._config.memory_corrections_enabled):
+            return tuple(hits)
+        agent_id = self._config.agent_channel_user_id
+        origins: dict[str, str] = {}
+        if privacy and self._learning_policy is not None:
+            source_ids = {
+                message_id
+                for hit in hits
+                if hit.sender_channel_user_id == agent_id
+                for message_id in hit.source_message_ids
+            }
+            if source_ids:
+                origins = await self._learning_policy.source_conversations(
+                    item.tenant_id, item.channel_type, item.channel_instance_id, tuple(source_ids)
+                )
+        # Cross-conversation content may have been shared under a grant that has since expired.
+        # Read it again via the typed record and its current policy instead of a previous reply.
+        return tuple(
+            hit
+            for hit in hits
+            if hit.sender_channel_user_id != agent_id
+            or (
+                hit.source_message_ids
+                and (
+                    not privacy
+                    or all(
+                        origins.get(src) == item.conversation_id for src in hit.source_message_ids
+                    )
+                )
+            )
+        )
+
     async def _recall_messages(
         self, item: PendingMessage, *, history_ids: tuple[str, ...]
     ) -> tuple[str, tuple[RecalledMessage, ...]]:
@@ -3111,10 +3198,10 @@ class AutoReplyWorker:
                 # 证据池，会把 B 的情况安到 A 头上，还会让核验误判通过。
                 senders=self._recall_senders(item),
             )
+            hits = await self._eligible_echoes(item, found)
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
             structlog.get_logger(__name__).warning("auto_reply.recall_failed", error=str(exc))
             return "", ()
-        hits = tuple(found)
         cross = await self._recall_across(item, query=query, history_ids=history_ids)
         if cross:
             hits = (*cross, *hits)
@@ -3165,6 +3252,7 @@ class AutoReplyWorker:
         history_messages: tuple[HistoryMessage, ...],
         recalled_hits: tuple[RecalledMessage, ...],
         include_memory: bool = True,
+        profile_evidence: tuple[EvidenceItem, ...] = (),
     ) -> tuple[EvidenceItem, ...]:
         """构造本轮证据池：只有**真的喂给过模型**的材料才进池。
 
@@ -3196,6 +3284,11 @@ class AutoReplyWorker:
             if ref not in seen:
                 seen.add(ref)
                 pool.append(EvidenceItem(ref=ref, text=hit.text))
+
+        for evidence in profile_evidence:
+            if evidence.ref not in seen:
+                seen.add(evidence.ref)
+                pool.append(evidence)
 
         if include_memory and self._memory is not None:
             for channel_user_id in await self._evidence_targets(item):
@@ -3312,6 +3405,63 @@ class AutoReplyWorker:
             )
             return ""
         return "\n".join(part for part in (own, await self._describe_named_people(item)) if part)
+
+    async def _authorized_profile(
+        self, item: PendingMessage
+    ) -> tuple[str, tuple[EvidenceItem, ...], tuple[str, ...]]:
+        if self._memory is None:
+            return "", (), ()
+        sender = item.sender_channel_user_id
+        audience = FactAudience(
+            conversation_id=item.conversation_id,
+            requester_channel_user_id=sender,
+            direct=item.conversation_kind is ConversationKind.DIRECT,
+            cross_session_enabled=self._config.cross_session_memory_enabled,
+        )
+        names = {sender: "发言者"}
+        if self._named_people is not None:
+            try:
+                named = await self._person_directory().named_in(
+                    tenant_id=item.tenant_id,
+                    channel_type=item.channel_type,
+                    channel_instance_id=item.channel_instance_id,
+                    conversation_id=item.conversation_id,
+                    text=_text_of(item.content) or "",
+                    at=item.occurred_at,
+                    with_facts=False,
+                )
+                names.update({person.channel_user_id: person.name for person in named})
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.profile_names_failed", error_type=type(exc).__name__
+                )
+        blocks: list[str] = []
+        evidence: list[EvidenceItem] = []
+        sources: set[str] = set()
+        for user_id, name in names.items():
+            try:
+                facts = await self._memory.facts_for(
+                    tenant_id=item.tenant_id,
+                    channel_type=item.channel_type,
+                    channel_instance_id=item.channel_instance_id,
+                    channel_user_id=user_id,
+                    seen_at=item.occurred_at,
+                    audience=audience,
+                )
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.authorized_profile_failed", error_type=type(exc).__name__
+                )
+                continue
+            if user_id != sender or facts:
+                blocks.append(f"【{name}】")
+            for fact in facts:
+                subject = f"{fact.scope} · {fact.label}" if fact.scope else fact.label
+                value = f"{subject}：{fact.value}"
+                blocks.append(f"- {value}")
+                evidence.append(EvidenceItem(ref=f"fact:{fact.fact_id}", text=value))
+                sources.add(fact.source_message_id)
+        return "\n".join(blocks), tuple(evidence), tuple(sorted(sources - {""}))
 
     async def _world_memory(self, item: PendingMessage) -> str:
         """「最近认识谁」——跨会话的熟人册（C1）。
@@ -3452,11 +3602,25 @@ class AutoReplyWorker:
                 "auto_reply.knowledge_learn_failed", error_type=type(exc).__name__
             )
 
-    async def _knowledge_memory(self, item: PendingMessage) -> str:
+    async def _knowledge_memory(
+        self,
+        item: PendingMessage,
+        *,
+        record_sources: Callable[[Sequence[str]], None] | None = None,
+        record_delivery_sources: Callable[[Sequence[str]], None] | None = None,
+        allow_confirmation: bool = False,
+    ) -> str:
         """把授知库里的话注入 Prompt。**跨会话**，所以不按会话 ID 收窄。"""
         if self._knowledge is None:
             return ""
         text = _text_of(item.content) or ""
+        catalog = self._personal_memory
+        now = self._clock.now()
+
+        async def request_confirmation(knowledge_id: str) -> None:
+            if catalog is not None:
+                await catalog.request_confirmation(item, knowledge_id=knowledge_id, now=now)
+
         try:
             return await self._knowledge.block(
                 tenant_id=item.tenant_id,
@@ -3465,6 +3629,17 @@ class AutoReplyWorker:
                 sender_channel_user_id=item.sender_channel_user_id,
                 text=text,
                 direct=item.conversation_kind is ConversationKind.DIRECT,
+                now=now,
+                record_sources=record_sources,
+                record_delivery_sources=record_delivery_sources,
+                request_confirmation=(
+                    request_confirmation
+                    if allow_confirmation
+                    and catalog is not None
+                    and item.conversation_kind is ConversationKind.GROUP
+                    and _is_directed(item, self._config.agent_channel_user_id)
+                    else None
+                ),
             )
         except Exception as exc:
             structlog.get_logger(__name__).warning(

@@ -124,6 +124,30 @@ class MessageRow(Base):
     )
 
 
+class GroupLearningChoiceRow(Base):
+    __tablename__ = "group_memory_learning_choices"
+
+    message_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("conversations.conversation_id", ondelete="CASCADE"), nullable=False
+    )
+    channel_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    allowed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    channel_sequence: Mapped[int | None] = mapped_column(BigInteger)
+
+    __table_args__ = (
+        Index(
+            "ix_group_memory_learning_choices_sender",
+            "conversation_id",
+            "channel_user_id",
+            "occurred_at",
+            "channel_sequence",
+            "message_id",
+        ),
+    )
+
+
 class PersonEncounterRow(Base):
     """她和某个人的**接触时间线**：谁、什么时候第一次见、在哪个会话、怎么认识的。
 
@@ -193,6 +217,9 @@ class AgentKnowledgeRow(Base):
     source_message_id: Mapped[str] = mapped_column(Text, nullable=False)
     source_conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
     instruction_message_id: Mapped[str | None] = mapped_column(Text)
+    audience_grants: Mapped[dict[str, dict[str, str | None]]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
     #: 自引用且 DEFERRABLE：supersede 与插入要在同一事务里完成。
     superseded_by_id: Mapped[str | None] = mapped_column(
@@ -258,7 +285,7 @@ class PendingTeachingRow(Base):
     agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
     conversation_id: Mapped[str] = mapped_column(Text, primary_key=True)
     taught_by: Mapped[str] = mapped_column(Text, primary_key=True)
-    message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    message_id: Mapped[str] = mapped_column(Text, primary_key=True)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -392,7 +419,8 @@ class EpisodeSourceBlockRow(Base):
     reason_code: Mapped[str] = mapped_column(Text, nullable=False)
     __table_args__ = (
         CheckConstraint(
-            "reason_code IN ('private', 'expired', 'forgotten')", name="ck_episode_block_reason"
+            "reason_code IN ('private', 'expired', 'forgotten', 'record_withdrawn')",
+            name="ck_episode_block_reason",
         ),
     )
 

@@ -307,6 +307,67 @@ class SqlEpisodeStore:
                 "episode.embedding_failed", episode_id=episode.episode_id, error=str(exc)
             )
 
+    @staticmethod
+    def _owned_scope(item: PendingMessage) -> tuple[ColumnElement[bool], ...]:
+        return (
+            EpisodeRow.tenant_id == item.tenant_id,
+            EpisodeRow.channel_type == item.channel_type,
+            EpisodeRow.channel_instance_id == item.channel_instance_id,
+            EpisodeRow.conversation_id == item.conversation_id,
+            EpisodeRow.subject_channel_user_id == item.sender_channel_user_id,
+        )
+
+    async def owned_page(self, item: PendingMessage, *, offset: int, limit: int) -> tuple[str, ...]:
+        stmt = (
+            select(EpisodeRow)
+            .where(
+                *self._owned_scope(item),
+                EpisodeRow.expires_at > item.occurred_at,
+                episode_sources_available(),
+            )
+            .order_by(EpisodeRow.last_confirmed_at.desc(), EpisodeRow.episode_id)
+            .offset(offset)
+            .limit(limit)
+        )
+        async with self._factory() as session:
+            rows = (await session.scalars(stmt)).all()
+        return tuple(
+            f"{row.quote[:32]} · {row.last_confirmed_at.date()} · {row.episode_id}" for row in rows
+        )
+
+    async def withdraw_owned(self, item: PendingMessage, *, episode_id: str) -> bool:
+        async with self._factory.begin() as session:
+            scope = (*self._owned_scope(item), EpisodeRow.episode_id == episode_id)
+            identity = await session.scalar(select(EpisodeRow.subject_identity_id).where(*scope))
+            if identity is None:
+                return False
+            await _lock_subject(session, tenant_id=item.tenant_id, subject_identity_id=identity)
+            row = await session.scalar(select(EpisodeRow).where(*scope).with_for_update())
+            if row is None:
+                return False
+            refs = set(
+                await session.scalars(
+                    select(EpisodeSourceRow.message_id).where(
+                        EpisodeSourceRow.episode_id == episode_id
+                    )
+                )
+            )
+            refs.update(
+                source for source in (row.source_message_id, row.context_message_id) if source
+            )
+            await self._block(
+                session, sorted(refs), tenant=item.tenant_id, reason="record_withdrawn"
+            )
+            await session.execute(
+                text(
+                    "DELETE FROM embeddings WHERE tenant_id=:tenant "
+                    "AND object_type='episode' AND object_id=:episode"
+                ),
+                {"tenant": item.tenant_id, "episode": episode_id},
+            )
+            await session.delete(row)
+            return True
+
     async def candidates(
         self,
         *,

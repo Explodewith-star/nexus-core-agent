@@ -20,7 +20,12 @@ from nexus.modules.conversation.application.ports import (
 )
 from nexus.modules.conversation.domain.conversation import Conversation, ReceiveOutcome
 from nexus.modules.conversation.domain.knowledge import detect_teaching
-from nexus.modules.conversation.domain.memory_control import addressed_to_agent, memory_control
+from nexus.modules.conversation.domain.memory_control import (
+    GroupLearningCommand,
+    addressed_to_agent,
+    group_learning_command,
+    memory_control,
+)
 from nexus.modules.conversation.domain.participation import group_control
 from nexus.modules.conversation.domain.tasks import TaskSpec
 from nexus.modules.conversation.domain.value_objects import (
@@ -153,11 +158,28 @@ class ReceiveEventHandler:
                 await uow.conversations.save(conversation)
 
                 if command.message is not None:
+                    honor_group_learning = (
+                        self._memory_privacy_controls_enabled
+                        and command.conversation_kind is ConversationKind.GROUP
+                        and command.message.sender_channel_user_id != self._agent_channel_user_id
+                    )
+                    choice = (
+                        group_learning_command(_event_text(command.content))
+                        if honor_group_learning
+                        else None
+                    )
                     await uow.messages.add(
                         conversation_id,
                         command.message,
                         command.content,
-                        memory_learning_blocked=self._blocks_memory_learning(command),
+                        memory_learning_blocked=choice is not None
+                        or self._blocks_memory_learning(command),
+                        honor_group_learning=honor_group_learning,
+                        group_learning_choice=(
+                            choice is GroupLearningCommand.RESUME
+                            if choice in (GroupLearningCommand.PAUSE, GroupLearningCommand.RESUME)
+                            else None
+                        ),
                     )
                     if self._is_pending_question(command):
                         state = await uow.states.load(conversation_id) or ConversationState()
@@ -247,6 +269,19 @@ class ReceiveEventHandler:
         body = _event_text(command.content)
         if command.conversation_kind is ConversationKind.DIRECT:
             return memory_control(body).stop_write
+        mentions = command.content.get("mentions")
+        if (
+            isinstance(mentions, list)
+            and command.message is not None
+            and any(
+                isinstance(mention, Mapping)
+                and mention.get("channel_user_id")
+                and mention.get("channel_user_id")
+                not in {command.message.sender_channel_user_id, self._agent_channel_user_id}
+                for mention in mentions
+            )
+        ):
+            return True
         return not (
             addressed_to_agent(command.content, self._agent_channel_user_id)
             or detect_teaching(body) is not None

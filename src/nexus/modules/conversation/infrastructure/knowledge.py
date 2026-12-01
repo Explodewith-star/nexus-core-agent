@@ -14,12 +14,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, or_, select, tuple_, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import ColumnElement, DateTime, cast, delete, func, or_, select, tuple_, update
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.application.content import text_of
@@ -31,17 +31,49 @@ from nexus.modules.conversation.domain.knowledge import (
     LockState,
     Sensitivity,
     SensitivitySource,
+    visible_for_audience,
 )
+from nexus.modules.conversation.domain.value_objects import ConversationKind
 from nexus.modules.conversation.infrastructure.models import (
     AgentKnowledgeRow,
+    ConversationRow,
     EpisodeSourceBlockRow,
     MessageRow,
     PendingTeachingRow,
 )
+from nexus.modules.conversation.infrastructure.repositories import SqlMemoryLearningPolicyStore
 
 #: 正文侧匹配用的探针长度。更短的片段做 `position()` 几乎必然命中，
 #: 于是"随便一句话都会把全部知识召回来"，等于没有筛选。
 _MIN_PROBE = 8
+
+
+def _confirmed_source(item: PendingMessage) -> ColumnElement[bool]:
+    knowledge = AgentKnowledgeRow
+    return (
+        select(ConversationRow.conversation_id)
+        .join(MessageRow, MessageRow.conversation_id == ConversationRow.conversation_id)
+        .where(
+            ConversationRow.conversation_id == knowledge.source_conversation_id,
+            ConversationRow.tenant_id == item.tenant_id,
+            ConversationRow.channel_type == item.channel_type,
+            ConversationRow.channel_instance_id == item.channel_instance_id,
+            MessageRow.message_id == knowledge.source_message_id,
+            MessageRow.sender_channel_user_id == knowledge.taught_by,
+            MessageRow.memory_learning_blocked.is_(False),
+        )
+        .correlate(knowledge)
+        .exists()
+        & ~select(EpisodeSourceBlockRow.message_id)
+        .where(
+            EpisodeSourceBlockRow.tenant_id == item.tenant_id,
+            EpisodeSourceBlockRow.message_id.in_(
+                (knowledge.source_message_id, knowledge.instruction_message_id)
+            ),
+            EpisodeSourceBlockRow.reason_code != "record_withdrawn",
+        )
+        .exists()
+    )
 
 
 class SqlAgentKnowledgeRepository:
@@ -100,6 +132,268 @@ class SqlAgentKnowledgeRepository:
         )
         async with self._session_factory() as session:
             return tuple(_to_entry(row) for row in (await session.scalars(statement)).all())
+
+    async def withdraw_owned_quote(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        agent_id: str,
+        taught_by: str,
+        knowledge_id: str,
+    ) -> bool:
+        async with self._session_factory.begin() as session:
+            row = await session.scalar(
+                select(AgentKnowledgeRow)
+                .where(
+                    AgentKnowledgeRow.tenant_id == tenant_id,
+                    AgentKnowledgeRow.channel_instance_id == channel_instance_id,
+                    AgentKnowledgeRow.agent_id == agent_id,
+                    AgentKnowledgeRow.taught_by == taught_by,
+                    AgentKnowledgeRow.knowledge_id == knowledge_id,
+                    AgentKnowledgeRow.kind == KnowledgeKind.QUOTE.value,
+                    AgentKnowledgeRow.superseded_by_id.is_(None),
+                )
+                .with_for_update()
+            )
+            if row is None:
+                return False
+            if row.valid_to is None:
+                row.valid_to = max(row.recorded_at, row.valid_from + timedelta(seconds=1))
+                row.consent = Consent.DENIED.value
+                row.body = "已撤回"
+                row.topic = f"withdrawn:{row.knowledge_id}"
+                row.audience_grants = {}
+                await SqlMemoryLearningPolicyStore.suppress_raw_sources(
+                    session,
+                    tenant_id,
+                    tuple(
+                        source
+                        for source in (row.source_message_id, row.instruction_message_id)
+                        if source
+                    ),
+                )
+            return True
+
+    async def set_owned_grant(
+        self,
+        item: PendingMessage,
+        *,
+        agent_id: str,
+        knowledge_id: str,
+        audience_conversation_id: str,
+        expires_at: datetime | None,
+        confirmation_at: datetime | None = None,
+    ) -> bool:
+        if item.conversation_kind is not ConversationKind.DIRECT:
+            return False
+        async with self._session_factory.begin() as session:
+            row = await session.scalar(
+                select(AgentKnowledgeRow)
+                .where(
+                    AgentKnowledgeRow.tenant_id == item.tenant_id,
+                    AgentKnowledgeRow.channel_instance_id == item.channel_instance_id,
+                    AgentKnowledgeRow.agent_id == agent_id,
+                    AgentKnowledgeRow.taught_by == item.sender_channel_user_id,
+                    AgentKnowledgeRow.knowledge_id == knowledge_id,
+                    AgentKnowledgeRow.valid_to.is_(None),
+                    AgentKnowledgeRow.lock_state != LockState.LOCKED.value,
+                    AgentKnowledgeRow.sensitivity.in_(
+                        (Sensitivity.PUBLIC.value, Sensitivity.INTERNAL.value)
+                    ),
+                    _confirmed_source(item),
+                )
+                .with_for_update()
+            )
+            if row is None:
+                return False
+            grants = dict(row.audience_grants)
+            previous = grants.get(audience_conversation_id)
+            if confirmation_at is not None:
+                if previous is not None and previous.get("message_id") == item.message_id:
+                    return True
+                pending_until = previous.get("pending_until") if previous else None
+                requested_at = previous.get("requested_at") if previous else None
+                if (
+                    not pending_until
+                    or not requested_at
+                    or not datetime.fromisoformat(requested_at)
+                    <= item.occurred_at
+                    <= confirmation_at
+                    < datetime.fromisoformat(pending_until)
+                ):
+                    return False
+            if expires_at is not None:
+                accessible = await session.scalar(
+                    select(ConversationRow.conversation_id)
+                    .join(MessageRow)
+                    .where(
+                        ConversationRow.conversation_id == audience_conversation_id,
+                        ConversationRow.tenant_id == item.tenant_id,
+                        ConversationRow.channel_type == item.channel_type,
+                        ConversationRow.channel_instance_id == item.channel_instance_id,
+                        MessageRow.sender_channel_user_id == item.sender_channel_user_id,
+                    )
+                    .limit(1)
+                )
+                if accessible is None:
+                    return False
+            sequence = item.channel_sequence if item.channel_sequence is not None else -1
+            cursor = (item.occurred_at, sequence, item.message_id)
+            if previous is not None:
+                last_at, last_message = previous.get("at"), previous.get("message_id")
+                last_seq = int(previous.get("sequence") or -1)
+                if (
+                    last_at
+                    and last_message
+                    and cursor
+                    <= (
+                        datetime.fromisoformat(last_at),
+                        last_seq,
+                        last_message,
+                    )
+                ):
+                    return True
+            grants[audience_conversation_id] = {
+                "at": item.occurred_at.isoformat(),
+                "message_id": item.message_id,
+                "sequence": str(sequence),
+                "expires_at": expires_at.isoformat() if expires_at is not None else None,
+            }
+            row.audience_grants = grants
+            return True
+
+    async def request_owned_confirmation(
+        self, item: PendingMessage, *, agent_id: str, knowledge_id: str, now: datetime
+    ) -> None:
+        pending_until = item.occurred_at + timedelta(days=1)
+        if item.conversation_kind is not ConversationKind.GROUP or not (
+            item.occurred_at <= now < pending_until
+        ):
+            return
+        async with self._session_factory.begin() as session:
+            row = await session.scalar(
+                select(AgentKnowledgeRow)
+                .join(ConversationRow, ConversationRow.conversation_id == item.conversation_id)
+                .join(MessageRow, MessageRow.conversation_id == ConversationRow.conversation_id)
+                .where(
+                    AgentKnowledgeRow.knowledge_id == knowledge_id,
+                    AgentKnowledgeRow.tenant_id == item.tenant_id,
+                    AgentKnowledgeRow.channel_instance_id == item.channel_instance_id,
+                    AgentKnowledgeRow.agent_id == agent_id,
+                    AgentKnowledgeRow.taught_by == item.sender_channel_user_id,
+                    AgentKnowledgeRow.valid_to.is_(None),
+                    AgentKnowledgeRow.source_conversation_id != item.conversation_id,
+                    AgentKnowledgeRow.lock_state == LockState.CONFIRM.value,
+                    AgentKnowledgeRow.sensitivity == Sensitivity.INTERNAL.value,
+                    _confirmed_source(item),
+                    ConversationRow.tenant_id == item.tenant_id,
+                    ConversationRow.channel_type == item.channel_type,
+                    ConversationRow.channel_instance_id == item.channel_instance_id,
+                    ConversationRow.kind == ConversationKind.GROUP.value,
+                    MessageRow.message_id == item.message_id,
+                    MessageRow.sender_channel_user_id == item.sender_channel_user_id,
+                )
+                .with_for_update(of=AgentKnowledgeRow)
+            )
+            if row is not None and item.conversation_id not in row.audience_grants:
+                row.audience_grants = {
+                    **row.audience_grants,
+                    item.conversation_id: {
+                        "requested_at": item.occurred_at.isoformat(),
+                        "pending_until": pending_until.isoformat(),
+                    },
+                }
+
+    async def pending_owned_confirmation(
+        self, item: PendingMessage, *, agent_id: str, now: datetime, remind: bool
+    ) -> tuple[str, str] | None:
+        if item.conversation_kind is not ConversationKind.DIRECT:
+            return None
+        grants = func.jsonb_each(AgentKnowledgeRow.audience_grants).table_valued(
+            "key", "value", joins_implicitly=True
+        )
+        grant = cast(grants.c.value, JSONB)
+        expires = cast(grant["pending_until"].astext, DateTime(timezone=True))
+        statement = (
+            select(AgentKnowledgeRow, grants.c.key)
+            .where(
+                AgentKnowledgeRow.tenant_id == item.tenant_id,
+                AgentKnowledgeRow.channel_instance_id == item.channel_instance_id,
+                AgentKnowledgeRow.agent_id == agent_id,
+                AgentKnowledgeRow.taught_by == item.sender_channel_user_id,
+                AgentKnowledgeRow.valid_to.is_(None),
+                AgentKnowledgeRow.lock_state == LockState.CONFIRM.value,
+                AgentKnowledgeRow.sensitivity == Sensitivity.INTERNAL.value,
+                _confirmed_source(item),
+                expires > now,
+                cast(grant["requested_at"].astext, DateTime(timezone=True)) <= item.occurred_at,
+            )
+            .order_by(expires, AgentKnowledgeRow.knowledge_id, grants.c.key)
+            .limit(1)
+        )
+        if remind:
+            prompt = grant["prompt_message_id"].astext
+            statement = statement.where(or_(prompt.is_(None), prompt == item.message_id))
+            statement = statement.with_for_update(of=AgentKnowledgeRow)
+        async with self._session_factory.begin() as session:
+            result = (await session.execute(statement)).first()
+            if result is None:
+                return None
+            row, audience = result
+            current = row.audience_grants.get(audience, {})
+            pending_until = current.get("pending_until")
+            if not pending_until or now >= datetime.fromisoformat(pending_until):
+                return None
+            if remind:
+                if current.get("prompt_message_id") not in (None, item.message_id):
+                    return None
+                row.audience_grants = {
+                    **row.audience_grants,
+                    audience: {**current, "prompt_message_id": item.message_id},
+                }
+            return row.knowledge_id, str(audience)
+
+    @staticmethod
+    async def outbound_sources(
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        conversation_id: str,
+        requester: str,
+        direct: bool,
+        now: datetime,
+        knowledge_ids: set[str],
+        require_specific_grants: bool,
+    ) -> tuple[str, ...] | None:
+        records = (
+            await session.scalars(
+                select(AgentKnowledgeRow).where(
+                    AgentKnowledgeRow.tenant_id == tenant_id,
+                    AgentKnowledgeRow.channel_instance_id == channel_instance_id,
+                    AgentKnowledgeRow.knowledge_id.in_(knowledge_ids),
+                    AgentKnowledgeRow.valid_to.is_(None),
+                )
+            )
+        ).all()
+        if {row.knowledge_id for row in records} != knowledge_ids:
+            return None
+        sources: set[str] = set()
+        for row in records:
+            if not visible_for_audience(
+                _to_entry(row),
+                direct=direct,
+                conversation_id=conversation_id,
+                requester=requester,
+                now=now,
+                require_specific_grants=require_specific_grants,
+            ).usable:
+                return None
+            sources.add(row.source_message_id)
+            if row.instruction_message_id:
+                sources.add(row.instruction_message_id)
+        return tuple(sources)
 
     async def fact_sources(
         self, item: PendingMessage, *, agent_id: str
@@ -244,10 +538,12 @@ class SqlPendingTeachingStore:
         *,
         agent_id: str,
         verify_sources: bool = False,
+        source_learning_gate: Callable[[AsyncSession, str, str], Awaitable[bool]] | None = None,
     ) -> None:
         self._sessions = session_factory
         self._agent = agent_id
         self._verify_sources = verify_sources
+        self._source_learning_gate = source_learning_gate
 
     async def resolve_quote(
         self,
@@ -340,30 +636,31 @@ class SqlPendingTeachingStore:
                 opened_at=opened_at,
                 expires_at=expires_at,
             )
-            await session.execute(
-                stmt.on_conflict_do_update(
-                    index_elements=list(keys),
-                    set_={
-                        "message_id": message_id,
-                        "kind": kind.value,
-                        "opened_at": opened_at,
-                        "expires_at": expires_at,
-                    },
-                    where=PendingTeachingRow.opened_at <= opened_at,
-                )
-            )
+            await session.execute(stmt.on_conflict_do_nothing())
 
     async def pending(
-        self, scope: tuple[str, str, str, str], *, at: datetime
+        self, scope: tuple[str, str, str, str], *, at: datetime, instruction_id: str | None = None
     ) -> tuple[KnowledgeKind, str] | None:
+        stmt = (
+            select(PendingTeachingRow)
+            .filter_by(**self._scope(scope))
+            .where(PendingTeachingRow.opened_at <= at, PendingTeachingRow.expires_at >= at)
+        )
+        if instruction_id is not None:
+            stmt = stmt.where(PendingTeachingRow.message_id == instruction_id)
         async with self._sessions() as session:
-            row = await session.get(PendingTeachingRow, self._scope(scope))
-            if row is None or not row.opened_at <= at <= row.expires_at:
+            rows = (await session.scalars(stmt.limit(2))).all()
+            if len(rows) != 1:
                 return None
+            row = rows[0]
             return KnowledgeKind(row.kind), row.message_id
 
     async def capture(
-        self, entry: KnowledgeEntry, *, pending_message_id: str | None
+        self,
+        entry: KnowledgeEntry,
+        *,
+        pending_message_id: str | None,
+        require_unique_pending: bool = False,
     ) -> KnowledgeEntry | None:
         scope = (
             entry.tenant_id,
@@ -398,13 +695,31 @@ class SqlPendingTeachingStore:
             )
             if existing is not None:
                 return _to_entry(existing) if existing.valid_to is None else None
-            pending = await session.get(PendingTeachingRow, keys, with_for_update=True)
+            instruction = pending_message_id or entry.instruction_message_id
+            pending = (
+                await session.get(
+                    PendingTeachingRow, {**keys, "message_id": instruction}, with_for_update=True
+                )
+                if instruction
+                else None
+            )
             if pending_message_id is not None and (
-                pending is None
-                or pending.message_id != pending_message_id
-                or not pending.opened_at <= entry.valid_from <= pending.expires_at
+                pending is None or not pending.opened_at <= entry.valid_from <= pending.expires_at
             ):
                 return None
+            if require_unique_pending:
+                another = await session.scalar(
+                    select(PendingTeachingRow.message_id)
+                    .filter_by(**keys)
+                    .where(
+                        PendingTeachingRow.message_id != pending_message_id,
+                        PendingTeachingRow.opened_at <= entry.valid_from,
+                        PendingTeachingRow.expires_at >= entry.valid_from,
+                    )
+                    .limit(1)
+                )
+                if another is not None:
+                    return None
             if pending is not None and pending.opened_at <= entry.valid_from:
                 await session.delete(pending)
             return await _save_version(session, entry)
@@ -429,6 +744,10 @@ class SqlPendingTeachingStore:
         )
         if locked.all() != ids:
             return False
+        if self._source_learning_gate is not None:
+            for message_id in ids:
+                if not await self._source_learning_gate(session, tenant, message_id):
+                    return False
         retired = await session.scalar(
             select(EpisodeSourceBlockRow.message_id)
             .where(
@@ -517,4 +836,9 @@ def _to_entry(row: AgentKnowledgeRow) -> KnowledgeEntry:
         version=row.version,
         valid_from=row.valid_from,
         valid_to=row.valid_to,
+        audience_grants=tuple(
+            (scope, datetime.fromisoformat(expires_at))
+            for scope, grant in row.audience_grants.items()
+            if (expires_at := grant.get("expires_at"))
+        ),
     )

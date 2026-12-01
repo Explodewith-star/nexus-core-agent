@@ -245,7 +245,9 @@ class MemoryExtractor:
         value: str,
         at: datetime,
         source_message_id: str,
+        evidence_text: str = "",
         raise_on_failure: bool = False,
+        replaces_fact_id: str | None = None,
     ) -> bool:
         """把一条**已经判定好的**事务事实写进账本（F4）。
 
@@ -286,6 +288,7 @@ class MemoryExtractor:
                 occurred_at=at,
                 source_message_id=source_message_id,
                 source_ref=conversation_id,
+                text_snippet=evidence_text,
                 stated_by_identity_id=identity_id,
             )
             validation = self._validator.validate(candidate)
@@ -296,13 +299,52 @@ class MemoryExtractor:
                     reasons=len(validation.reasons),
                 )
                 return False
-            updated, changed = _apply(
-                ledger,
-                identity_id=identity_id,
-                candidate=candidate,
-                confidence=1.0,
-                at=at,
-            )
+            if replaces_fact_id is None:
+                updated, changed = _apply(
+                    ledger, identity_id=identity_id, candidate=candidate, confidence=1.0, at=at
+                )
+            else:
+                target = next(
+                    (fact for fact in ledger.facts if fact.fact_id == replaces_fact_id), None
+                )
+                if target is None or target.key != (
+                    identity_id,
+                    candidate.predicate,
+                    candidate.scope,
+                ):
+                    return False
+                if target.status is FactStatus.RETRACTED:
+                    return any(
+                        fact.status is FactStatus.ACTIVE
+                        and fact.source_candidate_id == candidate.candidate_id
+                        for fact in ledger.facts
+                    )
+                if target.source_message_id is None or target.status is not FactStatus.ACTIVE:
+                    return False
+                if target.value.strip().lower() == candidate.value.strip().lower():
+                    return True
+                replacement_at = max(at, target.valid_from + timedelta(microseconds=1))
+                updated = ledger.retract(target.fact_id, at=replacement_at)
+                replacement = FactRecord(
+                    fact_id=_fact_id(
+                        identity_id,
+                        candidate.predicate,
+                        replacement_at,
+                        f"{scope}\u0000{candidate.value}",
+                    ),
+                    subject_identity_id=identity_id,
+                    predicate=candidate.predicate,
+                    scope=scope,
+                    value=candidate.value,
+                    status=FactStatus.ACTIVE,
+                    valid_from=replacement_at,
+                    source_candidate_id=candidate.candidate_id,
+                    source_message_id=source_message_id,
+                    sensitivity=candidate.sensitivity,
+                )
+                updated = updated.publish(replacement)
+                retired = next(fact for fact in updated.facts if fact.fact_id == target.fact_id)
+                changed = (retired, replacement)
             if not changed:
                 return False
             status = await self._candidates.commit_observation(

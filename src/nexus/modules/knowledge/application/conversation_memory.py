@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -146,6 +146,26 @@ _INTEREST_PREDICATES: frozenset[str] = frozenset(
     }
 )
 
+FactSourceConversations = Callable[[str, str, str, Sequence[str]], Awaitable[Mapping[str, str]]]
+OwnedFactRetraction = Callable[[str, str, str, datetime], Awaitable[bool]]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FactAudience:
+    conversation_id: str
+    requester_channel_user_id: str
+    direct: bool
+    cross_session_enabled: bool = False
+
+    def permits(
+        self, subject_channel_user_id: str, source_conversation_id: str, predicate: str
+    ) -> bool:
+        owner = self.direct and self.requester_channel_user_id == subject_channel_user_id
+        permitted_scope = source_conversation_id == self.conversation_id or (
+            bool(source_conversation_id) and owner and self.cross_session_enabled
+        )
+        return permitted_scope and (owner or is_group_visible(predicate))
+
 
 def label_of(predicate: str) -> str:
     """谓词的中文标签。用于画像渲染和遗忘确认语。
@@ -258,6 +278,7 @@ class FactView:
     label: str
     fact_id: str = ""
     recorded_at: datetime | None = None
+    source_message_id: str = ""
 
 
 class ConversationMemory:
@@ -279,11 +300,15 @@ class ConversationMemory:
         facts: FactRepository,
         extractor: MemoryExtractor | None = None,
         scoped_names: bool = False,
+        fact_source_conversations: FactSourceConversations | None = None,
+        owned_fact_retraction: OwnedFactRetraction | None = None,
     ) -> None:
         self._identity = identity
         self._facts = facts
         self._extractor = extractor
         self._scoped_names = scoped_names
+        self._fact_source_conversations = fact_source_conversations
+        self._owned_fact_retraction = owned_fact_retraction
 
     async def source_invalidated(self, *, tenant_id: str, source_message_id: str) -> bool:
         """Check the replay fence even when extraction itself is disabled."""
@@ -362,6 +387,7 @@ class ConversationMemory:
         value: str,
         at: datetime,
         source_message_id: str,
+        evidence_text: str = "",
         raise_on_failure: bool = False,
     ) -> bool:
         """把一条已判定的事务事实写进画像（F4）。
@@ -383,6 +409,7 @@ class ConversationMemory:
             value=value,
             at=at,
             source_message_id=source_message_id,
+            evidence_text=evidence_text,
             raise_on_failure=raise_on_failure,
         )
 
@@ -396,6 +423,7 @@ class ConversationMemory:
         seen_at: datetime,
         include_sensitive: bool = True,
         display_name: str | None = None,
+        audience: FactAudience | None = None,
     ) -> tuple[FactView, ...]:
         """按结构返回当前有效事实（G2）。
 
@@ -417,12 +445,39 @@ class ConversationMemory:
         except Exception as exc:
             LOGGER.warning("memory.facts_for_failed", error=str(exc))
             return ()
-        views: list[FactView] = []
         visible = [
             fact
             for fact in ledger.facts
             if fact.status is FactStatus.ACTIVE and fact.source_message_id is not None
         ]
+        if audience is not None:
+            if not audience.conversation_id or not audience.requester_channel_user_id:
+                return ()
+            owner = audience.direct and audience.requester_channel_user_id == channel_user_id
+            include_sensitive = include_sensitive and owner
+            source_lookup = self._fact_source_conversations
+            if source_lookup is None or not visible:
+                return ()
+            try:
+                scopes = await source_lookup(
+                    tenant_id,
+                    channel_type,
+                    channel_instance_id,
+                    tuple({fact.source_message_id for fact in visible if fact.source_message_id}),
+                )
+            except Exception as exc:
+                LOGGER.warning("memory.fact_scope_failed", error_type=type(exc).__name__)
+                return ()
+            visible = [
+                fact
+                for fact in visible
+                if fact.source_message_id is not None
+                and fact.source_message_id in scopes
+                and audience.permits(
+                    channel_user_id, scopes[fact.source_message_id], fact.predicate
+                )
+            ]
+        views: list[FactView] = []
         for fact in _drop_shadowed(visible):
             if fact.status is not FactStatus.ACTIVE or fact.source_message_id is None:
                 continue
@@ -438,9 +493,56 @@ class ConversationMemory:
                     label=label_of(fact.predicate),
                     fact_id=fact.fact_id,
                     recorded_at=fact.valid_from,
+                    source_message_id=fact.source_message_id,
                 )
             )
         return tuple(views)
+
+    async def manage_owned_fact(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        conversation_id: str,
+        source_message_id: str,
+        fact_id: str,
+        at: datetime,
+        value: str | None = None,
+    ) -> bool:
+        if self._owned_fact_retraction is None or (value is not None and self._extractor is None):
+            return False
+        identity_id = await self._identity.resolve(
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
+            channel_user_id=channel_user_id,
+            seen_at=at,
+            display_name=None,
+        )
+        if value is None:
+            return await self._owned_fact_retraction(tenant_id, identity_id, fact_id, at)
+        if self._extractor is None:
+            return False
+        ledger = await self._facts.load_ledger(tenant_id=tenant_id, subject_identity_id=identity_id)
+        target = next((fact for fact in ledger.facts if fact.fact_id == fact_id), None)
+        if target is None:
+            return False
+        return await self._extractor.record_fact(
+            tenant_id=tenant_id,
+            channel_type=channel_type,
+            channel_instance_id=channel_instance_id,
+            channel_user_id=channel_user_id,
+            conversation_id=conversation_id,
+            predicate=target.predicate,
+            scope=target.scope,
+            value=value,
+            at=at,
+            source_message_id=source_message_id,
+            replaces_fact_id=fact_id,
+            evidence_text=value,
+        )
 
     async def describe(
         self,

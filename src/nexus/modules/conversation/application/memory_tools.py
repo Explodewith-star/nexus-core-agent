@@ -19,8 +19,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -43,6 +43,12 @@ class ToolContext:
     now: datetime
     agent_id: str = ""
     channel_type: str = ""
+    record_sources: Callable[[Sequence[str]], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    record_delivery_sources: Callable[[Sequence[str]], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 class MemoryToolRunner(Protocol):

@@ -4,7 +4,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
-from nexus.modules.knowledge.application.commitment_memory import CommitmentMemory
+from nexus.modules.knowledge.application.commitment_memory import (
+    CommitmentIntercept,
+    CommitmentMemory,
+)
 from nexus.modules.knowledge.application.ports import IdentityResolver
 from nexus.modules.knowledge.domain.commitment import Commitment, CommitmentStatus
 
@@ -67,13 +70,18 @@ class FakeCommitmentRepository:
         return None
 
     async def cancel(
-        self, *, commitment_id: str, created_by_channel_user_id: str, at: datetime
+        self,
+        *,
+        commitment_id: str,
+        created_by_channel_user_id: str,
+        at: datetime,
+        expected_status: CommitmentStatus = CommitmentStatus.AWAITING_CONFIRMATION,
     ) -> bool:
         for index, item in enumerate(self.rows):
             if (
                 item.commitment_id == commitment_id
                 and item.created_by_channel_user_id == created_by_channel_user_id
-                and item.status is CommitmentStatus.AWAITING_CONFIRMATION
+                and item.status is expected_status
             ):
                 self.rows[index] = replace(item, status=CommitmentStatus.CANCELLED)
                 return True
@@ -198,6 +206,37 @@ async def test_commitment_is_pending_until_the_same_author_confirms() -> None:
         )
         == ""
     )
+
+
+async def test_confirmed_commitment_can_only_be_revoked_by_its_author_in_that_chat() -> None:
+    repository = FakeCommitmentRepository()
+    service = memory(repository)
+
+    async def send(
+        text: str, actor: str, conversation: str, seq: int
+    ) -> CommitmentIntercept | None:
+        return await service.intercept(
+            tenant_id="t1",
+            workspace_id="w1",
+            channel_type="wechat_desktop",
+            channel_instance_id="wx-1",
+            channel_user_id=actor,
+            conversation_id=conversation,
+            source_message_id=f"{conversation}:{seq}",
+            text=text,
+            at=NOW + timedelta(seconds=seq),
+        )
+
+    room = "group@chatroom"
+    await send("记一下：小王欠我：一顿饭", "wxid_author", room, 1)
+    await send("确认", "wxid_author", room, 2)
+    command = f"撤销承诺 {repository.rows[0].commitment_id}"
+    assert await send(command, "wxid_other", room, 3)
+    assert await send(command, "wxid_author", "another-room", 4)
+    assert repository.rows[0].status is CommitmentStatus.OPEN
+    cancelled = await send(command, "wxid_author", room, 5)
+    assert cancelled is not None and cancelled.action == "commitment_cancelled"
+    assert repository.rows[0].status.value == CommitmentStatus.CANCELLED.value
 
 
 async def test_commitment_request_requires_an_unambiguous_explicit_format() -> None:

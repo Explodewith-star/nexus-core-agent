@@ -102,6 +102,8 @@ class FakeMessages:
         content: Mapping[str, Any],
         *,
         memory_learning_blocked: bool = False,
+        honor_group_learning: bool = False,
+        group_learning_choice: bool | None = None,
     ) -> None:
         self.rows.append((conversation_id, message, content))
         if memory_learning_blocked:

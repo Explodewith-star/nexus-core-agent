@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -41,6 +41,8 @@ from nexus.shared.domain.errors import InvalidValueError
 
 ForgetSourceFence = Callable[[AsyncSession, str, Sequence[str]], Awaitable[None]]
 MemorySourceFence = Callable[[AsyncSession, str, Sequence[str], str], Awaitable[None]]
+SourceLearningGate = Callable[[AsyncSession, str, str], Awaitable[bool]]
+RawSourceSuppression = Callable[[AsyncSession, str, Sequence[str]], Awaitable[None]]
 
 
 async def _lock_memory_scope(
@@ -144,6 +146,7 @@ async def _save_facts(
                 workspace_id=workspace_id,
                 subject_identity_id=record.subject_identity_id,
                 predicate=record.predicate,
+                scope=record.scope,
                 value=record.value,
                 status=record.status.value,
                 confidence=record.confidence,
@@ -192,6 +195,45 @@ async def _cancel_source_commitments(
     )
 
 
+async def _suppress_retired_fact_origins(
+    session: AsyncSession,
+    suppress: RawSourceSuppression,
+    tenant_id: str,
+    identity_id: str,
+    fact_ids: Sequence[str],
+    candidate_ids: Sequence[str],
+) -> None:
+    related = (
+        MemoryCandidateRow.tenant_id == tenant_id,
+        MemoryCandidateRow.subject_identity_id == identity_id,
+        or_(
+            MemoryCandidateRow.resulting_fact_id.in_(fact_ids),
+            MemoryCandidateRow.candidate_id.in_(candidate_ids),
+        ),
+    )
+    sources = await session.scalars(
+        select(MemoryCandidateRow.source_message_id)
+        .where(
+            *related,
+            MemoryCandidateRow.source_message_id.is_not(None),
+        )
+        .distinct()
+    )
+    await suppress(session, tenant_id, tuple(source for source in sources if source))
+    await session.execute(
+        update(MemoryCandidateRow).where(*related).values(value="", text_snippet=None)
+    )
+    await session.execute(
+        update(FactRecordRow)
+        .where(
+            FactRecordRow.tenant_id == tenant_id,
+            FactRecordRow.subject_identity_id == identity_id,
+            FactRecordRow.fact_id.in_(fact_ids),
+        )
+        .values(value="")
+    )
+
+
 class SqlFactRepository:
     """事实账本。
 
@@ -210,15 +252,50 @@ class SqlFactRepository:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         source_fence: MemorySourceFence | None = None,
+        raw_source_suppression: RawSourceSuppression | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._source_fence = source_fence
+        self._raw_source_suppression = raw_source_suppression
 
     async def load_ledger(self, *, tenant_id: str, subject_identity_id: str) -> FactLedger:
         async with self._session_factory() as session:
             return await _load_ledger(
                 session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
             )
+
+    async def retract_owned_fact(
+        self, tenant_id: str, subject_identity_id: str, fact_id: str, at: datetime
+    ) -> bool:
+        async with self._session_factory.begin() as session:
+            await _lock_subject(
+                session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
+            )
+            row = await session.scalar(
+                select(FactRecordRow)
+                .where(
+                    FactRecordRow.tenant_id == tenant_id,
+                    FactRecordRow.subject_identity_id == subject_identity_id,
+                    FactRecordRow.fact_id == fact_id,
+                    FactRecordRow.status.in_(("active", "retracted")),
+                )
+                .with_for_update()
+            )
+            if row is None:
+                return False
+            if row.status == FactStatus.ACTIVE.value:
+                row.status = FactStatus.RETRACTED.value
+                row.valid_to = max(at, row.valid_from + timedelta(microseconds=1))
+                if self._raw_source_suppression is not None:
+                    await _suppress_retired_fact_origins(
+                        session,
+                        self._raw_source_suppression,
+                        tenant_id,
+                        subject_identity_id,
+                        (fact_id,),
+                        (row.source_candidate_id,) if row.source_candidate_id else (),
+                    )
+            return True
 
     async def source_invalidated(self, *, tenant_id: str, source_message_id: str) -> bool:
         async with self._session_factory() as session:
@@ -461,8 +538,16 @@ class SqlFactRepository:
 class SqlMemoryCandidateRepository:
     """候选审计流。被拒的候选也要落库——"为什么没记住"必须可追溯。"""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        source_learning_gate: SourceLearningGate | None = None,
+        raw_source_suppression: RawSourceSuppression | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._source_learning_gate = source_learning_gate
+        self._raw_source_suppression = raw_source_suppression
 
     async def commit_observation(
         self,
@@ -491,6 +576,10 @@ class SqlMemoryCandidateRepository:
                 session, tenant_id=tenant_id, source_message_id=source_message_id
             ):
                 return ObservationCommitStatus.SOURCE_INVALIDATED
+            if self._source_learning_gate is not None and not await self._source_learning_gate(
+                session, tenant_id, source_message_id
+            ):
+                return ObservationCommitStatus.SOURCE_INVALIDATED
             current = await _load_ledger(
                 session, tenant_id=tenant_id, subject_identity_id=subject_identity_id
             )
@@ -498,11 +587,44 @@ class SqlMemoryCandidateRepository:
                 fact.fact_id: fact for fact in expected_ledger.facts
             }:
                 return ObservationCommitStatus.LEDGER_CHANGED
+            if candidates:
+                retired_origin = await session.scalar(
+                    select(MemoryCandidateRow.candidate_id)
+                    .join(
+                        FactRecordRow,
+                        or_(
+                            FactRecordRow.fact_id == MemoryCandidateRow.resulting_fact_id,
+                            FactRecordRow.source_candidate_id == MemoryCandidateRow.candidate_id,
+                        ),
+                    )
+                    .where(
+                        FactRecordRow.tenant_id == tenant_id,
+                        FactRecordRow.subject_identity_id == subject_identity_id,
+                        FactRecordRow.status == FactStatus.RETRACTED.value,
+                        MemoryCandidateRow.tenant_id == tenant_id,
+                        MemoryCandidateRow.candidate_id.in_(
+                            [write.candidate.candidate_id for write in candidates]
+                        ),
+                    )
+                    .limit(1)
+                )
+                if retired_origin is not None:
+                    return ObservationCommitStatus.SOURCE_INVALIDATED
 
             # Candidate foreign keys require facts first, inside the same transaction.
             await _save_facts(
                 session, tenant_id=tenant_id, workspace_id=workspace_id, records=records
             )
+            removed = tuple(record for record in records if record.status is FactStatus.RETRACTED)
+            if removed and self._raw_source_suppression is not None:
+                await _suppress_retired_fact_origins(
+                    session,
+                    self._raw_source_suppression,
+                    tenant_id,
+                    subject_identity_id,
+                    tuple(record.fact_id for record in removed),
+                    tuple(record.source_candidate_id for record in removed),
+                )
             for write in candidates:
                 candidate = write.candidate
                 stmt = (
@@ -635,14 +757,19 @@ class SqlCommitmentRepository:
         return None if row is None else _to_commitment(row)
 
     async def cancel(
-        self, *, commitment_id: str, created_by_channel_user_id: str, at: datetime
+        self,
+        *,
+        commitment_id: str,
+        created_by_channel_user_id: str,
+        at: datetime,
+        expected_status: CommitmentStatus = CommitmentStatus.AWAITING_CONFIRMATION,
     ) -> bool:
         stmt = (
             update(CommitmentRow)
             .where(
                 CommitmentRow.commitment_id == commitment_id,
                 CommitmentRow.created_by_channel_user_id == created_by_channel_user_id,
-                CommitmentRow.status == CommitmentStatus.AWAITING_CONFIRMATION.value,
+                CommitmentRow.status == expected_status.value,
             )
             .values(status=CommitmentStatus.CANCELLED.value, updated_at=at)
         )

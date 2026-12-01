@@ -11,8 +11,8 @@
     uv run python scripts/backfill_knowledge.py            # 只看会写什么（默认）
     uv run python scripts/backfill_knowledge.py --apply    # 真的写
 
-默认只打印。`--apply` 会调 `SqlAgentKnowledgeRepository.supersede_and_add`，
-按时间正序写入，所以**最后一次教的那句会覆盖之前的**（真机上用户就是反复改口）。
+默认只打印。`--apply` 按时间正序走在线授知的来源校验和版本写入。
+无法核验原消息的引用由在线授知处理。
 
 幂等：同一个 `source_message_id` 已存在就跳过，重复跑不会把版本号推到几百。
 """
@@ -45,6 +45,10 @@ from nexus.modules.conversation.domain.knowledge import (  # noqa: E402
 )
 from nexus.modules.conversation.infrastructure.knowledge import (  # noqa: E402
     SqlAgentKnowledgeRepository,
+    SqlPendingTeachingStore,
+)
+from nexus.modules.conversation.infrastructure.repositories import (  # noqa: E402
+    SqlMemoryLearningPolicyStore,
 )
 from nexus.modules.knowledge.api import contains_forbidden_text  # noqa: E402
 from nexus.shared.infra.config import get_settings  # noqa: E402
@@ -102,8 +106,13 @@ async def main() -> None:
     settings = get_settings()
     engine = create_async_engine(settings.database_url)
     factory = async_sessionmaker(engine, expire_on_commit=False)
-    repo = SqlAgentKnowledgeRepository(factory)
     agent_id = settings.agent_channel_user_id or ""
+    pending_store = SqlPendingTeachingStore(
+        factory,
+        agent_id=agent_id,
+        verify_sources=True,
+        source_learning_gate=SqlMemoryLearningPolicyStore.source_allows_learning,
+    )
 
     if args.repair:
         await _repair(factory, apply=args.apply)
@@ -128,12 +137,18 @@ async def main() -> None:
                         FROM messages m
                         JOIN conversations c ON c.conversation_id = m.conversation_id
                         WHERE m.sender_channel_user_id <> :agent
+                          AND c.tenant_id = :tenant AND c.channel_instance_id = :instance
                           AND NOT m.memory_learning_blocked
                           AND m.occurred_at > now() - make_interval(days => :days)
                         ORDER BY m.occurred_at ASC
                         """
                         ),
-                        {"agent": agent_id, "days": args.days},
+                        {
+                            "agent": agent_id,
+                            "days": args.days,
+                            "tenant": settings.channel_tenant_id,
+                            "instance": settings.channel_instance_id,
+                        },
                     )
                 )
                 .mappings()
@@ -147,12 +162,8 @@ async def main() -> None:
             }
 
         for row in rows:
-            body_text, quoted_text = _texts(row["content"])
+            body_text, _ = _texts(row["content"])
             intent = detect_teaching(body_text)
-            if intent is not None and intent.pending and quoted_text:
-                intent = type(intent)(
-                    kind=intent.kind, body=quoted_text, topic=topic_of(quoted_text, intent.kind)
-                )
             if intent is None or intent.pending:
                 continue
             try:
@@ -185,6 +196,7 @@ async def main() -> None:
                 consent=consent,
                 taught_by=row["sender_channel_user_id"],
                 source_message_id=row["message_id"],
+                instruction_message_id=row["message_id"],
                 source_conversation_id=row["conversation_id"],
                 version=1,
                 valid_from=_aware(row["occurred_at"]),
@@ -196,8 +208,8 @@ async def main() -> None:
                 f"len={len(body):<5} {body[:50]!r}"
             )
             if args.apply:
-                await repo.supersede_and_add(entry)
-                written += 1
+                saved = await pending_store.capture(entry, pending_message_id=None)
+                written += int(saved is not None)
     finally:
         await engine.dispose()
 
@@ -239,6 +251,12 @@ async def _pair(factory: async_sessionmaker, *, settings: object, apply: bool, d
         agent_id=agent_id,
         forbidden=contains_forbidden_text,
         config=KnowledgeConfig(enabled=True),
+        pending_store=SqlPendingTeachingStore(
+            factory,
+            agent_id=agent_id,
+            verify_sources=True,
+            source_learning_gate=SqlMemoryLearningPolicyStore.source_allows_learning,
+        ),
     )
     _probe = KnowledgeService(
         _ShadowRepo(),
@@ -255,13 +273,15 @@ async def _pair(factory: async_sessionmaker, *, settings: object, apply: bool, d
                     SELECT m.message_id, m.conversation_id, m.sender_channel_user_id,
                            m.occurred_at, m.content
                     FROM messages m
+                    JOIN conversations c ON c.conversation_id = m.conversation_id
                     WHERE m.sender_channel_user_id <> :agent
+                      AND c.tenant_id = :tenant AND c.channel_instance_id = :instance
                       AND NOT m.memory_learning_blocked
                       AND m.occurred_at > now() - make_interval(days => :days)
                     ORDER BY m.conversation_id, m.occurred_at
                     """
                     ),
-                    {"agent": agent_id, "days": days},
+                    {"agent": agent_id, "days": days, "tenant": tenant_id, "instance": instance_id},
                 )
             )
             .mappings()
@@ -332,7 +352,7 @@ async def _pair(factory: async_sessionmaker, *, settings: object, apply: bool, d
                 f"{entry.kind.value:<10} len={len(entry.body):<5} {entry.body[:45]!r}"
             )
             continue
-        await service.learn_batch(
+        saved = await service.learn_batch(
             tenant_id=tenant_id,
             channel_instance_id=instance_id,
             conversation_id=window[0]["conversation_id"],
@@ -340,7 +360,9 @@ async def _pair(factory: async_sessionmaker, *, settings: object, apply: bool, d
             messages=messages,
             now=_aware(window[0]["occurred_at"]),
         )
-        existing_bodies.add(entry.body.strip())
+        if saved is None:
+            continue
+        existing_bodies.add(saved.body.strip())
         written += 1
         print(
             f"  write {window[0]['occurred_at']:%m-%d %H:%M} "

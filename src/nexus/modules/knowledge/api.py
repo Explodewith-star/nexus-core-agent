@@ -10,7 +10,12 @@ from __future__ import annotations
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.knowledge.application.commitment_memory import CommitmentMemory
-from nexus.modules.knowledge.application.conversation_memory import ConversationMemory, FactView
+from nexus.modules.knowledge.application.conversation_memory import (
+    ConversationMemory,
+    FactAudience,
+    FactSourceConversations,
+    FactView,
+)
 from nexus.modules.knowledge.application.extract_memory import (
     ExtractionOutcome,
     MemoryExtractor,
@@ -25,7 +30,6 @@ from nexus.modules.knowledge.application.forget import (
 from nexus.modules.knowledge.application.forget_intent import ForgetIntentGate
 from nexus.modules.knowledge.application.ports import (
     CommitmentRepository,
-    FactRepository,
     ForgetRequestLog,
     ForgetStore,
     IdentityResolver,
@@ -35,6 +39,8 @@ from nexus.modules.knowledge.domain.taxonomy import redact as redact_memory_text
 from nexus.modules.knowledge.infrastructure.repositories import (
     ForgetSourceFence,
     MemorySourceFence,
+    RawSourceSuppression,
+    SourceLearningGate,
     SqlCommitmentRepository,
     SqlFactRepository,
     SqlForgetRequestLog,
@@ -49,6 +55,7 @@ __all__ = [
     "CommitmentMemory",
     "ConversationMemory",
     "ExtractionOutcome",
+    "FactAudience",
     "FactView",
     "ForgetExecutor",
     "ForgetIntentGate",
@@ -146,13 +153,18 @@ def build_conversation_memory(
     extractor_enabled: bool = True,
     scoped_names: bool = False,
     source_fence: MemorySourceFence | None = None,
+    fact_source_conversations: FactSourceConversations | None = None,
+    source_learning_gate: SourceLearningGate | None = None,
+    raw_source_suppression: RawSourceSuppression | None = None,
 ) -> ConversationMemory:
     """装配记忆门面。
 
     ``llm is None`` 或 ``extractor_enabled=False`` 时只做读取（``describe``），
     不建抽取器——"只想看画像不想花钱"是合理用法。
     """
-    facts: FactRepository = SqlFactRepository(session_factory, source_fence=source_fence)
+    facts = SqlFactRepository(
+        session_factory, source_fence=source_fence, raw_source_suppression=raw_source_suppression
+    )
 
     extractor: MemoryExtractor | None = None
     if llm is not None and extractor_enabled:
@@ -160,10 +172,19 @@ def build_conversation_memory(
             llm=llm,
             identity=identity,
             facts=facts,
-            candidates=SqlMemoryCandidateRepository(session_factory),
+            candidates=SqlMemoryCandidateRepository(
+                session_factory,
+                source_learning_gate=source_learning_gate,
+                raw_source_suppression=raw_source_suppression,
+            ),
             model=model,
             scoped_names=scoped_names,
         )
     return ConversationMemory(
-        identity=identity, facts=facts, extractor=extractor, scoped_names=scoped_names
+        identity=identity,
+        facts=facts,
+        extractor=extractor,
+        scoped_names=scoped_names,
+        fact_source_conversations=fact_source_conversations,
+        owned_fact_retraction=facts.retract_owned_fact,
     )

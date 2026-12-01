@@ -34,10 +34,10 @@ from nexus.modules.conversation.application.person_directory import (
     PersonDirectory,
 )
 from nexus.modules.conversation.application.ports import AgentKnowledgeStore, EpisodicRecall
-from nexus.modules.conversation.domain.knowledge import KnowledgeEntry, visible
+from nexus.modules.conversation.domain.knowledge import KnowledgeEntry, visible_for_audience
 from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepository
 from nexus.modules.conversation.infrastructure.encounters import SqlPersonEncounterRepository
-from nexus.modules.knowledge.api import ConversationMemory, FactView
+from nexus.modules.knowledge.api import ConversationMemory, FactAudience, FactView
 
 _log = structlog.get_logger(__name__)
 
@@ -114,6 +114,7 @@ class SqlMemoryToolRunner:
         directory: PersonDirectory | None = None,
         stickers: Any = None,
         cross_session_memory_enabled: bool = True,
+        privacy_controls_enabled: bool = False,
     ) -> None:
         self._encounters = encounters
         self._aliases = aliases
@@ -125,6 +126,7 @@ class SqlMemoryToolRunner:
         self._stickers = stickers
         self._agent_id = agent_id
         self._cross_session_memory_enabled = cross_session_memory_enabled
+        self._privacy_controls_enabled = privacy_controls_enabled
         # 「这个人是谁」的唯一入口。没注入时按同一实现就地拼一个——
         # 只有一份解析逻辑，两种供给方式（生产注入 / 测试用零件）。
         self._directory = directory or LocalPersonDirectory(
@@ -156,7 +158,11 @@ class SqlMemoryToolRunner:
         days = args.get("days")
         window = days if isinstance(days, int) and 1 <= days <= 365 else 30
         conversation_id = (
-            None if ctx.direct and self._cross_session_memory_enabled else ctx.conversation_id
+            None
+            if ctx.direct
+            and self._cross_session_memory_enabled
+            and not self._privacy_controls_enabled
+            else ctx.conversation_id
         )
         found = await self._encounters.recent(
             tenant_id=ctx.tenant_id,
@@ -203,7 +209,11 @@ class SqlMemoryToolRunner:
             at=ctx.now,
             include_sensitive=False,
             conversation_id=(
-                None if ctx.direct and self._cross_session_memory_enabled else ctx.conversation_id
+                None
+                if ctx.direct
+                and self._cross_session_memory_enabled
+                and not self._privacy_controls_enabled
+                else ctx.conversation_id
             ),
         )
         if person is None:
@@ -234,20 +244,32 @@ class SqlMemoryToolRunner:
         usable = [
             entry
             for entry in entries
-            if visible(
+            if visible_for_audience(
                 entry,
                 direct=ctx.direct,
-                same_conversation=entry.source_conversation_id == ctx.conversation_id,
-                asker_is_teacher=entry.taught_by == ctx.asker_channel_user_id,
+                conversation_id=ctx.conversation_id,
+                requester=ctx.asker_channel_user_id,
+                now=ctx.now,
+                require_specific_grants=self._privacy_controls_enabled,
             ).usable
         ]
-        if not usable and entries:
+        if not usable and entries and not self._privacy_controls_enabled:
             # 有这段，但分寸挡住：明说"不能说"，不要假装不知道。
             return _wrap({"found": False, "blocked": True, "reason": "not_here"})
         if not usable:
             return _wrap({"found": False, "blocked": False})
         verbatim = [entry for entry in usable if entry.verbatim]
         chosen: KnowledgeEntry = (verbatim or usable)[0]
+        if ctx.record_sources is not None:
+            ctx.record_sources((f"knowledge:{chosen.knowledge_id}",))
+        if ctx.record_delivery_sources is not None:
+            ctx.record_delivery_sources(
+                tuple(
+                    source
+                    for source in (chosen.source_message_id, chosen.instruction_message_id)
+                    if source
+                )
+            )
         return _wrap(
             {
                 "found": True,
@@ -323,6 +345,14 @@ class SqlMemoryToolRunner:
             # **只召回这个人自己说过的话**：群聊里不收窄会把别人说的话安到他头上。
             senders=(ctx.asker_channel_user_id,),
         )
+        if ctx.record_sources is not None:
+            ctx.record_sources(
+                tuple(
+                    f"msg:{source_id}"
+                    for hit in hits
+                    for source_id in (hit.message_id, *hit.source_message_ids)
+                )
+            )
         items = [
             {"when": hit.occurred_at.date().isoformat(), "text": hit.text[:160]} for hit in hits
         ]
@@ -367,6 +397,16 @@ class SqlMemoryToolRunner:
     async def _facts_for(self, ctx: ToolContext, channel_user_id: str) -> list[dict[str, Any]]:
         if self._memory is None:
             return []
+        audience = (
+            FactAudience(
+                conversation_id=ctx.conversation_id,
+                requester_channel_user_id=ctx.asker_channel_user_id,
+                direct=ctx.direct,
+                cross_session_enabled=self._cross_session_memory_enabled,
+            )
+            if self._privacy_controls_enabled
+            else None
+        )
         views: Sequence[FactView] = await self._memory.facts_for(
             tenant_id=ctx.tenant_id,
             channel_type=ctx.channel_type,
@@ -374,7 +414,17 @@ class SqlMemoryToolRunner:
             channel_user_id=channel_user_id,
             seen_at=ctx.now,
             include_sensitive=ctx.direct and channel_user_id == ctx.asker_channel_user_id,
+            audience=audience,
         )
+        visible = tuple(
+            view for view in views if ctx.direct or view.predicate not in _PRIVATE_DOMAINS
+        )
+        if ctx.record_sources is not None:
+            ctx.record_sources(tuple(f"fact:{view.fact_id}" for view in visible if view.fact_id))
+        if ctx.record_delivery_sources is not None:
+            ctx.record_delivery_sources(
+                tuple(view.source_message_id for view in visible if view.source_message_id)
+            )
         return [
             {
                 "predicate": view.predicate,
@@ -382,8 +432,7 @@ class SqlMemoryToolRunner:
                 "value": view.value,
                 "label": view.label,
             }
-            for view in views
-            if (ctx.direct or view.predicate not in _PRIVATE_DOMAINS)
+            for view in visible
         ]
 
     async def _matching(self, ctx: ToolContext, needle: str) -> tuple[KnowledgeEntry, ...]:

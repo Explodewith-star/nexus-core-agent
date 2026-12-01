@@ -13,9 +13,9 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 import structlog
@@ -42,7 +42,7 @@ from nexus.modules.conversation.domain.knowledge import (
     require_body,
     teaching_fact,
     topic_of,
-    visible,
+    visible_for_audience,
 )
 
 _log = structlog.get_logger(__name__)
@@ -116,6 +116,7 @@ class KnowledgeConfig:
 
     match_limit: int = 5
     render_limit: int = 3
+    require_specific_grants: bool = False
 
 
 class TeachingFactSource(Protocol):
@@ -172,6 +173,7 @@ class KnowledgeService:
             return None
         pending_key = (tenant_id, channel_instance_id, conversation_id, sender_channel_user_id)
         pending_message_id = None
+        require_unique_pending = False
         source_message_id = message_id
         intent = detect_teaching(text)
         if intent is not None and intent.pending and (quoted.strip() or quoted_message_id):
@@ -190,9 +192,19 @@ class KnowledgeService:
             if self._pending_store is None:
                 intent = self._take_pending(pending_key, text, now)
             elif _can_use_teaching_body(text):
-                waiting = await self._pending_store.pending(pending_key, at=now)
+                reference = None
+                if quoted.strip() or quoted_message_id:
+                    reference = await self._resolve_quote(
+                        pending_key, message_id, quoted, quoted_message_id
+                    )
+                    if reference is None:
+                        return None
+                waiting = await self._pending_store.pending(
+                    pending_key, at=now, instruction_id=reference[0] if reference else None
+                )
                 if waiting is not None:
                     kind, pending_message_id = waiting
+                    require_unique_pending = reference is None
                     body = text.strip()
                     intent = TeachingIntent(kind=kind, body=body, topic=topic_of(body, kind))
             if intent is None:
@@ -254,7 +266,9 @@ class KnowledgeService:
                 await self._store.supersede_and_add(entry)
             else:
                 captured = await self._pending_store.capture(
-                    entry, pending_message_id=pending_message_id
+                    entry,
+                    pending_message_id=pending_message_id,
+                    require_unique_pending=require_unique_pending,
                 )
                 if captured is None:
                     return None
@@ -454,6 +468,7 @@ class KnowledgeService:
                 value=intent.value,
                 at=now,
                 source_message_id=message_id,
+                evidence_text=entry.body,
                 raise_on_failure=raise_on_failure,
             )
         except Exception as exc:  # pragma: no cover - 增强项兜底
@@ -471,6 +486,10 @@ class KnowledgeService:
         text: str,
         direct: bool,
         limit: int | None = None,
+        now: datetime | None = None,
+        record_sources: Callable[[Sequence[str]], None] | None = None,
+        record_delivery_sources: Callable[[Sequence[str]], None] | None = None,
+        request_confirmation: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
         """把"此刻她能用出来的知识"拼成 Prompt 的一段。
 
@@ -485,25 +504,38 @@ class KnowledgeService:
             channel_instance_id=channel_instance_id,
             text=text,
         )
-        if not entries and asks_to_recite(text):
+        recite = asks_to_recite(text)
+        matched_topic = len(entries) == 1 and entries[0].topic in text
+        if not entries and recite:
             # 她问「那段你还记得吗」时**不会复述标题**——真机上就是「开头是什么」。
             # 这时按话题匹配必然落空，退一步用"最近学到的"兜底，仍受分寸与条数限制。
             entries = await self._recent(
                 tenant_id=tenant_id, channel_instance_id=channel_instance_id
             )
+        checked_at = now or datetime.now(UTC)
         usable = [
             entry
             for entry in entries
-            if visible(
+            if visible_for_audience(
                 entry,
                 direct=direct,
-                same_conversation=entry.source_conversation_id == conversation_id,
-                asker_is_teacher=entry.taught_by == sender_channel_user_id,
+                conversation_id=conversation_id,
+                requester=sender_channel_user_id,
+                now=checked_at,
+                require_specific_grants=self._config.require_specific_grants,
             ).usable
         ]
-        recite = asks_to_recite(text)
         if not usable:
-            if entries:
+            if (
+                self._config.require_specific_grants
+                and request_confirmation is not None
+                and recite
+                and matched_topic
+                and entries[0].taught_by == sender_channel_user_id
+                and entries[0].lock_state is LockState.CONFIRM
+            ):
+                await request_confirmation(entries[0].knowledge_id)
+            if entries and not self._config.require_specific_grants:
                 # 有这段，但分寸挡住了。不许假装知道，也不许说"我删了"。
                 return _BLOCKED_BLOCK
             # 一句都对不上：这句话在索取原文，就明说没有，**禁止现编**。
@@ -515,7 +547,19 @@ class KnowledgeService:
                 # 背出来（"弃此残躯换清风"后面直接接上另一条语录），
                 # 而用户只问了其中一段。
                 usable = quoted[:1]
-        return render_knowledge(usable[: limit or self._config.render_limit])
+        selected = usable[: limit or self._config.render_limit]
+        if record_sources is not None:
+            record_sources(tuple(f"knowledge:{entry.knowledge_id}" for entry in selected))
+        if record_delivery_sources is not None:
+            record_delivery_sources(
+                tuple(
+                    source
+                    for entry in selected
+                    for source in (entry.source_message_id, entry.instruction_message_id)
+                    if source
+                )
+            )
+        return render_knowledge(selected)
 
     async def matching(
         self,

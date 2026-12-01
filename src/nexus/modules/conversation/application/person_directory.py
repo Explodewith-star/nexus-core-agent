@@ -128,6 +128,7 @@ class PersonDirectory(Protocol):
         any_conversation: bool = False,
         include_sensitive: bool = True,
         limit: int = 2,
+        with_facts: bool = True,
     ) -> tuple[PersonContext, ...]:
         """这句话里提到了哪些认识的人（最多 ``limit`` 个）。"""
         ...
@@ -265,6 +266,7 @@ class LocalPersonDirectory:
         any_conversation: bool = False,
         include_sensitive: bool = True,
         limit: int = 2,
+        with_facts: bool = True,
     ) -> tuple[PersonContext, ...]:
         if self._named_people is None or not text.strip():
             return ()
@@ -279,6 +281,12 @@ class LocalPersonDirectory:
                 user_ids.append(channel_user_id)
         if not user_ids:
             return ()
+        if not with_facts:
+            names = {user_id: name for name, user_id in reversed(named)}
+            return tuple(
+                PersonContext(channel_user_id=user_id, display_name=names[user_id])
+                for user_id in user_ids[:limit]
+            )
         records = {
             item.subject_channel_user_id: item
             for item in await self._encounters.resolve(

@@ -242,7 +242,10 @@ def create_app(
                 clock=app_container.clock,
                 task_queue=app_container.task_queue,
                 response_source_is_valid=app_container.response_source_is_valid,
-                response_source_fence_required=app_container.settings.memory_corrections_enabled,
+                response_source_fence_required=(
+                    app_container.settings.memory_corrections_enabled
+                    or app_container.settings.memory_privacy_controls_enabled
+                ),
             )
         ),
         prefix="/internal",

@@ -41,6 +41,7 @@ from nexus.modules.conversation.domain.sticker_shelf import (
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.conversation.domain.world_state import ConversationState
+from nexus.modules.knowledge.api import FactAudience, FactView
 from nexus.shared.application.uow import UnitOfWork
 
 
@@ -121,6 +122,8 @@ class MessageRepository(Protocol):
         content: Mapping[str, Any],
         *,
         memory_learning_blocked: bool = False,
+        honor_group_learning: bool = False,
+        group_learning_choice: bool | None = None,
     ) -> None: ...
 
     async def attach_observation(self, message_id: str, note: str) -> None:
@@ -139,6 +142,16 @@ class MemoryLearningPolicyStore(Protocol):
     async def blocked(
         self, *, conversation_id: str, message_ids: Sequence[str]
     ) -> frozenset[str]: ...
+
+    async def group_learning_enabled(self, conversation_id: str, channel_user_id: str) -> bool: ...
+
+    async def source_conversations(
+        self,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        message_ids: Sequence[str],
+    ) -> dict[str, str]: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -858,6 +871,17 @@ class ConversationMemory(Protocol):
     模块间只经 ``modules.X.api`` 通信，而这是更松的耦合：连 api 都不依赖。
     """
 
+    async def facts_for(
+        self,
+        *,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        channel_user_id: str,
+        seen_at: datetime,
+        audience: FactAudience | None = None,
+    ) -> tuple[FactView, ...]: ...
+
     async def describe(
         self,
         *,
@@ -1123,11 +1147,15 @@ class PendingTeachingStore(Protocol):
     ) -> None: ...
 
     async def pending(
-        self, scope: tuple[str, str, str, str], *, at: datetime
+        self, scope: tuple[str, str, str, str], *, at: datetime, instruction_id: str | None = None
     ) -> tuple[KnowledgeKind, str] | None: ...
 
     async def capture(
-        self, entry: KnowledgeEntry, *, pending_message_id: str | None
+        self,
+        entry: KnowledgeEntry,
+        *,
+        pending_message_id: str | None,
+        require_unique_pending: bool = False,
     ) -> KnowledgeEntry | None: ...
 
 
@@ -1204,6 +1232,7 @@ class FactRecorder(Protocol):
         value: str,
         at: datetime,
         source_message_id: str,
+        evidence_text: str = "",
         raise_on_failure: bool = False,
     ) -> bool: ...
 

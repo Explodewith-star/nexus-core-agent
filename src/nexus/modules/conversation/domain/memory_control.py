@@ -5,11 +5,23 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 _CLAUSES = re.compile(r"[，,。.!！；;：:、\n]+")
 _WRITE = frozenset({"这次别记", "这次不要记", "这轮别记", "这轮不要记", "这一轮别记"})
 _READ = frozenset({"这次别用旧记忆", "这次不要用旧记忆", "这轮别用旧记忆", "这一轮别用旧记忆"})
+
+
+class GroupLearningCommand(StrEnum):
+    STATUS = "查看本群记忆策略"
+    PAUSE = "退出本群记忆学习"
+    RESUME = "恢复本群记忆学习"
+
+
+def group_learning_command(text: str) -> GroupLearningCommand | None:
+    body = text.strip().rstrip("。！!").strip()
+    return next((command for command in GroupLearningCommand if command.value == body), None)
 
 
 @dataclass(frozen=True, slots=True)

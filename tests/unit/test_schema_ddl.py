@@ -27,6 +27,7 @@ EXPECTED_TABLES = {
     "conversations",
     "inbound_events",
     "messages",
+    "group_memory_learning_choices",
     "autonomy_budgets",
     "chat_actions",
     "episode_records",

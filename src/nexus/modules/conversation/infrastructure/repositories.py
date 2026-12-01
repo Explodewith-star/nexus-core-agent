@@ -11,9 +11,10 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from redis.asyncio import Redis
-from sqlalchemy import func, or_, select, text, tuple_, update
+from sqlalchemy import Select, func, literal, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import InstrumentedAttribute
 
 from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS, sticker_md5s
 from nexus.modules.conversation.application.ports import (
@@ -65,6 +66,7 @@ from nexus.modules.conversation.infrastructure.models import (
     ConversationRow,
     EpisodeRow,
     EpisodeSourceBlockRow,
+    GroupLearningChoiceRow,
     InboundEventRow,
     MessageRow,
     NudgeLogRow,
@@ -178,6 +180,26 @@ class SqlConversationRepository:
             raise ConcurrencyConflictError("会话已被其他事务修改", conversation_id=conversation.id)
 
 
+def _latest_group_learning(
+    conversation_id: str | InstrumentedAttribute[str],
+    channel_user_id: str | InstrumentedAttribute[str],
+) -> Select[bool]:
+    choice = GroupLearningChoiceRow
+    return (
+        select(choice.allowed)
+        .where(
+            choice.conversation_id == conversation_id,
+            choice.channel_user_id == channel_user_id,
+        )
+        .order_by(
+            choice.occurred_at.desc(),
+            func.coalesce(choice.channel_sequence, -1).desc(),
+            choice.message_id.desc(),
+        )
+        .limit(1)
+    )
+
+
 class SqlMessageRepository:
     """以 ``message_id`` 主键去重，避免同一条消息因不同幂等键被写两次。"""
 
@@ -191,7 +213,30 @@ class SqlMessageRepository:
         content: Mapping[str, Any],
         *,
         memory_learning_blocked: bool = False,
+        honor_group_learning: bool = False,
+        group_learning_choice: bool | None = None,
     ) -> None:
+        if honor_group_learning and not memory_learning_blocked:
+            choice = GroupLearningChoiceRow
+            latest = _latest_group_learning(conversation_id, message.sender_channel_user_id)
+            at_message = latest.where(
+                tuple_(
+                    choice.occurred_at,
+                    func.coalesce(choice.channel_sequence, -1),
+                    choice.message_id,
+                )
+                <= tuple_(
+                    message.occurred_at,
+                    message.channel_sequence if message.channel_sequence is not None else -1,
+                    message.message_id,
+                )
+            )
+            current, original = (
+                await self._session.execute(
+                    select(latest.scalar_subquery(), at_message.scalar_subquery())
+                )
+            ).one()
+            memory_learning_blocked = current is False or original is False
         stmt = (
             pg_insert(MessageRow)
             .values(
@@ -205,7 +250,20 @@ class SqlMessageRepository:
             )
             .on_conflict_do_nothing(index_elements=["message_id"])
         )
-        await self._session.execute(stmt)
+        inserted = await self._session.scalar(stmt.returning(MessageRow.message_id))
+        if inserted is not None and honor_group_learning and group_learning_choice is not None:
+            await self._session.execute(
+                pg_insert(GroupLearningChoiceRow)
+                .values(
+                    message_id=inserted,
+                    conversation_id=conversation_id,
+                    channel_user_id=message.sender_channel_user_id,
+                    allowed=group_learning_choice,
+                    occurred_at=message.occurred_at,
+                    channel_sequence=message.channel_sequence,
+                )
+                .on_conflict_do_nothing()
+            )
 
     async def attach_observation(self, message_id: str, note: str) -> None:
         """幂等追加一条 ``media.observed`` 段；同一消息只留第一次看到的印象。"""
@@ -262,8 +320,14 @@ class RedisStickerUsageQuery:
 
 
 class SqlMemoryLearningPolicyStore:
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        enforce_group_preferences: bool = False,
+    ) -> None:
         self._session_factory = session_factory
+        self._enforce_group_preferences = enforce_group_preferences
 
     async def block(self, *, conversation_id: str, message_ids: Sequence[str]) -> None:
         if message_ids:
@@ -280,15 +344,101 @@ class SqlMemoryLearningPolicyStore:
     async def blocked(self, *, conversation_id: str, message_ids: Sequence[str]) -> frozenset[str]:
         if not message_ids:
             return frozenset()
+        stmt = select(MessageRow.message_id).where(
+            MessageRow.conversation_id == conversation_id,
+            MessageRow.message_id.in_(message_ids),
+            MessageRow.memory_learning_blocked.is_(False),
+        )
+        if self._enforce_group_preferences:
+            latest = _latest_group_learning(
+                MessageRow.conversation_id, MessageRow.sender_channel_user_id
+            )
+            stmt = stmt.where(func.coalesce(latest.scalar_subquery(), True))
         async with self._session_factory() as session:
-            allowed = await session.scalars(
-                select(MessageRow.message_id).where(
-                    MessageRow.conversation_id == conversation_id,
-                    MessageRow.message_id.in_(message_ids),
+            allowed = await session.scalars(stmt)
+            return frozenset(message_ids).difference(allowed)
+
+    async def group_learning_enabled(self, conversation_id: str, channel_user_id: str) -> bool:
+        async with self._session_factory() as session:
+            allowed = await session.scalar(_latest_group_learning(conversation_id, channel_user_id))
+            return allowed is not False
+
+    @staticmethod
+    async def source_allows_learning(
+        session: AsyncSession, tenant_id: str, message_id: str
+    ) -> bool:
+        source = (
+            await session.execute(
+                select(MessageRow.conversation_id, MessageRow.sender_channel_user_id)
+                .join(ConversationRow)
+                .where(
+                    ConversationRow.tenant_id == tenant_id,
+                    MessageRow.message_id == message_id,
                     MessageRow.memory_learning_blocked.is_(False),
                 )
+                .with_for_update(read=True, of=(ConversationRow, MessageRow))
             )
-            return frozenset(message_ids).difference(allowed)
+        ).one_or_none()
+        if source is None:
+            return False
+        masked = await session.scalar(
+            select(EpisodeSourceBlockRow.message_id).where(
+                EpisodeSourceBlockRow.tenant_id == tenant_id,
+                EpisodeSourceBlockRow.message_id == message_id,
+                EpisodeSourceBlockRow.reason_code == "record_withdrawn",
+            )
+        )
+        if masked is not None:
+            return False
+        allowed = await session.scalar(_latest_group_learning(source[0], source[1]))
+        return allowed is not False
+
+    @staticmethod
+    async def suppress_raw_sources(
+        session: AsyncSession, tenant_id: str, source_ids: Sequence[str]
+    ) -> None:
+        if not source_ids:
+            return
+        rows = (
+            select(MessageRow.message_id, ConversationRow.tenant_id, literal("record_withdrawn"))
+            .join(ConversationRow)
+            .where(ConversationRow.tenant_id == tenant_id, MessageRow.message_id.in_(source_ids))
+        )
+        await session.execute(
+            pg_insert(EpisodeSourceBlockRow)
+            .from_select(["message_id", "tenant_id", "reason_code"], rows)
+            .on_conflict_do_nothing()
+        )
+
+    async def source_conversations(
+        self,
+        tenant_id: str,
+        channel_type: str,
+        channel_instance_id: str,
+        message_ids: Sequence[str],
+    ) -> dict[str, str]:
+        if not message_ids:
+            return {}
+        async with self._session_factory() as session:
+            rows = await session.execute(
+                select(MessageRow.message_id, MessageRow.conversation_id)
+                .join(ConversationRow)
+                .where(
+                    ConversationRow.tenant_id == tenant_id,
+                    ConversationRow.channel_type == channel_type,
+                    ConversationRow.channel_instance_id == channel_instance_id,
+                    MessageRow.message_id.in_(message_ids),
+                    MessageRow.memory_learning_blocked.is_(False),
+                    ~select(EpisodeSourceBlockRow.message_id)
+                    .where(
+                        EpisodeSourceBlockRow.tenant_id == tenant_id,
+                        EpisodeSourceBlockRow.message_id == MessageRow.message_id,
+                        EpisodeSourceBlockRow.reason_code != "record_withdrawn",
+                    )
+                    .exists(),
+                )
+            )
+            return {message_id: conversation_id for message_id, conversation_id in rows}
 
 
 class SqlConversationHistoryQuery:

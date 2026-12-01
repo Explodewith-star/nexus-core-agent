@@ -11,7 +11,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 
-from nexus.modules.knowledge.domain.commitment import Commitment
+from nexus.modules.knowledge.domain.commitment import Commitment, CommitmentStatus
 from nexus.modules.knowledge.domain.facts import FactLedger, FactRecord
 from nexus.modules.knowledge.domain.forget import ForgetRequest
 from nexus.modules.knowledge.domain.memory import MemoryCandidate
@@ -120,7 +120,12 @@ class CommitmentRepository(Protocol):
     ) -> Commitment | None: ...
 
     async def cancel(
-        self, *, commitment_id: str, created_by_channel_user_id: str, at: datetime
+        self,
+        *,
+        commitment_id: str,
+        created_by_channel_user_id: str,
+        at: datetime,
+        expected_status: CommitmentStatus = CommitmentStatus.AWAITING_CONFIRMATION,
     ) -> bool: ...
 
     async def complete(

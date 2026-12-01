@@ -107,6 +107,7 @@ from nexus.modules.conversation.infrastructure.memory_tools import SqlMemoryTool
 from nexus.modules.conversation.infrastructure.models import (
     ConversationRow,
     EpisodeRow,
+    EpisodeSourceBlockRow,
     EpisodeSourceRow,
     MessageRow,
 )
@@ -130,6 +131,7 @@ from nexus.modules.conversation.interface.http import EnsureConversation, Respon
 from nexus.modules.identity.api import build_lookup_display_names, build_resolve_identity
 from nexus.modules.knowledge.api import (
     ConversationMemory,
+    FactAudience,
     ForgetExecutor,
     ForgetIntentGate,
     build_commitment_memory,
@@ -392,6 +394,10 @@ async def _fence_forgotten_sources(
 
 def _make_response_source_validity(
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    require_specific_grants: bool = False,
+    cross_session_memory_enabled: bool = False,
+    clock: Clock | None = None,
 ) -> ResponseSourceValidity:
     async def source_is_valid(
         tenant_id: str,
@@ -404,6 +410,7 @@ def _make_response_source_validity(
         fact_ids: set[str] = set()
         episode_ids: set[str] = set()
         commitment_ids: set[str] = set()
+        knowledge_ids: set[str] = set()
         for ref in source_refs:
             prefix, separator, identifier = ref.partition(":")
             if not separator or not identifier:
@@ -416,26 +423,51 @@ def _make_response_source_validity(
                 episode_ids.add(identifier)
             elif prefix == "commitment":
                 commitment_ids.add(identifier)
+            elif prefix == "knowledge":
+                knowledge_ids.add(identifier)
             else:
                 return False
+        raw_source_ids = set(source_ids)
 
         async with session_factory() as session:
-            target_exists = await session.scalar(
-                select(MessageRow.message_id)
-                .join(
-                    ConversationRow,
-                    ConversationRow.conversation_id == MessageRow.conversation_id,
+            target = (
+                await session.execute(
+                    select(
+                        ConversationRow.channel_type,
+                        ConversationRow.kind,
+                        MessageRow.sender_channel_user_id,
+                    )
+                    .join(
+                        ConversationRow,
+                        ConversationRow.conversation_id == MessageRow.conversation_id,
+                    )
+                    .where(
+                        ConversationRow.tenant_id == tenant_id,
+                        ConversationRow.conversation_id == conversation_id,
+                        ConversationRow.channel_instance_id == channel_instance_id,
+                        MessageRow.message_id == source_message_id,
+                    )
+                    .limit(1)
                 )
-                .where(
-                    ConversationRow.tenant_id == tenant_id,
-                    ConversationRow.conversation_id == conversation_id,
-                    ConversationRow.channel_instance_id == channel_instance_id,
-                    MessageRow.message_id == source_message_id,
-                )
-                .limit(1)
-            )
-            if target_exists is None:
+            ).one_or_none()
+            if target is None:
                 return False
+
+            if knowledge_ids:
+                knowledge_sources = await SqlAgentKnowledgeRepository.outbound_sources(
+                    session,
+                    tenant_id=tenant_id,
+                    channel_instance_id=channel_instance_id,
+                    conversation_id=conversation_id,
+                    requester=target[2],
+                    direct=target[1] == "direct",
+                    now=clock.now() if clock is not None else datetime.now(UTC),
+                    knowledge_ids=knowledge_ids,
+                    require_specific_grants=require_specific_grants,
+                )
+                if knowledge_sources is None:
+                    return False
+                source_ids.update(knowledge_sources)
 
             if fact_ids:
                 facts = (
@@ -473,6 +505,43 @@ def _make_response_source_validity(
                 ).all()
                 if not contributors:
                     return False
+                if require_specific_grants:
+                    scoped_facts = (
+                        await session.execute(
+                            select(
+                                FactRecordRow.fact_id,
+                                FactRecordRow.predicate,
+                                MessageRow.sender_channel_user_id,
+                                MessageRow.conversation_id,
+                            )
+                            .join(
+                                MemoryCandidateRow,
+                                MemoryCandidateRow.candidate_id
+                                == FactRecordRow.source_candidate_id,
+                            )
+                            .join(
+                                MessageRow,
+                                MessageRow.message_id == MemoryCandidateRow.source_message_id,
+                            )
+                            .where(
+                                FactRecordRow.tenant_id == tenant_id,
+                                FactRecordRow.fact_id.in_(fact_ids),
+                                MemoryCandidateRow.tenant_id == tenant_id,
+                                MemoryCandidateRow.stated_by_identity_id
+                                == FactRecordRow.subject_identity_id,
+                            )
+                        )
+                    ).all()
+                    audience = FactAudience(
+                        conversation_id=conversation_id,
+                        requester_channel_user_id=target[2],
+                        direct=target[1] == "direct",
+                        cross_session_enabled=cross_session_memory_enabled,
+                    )
+                    if {row[0] for row in scoped_facts} != fact_ids or any(
+                        not audience.permits(row[2], row[3], row[1]) for row in scoped_facts
+                    ):
+                        return False
                 source_ids.update(
                     contributor for contributor in contributors if contributor is not None
                 )
@@ -506,6 +575,13 @@ def _make_response_source_validity(
                     )
                 ).all()
                 source_ids.update(contributing_sources)
+                raw_source_ids.update(contributing_sources)
+                raw_source_ids.update(
+                    source
+                    for row in episodes
+                    for source in (row.source_message_id, row.context_message_id)
+                    if source
+                )
 
             if commitment_ids:
                 commitments = (
@@ -532,12 +608,25 @@ def _make_response_source_validity(
                         )
                         .where(
                             ConversationRow.tenant_id == tenant_id,
+                            ConversationRow.channel_type == target[0],
+                            ConversationRow.channel_instance_id == channel_instance_id,
                             MessageRow.message_id.in_(source_ids),
                         )
                     )
                 ).all()
             )
             if existing_sources != source_ids:
+                return False
+            raw_withdrawal = await session.scalar(
+                select(EpisodeSourceBlockRow.message_id)
+                .where(
+                    EpisodeSourceBlockRow.tenant_id == tenant_id,
+                    EpisodeSourceBlockRow.message_id.in_(raw_source_ids),
+                    EpisodeSourceBlockRow.reason_code == "record_withdrawn",
+                )
+                .limit(1)
+            )
+            if raw_withdrawal is not None:
                 return False
             invalidated = await session.scalar(
                 select(MemorySourceInvalidationRow.source_message_id)
@@ -645,6 +734,9 @@ def build_container(
 
     # 记忆门面：身份解析来自 identity 模块（只经它的 api），事实存储在本模块。
     # 传入 llm=None 时不建抽取器，只保留读取能力。
+    learning_policy = SqlMemoryLearningPolicyStore(
+        session_factory, enforce_group_preferences=settings.memory_privacy_controls_enabled
+    )
     conversation_memory = build_conversation_memory(
         session_factory,
         identity=build_resolve_identity(session_factory),
@@ -653,6 +745,13 @@ def build_container(
         extractor_enabled=settings.memory_enabled,
         scoped_names=settings.social_memory_enabled,
         source_fence=_fence_memory_sources,
+        fact_source_conversations=learning_policy.source_conversations,
+        raw_source_suppression=learning_policy.suppress_raw_sources,
+        source_learning_gate=(
+            learning_policy.source_allows_learning
+            if settings.memory_privacy_controls_enabled
+            else None
+        ),
     )
     commitment_memory = build_commitment_memory(
         session_factory,
@@ -730,7 +829,12 @@ def build_container(
             ).first()
             return (row[0], row[1], row[2]) if row is not None else None
 
-    response_source_is_valid = _make_response_source_validity(session_factory)
+    response_source_is_valid = _make_response_source_validity(
+        session_factory,
+        require_specific_grants=settings.memory_privacy_controls_enabled,
+        cross_session_memory_enabled=settings.cross_session_memory_enabled,
+        clock=resolved_clock,
+    )
 
     episodic_recall = SqlEpisodicRecall(
         session_factory,
@@ -776,12 +880,13 @@ def build_container(
         channel_instance_id=settings.channel_instance_id,
         clock=resolved_clock,
     )
+    episode_store = SqlEpisodeStore(
+        session_factory,
+        embedding=embedding_provider,
+        agent_channel_user_id=settings.agent_channel_user_id,
+    )
     episode_memory = EpisodeMemory(
-        store=SqlEpisodeStore(
-            session_factory,
-            embedding=embedding_provider,
-            agent_channel_user_id=settings.agent_channel_user_id,
-        ),
+        store=episode_store,
         identity=build_resolve_identity(session_factory),
         llm=traced_llm("episode_classification") if (bool(configured) or llm is not None) else None,
         model=settings.llm_model,
@@ -795,7 +900,14 @@ def build_container(
         session_factory,
         display_names=build_lookup_display_names(session_factory),
     )
-    person_aliases = SqlPersonAliasRepository(session_factory)
+    person_aliases = SqlPersonAliasRepository(
+        session_factory,
+        source_learning_gate=(
+            learning_policy.source_allows_learning
+            if settings.memory_privacy_controls_enabled
+            else None
+        ),
+    )
     memory_agent_loop: MemoryAgentLoop | None = None
     if settings.memory_tools_enabled and settings.agent_channel_user_id:
         memory_agent_loop = MemoryAgentLoop(
@@ -810,6 +922,7 @@ def build_container(
                 agent_id=settings.agent_channel_user_id or "",
                 stickers=sticker_shelf,
                 cross_session_memory_enabled=settings.cross_session_memory_enabled,
+                privacy_controls_enabled=settings.memory_privacy_controls_enabled,
             ),
             config=AgentLoopConfig(enabled=True),
             tracer=tracer,
@@ -1070,9 +1183,17 @@ def build_container(
                     enabled=True,
                     match_limit=settings.agent_knowledge_match_limit,
                     render_limit=settings.agent_knowledge_render_limit,
+                    require_specific_grants=settings.memory_privacy_controls_enabled,
                 ),
                 pending_store=SqlPendingTeachingStore(
-                    session_factory, agent_id=settings.agent_channel_user_id, verify_sources=True
+                    session_factory,
+                    agent_id=settings.agent_channel_user_id,
+                    verify_sources=True,
+                    source_learning_gate=(
+                        learning_policy.source_allows_learning
+                        if settings.memory_privacy_controls_enabled
+                        else None
+                    ),
                 ),
                 fact_source=SqlAgentKnowledgeRepository(session_factory),
             )
@@ -1153,12 +1274,15 @@ def build_container(
             reflection=reflection_runner,
             nudge=nudge_responder,
             config=auto_reply_config,
-            learning_policy=SqlMemoryLearningPolicyStore(session_factory),
+            learning_policy=learning_policy,
             personal_memory=(
                 PersonalMemory(
                     conversation_memory,
                     SqlAgentKnowledgeRepository(session_factory),
                     agent_id=settings.agent_channel_user_id,
+                    learning_policy=learning_policy,
+                    episodes=episode_store if settings.episode_memory_enabled else None,
+                    commitments=commitment_memory,
                 )
                 if settings.memory_privacy_controls_enabled
                 else None

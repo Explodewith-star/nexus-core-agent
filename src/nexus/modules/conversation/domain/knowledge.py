@@ -90,6 +90,7 @@ class KnowledgeEntry:
     valid_from: datetime
     valid_to: datetime | None = None
     instruction_message_id: str | None = None
+    audience_grants: tuple[tuple[str, datetime], ...] = ()
 
     @property
     def verbatim(self) -> bool:
@@ -427,6 +428,37 @@ def visible(
     if entry.consent is Consent.DENIED:
         return _NEVER
     return Visibility(usable=False, ask=True)
+
+
+def visible_for_audience(
+    entry: KnowledgeEntry,
+    *,
+    direct: bool,
+    conversation_id: str,
+    requester: str,
+    now: datetime,
+    require_specific_grants: bool,
+) -> Visibility:
+    owner = entry.taught_by == requester
+    same_conversation = entry.source_conversation_id == conversation_id
+    if not require_specific_grants or same_conversation:
+        return visible(
+            entry, direct=direct, same_conversation=same_conversation, asker_is_teacher=owner
+        )
+    if (
+        entry.lock_state is not LockState.LOCKED
+        and entry.sensitivity
+        in {
+            Sensitivity.PUBLIC,
+            Sensitivity.INTERNAL,
+        }
+        and any(
+            scope == conversation_id and now < expires_at
+            for scope, expires_at in entry.audience_grants
+        )
+    ):
+        return _OK
+    return _NEVER
 
 
 # ── 渲染 ─────────────────────────────────────────────────────────────────────

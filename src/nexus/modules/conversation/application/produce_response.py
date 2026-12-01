@@ -195,6 +195,7 @@ class ProduceResponseCommand:
     陈述核验的证据池只从这里取：模型引用了池外的 id 就说明它在编。
     """
     memory_source_refs: tuple[str, ...] = ()
+    delivery_source_message_ids: tuple[str, ...] = ()
     """Source IDs for structured memory inserted into this response prompt."""
     preference_source_messages: tuple[tuple[str, str], ...] = ()
     """Transient original-message text used to attach learned preferences to exact sources."""
@@ -658,6 +659,16 @@ class ProduceResponseHandler:
                 )
                 downgrades = verified.downgrades
 
+                tool_source_refs: set[str] = set()
+                tool_delivery_sources: set[str] = set()
+                tool_context = command.tool_context
+                if tool_context is not None and command.memory_source_fence_required:
+                    tool_context = replace(
+                        tool_context,
+                        now=now,
+                        record_sources=tool_source_refs.update,
+                        record_delivery_sources=tool_delivery_sources.update,
+                    )
                 pipeline_command = ReplyPipelineCommand(
                     conversation_id=command.conversation_id,
                     message=command.message,
@@ -682,7 +693,7 @@ class ProduceResponseHandler:
                     batch_size=command.batch_size,
                     quoted=command.quoted,
                     mention_candidates=command.mention_candidates,
-                    tool_context=command.tool_context,
+                    tool_context=tool_context,
                     # 「此刻的你」= 她自己的状态 + 她读到的对方情绪。两段都放在
                     # 最前面：状态是"现在"，而记忆和历史都是"之前"。
                     mind="\n".join(
@@ -733,6 +744,13 @@ class ProduceResponseHandler:
                         command, pipeline_command, reply, repository=uow.evidence
                     )
                 downgrades = (*downgrades, *recovery_downgrades)
+                if tool_source_refs:
+                    command = replace(
+                        command,
+                        memory_source_refs=tuple(
+                            sorted({*command.memory_source_refs, *tool_source_refs})
+                        ),
+                    )
                 voice_hint = self._voice_hint(
                     command, reply, now, is_direct=command.signal.is_direct_message
                 )
@@ -788,6 +806,8 @@ class ProduceResponseHandler:
                     source_message_ids = {
                         command.message.message_id,
                         *command.merged_message_ids,
+                        *command.delivery_source_message_ids,
+                        *tool_delivery_sources,
                     }
                     source_message_ids.update(
                         ref.partition(":")[2]

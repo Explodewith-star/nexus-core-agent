@@ -4186,18 +4186,27 @@ async def test_world_memory_never_leaks_into_group_chat() -> None:
     assert "最近打交道的人" not in produce.commands[0].memory
 
 
-async def test_evidence_pool_covers_the_person_being_asked_about() -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_evidence_pool_covers_the_person_being_asked_about(scoped: bool) -> None:
     """被问到的**第三方**的事实也要进证据池。
 
     2026-11-25 实测：私聊「羊驼是谁知道吗」，她答出的内容属于羊驼、不属于提问者，
     而证据池只收发送者本人的事实，于是判无据 → 整条删光 → 发一句系统话术，
     用户只能重复问一遍（09:12 / 09:13 连续两次）。
     """
+    from nexus.modules.knowledge.api import FactView
+
     asked: list[str] = []
 
     class FakeMemory:
         async def describe(self, **kwargs: Any) -> str:
             return ""
+
+        async def facts_for(self, **kwargs: Any) -> tuple[FactView, ...]:
+            asked.append(kwargs["channel_user_id"])
+            if kwargs["channel_user_id"] == "u9":
+                return (FactView("interest", "", "打王者、玩桌游", "兴趣", fact_id="f1"),)
+            return ()
 
         async def observe(self, **kwargs: Any) -> SimpleNamespace:
             return SimpleNamespace(error=None, source_blocked=False)
@@ -4221,7 +4230,7 @@ async def test_evidence_pool_covers_the_person_being_asked_about() -> None:
         history=FakeHistory(),
         produce=cast(ProduceResponseHandler, produce),
         clock=FixedClock(),
-        config=CONFIG,
+        config=replace(CONFIG, memory_privacy_controls_enabled=scoped),
         memory=FakeMemory(),
         named_people=FakeNamedPeople(),
     )
@@ -4231,6 +4240,10 @@ async def test_evidence_pool_covers_the_person_being_asked_about() -> None:
     assert asked[:2] == ["u1", "u9"], "本人 + 被问到的第三人都要查"
     refs = [item.ref for item in produce.commands[0].evidence]
     assert "fact:f1" in refs, "第三方的事实必须在池里，否则她的真话会被判无据"
+    if scoped:
+        assert asked == ["u1", "u9"]
+        fact = next(item for item in produce.commands[0].evidence if item.ref == "fact:f1")
+        assert fact.text in produce.commands[0].memory
 
 
 async def test_encounter_is_recorded_after_a_reply() -> None:
@@ -4439,6 +4452,85 @@ async def test_personal_catalog_only_queries_the_private_message_sender() -> Non
     assert len(facts.calls) == 1
     assert facts.calls[0]["channel_user_id"] == "u1"
     assert facts.calls[0]["channel_instance_id"] == "wx-1"
+
+
+async def test_pending_teaching_confirmation_uses_private_template() -> None:
+    from nexus.modules.conversation.application.personal_memory import PersonalMemory
+
+    class Teaching:
+        async def pending_owned_confirmation(
+            self, item: PendingMessage, *, agent_id: str, now: datetime, remind: bool
+        ) -> tuple[str, str]:
+            assert item.conversation_kind is ConversationKind.DIRECT
+            assert item.sender_channel_user_id == "u1"
+            assert agent_id == "agent" and remind
+            return "teaching-1", "test-room"
+
+    catalog = PersonalMemory(cast(Any, None), cast(Any, Teaching()), agent_id="agent")
+    message = direct_with("在吗？")
+    produce = FakeProduce(result=silent())
+    await worker(FakeSource(rows=[message]), produce, personal_memory=catalog).run_once()
+    command = produce.commands[0]
+    assert command.system_action_code == "memory_teaching_confirmation"
+    assert not command.use_old_memory and not command.allow_memory_learning
+    assert "同意授知 teaching-1 给 test-room" in command.forced_reply
+    assert "拒绝授知 teaching-1 给 test-room" in command.forced_reply
+
+
+async def test_old_echoes_require_local_provenance_for_history_recall_and_evidence() -> None:
+    item = direct_with("你还记得有关工作安排的对话吗？")
+
+    class LearningPolicy:
+        async def blocked(self, **_: Any) -> frozenset[str]:
+            return frozenset()
+
+        async def source_conversations(
+            self, tenant: str, channel: str, instance: str, sources: Sequence[str]
+        ) -> dict[str, str]:
+            assert (tenant, channel, instance) == (
+                item.tenant_id,
+                item.channel_type,
+                item.channel_instance_id,
+            )
+            assert set(sources) == {"local-origin", "outside-origin"}
+            return {"local-origin": item.conversation_id, "outside-origin": "another-conversation"}
+
+    rows = (
+        ("来源未知的内容", ()),
+        ("来自外部会话的内容", ("outside-origin",)),
+        ("本会话允许的内容", ("local-origin",)),
+    )
+    produce = FakeProduce(result=silent())
+    await worker(
+        FakeSource(rows=[item]),
+        produce,
+        replace(CONFIG, memory_privacy_controls_enabled=True, history_limit=5, recall_limit=5),
+        history=FakeHistory(
+            rows=[
+                replace(
+                    history_message(text, sender=CONFIG.agent_channel_user_id),
+                    source_message_ids=ids,
+                )
+                for text, ids in rows
+            ]
+        ),
+        recall=FakeRecall(
+            hits=[
+                replace(recalled(text, sender=CONFIG.agent_channel_user_id), source_message_ids=ids)
+                for text, ids in rows
+            ]
+        ),
+        learning_policy=LearningPolicy(),
+    ).run_once()
+    command = produce.commands[0]
+    for material in (
+        command.recent_messages,
+        command.recalled_messages,
+        "\n".join(hit.text for hit in command.evidence),
+    ):
+        assert "本会话允许的内容" in material
+        assert "来源未知的内容" not in material
+        assert "来自外部会话的内容" not in material
 
 
 def test_select_turn_merges_same_sender_burst_even_when_not_directed() -> None:

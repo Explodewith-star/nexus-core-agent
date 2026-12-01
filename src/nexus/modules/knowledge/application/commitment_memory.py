@@ -19,6 +19,7 @@ _QUERY_WORDS = ("谁欠", "谁答应", "谁请", "有哪些承诺", "记了哪�
 _NORMALIZE = re.compile(r"[\s,.!?。！？，、~…]+")
 _RECORD_PREFIX = re.compile(r"^(?:记住|记一下|记着|帮我记)\s*[：:]?\s*")
 _COMPLETE_PREFIX = re.compile(r"^(?:结清|完成承诺|标记承诺完成)\s*[：:]?\s*")
+_CANCEL_OPEN = re.compile(r"撤销承诺\s+(commitment_[a-z0-9]+)[。！!]?$")
 _RECORD_BODY = re.compile(
     r"(?P<debtor>[^，,：:]{1,80}?)\s*欠\s*"
     r"(?P<creditor>[^，,：:]{1,80}?)\s*[：:]\s*"
@@ -75,6 +76,27 @@ class CommitmentMemory:
         if not body:
             return None
         normalized = _normalize(body).casefold()
+        cancel_open = _CANCEL_OPEN.fullmatch(body)
+        if cancel_open is not None:
+            identifier = cancel_open.group(1)
+            records = await self._repository.list_open(
+                tenant_id=tenant_id, conversation_id=conversation_id
+            )
+            owns_record = any(
+                record.commitment_id == identifier
+                and record.created_by_channel_user_id == channel_user_id
+                for record in records
+            )
+            changed = owns_record and await self._repository.cancel(
+                commitment_id=identifier,
+                created_by_channel_user_id=channel_user_id,
+                at=at,
+                expected_status=CommitmentStatus.OPEN,
+            )
+            return CommitmentIntercept(
+                reply="已撤销这项承诺。" if changed else "这项承诺不可撤销或已结束。",
+                action="commitment_cancelled" if changed else "commitment_cancel_unavailable",
+            )
         is_confirmation = normalized in _CONFIRM_WORDS
         is_cancellation = normalized in _CANCEL_WORDS
         is_query = any(word in body for word in _QUERY_WORDS)
@@ -180,6 +202,18 @@ class CommitmentMemory:
         return CommitmentIntercept(
             reply=_confirmation_text(saved),
             action="commitment_confirmation_requested",
+        )
+
+    async def owned_page(
+        self, *, tenant_id: str, conversation_id: str, channel_user_id: str, offset: int, limit: int
+    ) -> tuple[str, ...]:
+        rows = await self._repository.list_open(
+            tenant_id=tenant_id, conversation_id=conversation_id
+        )
+        owned = [row for row in rows if row.created_by_channel_user_id == channel_user_id]
+        return tuple(
+            f"{row.obligation[:28]} · {row.requested_at.date()} · {row.commitment_id}"
+            for row in owned[offset : offset + limit]
         )
 
     async def describe(
@@ -298,6 +332,11 @@ class CommitmentMemory:
                 item,
                 channel_user_id=channel_user_id,
                 agent_channel_user_id=self._agent_channel_user_id,
+            )
+            + (
+                f" · {item.commitment_id}"
+                if item.created_by_channel_user_id == channel_user_id
+                else ""
             )
             for item in relevant
         )

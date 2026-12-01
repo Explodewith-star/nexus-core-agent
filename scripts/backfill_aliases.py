@@ -200,9 +200,13 @@ async def apply(url: str, bindings: Sequence[dict[str, Any]]) -> int:
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepository
+    from nexus.modules.conversation.infrastructure.repositories import SqlMemoryLearningPolicyStore
 
     engine = create_async_engine(url)
-    repository = SqlPersonAliasRepository(async_sessionmaker(engine, expire_on_commit=False))
+    repository = SqlPersonAliasRepository(
+        async_sessionmaker(engine, expire_on_commit=False),
+        source_learning_gate=SqlMemoryLearningPolicyStore.source_allows_learning,
+    )
     written = 0
     try:
         for binding in bindings:

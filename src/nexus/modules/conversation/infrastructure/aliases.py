@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 
 from sqlalchemy import select, text, update
@@ -22,8 +22,14 @@ from nexus.modules.conversation.infrastructure.models import MessageRow, PersonA
 
 
 class SqlPersonAliasRepository:
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        source_learning_gate: Callable[[AsyncSession, str, str], Awaitable[bool]] | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._source_learning_gate = source_learning_gate
 
     async def bind(
         self,
@@ -56,6 +62,10 @@ class SqlPersonAliasRepository:
         if not rows:
             return 0
         async with self._session_factory() as session, session.begin():
+            if self._source_learning_gate is not None and not await self._source_learning_gate(
+                session, tenant_id, source_message_id
+            ):
+                return 0
             existing = {
                 row[0]
                 for row in (
