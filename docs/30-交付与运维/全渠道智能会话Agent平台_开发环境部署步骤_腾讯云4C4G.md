@@ -1,6 +1,6 @@
 # Nexus 开发环境接入手册（腾讯云 Ubuntu 4C4G）
 
-2026-11-27 更新。腾讯云 Ubuntu 24.04 上的 `/opt/nexus-data` 运行 PostgreSQL 17（独立库 `nexus_dev`，含 pgvector）和 Redis 7.4（DB 0，启用 AOF）。Windows 开发机继续在本地运行 Nexus 平台和微信桌面通道。
+腾讯云 Ubuntu 24.04 上的 `/opt/nexus-data` 运行 PostgreSQL 17（独立库 `nexus_dev`，含 pgvector）和 Redis 7.4（DB 0，启用 AOF）。下文的 Windows 平台启动命令属于本地开发流程。截至 2026-12-01，生产 API 运行在 Ubuntu，生产微信通道走 Windows。Linux 微信已完成部分只读试验，接管仍待验收。[生产切换记录](../40-验证记录/2026-11-28-Nexus持续交付验收.md) · [迁移方案](微信客户端与Nexus服务迁移至Linux实施方案.md)
 
 | 服务 | Windows 连接地址 | 服务器 Docker 网络 |
 | --- | --- | --- |
