@@ -135,6 +135,7 @@ class HistoryMessage:
     occurred_at: datetime
     content: Mapping[str, Any]
     source_message_ids: tuple[str, ...] = ()
+    reply_target_message_id: str = ""
 
 
 @dataclass(frozen=True, kw_only=True)

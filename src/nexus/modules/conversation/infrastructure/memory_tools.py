@@ -153,22 +153,7 @@ class SqlMemoryToolRunner:
     # ── 工具 1：最近认识的人 ─────────────────────────────────────────────
     async def _recent_acquaintances(self, ctx: ToolContext, args: dict[str, Any]) -> str:
         if not ctx.direct:
-            rows = await self._encounters.group_names(
-                tenant_id=ctx.tenant_id,
-                channel_instance_id=ctx.channel_instance_id,
-                conversation_id=ctx.conversation_id,
-                excluded=(self._agent_id,),
-                limit=6,
-            )
-            sample = [{"name": name[:40]} for _, name in rows[:5] if name]
-            return _wrap(
-                {
-                    "found": bool(sample),
-                    "people": sample,
-                    "count": len(sample),
-                    "has_more": len(rows) > len(sample),
-                }
-            )
+            return await self._group_relationships(ctx, args)
         days = args.get("days")
         window = days if isinstance(days, int) and 1 <= days <= 365 else 30
         found = await self._encounters.recent(
@@ -193,6 +178,81 @@ class SqlMemoryToolRunner:
                 entry["first_impression"] = item.first_quote[:40]
             people.append(entry)
         return _wrap({"found": bool(people), "count": len(people), "people": people})
+
+    async def _group_relationships(self, ctx: ToolContext, args: dict[str, Any]) -> str:
+        scope = {
+            "tenant_id": ctx.tenant_id,
+            "channel_instance_id": ctx.channel_instance_id,
+            "conversation_id": ctx.conversation_id,
+        }
+        mode = args.get("mode")
+        mode = mode if mode in ("person", "affinity", "familiar") else "known"
+        rows = await self._encounters.group_names(
+            **scope,
+            excluded=(self._agent_id,),
+            limit=501,
+            subjects=(ctx.subject_channel_user_id,)
+            if mode == "person" and ctx.subject_channel_user_id
+            else None,
+        )
+        if mode == "person" and not ctx.subject_channel_user_id:
+            subject = args.get("subject")
+            alias = subject if isinstance(subject, str) else ""
+            aliases = await self._aliases.resolve(**scope, alias=alias) if alias else ()
+            needle = normalize_alias(alias)
+            rows = tuple(
+                (user_id, name)
+                for user_id, name in rows
+                if user_id in aliases or (needle and normalize_alias(name) == needle)
+            )
+        rows = tuple((user_id, " ".join(name.split())[:40]) for user_id, name in rows if name)
+        if mode == "person" and len(rows) != 1:
+            return _wrap({"mode": mode, "found": False, "people": [], "has_more": False})
+        interactions = await self._encounters.group_interactions(
+            **scope,
+            agent_id=ctx.agent_id or self._agent_id,
+            now=ctx.now,
+        )
+        familiar = [row for row in rows if row[0] in interactions]
+        familiar.sort(
+            key=lambda row: (
+                interactions[row[0]].relationship.interaction_count,
+                interactions[row[0]].relationship.last_interaction_at or ctx.now,
+            ),
+            reverse=True,
+        )
+        if mode == "affinity":
+            familiar = [
+                row
+                for row in familiar
+                if interactions[row[0]].relationship.interaction_count >= 2
+                and interactions[row[0]].relationship.settle(now=ctx.now).warmth >= 0.3
+            ]
+            familiar.sort(
+                key=lambda row: interactions[row[0]].relationship.settle(now=ctx.now).warmth,
+                reverse=True,
+            )
+        selected = (
+            list(rows) if mode == "person" or (mode == "known" and not familiar) else familiar
+        )
+        sample = []
+        for user_id, name in selected[:5]:
+            entry: dict[str, Any] = {"name": name}
+            contact = interactions.get(user_id)
+            if contact:
+                entry["chatted"] = True
+                if mode in ("affinity", "person") and contact.topic:
+                    entry.update(topic=contact.topic, source_id=contact.source_id)
+            sample.append(entry)
+        return _wrap(
+            {
+                "found": bool(sample),
+                "people": sample,
+                "mode": mode,
+                "count": len(sample),
+                "has_more": len(rows if mode == "known" else selected) > len(sample),
+            }
+        )
 
     # ── 工具 2：某个称呼是谁 ─────────────────────────────────────────────
     async def _who_is(self, ctx: ToolContext, args: dict[str, Any]) -> str:

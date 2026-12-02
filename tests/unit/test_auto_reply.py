@@ -34,7 +34,7 @@ from nexus.modules.conversation.application.auto_reply import (
 from nexus.modules.conversation.application.encounters import EncounterTracker
 from nexus.modules.conversation.application.episode_memory import EpisodeRecall
 from nexus.modules.conversation.application.nudge import NudgeDecision, NudgeResponder, NudgeVerdict
-from nexus.modules.conversation.application.nudge_expression import NudgeExpression
+from nexus.modules.conversation.application.nudge_expression import NudgeExpression, NudgeMessage
 from nexus.modules.conversation.application.ports import (
     EvidenceItem,
     HistoryCursor,
@@ -2112,11 +2112,12 @@ async def test_pat_merges_into_nearby_text_when_contextual_nudge_enabled() -> No
             return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
 
     class Expression:
-        async def express(
-            self, *, history: str, persona: str, seed: str = "", declined: bool = False
+        async def join_group(
+            self, *, messages: Sequence[NudgeMessage], persona: str
         ) -> NudgeExpression:
-            assert "你看下这个报错" in history
-            return NudgeExpression(text="我看到了，接着说", status="generated")
+            source = next(row for row in messages if "你看下这个报错" in row.text)
+            assert source.candidate
+            return NudgeExpression("我看到了，接着说", "generated", "reply", (source.message_id,))
 
     pat = pending(
         message_id="conv-1:9",
@@ -2161,11 +2162,11 @@ async def test_pat_does_not_merge_text_across_another_speaker() -> None:
             return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
 
     class Expression:
-        async def express(
-            self, *, history: str, persona: str, seed: str = "", declined: bool = False
+        async def join_group(
+            self, *, messages: Sequence[NudgeMessage], persona: str
         ) -> NudgeExpression:
-            assert "你看下这个报错" not in history
-            return NudgeExpression(text="嗯，我在听", status="generated")
+            assert not any("你看下这个报错" in row.text for row in messages)
+            return NudgeExpression("嗯，我在听", "generated", "ack")
 
     pat = pending(
         message_id="conv-1:9",
@@ -2242,10 +2243,14 @@ async def test_contextual_nudge_only_covers_its_eligible_contiguous_turn(
             return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
 
     class Expression:
-        async def express(
-            self, *, history: str, persona: str, seed: str = "", declined: bool = False
+        async def join_group(
+            self, *, messages: Sequence[NudgeMessage], persona: str
         ) -> NudgeExpression:
-            return NudgeExpression(text="我听到了，接着说", status="generated")
+            if messages:
+                return NudgeExpression(
+                    "我听到了，接着说", "generated", "reply", (messages[0].message_id,)
+                )
+            return NudgeExpression("嗯，我在听", "generated", "ack")
 
     pat_at = NOW - timedelta(seconds=10)
     text_at = NOW - timedelta(seconds=9)
@@ -2319,12 +2324,14 @@ async def test_pat_uses_contextual_expression_when_enabled() -> None:
             return NudgeDecision(verdict=NudgeVerdict.REPLY, text="哎，我在这儿呢")
 
     class Expression:
-        async def express(
-            self, *, history: str, persona: str, seed: str = "", declined: bool = False
+        async def join_group(
+            self, *, messages: Sequence[NudgeMessage], persona: str
         ) -> NudgeExpression:
-            assert "上一句" in history
+            assert "上一句" in messages[0].text
             assert persona
-            return NudgeExpression(text="看到了，我接着你刚才那句", status="generated")
+            return NudgeExpression(
+                "看到了，我接着你刚才那句", "generated", "reply", (messages[0].message_id,)
+            )
 
     producer = FakeProduce(result=sendable())
     history = FakeHistory(

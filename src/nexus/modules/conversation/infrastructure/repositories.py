@@ -426,6 +426,7 @@ class SqlConversationHistoryQuery:
             message_ids = {row.message_id for row in rows}
             sources_by_message: dict[str, set[str]] = {}
             response_messages: dict[str, set[str]] = {}
+            reply_targets: dict[str, str] = {}
             if message_ids:
                 delivery_rows = (
                     await session.execute(
@@ -451,6 +452,7 @@ class SqlConversationHistoryQuery:
                     echoed = message_ids.intersection(delivery.received_ids or ())
                     response_messages[delivery.response_id] = echoed
                     for message_id in echoed:
+                        reply_targets[message_id] = delivery.source_message_id
                         sources_by_message.setdefault(message_id, set()).add(
                             delivery.source_message_id
                         )
@@ -474,6 +476,7 @@ class SqlConversationHistoryQuery:
                 occurred_at=row.occurred_at,
                 content=row.content or {},
                 source_message_ids=tuple(sorted(sources_by_message.get(row.message_id, ()))),
+                reply_target_message_id=reply_targets.get(row.message_id, ""),
             )
             for row in reversed(rows)
         ]

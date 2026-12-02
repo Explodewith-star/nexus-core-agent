@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from nexus.modules.conversation.application.nudge import NUDGE_DECLINES, NUDGE_REPLIES
-from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
+from nexus.modules.conversation.application.nudge_expression import (
+    NudgeExpressionGenerator,
+    NudgeMessage,
+)
 from nexus.shared.application.llm import (
     LlmCallError,
     LlmRequest,
@@ -39,6 +42,42 @@ class QueueLlm:
 
 def _reply(text: str) -> LlmResponse:
     return LlmResponse(text=text, model="deepseek-flash", usage=LlmUsage())
+
+
+async def test_group_nudge_prioritizes_another_speakers_direct_question() -> None:
+    llm = FakeLlm(_reply('{"action":"reply","sources":[2],"text":"又请你啦？这次喝的啥？"}'))
+    messages = (
+        NudgeMessage(message_id="old", speaker="群友", text="那只羊冲过来了", candidate=True),
+        NudgeMessage(
+            message_id="coffee",
+            speaker="甲",
+            text="客户又请我喝了星巴克",
+            directed=True,
+            candidate=True,
+        ),
+        NudgeMessage(message_id="sticker", speaker="乙（拍你的人）", text="[表情]"),
+    )
+    result = await NudgeExpressionGenerator(llm, model="test").join_group(
+        messages=messages, persona=""
+    )
+    assert result.source_ids == ("coffee",)
+    assert result.action == "reply"
+    assert llm.requests[0].json_mode
+
+
+async def test_group_nudge_clarifies_two_current_topics() -> None:
+    llm = FakeLlm(
+        _reply('{"action":"clarify","sources":[1,2],"text":"你是让我看桌游，还是配电脑那句？"}')
+    )
+    messages = (
+        NudgeMessage(message_id="game", speaker="甲", text="周末想玩桌游", candidate=True),
+        NudgeMessage(message_id="pc", speaker="乙", text="电脑咋配", candidate=True),
+    )
+    result = await NudgeExpressionGenerator(llm, model="test").join_group(
+        messages=messages, persona=""
+    )
+    assert result.action == "clarify"
+    assert result.source_ids == ("game", "pc")
 
 
 async def test_nudge_expression_generates_bounded_text() -> None:

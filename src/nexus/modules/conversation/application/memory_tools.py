@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -56,6 +57,33 @@ class MemoryToolRunner(Protocol):
     async def run(self, name: str, ctx: ToolContext, arguments: str) -> str: ...
 
 
+def group_relationship_query(question: str, ctx: ToolContext) -> dict[str, str] | None:
+    if ctx.direct:
+        return None
+    target = re.search(
+        r"你(?:和|跟|对)\s*(.{1,40}?)\s*(?:的)?(?:关系(?:怎么样|如何)|熟吗|聊得来吗|怎么样)",
+        question,
+    )
+    if target and not any(term in target[1] for term in ("谁", "哪些", "哪几")):
+        return {"mode": "person", "subject": target[1].strip()}
+    if ctx.subject_channel_user_id and any(
+        term in question for term in ("你跟", "你和", "关系怎么样", "熟吗", "聊得来")
+    ):
+        return {"mode": "person"}
+    if any(term in question for term in ("聊得来", "最亲近", "关系最好", "好感度", "关系比较好")):
+        return {"mode": "affinity"}
+    if any(
+        term in question
+        for term in ("比较熟", "最熟", "跟谁熟", "和谁熟", "跟哪些人熟", "和哪些人熟")
+    ):
+        return {"mode": "familiar"}
+    if any(
+        term in question for term in ("认识谁", "认识哪些", "认识哪几", "认识的人", "还有谁你认识")
+    ):
+        return {"mode": "known"}
+    return None
+
+
 # ── 工具定义（纯数据） ───────────────────────────────────────────────────────
 #
 # 描述写法有讲究：**写给模型看的是"什么时候该调"**，不是"这个函数做了什么"。
@@ -84,7 +112,12 @@ MEMORY_TOOL_SPECS: tuple[ToolSpec, ...] = (
                     "description": "往回想多少天，默认 30",
                     "minimum": 1,
                     "maximum": 365,
-                }
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["known", "familiar", "affinity", "person"],
+                },
+                "subject": _PERSON_NAME,
             },
         },
     ),

@@ -28,6 +28,9 @@ class FakeSocial:
         self.loaded.append(scope)
         return SocialContext(relationship=self.relationship, text="社交资料：对方允许叫阿林。")
 
+    async def has_reply(self, scope: SocialScope, *, source_message_id: str) -> bool:
+        return False
+
     async def queue(
         self,
         scope: SocialScope,

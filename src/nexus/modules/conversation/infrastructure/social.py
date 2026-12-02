@@ -528,6 +528,21 @@ class SqlSocialRepository:
                 .on_conflict_do_nothing()
             )
 
+    async def has_reply(self, scope: SocialScope, *, source_message_id: str) -> bool:
+        d = SocialDeliveryRow
+        stmt = select(
+            exists().where(
+                d.tenant_id == scope.tenant_id,
+                d.channel_type == scope.channel_type,
+                d.channel_instance_id == scope.channel_instance_id,
+                d.agent_id == scope.agent_id,
+                d.conversation_id == scope.conversation_id,
+                d.source_message_id == source_message_id,
+                d.status.in_(("pending", "delivered")),
+            )
+        )
+        return bool(await self._session.scalar(stmt))
+
     async def queue(
         self,
         scope: SocialScope,

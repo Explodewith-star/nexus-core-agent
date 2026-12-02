@@ -23,10 +23,14 @@ import structlog
 from nexus.modules.conversation.application.agent_loop import MemoryAgentLoop, ToolOutcome
 from nexus.modules.conversation.application.images import OBSERVATION_MAX_CHARS
 from nexus.modules.conversation.application.knowledge import asks_to_recite
-from nexus.modules.conversation.application.memory_tools import ToolContext
+from nexus.modules.conversation.application.memory_tools import (
+    ToolContext,
+    group_relationship_query,
+)
 from nexus.modules.conversation.application.outbound_guard import (
     guard_outbound,
     recite_char_budget,
+    relationship_reply,
 )
 from nexus.modules.conversation.application.ports import StickerRetriever, StickerUsageQuery
 from nexus.modules.conversation.application.prompt import (
@@ -189,6 +193,7 @@ class ReplyDraft:
     model: str
     usage: LlmUsage
     latency_ms: int
+    source_message_ids: tuple[str, ...] = ()
     suppressed: bool = False
     reason: str = ""
     truncated: bool = False
@@ -536,6 +541,25 @@ class ReplyGenerator:
                     images=command.images,
                 ),
             )
+
+        if (
+            self._agent_loop is not None
+            and self._agent_loop.enabled
+            and command.tool_context is not None
+        ):
+            query = group_relationship_query(command.message_text or "", command.tool_context)
+            if query is not None:
+                evidence = await self._agent_loop.group_relationship(command.tool_context, query)
+                answer, source_ids = relationship_reply(evidence, max_chars)
+                return Ok(
+                    ReplyDraft(
+                        text=answer,
+                        model="group_relationship",
+                        usage=LlmUsage(),
+                        latency_ms=0,
+                        source_message_ids=source_ids,
+                    )
+                )
 
         request = LlmRequest(
             model=config.model,

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -17,12 +18,29 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from nexus.modules.conversation.application.content import text_of
 from nexus.modules.conversation.domain.encounter import Encounter, IntroKind
+from nexus.modules.conversation.domain.mind import Relationship, parse_appraisal
+from nexus.modules.conversation.domain.social import confirmed_relationship
 from nexus.modules.conversation.infrastructure.models import (
     ConversationRow,
+    EpisodeSourceBlockRow,
+    MessageRow,
     PersonEncounterRow,
     PersonSummaryRow,
+    SocialDeliveryRow,
+    SocialDeliverySourceRow,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class GroupInteraction:
+    relationship: Relationship
+    topic: str = ""
+    source_id: str = ""
+
+
+_GROUP_TOPICS = ("桌游", "咖啡", "电影", "音乐", "美食", "游戏", "旅行")
 
 
 class DisplayNames(Protocol):
@@ -197,6 +215,69 @@ class SqlPersonEncounterRepository:
             )
             for row in ordered
         )
+
+    async def group_interactions(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        conversation_id: str,
+        agent_id: str,
+        now: datetime,
+    ) -> dict[str, GroupInteraction]:
+        if not agent_id:
+            return {}
+        d = SocialDeliveryRow
+        blocked = (
+            select(SocialDeliverySourceRow.message_id)
+            .join(
+                EpisodeSourceBlockRow,
+                EpisodeSourceBlockRow.message_id == SocialDeliverySourceRow.message_id,
+            )
+            .where(SocialDeliverySourceRow.response_id == d.response_id)
+            .exists()
+        )
+        stmt = (
+            select(d.user_id, d.delivered_at, d.appraisal, d.source_message_id, MessageRow.content)
+            .join(MessageRow, MessageRow.message_id == d.source_message_id)
+            .where(
+                d.tenant_id == tenant_id,
+                d.channel_instance_id == channel_instance_id,
+                d.conversation_id == conversation_id,
+                d.agent_id == agent_id,
+                d.user_id != agent_id,
+                d.status == "delivered",
+                d.track_relationship.is_(True),
+                d.delivered_at <= now,
+                MessageRow.conversation_id == conversation_id,
+                MessageRow.sender_channel_user_id == d.user_id,
+                ~blocked,
+                ~select(EpisodeSourceBlockRow.message_id)
+                .where(EpisodeSourceBlockRow.message_id == d.source_message_id)
+                .exists(),
+            )
+            .order_by(d.delivered_at, d.response_id)
+        )
+        result: dict[str, GroupInteraction] = {}
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        for user_id, delivered_at, appraisal, source_id, content in rows:
+            parts = content.get("parts") or ()
+            if any(
+                isinstance(part, dict) and part.get("event") == "message.patted" for part in parts
+            ):
+                continue
+            previous = result.get(user_id, GroupInteraction(Relationship()))
+            relation = confirmed_relationship(
+                previous.relationship, appraisal=parse_appraisal(appraisal), at=delivered_at
+            )
+            source_text = text_of(content) or ""
+            topic = next((label for label in _GROUP_TOPICS if label in source_text), "")
+            if topic and relation.warmth > previous.relationship.warmth:
+                result[user_id] = GroupInteraction(relation, topic, source_id)
+            else:
+                result[user_id] = GroupInteraction(relation, previous.topic, previous.source_id)
+        return result
 
     async def group_names(
         self,

@@ -13,6 +13,7 @@ from nexus.bootstrap.observability import ObservabilityService
 from nexus.modules.conversation.application.ports import HistoryCursor
 from nexus.modules.conversation.application.social import SocialContext
 from nexus.modules.conversation.domain.social import SocialScope
+from nexus.modules.conversation.infrastructure.encounters import SqlPersonEncounterRepository
 from nexus.modules.conversation.infrastructure.models import (
     AgentReflectionRow,
     ConversationRow,
@@ -232,6 +233,54 @@ async def test_proposal_requires_real_agent_question_and_same_sender(factory: Fa
     )
     await seed(factory, body="可以")
     assert "阿林" in (await load(factory)).text
+
+
+async def test_group_relationship_rebuild_counts_only_this_groups_confirmed_turns(
+    factory: Factory,
+) -> None:
+    scope = replace(SCOPE, conversation_id="social-group", direct=False)
+    await seed(factory, body="桌游想玩哪个", conversation=scope.conversation_id)
+    for index, elapsed in enumerate((0, 35, 370)):
+        at = NOW + timedelta(seconds=elapsed)
+        text_reply = f"一起聊桌游-{index}"
+        ack_at = at + timedelta(seconds=2)
+        await queue(factory, scope=scope, at=at, parts=(text_reply,), response_id=f"group-r{index}")
+        await seed(
+            factory,
+            conversation=scope.conversation_id,
+            at=ack_at,
+            id_=f"actual-{index}",
+            sender=scope.agent_id,
+            body=text_reply,
+        )
+        await confirm(factory, scope=scope, at=ack_at, id_=f"actual-{index}", body=text_reply)
+    await queue(
+        factory,
+        scope=scope,
+        response_id="group-pending",
+        at=NOW + timedelta(minutes=8),
+        parts=("待发送",),
+    )
+    repo = SqlPersonEncounterRepository(factory)
+    args = {"tenant_id": scope.tenant_id, "channel_instance_id": scope.channel_instance_id}
+    result = await repo.group_interactions(
+        **args,
+        conversation_id=scope.conversation_id,
+        agent_id=scope.agent_id,
+        now=NOW + timedelta(minutes=10),
+    )
+    assert result[scope.user_id].relationship.interaction_count == 2
+    assert result[scope.user_id].topic == "桌游"
+    assert result[scope.user_id].source_id == "social-m1"
+    assert (
+        await repo.group_interactions(
+            **args,
+            conversation_id="social-group2",
+            agent_id=scope.agent_id,
+            now=NOW + timedelta(minutes=10),
+        )
+        == {}
+    )
 
 
 async def test_unconfirmed_delivery_does_not_advance_relationship(factory: Factory) -> None:

@@ -32,7 +32,7 @@ import asyncio
 import contextlib
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
@@ -58,7 +58,10 @@ from nexus.modules.conversation.application.knowledge import KnowledgeService
 from nexus.modules.conversation.application.memory_tools import ToolContext
 from nexus.modules.conversation.application.mind import ReflectionRunner
 from nexus.modules.conversation.application.nudge import NudgeResponder, NudgeVerdict
-from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
+from nexus.modules.conversation.application.nudge_expression import (
+    NudgeExpressionGenerator,
+    NudgeMessage,
+)
 from nexus.modules.conversation.application.person_directory import (
     LocalPersonDirectory,
     PersonDirectory,
@@ -1191,7 +1194,8 @@ def _self_identity_question(content: Mapping[str, Any]) -> bool:
 
 def _identity_mention(content: Mapping[str, Any], agent_id: str) -> str:
     if not _mentions(content, agent_id) or not any(
-        word in _message_text(content) for word in ("印象", "认识", "是谁", "了解", "叫什么")
+        word in _message_text(content)
+        for word in ("印象", "认识", "是谁", "了解", "叫什么", "关系", "熟吗", "聊得来", "怎么样")
     ):
         return ""
     targets = {
@@ -2514,13 +2518,23 @@ class AutoReplyWorker:
                         overflow = turn.dropped
         expression_text = decision.text
         transcript = ""
+        nudge_sources: tuple[str, ...] = ()
+        nudge_reply_to = ""
+        nudge_action = ""
+        reply_user = item.sender_channel_user_id
         if (
             expression_text
             and self._config.contextual_nudge_enabled
             and self._nudge_expression is not None
             and budget_allowed
         ):
-            _, history_messages, _ = await self._load_history(item)
+            group_join = (
+                item.conversation_kind is ConversationKind.GROUP
+                and decision.verdict is NudgeVerdict.REPLY
+            )
+            _, history_messages, _ = await self._load_history(
+                item, limit=32 if group_join else None
+            )
             if related_items:
                 history_messages = (
                     *history_messages,
@@ -2534,20 +2548,37 @@ class AutoReplyWorker:
                         for related in related_items
                     ),
                 )
-            transcript = render_history(
-                history_messages,
-                agent_id=self._config.agent_channel_user_id,
-                conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
-                names=await self._speaker_names(item, history_messages),
-            )
-            expression = await self._nudge_expression.express(
-                history=transcript,
-                persona=self._config.persona,
-                # 种子只影响兜底模板的选择：同一条拍一拍永远得到同一句，
-                # 不同人的拍尽量不同（上一版两条拍一拍发出了逐字相同的句子）。
-                seed=item.message_id,
-                declined=decision.verdict is NudgeVerdict.DECLINE,
-            )
+            names = await self._speaker_names(item, history_messages)
+            if group_join:
+                context = self._nudge_group_context(item, history_messages, names)
+                expression = await self._nudge_expression.join_group(
+                    messages=context, persona=self._config.persona
+                )
+                nudge_sources = expression.source_ids
+                nudge_action = expression.action
+                if nudge_action == "reply":
+                    nudge_reply_to = nudge_sources[0]
+                    anchor = next(
+                        msg for msg in history_messages if msg.message_id == nudge_reply_to
+                    )
+                    reply_user = anchor.sender_channel_user_id
+                related_items = tuple(
+                    msg for msg in related_items if msg.message_id == nudge_reply_to
+                )
+                overflow = ()
+            else:
+                transcript = render_history(
+                    history_messages,
+                    agent_id=self._config.agent_channel_user_id,
+                    conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
+                    names=names,
+                )
+                expression = await self._nudge_expression.express(
+                    history=transcript,
+                    persona=self._config.persona,
+                    seed=item.message_id,
+                    declined=decision.verdict is NudgeVerdict.DECLINE,
+                )
             expression_text = expression.text
             structlog.get_logger(__name__).info(
                 "nudge.expression", message_id=item.message_id, status=expression.status
@@ -2564,9 +2595,15 @@ class AutoReplyWorker:
             overflow=overflow if decision.text else (),
             history=transcript if expression_text and self._config.contextual_nudge_enabled else "",
             forced_reply=expression_text,
-            system_action_code=f"nudge_{decision.verdict.value}",
-            channel_user_id=item.sender_channel_user_id,
+            system_action_code=(
+                f"nudge_{nudge_action}" if nudge_action else f"nudge_{decision.verdict.value}"
+            ),
+            channel_user_id=reply_user,
+            memory_source_refs=tuple(f"msg:{source}" for source in nudge_sources),
             nudged=True,
+        )
+        command = replace(
+            command, nudge_reply_to=nudge_reply_to, nudge_group_join=bool(nudge_action)
         )
         if not decision.text:
             await self._produce.abandon(command, reason_code=f"nudge_{decision.verdict.value}")
@@ -3011,8 +3048,63 @@ class AutoReplyWorker:
             senders.append(agent)
         return tuple(senders)
 
+    def _nudge_group_context(
+        self, item: PendingMessage, messages: Sequence[HistoryMessage], names: Mapping[str, str]
+    ) -> tuple[NudgeMessage, ...]:
+        agent = self._config.agent_channel_user_id
+        labels = speaker_labels(messages, agent_id=agent, conjunction_members=True, names=names)
+        answered = {
+            message.reply_target_message_id
+            for message in messages
+            if message.sender_channel_user_id == agent and message.reply_target_message_id
+        }
+        result = []
+        for message in messages:
+            content = message.content
+            sender = message.sender_channel_user_id
+            if any(
+                part.get("event") == "message.patted"
+                for part in content.get("parts", ())
+                if isinstance(part, dict)
+            ):
+                continue
+            own_text = _message_text(content)
+            quoted_ids = tuple(
+                part["quoted_message_id"]
+                for part in content.get("parts", ())
+                if isinstance(part, dict)
+                and part.get("type") == "quote"
+                and isinstance(part.get("quoted_message_id"), str)
+            )
+            speaker = _speaker_for(sender, agent, labels, True)
+            if sender == item.sender_channel_user_id:
+                speaker += "（拍你的人）"
+            result.append(
+                NudgeMessage(
+                    message_id=message.message_id,
+                    speaker=speaker,
+                    text=_render_parts(content),
+                    timestamp=message.occurred_at.isoformat(),
+                    reply_to=quoted_ids[0] if quoted_ids else message.reply_target_message_id,
+                    answered=message.message_id in answered,
+                    directed=_mentions(content, agent) or _quotes_agent(content, agent),
+                    candidate=(
+                        sender != agent
+                        and bool(semantic_text(own_text))
+                        and not is_low_information(own_text)
+                        and message.message_id not in answered
+                        and group_control(own_text) is None
+                    ),
+                )
+            )
+        return tuple(result)
+
     async def _load_history(
-        self, item: PendingMessage, *, cursor_message: PendingMessage | None = None
+        self,
+        item: PendingMessage,
+        *,
+        cursor_message: PendingMessage | None = None,
+        limit: int | None = None,
     ) -> tuple[str, tuple[HistoryMessage, ...], dict[str, str]]:
         """装配「最近对话」。失败只降级为空历史，不阻断回复。
 
@@ -3036,7 +3128,7 @@ class AutoReplyWorker:
             messages = await self._history.recent_messages(
                 conversation_id=item.conversation_id,
                 cursor=HistoryCursor.of(cursor_message or item),
-                limit=self._config.history_limit,
+                limit=self._config.history_limit if limit is None else limit,
             )
         except Exception as exc:
             structlog.get_logger(__name__).warning(

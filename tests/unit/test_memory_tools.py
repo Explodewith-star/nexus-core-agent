@@ -26,8 +26,12 @@ from nexus.modules.conversation.domain.knowledge import (
     SensitivitySource,
     topic_of,
 )
+from nexus.modules.conversation.domain.mind import Relationship
 from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepository
-from nexus.modules.conversation.infrastructure.encounters import SqlPersonEncounterRepository
+from nexus.modules.conversation.infrastructure.encounters import (
+    GroupInteraction,
+    SqlPersonEncounterRepository,
+)
 from nexus.modules.conversation.infrastructure.memory_tools import SqlMemoryToolRunner
 from nexus.modules.knowledge.api import ConversationMemory, FactView
 
@@ -59,6 +63,9 @@ def encounter(
 class FakeEncounters:
     def __init__(self, items: Sequence[Encounter]) -> None:
         self.items = tuple(items)
+
+    async def group_interactions(self, **_kwargs: Any) -> dict[str, Any]:
+        return {}
 
     async def recent(self, **_kwargs: Any) -> Sequence[Encounter]:
         return self.items
@@ -199,6 +206,32 @@ class TestRecentAcquaintances:
         assert "first_impression" not in person
         assert "where" not in person
         assert result["has_more"] is False
+
+    async def test_group_roster_prefers_confirmed_dialogue_to_chat_volume(self) -> None:
+        class Interactions(FakeEncounters):
+            async def group_interactions(self, **kwargs: Any) -> dict[str, Any]:
+                assert kwargs["conversation_id"] == "conv-1"
+                return {
+                    "quiet": GroupInteraction(
+                        Relationship(interaction_count=4, last_interaction_at=NOW, warmth=0.6),
+                        "桌游",
+                        "conv-1:53",
+                    )
+                }
+
+        tool = runner(
+            encounters=Interactions(
+                (encounter("常发言", user_id="loud"), encounter("桌游搭子", user_id="quiet"))
+            )
+        )
+        popular = payload(await tool.run("recent_acquaintances", ctx(direct=False), "{}"))
+        assert popular["people"] == [{"name": "桌游搭子", "chatted": True}]
+        assert popular["has_more"] is True
+        close = payload(
+            await tool.run("recent_acquaintances", ctx(direct=False), '{"mode":"affinity"}')
+        )
+        assert close["people"][0]["topic"] == "桌游"
+        assert close["people"][0]["source_id"] == "conv-1:53"
 
     async def test_group_roster_samples_familiar_members_only(self) -> None:
         other_group = replace(encounter("King"), conversation_id="elsewhere")

@@ -30,6 +30,8 @@ class SocialRepository(Protocol):
         require_reflection_sources: bool = False,
     ) -> SocialContext: ...
 
+    async def has_reply(self, scope: SocialScope, *, source_message_id: str) -> bool: ...
+
     async def queue(
         self,
         scope: SocialScope,

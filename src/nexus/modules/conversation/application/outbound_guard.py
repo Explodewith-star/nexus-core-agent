@@ -160,6 +160,51 @@ def _recite_lead(reply: str, body: str) -> str:
     return body
 
 
+def relationship_reply(outcome: ToolOutcome, max_chars: int) -> tuple[str, tuple[str, ...]]:
+    payload = _payload(outcome)
+    if payload.get("error"):
+        return "我这会儿没查清，等会儿再聊这个？", ()
+    mode = payload.get("mode")
+    people = payload.get("people")
+    if not isinstance(people, list) or not people:
+        if mode == "person":
+            return "你说的是哪位？可以点一下他。", ()
+        if mode == "affinity":
+            return "我现在还说不上跟谁最聊得来。", ()
+        return "我一时想不起跟谁聊得比较多。", ()
+    shown = [
+        item for item in people if isinstance(item, dict) and isinstance(item.get("name"), str)
+    ][:3]
+    if not shown:
+        return "我一时想不起该怎么称呼他们。", ()
+    if mode == "person" and not shown[0].get("chatted"):
+        return f"我在群里见过{shown[0]['name']}，直接聊得比较少。"[:max_chars], ()
+    if mode == "affinity":
+        prefix = "比较聊得来的有"
+    elif mode == "person":
+        prefix = "我在群里聊过"
+    elif not shown[0].get("chatted"):
+        prefix = "在群里见过"
+    else:
+        prefix = "比较熟的有"
+    for count in range(len(shown), 0, -1):
+        group = "、".join(person["name"] for person in shown[:count])
+        more = bool(payload.get("has_more")) or len(people) > count
+        base = prefix + group + ("，先举这几位，还有其他人。" if more else "。")
+        if len(base) <= max_chars:
+            break
+    else:
+        return "一时说不全，回头慢慢聊。", ()
+    if mode in ("affinity", "person"):
+        for person in shown[:count]:
+            topic, source = person.get("topic"), person.get("source_id")
+            if isinstance(topic, str) and isinstance(source, str) and topic and source:
+                extra = f"我跟{person['name']}之前聊过{topic}。"
+                if len(base + extra) <= max_chars:
+                    return base + extra, (source,)
+    return base, ()
+
+
 def _acquaintance_sample(
     question: str,
     outcomes: tuple[ToolOutcome, ...],

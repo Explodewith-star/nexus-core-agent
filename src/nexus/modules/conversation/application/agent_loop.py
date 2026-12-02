@@ -105,6 +105,13 @@ class MemoryAgentLoop:
     def enabled(self) -> bool:
         return self._config.enabled and bool(self._tools)
 
+    async def group_relationship(self, ctx: ToolContext, args: dict[str, str]) -> ToolOutcome:
+        tool = "recent_acquaintances"
+        arguments = json.dumps(args, ensure_ascii=False)
+        return ToolOutcome(
+            name=tool, arguments=arguments, payload=await self._runner.run(tool, ctx, arguments)
+        )
+
     async def complete(self, request: LlmRequest, ctx: ToolContext) -> AgentLoopResult:
         """带工具的调用。返回**最终**那条响应与累计用量。
 

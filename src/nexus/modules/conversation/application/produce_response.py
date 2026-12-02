@@ -280,6 +280,8 @@ class ProduceResponseCommand:
     由 ``AutoReplyWorker`` 从回复决策账本的目标消息算出；不能从相邻气泡猜对象。
     """
     group_controls_enabled: bool = False
+    nudge_reply_to: str = ""
+    nudge_group_join: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -548,6 +550,17 @@ class ProduceResponseHandler:
                     conversation_id=command.conversation_id,
                     direct=command.signal.is_direct_message,
                 )
+                if command.nudge_reply_to and await uow.social.has_reply(
+                    social_scope, source_message_id=command.nudge_reply_to
+                ):
+                    command = replace(
+                        command,
+                        forced_reply="嗯，我在。",
+                        system_action_code="nudge_ack",
+                        nudge_reply_to="",
+                        channel_user_id=command.message.sender_channel_user_id,
+                        memory_source_refs=(),
+                    )
                 if not command.group_controls_enabled:
                     state = replace(state, group_paused_until=None)
                 # ``at`` 用**这条消息自己的时间**，不是决策时间：积压把决策推到
@@ -726,6 +739,18 @@ class ProduceResponseHandler:
                     return outcome
 
                 reply = outcome.value
+                if reply.draft is not None and reply.draft.source_message_ids:
+                    command = replace(
+                        command,
+                        memory_source_refs=tuple(
+                            dict.fromkeys(
+                                (
+                                    *command.memory_source_refs,
+                                    *(f"msg:{source}" for source in reply.draft.source_message_ids),
+                                )
+                            )
+                        ),
+                    )
                 # 共情评估也是一次真实模型调用，必须并进这一轮的成本：
                 # 不并的话 ``chat_actions.cost_micro_usd`` 会系统性低估。
                 if empathy_usage is not None and reply.draft is not None:
@@ -810,9 +835,11 @@ class ProduceResponseHandler:
                         if item.ref.startswith("msg:")
                     )
                     await uow.social.queue(
-                        social_scope,
+                        replace(social_scope, user_id=command.channel_user_id)
+                        if command.nudge_reply_to and command.channel_user_id
+                        else social_scope,
                         response_id=response.response_id,
-                        source_message_id=command.message.message_id,
+                        source_message_id=command.nudge_reply_to or command.message.message_id,
                         source_message_ids=tuple(sorted(source_message_ids)),
                         parts=tuple(
                             part.root.text
@@ -822,8 +849,14 @@ class ProduceResponseHandler:
                         or (f"{STICKER_DELIVERY_PREFIX}{reply.draft.sticker}",),
                         appraisal=reply.draft.feeling,
                         queued_at=now,
-                        track_relationship=social is not None,
-                        track_question_obligation=command.conversation_segments_enabled,
+                        track_relationship=(
+                            social is not None
+                            and (not command.nudge_group_join or bool(command.nudge_reply_to))
+                        ),
+                        track_question_obligation=(
+                            command.conversation_segments_enabled
+                            and command.system_action_code != "nudge_ack"
+                        ),
                     )
                 await _record_merged(uow, command, now)
 
@@ -1422,6 +1455,8 @@ async def _advance(
         budget.spend(reply.decision.estimated_cost, now=now),
     )
     answered_message_ids = set(command.merged_message_ids)
+    if command.nudge_reply_to:
+        answered_message_ids.add(command.nudge_reply_to)
     if (
         command.conversation_segments_enabled
         and not command.signal.nudged
