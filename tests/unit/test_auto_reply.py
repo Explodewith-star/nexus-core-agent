@@ -2106,6 +2106,62 @@ async def test_pat_uses_forced_reply_and_nudge_audit_code() -> None:
     assert producer.commands[0].system_action_code == "nudge_reply"
 
 
+async def test_pending_image_cannot_absorb_the_following_pat() -> None:
+    class FixedNudge:
+        async def decide(self, **kwargs: str) -> NudgeDecision:
+            return NudgeDecision(verdict=NudgeVerdict.REPLY, text="嗯，我在。")
+
+    class Expression:
+        async def join_group(
+            self, *, messages: Sequence[NudgeMessage], persona: str
+        ) -> NudgeExpression:
+            coffee = next(row for row in messages if "星巴克" in row.text)
+            assert coffee.candidate
+            assert any(row.text == "[此时拍了拍你]" for row in messages)
+            return NudgeExpression("这次喝的啥？", "generated", "reply", (coffee.message_id,))
+
+    image = pending(
+        message_id="conv-1:20",
+        occurred_at=NOW - timedelta(seconds=12),
+        content={"parts": [{"type": "image"}], "mentions": []},
+    )
+    pat = pending(
+        message_id="conv-1:21",
+        occurred_at=NOW - timedelta(seconds=5),
+        content={
+            "parts": [{"type": "system", "event": "message.patted"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    coffee = HistoryMessage(
+        message_id="conv-1:19",
+        sender_channel_user_id=image.sender_channel_user_id,
+        occurred_at=NOW - timedelta(minutes=4),
+        content={
+            "parts": [{"type": "text", "text": "客户小姐姐又请我喝了星巴克"}],
+        },
+    )
+    source = FakeSource(rows=[image, pat])
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=source,
+        history=FakeHistory(rows=[coffee]),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, contextual_nudge_enabled=True),
+        nudge=cast(NudgeResponder, FixedNudge()),
+        nudge_expression=cast(Any, Expression()),
+    )
+
+    first = await subject.run_once()
+    assert first.covered == (image.message_id,)
+    source.rows = [pat]
+    second = await subject.run_once()
+    assert second.replied and second.reason_code == "nudge_reply"
+    assert producer.commands[-1].nudge_reply_to == coffee.message_id
+    assert producer.commands[-1].forced_reply == "这次喝的啥？"
+
+
 async def test_pat_merges_into_nearby_text_when_contextual_nudge_enabled() -> None:
     class FixedNudge:
         async def decide(

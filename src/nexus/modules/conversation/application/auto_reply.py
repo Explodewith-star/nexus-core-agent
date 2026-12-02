@@ -1576,8 +1576,7 @@ class AutoReplyWorker:
         # 同一个人连发的几条会合并成一次生成、一条回复。
         head = pending[0]
 
-        # 拍一拍走独立分支：**不烧模型、不参与聚合**（它不是一句话）。
-        # 必须在 think_delay 之前——轻互动不该背着"读消息再想"的延迟。
+        # 先处理定向拍一拍。由拍一拍分支选题与记录来源，不走普通批次。
         # 只处理"拍的是她"的那些：别人互相拍跟这段对话无关（靠 mentions 判定）。
         if (
             self._nudge is not None
@@ -2847,6 +2846,17 @@ class AutoReplyWorker:
         )
 
     def _select_turn(self, pending: Sequence[PendingMessage], head: PendingMessage) -> PendingTurn:
+        if self._nudge is not None:
+            for index, item in enumerate(pending):
+                if (
+                    item.conversation_id == head.conversation_id
+                    and item.message_id != head.message_id
+                    and _is_nudge(item)
+                    and _mentions(item.content, self._config.agent_channel_user_id)
+                ):
+                    # 让拍一拍排到批首后使用群聊选题。前面的图片仍可作为历史读取。
+                    pending = pending[:index]
+                    break
         if self._config.group_controls_enabled and head.conversation_kind is ConversationKind.GROUP:
             if group_control(_text_of(head.content)) is not None:
                 return PendingTurn(items=(head,))
