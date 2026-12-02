@@ -47,11 +47,15 @@ pipeline {
             steps {
                 timeout(time: 20, unit: 'MINUTES') {
                     node('nexus-windows') {
-                        deleteDir()
-                        checkout scm
-                        bat 'git checkout --detach %CHECKED_SHA%'
-                        bat 'uv run --locked python scripts/ci_integration.py --channel'
-                        junit 'reports/ci/channel.xml'
+                        ws("${pwd()}-wechat-ci") {
+                            deleteDir()
+                            checkout scm
+                            bat 'git checkout --detach %CHECKED_SHA%'
+                            withEnv(['UV_LINK_MODE=copy']) {
+                                bat 'uv run --locked python scripts/ci_integration.py --channel'
+                            }
+                            junit 'reports/ci/channel.xml'
+                        }
                     }
                 }
             }
