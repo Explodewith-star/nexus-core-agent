@@ -50,6 +50,8 @@ from nexus.modules.conversation.application.ports import (
 from nexus.modules.conversation.application.preference import PreferenceService
 from nexus.modules.conversation.application.prompt import StableBlocks
 from nexus.modules.conversation.application.reply_pipeline import (
+    GAME_CAPABILITY_BLOCKED,
+    GAME_CAPABILITY_FALLBACK,
     ReplyOutcome,
     ReplyPipeline,
     ReplyPipelineCommand,
@@ -75,6 +77,7 @@ from nexus.modules.conversation.domain.participation import (
     TurnContext,
     group_control,
     is_continuation,
+    is_media_placeholder,
 )
 from nexus.modules.conversation.domain.send_quota import SendQuotaDecision
 from nexus.modules.conversation.domain.social import (
@@ -564,6 +567,7 @@ class ProduceResponseHandler:
                     and not command.signal.mentions_other
                     and not command.signal.proactive
                     and not command.signal.nudged
+                    and not is_media_placeholder(command.signal.text)
                     and not (
                         command.group_controls_enabled
                         and state.group_paused_until is not None
@@ -1553,7 +1557,12 @@ def reason_code(reply: ReplyOutcome) -> str:
         reply.draft is not None
         and reply.sendable
         and reply.draft.reason
-        in {EVIDENCE_RECOVERED_REASON, EVIDENCE_FALLBACK_REASON, "media_unavailable"}
+        in {
+            EVIDENCE_RECOVERED_REASON,
+            EVIDENCE_FALLBACK_REASON,
+            GAME_CAPABILITY_FALLBACK,
+            "media_unavailable",
+        }
     ):
         return reply.draft.reason
     if reply.draft is not None and reply.draft.suppressed:
@@ -1562,6 +1571,8 @@ def reason_code(reply: ReplyOutcome) -> str:
         # 两者排查方向完全相反。
         if reply.draft.reason == UNSUPPORTED_CLAIMS_REASON:
             return f"output_policy_blocked:{UNSUPPORTED_CLAIMS_REASON}"
+        if reply.draft.reason == GAME_CAPABILITY_BLOCKED:
+            return f"output_policy_blocked:{GAME_CAPABILITY_BLOCKED}"
         return "model_suppressed"
     if reply.policy is not None and not reply.policy.allowed:
         reasons = ",".join(reply.policy.reasons) or reply.policy.decision.value

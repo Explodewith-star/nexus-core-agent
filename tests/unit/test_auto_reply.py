@@ -1508,6 +1508,7 @@ class FakePreferenceService:
 
     config: PreferenceConfig = field(default_factory=PreferenceConfig)
     hit: PreferenceHit | None = None
+    seeds: tuple[Preference, ...] = ()
     chimed: bool = True
     texts: list[str | None] = field(default_factory=list)
     batch_texts: list[tuple[str | None, ...]] = field(default_factory=list)
@@ -1522,7 +1523,7 @@ class FakePreferenceService:
         channel_instance_id: str | None = None,
     ) -> PreferenceSnapshot:
         self.texts.append(text)
-        return PreferenceSnapshot(seeds=HOTPOT, hit=self.hit)
+        return PreferenceSnapshot(seeds=self.seeds or HOTPOT, hit=self.hit)
 
     async def load_batch(
         self,
@@ -1536,7 +1537,7 @@ class FakePreferenceService:
         batch = tuple(texts)
         self.batch_texts.append(batch)
         self.texts.extend(batch)
-        return PreferenceSnapshot(seeds=HOTPOT, hit=self.hit)
+        return PreferenceSnapshot(seeds=self.seeds or HOTPOT, hit=self.hit)
 
     def should_chime_in(self, hit: PreferenceHit | None) -> bool:
         return self.chimed and hit is not None
@@ -1625,6 +1626,38 @@ async def test_preference_hit_drives_interest_score() -> None:
 
     assert producer.commands[0].signal.interest_score == 0.71
     assert service.texts  # 确实拿消息正文去打了分
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"), [("玩游戏玩倦了", 0.0), ("最近有什么合作类的", 0.71)]
+)
+async def test_recent_human_topic_anchor_limits_duplicate_interest_replies(
+    text: str, expected: float
+) -> None:
+    history = alive_history()
+    history.replies = [
+        ReplyTurn(
+            message_id="older-human-message",
+            sender_channel_user_id="u2",
+            occurred_at=NOW - timedelta(minutes=10, seconds=15),
+            source_content={"parts": [{"type": "text", "text": "打游戏倦了"}]},
+        )
+    ]
+    service = FakePreferenceService(
+        hit=replace(_hotpot_hit(), pref_id="gaming"),
+        seeds=(replace(HOTPOT[0], pref_id="gaming", topics=("游戏", "联机")),),
+    )
+    subject, producer = worker_with_preferences(
+        service=service,
+        config=OPEN_CONFIG,
+        history=history,
+        rows=[pending(content={"parts": [{"type": "text", "text": text}]})],
+    )
+
+    await subject.run_once()
+
+    assert producer.commands[0].signal.interest_score == expected
+    assert bool(producer.commands[0].preference) is bool(expected)
 
 
 async def test_preference_skipped_when_directly_addressed() -> None:

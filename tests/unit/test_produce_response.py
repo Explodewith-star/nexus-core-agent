@@ -181,6 +181,26 @@ async def test_delivered_agent_question_authorizes_same_speaker_group_reply() ->
     assert uow.states.rows["conv-1"].pending_questions == ()
 
 
+async def test_bare_link_does_not_consume_pending_group_question() -> None:
+    uow = FakeUnitOfWork()
+    question = PendingQuestion(
+        message_id="agent-question", channel_user_id="u1", asked_at=NOW - timedelta(minutes=1)
+    )
+    uow.states.rows["conv-1"] = ConversationState(pending_questions=(question,))
+    llm = FakeLlm(ok_reply())
+    request = group_chatter(
+        conversation_segments_enabled=True,
+        channel_user_id="u1",
+        signal=ParticipationSignal(message_id="m1", occurred_at=NOW, sender_id="u1", text="[链接]"),
+    )
+
+    result = value_of(await handler(uow, llm).handle(request))
+
+    assert result.outcome.decision.reason is ParticipationReason.LOW_INFORMATION
+    assert not llm.requests and not uow.outbox.rows
+    assert uow.states.rows["conv-1"].pending_questions == (question,)
+
+
 async def test_expired_or_other_speaker_question_does_not_authorize_a_followup() -> None:
     uow = FakeUnitOfWork()
     uow.states.rows["conv-1"] = ConversationState(
@@ -1386,6 +1406,52 @@ def error_of(result: object) -> DomainError:
 
 
 # ---------------------------------------------------------------- 正常路径
+
+
+@pytest.mark.parametrize(
+    ("mentioned", "draft", "expected", "reason"),
+    [
+        (
+            False,
+            "倦了就歇两天，想开黑了喊我",
+            None,
+            "output_policy_blocked:game_capability_blocked",
+        ),
+        (
+            False,
+            "嚎这么大声干嘛，来开黑啊，玩啥",
+            None,
+            "output_policy_blocked:game_capability_blocked",
+        ),
+        (True, "好，一会儿我上号", "我上不了号，可以聊玩法。", "game_capability_fallback"),
+        (True, "好啊", "我上不了号，可以聊玩法。", "game_capability_fallback"),
+        (True, "你们开黑可以试试双人成行", "你们开黑可以试试双人成行", "direct_mention"),
+        (False, "打倦了就歇两天", "打倦了就歇两天", "interest_match"),
+    ],
+)
+async def test_game_chat_respects_capabilities_before_outbox(
+    mentioned: bool, draft: str, expected: str | None, reason: str
+) -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(ok_reply(draft))
+    request = command(
+        signal=ParticipationSignal(
+            message_id="m1",
+            occurred_at=NOW,
+            text="鱼，一起开黑吗" if mentioned else "打游戏倦了",
+            mentioned=mentioned,
+            interest_score=0.8,
+        ),
+    )
+
+    result = value_of(await handler(uow, llm).handle(request))
+
+    assert uow.actions.rows[-1].reason_code == reason
+    assert result.sendable == (expected is not None)
+    if expected is None:
+        assert uow.outbox.rows == []
+    else:
+        assert uow.outbox.rows[-1].payload["content_parts"] == [{"type": "text", "text": expected}]
 
 
 async def test_shadow_writes_no_outbox_and_no_budget() -> None:

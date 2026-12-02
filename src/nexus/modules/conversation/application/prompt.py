@@ -96,6 +96,12 @@ _COMMITMENT_RULE = (
     "才能说已经记下。完成状态只按“结清：谁欠谁：事项”匹配原记录更新。记录只在原会话内使用。"
 )
 
+GAME_CAPABILITY_RULE = (
+    "你可以聊游戏玩法和玩家见闻。你无法登录游戏、加入队伍或与别人开黑。"
+    "不要邀约或接受一起打游戏，也不要声称自己玩过、上过分或有游戏战绩。"
+    "有人直接邀你时，简单说明你上不了号，再按对方的话题接一句。"
+)
+
 #: 感官约束。**语音/图片进来时已经被转成她读得懂的形态**，但模型会按"我是语言模型"
 #: 推断"我看不到图、听不到声音"，然后回「我真听不到，你打字吧」——2026-11-09 连续
 #: 两条真机实测都这样，把功能说成了坏的。必须明确写：拿到文字就等于听到了。
@@ -167,6 +173,7 @@ GROUP_RULES = (
     "普通昵称打趣不是恶意辱骂，也不是拒绝回答正经问题的理由。"
     f"{_PRIVACY_RULE}{_CHAT_ENDING_RULE}{_IDENTITY_RULE}{_CONSISTENCY_RULE}{_ACCESS_AUTHORITY_RULE}"
     f"{_SENSES_RULE}{_HUMAN_TEXTURE_RULE}{_COMMITMENT_RULE}{_SENTENCE_PATTERN_RULE}{_WITNESS_RULE}"
+    f"{GAME_CAPABILITY_RULE}"
 )
 
 #: 私聊人设。**必须与群聊分开**：私聊的社交语境不同，对方说「晚上好啊」
@@ -180,6 +187,7 @@ DIRECT_RULES = (
     "技术问题给出可执行的具体建议。不知道就说不知道，不要编造事实。"
     f"{_PRIVACY_RULE}{_CHAT_ENDING_RULE}{_IDENTITY_RULE}{_CONSISTENCY_RULE}{_ACCESS_AUTHORITY_RULE}"
     f"{_SENSES_RULE}{_HUMAN_TEXTURE_RULE}{_COMMITMENT_RULE}{_SENTENCE_PATTERN_RULE}{_WITNESS_RULE}"
+    f"{GAME_CAPABILITY_RULE}"
 )
 
 DEFAULT_RULES = GROUP_RULES

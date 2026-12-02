@@ -144,6 +144,7 @@ class ReplyTurn:
     message_id: str
     sender_channel_user_id: str
     occurred_at: datetime
+    source_content: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

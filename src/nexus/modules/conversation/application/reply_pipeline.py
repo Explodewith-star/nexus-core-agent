@@ -34,6 +34,7 @@ from nexus.modules.conversation.domain.output_policy import (
     DisclosureScope,
     OutputPolicy,
     OutputPolicyDecision,
+    claims_game_participation,
 )
 from nexus.modules.conversation.domain.participation import (
     ParticipationDecision,
@@ -49,6 +50,9 @@ from nexus.shared.application.llm import LlmImage, LlmUsage
 from nexus.shared.application.result import Ok, Result
 from nexus.shared.domain.errors import DomainError
 from nexus.shared.domain.sensitivity import Sensitivity
+
+GAME_CAPABILITY_BLOCKED = "game_capability_blocked"
+GAME_CAPABILITY_FALLBACK = "game_capability_fallback"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -295,6 +299,21 @@ class ReplyPipeline:
             scope=command.scope,
             sensitivity=command.sensitivity,
         )
+        if policy.allowed and claims_game_participation(
+            draft.text, replying_to=command.signal.text
+        ):
+            if command.signal.is_hard_directed:
+                fallback = "我上不了号，可以聊玩法。"
+                draft = ReplyDraft(
+                    text=fallback[: command.max_chars],
+                    model=draft.model,
+                    usage=draft.usage,
+                    latency_ms=draft.latency_ms,
+                    reason=GAME_CAPABILITY_FALLBACK,
+                    tool_calls=draft.tool_calls,
+                )
+            else:
+                draft = replace(draft, suppressed=True, reason=GAME_CAPABILITY_BLOCKED)
         return Ok(
             ReplyOutcome(
                 decision=decision,

@@ -110,6 +110,22 @@ def test_future_agent_reply_cannot_authorize_continuation() -> None:
     )
 
 
+def test_bare_link_does_not_continue_a_group_thread_without_explicit_address() -> None:
+    turn = TurnContext(last_agent_reply_at=T0, partner_id="u1", consecutive_agent_replies=1)
+    policy = ParticipationPolicy()
+    link = signal(text="[链接]", sender_id="u1", interest_score=1)
+
+    assert policy.decide(link, EMPTY, RICH, T0, turn=turn).reason is (
+        ParticipationReason.LOW_INFORMATION
+    )
+    assert (
+        policy.decide(
+            signal(text="[链接]", sender_id="u1", mentioned=True), EMPTY, RICH, T0, turn=turn
+        ).reason
+        is ParticipationReason.DIRECT_MENTION
+    )
+
+
 def signal(**overrides: object) -> ParticipationSignal:
     base: dict[str, object] = {
         "message_id": "m1",

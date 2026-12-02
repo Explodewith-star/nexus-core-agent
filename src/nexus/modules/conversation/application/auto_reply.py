@@ -117,6 +117,7 @@ from nexus.modules.conversation.domain.participation import (
     group_control,
     is_continuation,
     is_low_information,
+    is_media_placeholder,
 )
 from nexus.modules.conversation.domain.send_quota import (
     SendKind,
@@ -1142,6 +1143,37 @@ def derive_turn_context(replies: Sequence[ReplyTurn]) -> TurnContext:
     )
 
 
+def _recent_interest_reply(
+    snapshot: PreferenceSnapshot,
+    replies: Sequence[ReplyTurn],
+    current: Sequence[PendingMessage],
+    *,
+    now: datetime,
+) -> bool:
+    """Use the human messages that prompted recent replies as the topic anchors."""
+    if snapshot.hit is None:
+        return False
+    topics = next(
+        (pref.topics for pref in snapshot.preferences if pref.pref_id == snapshot.hit.pref_id),
+        (),
+    )
+    current_texts = tuple((_text_of(message.content) or "").casefold() for message in current)
+    needles = {
+        topic.casefold()
+        for topic in topics
+        if topic and any(topic.casefold() in text for text in current_texts)
+    }
+    if not needles:
+        return False
+    previous_texts = (
+        (_text_of(reply.source_content) or "").casefold()
+        for reply in replies
+        if reply.source_content is not None
+        and timedelta(0) <= now - reply.occurred_at <= timedelta(minutes=15)
+    )
+    return any(needle in text for text in previous_texts for needle in needles)
+
+
 def to_produce_command(
     pending: PendingMessage,
     *,
@@ -1851,6 +1883,9 @@ class AutoReplyWorker:
         turn_messages = (*merged, item)
         continuation = (
             item.conversation_kind is not ConversationKind.DIRECT
+            and not all(
+                is_media_placeholder(_text_of(message.content)) for message in turn_messages
+            )
             and not any(
                 _is_directed(message, self._config.agent_channel_user_id)
                 for message in turn_messages
@@ -1932,6 +1967,14 @@ class AutoReplyWorker:
             now=now,
             current_message_count=len(turn) + len(turn.dropped) if interest_burst else 1,
         )
+        if (
+            blocker is None
+            and self._config.interest_open
+            and item.conversation_kind is ConversationKind.GROUP
+            and not continuation
+            and _recent_interest_reply(snapshot, replies, turn_messages, now=now)
+        ):
+            blocker = "interest_already_answered"
         interest = (
             snapshot.hit.score
             if self._config.interest_open
@@ -1944,11 +1987,13 @@ class AutoReplyWorker:
         if blocker is not None and snapshot.hit is not None and self._config.interest_open:
             structlog.get_logger(__name__).info(
                 "auto_reply.chime_in_blocked",
+                conversation_id=item.conversation_id,
+                message_id=item.message_id,
                 reason=blocker,
                 pref=snapshot.hit.pref_id,
                 score=round(snapshot.hit.score, 3),
             )
-        preference_hint = snapshot.render_hint()
+        preference_hint = "" if blocker == "interest_already_answered" else snapshot.render_hint()
         # 群聊才标「谁在问」：私聊只有两个人，标了反而啰嗦
         conjunction = item.conversation_kind is not ConversationKind.DIRECT
         batch_text = ""
@@ -3560,6 +3605,8 @@ class AutoReplyWorker:
         text = _text_of(item.content)
         if not text:
             return "empty_text"
+        if is_media_placeholder(text):
+            return "media_placeholder"
         if _mentions_other(item.content, agent_id) or _quotes_other(
             item.content, agent_id, item.sender_channel_user_id
         ):

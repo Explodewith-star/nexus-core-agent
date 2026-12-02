@@ -317,6 +317,7 @@ class SqlConversationHistoryQuery:
                 MessageRow.message_id,
                 MessageRow.sender_channel_user_id,
                 ChatActionRow.occurred_at,
+                MessageRow.content,
             )
             .join(
                 ChatActionRow,
@@ -352,6 +353,7 @@ class SqlConversationHistoryQuery:
                 message_id=row.message_id,
                 sender_channel_user_id=row.sender_channel_user_id,
                 occurred_at=row.occurred_at,
+                source_content=row.content,
             )
             for row in reversed(rows)
         ]

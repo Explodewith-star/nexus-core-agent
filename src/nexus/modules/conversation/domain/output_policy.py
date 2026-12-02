@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -23,6 +24,35 @@ from enum import StrEnum
 from nexus.shared.domain.base import ValueObject
 from nexus.shared.domain.errors import InvalidValueError
 from nexus.shared.domain.sensitivity import Sensitivity
+
+_GAME_ACTIVITY = r"(?:开黑|联机|[打玩]游戏|打[一两几]把|双排|组排|排位|上分)"
+_GAME_TIME = r"(?:现在|今晚|明晚|下次|等会儿?|一会儿?|待会儿?|晚点|马上)"
+_GAME_PARTICIPATION = re.compile(
+    rf"(?:想|要|准备)?{_GAME_ACTIVITY}(?:的话|了|时)?(?:就)?(?:喊|叫|带|拉|捎)上?我"
+    rf"(?=$|[啊吧呀呗嘛哦])"
+    rf"|^{_GAME_TIME}?来(?:一起)?(?:开黑|联机|双排|组排)(?=$|[啊吧呀呗嘛哦])"
+    rf"|^(?:咱们|我们)(?:俩)?{_GAME_TIME}?一起{_GAME_ACTIVITY}"
+    rf"|^{_GAME_TIME}?(?:我|咱俩)(?:{_GAME_TIME}|已经|刚刚?|昨天|昨晚|"
+    rf"可以|要|会|也|经常|平时|习惯|想)*(?:跟你们?|和你们?)?(?:一起)?"
+    rf"(?:{_GAME_ACTIVITY}|上号|登录游戏|进(?:游戏|房间|队伍)|玩过|玩了|赢了[一两几]把)"
+    r"|^(?:等|带|拉|叫|喊|加|算)上?我(?:上号|进队|进房|进游戏|一起玩|一个)"
+    r"|^(?:等我|这就|马上|一会儿?|待会儿?)上号"
+    r"|^我上[了过]号"
+)
+_GAME_INVITATION = re.compile(rf"(?:一起|来|要不要|跟我|和我){_GAME_TIME}?{_GAME_ACTIVITY}")
+_ACCEPT_GAME_INVITATION = re.compile(r"(?:好|行|可以|没问题|来|走|等我)[啊呀吧哇的 ]*[。！!~～]*")
+
+
+def claims_game_participation(text: str, *, replying_to: str | None) -> bool:
+    """Catch actionable first-person invitations and claims in generated chat."""
+    if (
+        replying_to
+        and _GAME_INVITATION.search(replying_to)
+        and _ACCEPT_GAME_INVITATION.fullmatch(text.strip())
+    ):
+        return True
+    clauses = re.split(r"[。！？!?；;，,、\n]+", re.sub(r"[^\S\n]+", "", text))
+    return any(_GAME_PARTICIPATION.search(clause) for clause in clauses)
 
 
 class DisclosureScope(StrEnum):

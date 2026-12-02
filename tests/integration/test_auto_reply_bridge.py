@@ -236,6 +236,11 @@ async def test_reply_ledger_uses_sources_not_bubbles_and_strict_same_second_curs
     assert [reply.message_id for reply in replies] == [
         f"{CONVERSATION_ID}:{index}" for index in (1, 3, 4)
     ]
+    assert all(
+        reply.source_content is not None
+        and reply.source_content["parts"] == [{"type": "text", "text": "synthetic"}]
+        for reply in replies
+    )
     context = derive_turn_context(replies)
     assert context.partner_id == "u1" and context.consecutive_agent_replies == 3
 

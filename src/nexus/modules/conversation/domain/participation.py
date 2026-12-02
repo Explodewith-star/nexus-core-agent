@@ -51,6 +51,14 @@ _AMBIENT_QUOTA_REASONS = frozenset(
 )
 
 _NON_WORD = re.compile(r"[\W_]+", re.UNICODE)
+_MEDIA_PLACEHOLDER = re.compile(
+    r"(?:\s*\[(?:链接|卡片|文件|名片|视频|图片|语音|表情|位置|红包|通话|系统消息)\]\s*)+"
+)
+
+
+def is_media_placeholder(text: str | None) -> bool:
+    return text is not None and _MEDIA_PLACEHOLDER.fullmatch(text) is not None
+
 
 #: 低信息量语料。命中则视为"不值得接"，但**直接指向时该规则不生效**。
 _FILLERS = frozenset(
@@ -84,7 +92,7 @@ def is_low_information(text: str | None) -> bool:
     if text is None:
         return False
     normalized = _NON_WORD.sub("", text.strip())
-    if not normalized:
+    if not normalized or is_media_placeholder(text):
         return True
     if len(normalized) <= 1:
         return True
@@ -544,6 +552,7 @@ class ParticipationPolicy:
             turn is not None
             and not signal.is_directed
             and not signal.mentions_other
+            and not is_media_placeholder(signal.text)
             and is_continuation(
                 speaker_id=signal.sender_id or "",
                 now=now,

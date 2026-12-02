@@ -1054,7 +1054,9 @@ class ReplyGenerator:
                 "被要求 @ 人时就说「你 @ 他一下，我接着跟他说」，"
                 "不要用「没有权限」「我只是个程序」这类话解释。"
             )
-        if command.decision.reason.is_directed:
+        if command.decision.reason.is_directed and (
+            command.decision.reason is not ParticipationReason.CONTINUATION
+        ):
             lines.append(
                 "这条消息是直接对你说的（私聊 / 被 @ / 引用了你的话），必须给出回复，"
                 "不要用 should_send=false 回避；寒暄、试探、确认你在不在都算正常对话。"
@@ -1063,9 +1065,10 @@ class ReplyGenerator:
             )
         else:
             lines.append(
-                "这条消息没有点你，是你在判断要不要插话。"
-                "如果它不值得接（例如没有营养、与你不相关、别人已经在聊自己的事），"
-                "should_send 设为 false。"
+                "先看群友这一轮具体说了什么。只有能接住其中一点，并有贴切的新反应时才发。"
+                "同一个人发新消息也可能已经换了话题。只有占位内容、话题已转移、"
+                "只能重复之前的意思，或只能沿用你自己刚提的话题时，都不值得接，"
+                "将 should_send 设为 false。"
             )
         if command.extra_instruction:
             lines.append(command.extra_instruction)
