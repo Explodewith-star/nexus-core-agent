@@ -62,6 +62,7 @@ class NamingObservation:
     text: str = ""
     mention_channel_user_ids: Sequence[str] = ()
     display_name: str | None = None
+    group: bool = False
 
 
 class SpeakerNaming:
@@ -109,8 +110,9 @@ class SpeakerNaming:
             # 一句里 @ 了两个人时无法确定"这是在介绍谁"，宁可不记。
             if len(dict.fromkeys(targets)) == 1:
                 await self._bind(observation, introduced, targets[0])
-        for left, right in equivalent_pairs(text):
-            await self._bind_pair(observation, left, right)
+        if not observation.group:
+            for left, right in equivalent_pairs(text):
+                await self._bind_pair(observation, left, right)
 
     async def _remember_display_name(self, observation: NamingObservation) -> None:
         if self._identities is None:
@@ -194,8 +196,9 @@ class SpeakerNaming:
                 error_type=type(exc).__name__,
             )
             return
-        for channel_user_id in dict.fromkeys((*left_ids, *right_ids)):
-            await self._bind(observation, (left, right), channel_user_id)
+        targets = tuple(dict.fromkeys((*left_ids, *right_ids)))
+        if len(targets) == 1:
+            await self._bind(observation, (left, right), targets[0])
 
 
 __all__ = ["IdentityNamer", "NamingObservation", "SpeakerNaming"]

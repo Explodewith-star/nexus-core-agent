@@ -160,9 +160,85 @@ def _recite_lead(reply: str, body: str) -> str:
     return body
 
 
-def guard_outbound(text: str, outcomes: tuple[ToolOutcome, ...] = ()) -> GuardResult:
+def _acquaintance_sample(
+    question: str,
+    outcomes: tuple[ToolOutcome, ...],
+    max_chars: int,
+) -> GuardResult | None:
+    if not any(phrase in question for phrase in ("认识谁", "认识哪些", "认识哪几", "认识的人")):
+        return None
+    for outcome in outcomes:
+        if outcome.name != "recent_acquaintances":
+            continue
+        payload = _payload(outcome)
+        if not isinstance(payload.get("has_more"), bool):
+            continue
+        people = payload.get("people")
+        if not isinstance(people, list):
+            continue
+        names = [
+            item["name"]
+            for item in people
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]
+        ]
+        if not names:
+            continue
+        intro = "比较熟的有"
+        for count in range(min(3, len(names)), 0, -1):
+            more = payload["has_more"] or len(names) > count
+            suffix = "，还有几位，先说这几个吧。" if more else "。"
+            reply = intro + "、".join(names[:count]) + suffix
+            if len(reply) <= max_chars:
+                return GuardResult(text=reply, changed=True, reason="group_acquaintance_sample")
+    return None
+
+
+def _uncertain_game_reply(
+    question: str,
+    outcomes: tuple[ToolOutcome, ...],
+    *,
+    bound_subject: bool,
+) -> GuardResult | None:
+    # “瓦” is also used in tabletop conversations. This is about the game a
+    # particular person was referring to, rather than the general abbreviation.
+    if not (
+        re.search(r"(?:他|她|那个人|那位).{0,12}(?:玩瓦|打瓦|说的瓦)", question)
+        and any(cue in question for cue in ("全称", "什么游戏", "叫什么"))
+    ):
+        return None
+    if bound_subject:
+        for outcome in outcomes:
+            if outcome.name != "who_is":
+                continue
+            facts = _payload(outcome).get("known_facts")
+            if isinstance(facts, list) and any(
+                isinstance(fact, dict)
+                and fact.get("predicate") == "game_preference"
+                and fact.get("scope") in {"无畏契约", "VALORANT", "阿瓦隆"}
+                for fact in facts
+            ):
+                return None
+    return GuardResult(
+        text="他说的「瓦」是哪款我不确定。你知道他指的是哪个游戏吗？",
+        changed=True,
+        reason="game_reference_uncertain",
+    )
+
+
+def guard_outbound(
+    text: str,
+    outcomes: tuple[ToolOutcome, ...] = (),
+    *,
+    question: str = "",
+    max_chars: int = 200,
+    bound_subject: bool = False,
+) -> GuardResult:
     """出站前的全部确定性整形。顺序有意义：先修内容，再修占位符。"""
-    result = quote_fidelity(text, outcomes)
+    result = (
+        _uncertain_game_reply(question, outcomes, bound_subject=bound_subject)
+        or _acquaintance_sample(question, outcomes, max_chars)
+        or quote_fidelity(text, outcomes)
+    )
     scrubbed = scrub_internal_placeholders(result.text)
     if scrubbed.changed:
         return GuardResult(

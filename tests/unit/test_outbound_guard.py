@@ -39,6 +39,29 @@ def _quote_result(*, found: bool = True, body: str = BODY, verbatim: bool = True
     return ToolOutcome(name="recall_quote", arguments='{"topic":"坚持"}', payload=text)
 
 
+def test_acquaintance_examples_do_not_sound_exhaustive() -> None:
+    outcome = ToolOutcome(
+        name="recent_acquaintances",
+        payload=json.dumps(
+            {
+                "people": [{"name": "羊驼大王"}, {"name": "ĕ"}, {"name": "🌠"}],
+                "has_more": True,
+            }
+        ),
+    )
+    result = guard_outbound("羊驼大王和ĕ，就这几个人。", (outcome,), question="群里都认识谁")
+    assert result.changed
+    assert "羊驼大王" in result.text and "还有" in result.text
+    assert "就这几个人" not in result.text
+
+
+def test_ambiguous_game_replies_with_a_clarifying_question() -> None:
+    result = guard_outbound("他打的是无畏契约。", question="你确定他玩瓦的？瓦全称叫什么？")
+    assert "不确定" in result.text and result.text.endswith("吗？")
+    assert "无畏契约" not in result.text
+    assert not guard_outbound("一般指无畏契约。", question="瓦全称叫什么").changed
+
+
 class TestQuoteFidelity:
     def test_wrong_recitation_is_replaced_by_the_source(self) -> None:
         # 真机：工具回了 108 字，她凭记忆复述成 96 字，少了一行。

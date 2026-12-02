@@ -644,7 +644,16 @@ class ReplyGenerator:
         if not parsed.suppressed:
             # G3：工具查到了就必须对得上。改动会留 WARNING，
             # 否则"她突然改口"会变成无法追查的黑箱。
-            guarded = guard_outbound(parsed.text, outcomes)
+            guarded = guard_outbound(
+                parsed.text,
+                outcomes,
+                question=command.message_text or "",
+                max_chars=max_chars,
+                bound_subject=bool(
+                    command.tool_context is not None
+                    and command.tool_context.subject_channel_user_id
+                ),
+            )
             if guarded.changed:
                 text, parts = guarded.text, guarded.apply_to_parts(parsed.parts)
         quote = False
@@ -1069,6 +1078,13 @@ class ReplyGenerator:
                 "同一个人发新消息也可能已经换了话题。只有占位内容、话题已转移、"
                 "只能重复之前的意思，或只能沿用你自己刚提的话题时，都不值得接，"
                 "将 should_send 设为 false。"
+            )
+        if command.tool_context is not None and command.tool_context.subject_channel_user_id:
+            name = command.tool_context.subject_display_name
+            lines.append(
+                f"系统已按微信账号锁定这轮所问的人，本群显示名是「{name or '暂未取得'}」。"
+                "调用 who_is 取这个人的资料，忽略历史回复里猜错的人名。"
+                "有依据就回答实际问题；拿不准就说不确定，并可问一句具体线索。"
             )
         if command.extra_instruction:
             lines.append(command.extra_instruction)

@@ -710,6 +710,18 @@ class ProduceResponseHandler:
                     outcome = await self._pipeline.run(pipeline_command)
                     if generation_span is not None and isinstance(outcome, Err):
                         generation_span.record_error(outcome.error)
+                if (
+                    isinstance(outcome, Err)
+                    and command.signal.is_hard_directed
+                    and outcome.error.code in {"invalid_value", "llm_unavailable"}
+                    and any(
+                        lease.attempt >= lease.task.max_attempts for lease in command.task_leases
+                    )
+                ):
+                    command = replace(command, system_action_code="direct_reply_fallback")
+                    outcome = await self._pipeline.run(
+                        replace(pipeline_command, forced_reply="这句我没答好，你再说一遍行吗？")
+                    )
                 if not isinstance(outcome, Ok):
                     return outcome
 
@@ -1091,7 +1103,14 @@ class ProduceResponseHandler:
             evidence_refs=[ref for claim in offending for ref in claim.evidence_refs],
         )
         text, removed = drop_claims(draft.text, offending)
-        if removed and text:
+        identity_answer = reply.decision.reason.is_directed and (
+            (
+                command.tool_context is not None
+                and bool(command.tool_context.subject_channel_user_id)
+            )
+            or any(cue in (command.signal.text or "") for cue in ("是谁", "你认识", "他的印象"))
+        )
+        if removed and text and not identity_answer:
             LOGGER.info(
                 "claims.redacted",
                 conversation_id=command.conversation_id,
@@ -1102,7 +1121,7 @@ class ProduceResponseHandler:
                 replace(reply, draft=replace(draft, text=text, parts=())),
                 verified.downgrades,
             )
-        if removed and not text:
+        if removed:
             return (
                 replace(
                     reply,

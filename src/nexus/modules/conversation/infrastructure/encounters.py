@@ -198,6 +198,41 @@ class SqlPersonEncounterRepository:
             for row in ordered
         )
 
+    async def group_names(
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        conversation_id: str,
+        limit: int,
+        subjects: Sequence[str] | None = None,
+        excluded: Sequence[str] = (),
+    ) -> tuple[tuple[str, str], ...]:
+        """Read names backed by contact in this group, ranked by familiarity."""
+        if self._display_names is None or limit <= 0:
+            return ()
+        stmt = select(PersonEncounterRow.subject_channel_user_id).where(
+            PersonEncounterRow.tenant_id == tenant_id,
+            PersonEncounterRow.channel_instance_id == channel_instance_id,
+            PersonEncounterRow.conversation_id == conversation_id,
+            PersonEncounterRow.subject_channel_user_id.not_in(excluded),
+        )
+        if subjects is not None:
+            stmt = stmt.where(PersonEncounterRow.subject_channel_user_id.in_(subjects))
+        stmt = stmt.order_by(
+            PersonEncounterRow.message_count.desc(),
+            PersonEncounterRow.last_seen_at.desc(),
+            PersonEncounterRow.subject_channel_user_id,
+        ).limit(limit)
+        async with self._session_factory() as session:
+            ids = tuple((await session.scalars(stmt)).all())
+        if not ids:
+            return ()
+        names = await self._display_names.names(
+            tenant_id=tenant_id, channel_instance_id=channel_instance_id, channel_user_ids=ids
+        )
+        return tuple((item, names.get(item, "")) for item in ids)
+
     async def lookup(
         self,
         *,

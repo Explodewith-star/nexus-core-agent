@@ -390,6 +390,10 @@ class MemoryExtractor:
                 rejected += 1
                 continue
             source_matches = _is_unquoted_source_quote(request.text, item.snippet)
+            if scope_required(item.predicate) and item.scope:
+                # A game title must be present in the speaker's evidence, not inferred
+                # from a short nickname or a line from another participant.
+                source_matches = source_matches and item.scope.casefold() in item.snippet.casefold()
             candidate = _to_candidate(
                 request,
                 identity_id,
@@ -672,6 +676,7 @@ def _user_message(request: ObservationRequest, known: Sequence[FactRecord]) -> s
         "生活类（pet_attitude / food_preference / lifestyle_habit）可选 scope"
         "（如 宠物、口味）。没有 scope 的游戏类候选会被丢弃，"
         "因为“王者”不说哪个游戏会被安到别的游戏头上。"
+        "只有简称且无法从发言人的原话确认游戏名时，保留歧义并跳过该事实。"
         "同一个游戏的多个招式，拆成多条候选，不要拼成一句。"
     )
 

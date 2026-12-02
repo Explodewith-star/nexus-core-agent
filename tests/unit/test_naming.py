@@ -154,6 +154,24 @@ async def test_overlong_display_name_stays_out_of_the_alias_table() -> None:
     assert aliases.bounds == []
 
 
+async def test_group_equivalence_does_not_write_an_alias_without_a_target() -> None:
+    aliases = FakeAliases(known={"老鹅": "goose", "星语": "other"})
+    naming = SpeakerNaming(aliases=aliases, agent_channel_user_id=AGENT)
+    await naming.observe(
+        NamingObservation(
+            tenant_id="t1",
+            channel_type="wechat",
+            channel_instance_id=INSTANCE,
+            message_id="m1",
+            sender_channel_user_id="speaker",
+            occurred_at=NOW,
+            text="星语就是老鹅",
+            group=True,
+        )
+    )
+    assert aliases.bounds == []
+
+
 async def test_equivalent_pair_binds_both_sides_when_one_resolves() -> None:
     aliases = FakeAliases(known={"洋哥": "wxid_songyang"})
     naming = SpeakerNaming(aliases=aliases, agent_channel_user_id=AGENT)

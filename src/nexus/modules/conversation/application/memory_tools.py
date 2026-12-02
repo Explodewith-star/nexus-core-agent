@@ -42,6 +42,8 @@ class ToolContext:
     direct: bool
     now: datetime
     agent_id: str = ""
+    subject_channel_user_id: str = ""
+    subject_display_name: str = ""
 
 
 class MemoryToolRunner(Protocol):
@@ -71,8 +73,8 @@ MEMORY_TOOL_SPECS: tuple[ToolSpec, ...] = (
         description=(
             "查询你最近认识的人。当被问到「最近认识了哪些人」「认识谁」"
             "「有没有新朋友」时必须调用，不要凭印象回答。\n"
-            "只返回：称呼、在哪个会话见过、第一次见的时间。"
-            "**不会**返回他们在别处说过的话。"
+            "群里只返回本群比较熟的几个人。has_more=true 时自然补一句还有其他人，"
+            "不要说只有这些人，也别报总数或要求翻页。私聊可以回忆第一次在哪见过。"
         ),
         parameters={
             "type": "object",

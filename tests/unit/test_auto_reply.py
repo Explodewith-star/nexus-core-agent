@@ -1077,6 +1077,62 @@ async def test_directed_message_is_billed_as_passive() -> None:
     assert producer.commands[0].quota.allowed is True
 
 
+async def test_identity_question_after_a_bare_mention_survives_turn_watermark() -> None:
+    prior = HistoryMessage(
+        message_id="conv-1:0",
+        sender_channel_user_id="u1",
+        occurred_at=NOW - timedelta(seconds=12),
+        content={
+            "parts": [{"type": "text", "text": "@鱼"}],
+            "mentions": [{"channel_user_id": AGENT, "kind": "user"}],
+        },
+    )
+    item = pending(
+        occurred_at=NOW - timedelta(seconds=5),
+        content={"parts": [{"type": "text", "text": "为什么不认识我"}]},
+    )
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[item]),
+        history=FakeHistory(rows=[prior]),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=CONFIG,
+        display_names=FakeDisplayNames({"u1": "🌠"}),
+        send_ledger=FakeSendLedger(spoken_at=NOW),
+    )
+    await subject.run_once()
+    reply = producer.commands[0]
+    assert reply.signal.addressed_to_agent
+    assert reply.forced_reply == "你是群里的🌠呀。"
+    assert reply.message.message_id == item.message_id
+
+
+async def test_identity_mentions_hold_the_subject_through_clarification() -> None:
+    initial = HistoryMessage(
+        message_id="conv-1:0",
+        sender_channel_user_id="u1",
+        occurred_at=NOW - timedelta(minutes=2),
+        content={
+            "parts": [{"type": "text", "text": "@鱼 @星 你对他的印象如何？"}],
+            "mentions": [{"channel_user_id": AGENT}, {"channel_user_id": "star"}],
+        },
+    )
+    producer = FakeProduce(result=sendable())
+    subject = AutoReplyWorker(
+        source=FakeSource(rows=[pending(content={"parts": [{"type": "text", "text": "说的星"}]})]),
+        history=FakeHistory(rows=[initial]),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, memory_tools_enabled=True),
+        display_names=FakeDisplayNames({"star": "🌠"}),
+    )
+    await subject.run_once()
+    context = producer.commands[0].tool_context
+    assert context is not None and context.subject_channel_user_id == "star"
+    assert context.subject_display_name == "🌠"
+
+
 async def test_same_speaker_continuation_is_not_blocked_by_proactive_quota() -> None:
     config = replace(
         OPEN_CONFIG,

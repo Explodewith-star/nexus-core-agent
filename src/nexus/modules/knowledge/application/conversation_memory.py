@@ -256,6 +256,7 @@ class FactView:
     scope: str
     value: str
     label: str
+    source_message_id: str | None = None
 
 
 class ConversationMemory:
@@ -432,6 +433,7 @@ class ConversationMemory:
                     scope=fact.scope,
                     value=fact.value,
                     label=label_of(fact.predicate),
+                    source_message_id=fact.source_message_id,
                 )
             )
         return tuple(views)

@@ -255,6 +255,7 @@ class ReceiveEventHandler:
                     if isinstance(item, Mapping) and item.get("channel_user_id")
                 ),
                 display_name=command.sender_display_name,
+                group=command.conversation_kind is ConversationKind.GROUP,
             )
         )
 

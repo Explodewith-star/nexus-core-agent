@@ -34,6 +34,7 @@ from nexus.modules.conversation.application.person_directory import (
     PersonDirectory,
 )
 from nexus.modules.conversation.application.ports import AgentKnowledgeStore, EpisodicRecall
+from nexus.modules.conversation.domain.alias import normalize_alias
 from nexus.modules.conversation.domain.knowledge import KnowledgeEntry, visible
 from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepository
 from nexus.modules.conversation.infrastructure.encounters import SqlPersonEncounterRepository
@@ -151,6 +152,23 @@ class SqlMemoryToolRunner:
 
     # ── 工具 1：最近认识的人 ─────────────────────────────────────────────
     async def _recent_acquaintances(self, ctx: ToolContext, args: dict[str, Any]) -> str:
+        if not ctx.direct:
+            rows = await self._encounters.group_names(
+                tenant_id=ctx.tenant_id,
+                channel_instance_id=ctx.channel_instance_id,
+                conversation_id=ctx.conversation_id,
+                excluded=(self._agent_id,),
+                limit=6,
+            )
+            sample = [{"name": name[:40]} for _, name in rows[:5] if name]
+            return _wrap(
+                {
+                    "found": bool(sample),
+                    "people": sample,
+                    "count": len(sample),
+                    "has_more": len(rows) > len(sample),
+                }
+            )
         days = args.get("days")
         window = days if isinstance(days, int) and 1 <= days <= 365 else 30
         found = await self._encounters.recent(
@@ -182,6 +200,8 @@ class SqlMemoryToolRunner:
         if not isinstance(raw_alias, str) or not raw_alias.strip():
             return _failure("who_is", "missing_alias")
         alias = raw_alias.strip()
+        if not ctx.direct:
+            return await self._who_is_in_group(ctx, alias)
         # 身份解析走**唯一入口**（PersonDirectory）：别名反查、按显示名兜底、
         # 取接触记录这三件事以前在这里各写一遍，和熟人册/who_is/画像三处口径
         # 各自维护，改一处漏两处就是"忽好忽坏地认人"。结构化事实仍由本工具
@@ -196,6 +216,8 @@ class SqlMemoryToolRunner:
         )
         if person is None:
             return _wrap({"found": False, "alias": alias})
+        if person.ambiguous:
+            return _wrap({"found": False, "alias": alias, "ambiguous": True})
         payload: dict[str, Any] = {
             "found": True,
             "alias": alias,
@@ -209,6 +231,40 @@ class SqlMemoryToolRunner:
         if person.where:
             payload["where"] = person.where
         facts = await self._facts_for(ctx, person.channel_user_id)
+        if facts:
+            payload["known_facts"] = facts
+        return _wrap(payload)
+
+    async def _who_is_in_group(self, ctx: ToolContext, alias: str) -> str:
+        scope = {
+            "tenant_id": ctx.tenant_id,
+            "channel_instance_id": ctx.channel_instance_id,
+            "conversation_id": ctx.conversation_id,
+        }
+        if ctx.subject_channel_user_id:
+            rows = await self._encounters.group_names(
+                **scope, subjects=(ctx.subject_channel_user_id,), limit=1
+            )
+        else:
+            aliases = await self._aliases.resolve(**scope, alias=alias)
+            names = await self._encounters.group_names(**scope, limit=501)
+            needle = normalize_alias(alias)
+            rows = tuple(
+                (subject, name)
+                for subject, name in names
+                if (subject in aliases or normalize_alias(name) == needle)
+            )
+        if len(rows) != 1:
+            return _wrap({"found": False, "alias": alias, "ambiguous": len(rows) > 1})
+        subject, name = rows[0]
+        if not name or subject == self._agent_id:
+            return _wrap({"found": False, "alias": alias})
+        payload: dict[str, Any] = {
+            "found": True,
+            "name": name,
+            "also_called": [name] if normalize_alias(name) != normalize_alias(alias) else [],
+        }
+        facts = await self._facts_for(ctx, subject)
         if facts:
             payload["known_facts"] = facts
         return _wrap(payload)
@@ -370,7 +426,12 @@ class SqlMemoryToolRunner:
                 "label": view.label,
             }
             for view in views
-            if (ctx.direct or view.predicate not in _PRIVATE_DOMAINS)
+            if ctx.direct
+            or (
+                view.predicate not in _PRIVATE_DOMAINS
+                and view.source_message_id is not None
+                and view.source_message_id.startswith(ctx.conversation_id + ":")
+            )
         ]
 
     async def _matching(self, ctx: ToolContext, needle: str) -> tuple[KnowledgeEntry, ...]:

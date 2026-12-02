@@ -13,12 +13,29 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, text, update
+from sqlalchemy import ColumnElement, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.modules.conversation.domain.alias import AliasBinding, normalize_alias
-from nexus.modules.conversation.infrastructure.models import PersonAliasRow
+from nexus.modules.conversation.infrastructure.models import InboundEventRow, PersonAliasRow
+
+
+def _in_group(conversation_id: str) -> ColumnElement[bool]:
+    return or_(
+        select(InboundEventRow.message_id)
+        .where(
+            InboundEventRow.message_id == PersonAliasRow.source_message_id,
+            InboundEventRow.tenant_id == PersonAliasRow.tenant_id,
+            InboundEventRow.channel_instance_id == PersonAliasRow.channel_instance_id,
+            InboundEventRow.conversation_id == conversation_id,
+            InboundEventRow.payload["sender"]["display_name"].astext != "",
+        )
+        .exists(),
+        PersonAliasRow.source_message_id.startswith(
+            f"operator-alias:{conversation_id}:", autoescape=True
+        ),
+    )
 
 
 class SqlPersonAliasRepository:
@@ -85,12 +102,24 @@ class SqlPersonAliasRepository:
                         ),
                         "source_message_id": stmt.excluded.source_message_id,
                     },
+                    where=(
+                        ~PersonAliasRow.source_message_id.startswith("operator-alias:")
+                        & or_(
+                            PersonAliasRow.valid_to.is_(None),
+                            stmt.excluded.valid_from > PersonAliasRow.valid_to,
+                        )
+                    ),
                 )
             )
         return len([row for row in rows if row["alias"] not in existing])
 
     async def resolve(
-        self, *, tenant_id: str, channel_instance_id: str, alias: str
+        self,
+        *,
+        tenant_id: str,
+        channel_instance_id: str,
+        alias: str,
+        conversation_id: str | None = None,
     ) -> tuple[str, ...]:
         """给一个称呼，返回它可能指向的渠道用户（ACTIVE）。
 
@@ -110,6 +139,7 @@ class SqlPersonAliasRepository:
                         PersonAliasRow.alias == needle,
                         PersonAliasRow.valid_to.is_(None),
                     )
+                    .where(_in_group(conversation_id) if conversation_id is not None else true())
                     .order_by(PersonAliasRow.valid_from.desc())
                 )
             ).all()

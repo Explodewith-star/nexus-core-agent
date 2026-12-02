@@ -52,7 +52,10 @@ async def factory(aliases_database_url: str) -> AsyncIterator[async_sessionmaker
         async with engine.begin() as connection:
             await connection.run_sync(
                 lambda sync: Base.metadata.create_all(
-                    sync, tables=[Base.metadata.tables["person_aliases"]]
+                    sync,
+                    tables=[
+                        Base.metadata.tables[name] for name in ("person_aliases", "inbound_events")
+                    ],
                 )
             )
         yield async_sessionmaker(engine, expire_on_commit=False)
@@ -78,6 +81,51 @@ async def test_bound_alias_resolves_to_the_person(
     assert await repo.resolve(tenant_id="t1", channel_instance_id="w1", alias=" 孬蛋 ") == (
         "wxid_songyang",
     )
+
+
+async def test_group_alias_prefers_scoped_confirmation_over_unverified_history(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlPersonAliasRepository(factory)
+    scope = {"tenant_id": "t1", "channel_instance_id": "w1"}
+    async with factory() as session, session.begin():
+        await session.execute(
+            text(
+                "INSERT INTO inbound_events"
+                " (event_id, tenant_id, channel_type, channel_instance_id, conversation_id,"
+                " message_id, event_type, occurred_at, idempotency_key, payload)"
+                " VALUES ('e1', 't1', 'wechat', 'w1', 'room-a', 'm1', 'message', now(), 'm1', '{}')"
+            )
+        )
+    await repo.bind(
+        **scope, aliases=("老鹅",), channel_user_id="star", source_message_id="m1", at=NOW
+    )
+    assert await repo.resolve(**scope, alias="老鹅", conversation_id="room-a") == ()
+    await repo.retire(**scope, alias="老鹅", at=NOW)
+    async with factory() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE person_aliases SET source_message_id = 'operator-alias:room-a:retired'"
+                " WHERE channel_user_id = 'star'"
+            )
+        )
+    await repo.bind(
+        **scope,
+        aliases=("老鹅",),
+        channel_user_id="goose",
+        source_message_id="operator-alias:room-a:confirmed",
+        at=NOW,
+    )
+    await repo.bind(
+        **scope,
+        aliases=("老鹅",),
+        channel_user_id="star",
+        source_message_id="m1",
+        at=NOW + timedelta(days=1),
+    )
+    assert await repo.resolve(**scope, alias="老鹅", conversation_id="room-a") == ("goose",)
+    assert await repo.resolve(**scope, alias="老鹅", conversation_id="room-b") == ()
+    assert await repo.resolve(**scope, alias="老鹅") == ("goose",)
 
 
 async def test_rebinding_the_same_alias_is_idempotent(

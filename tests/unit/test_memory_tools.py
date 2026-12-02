@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -35,11 +36,13 @@ AGENT = "wxid_self"
 ASKER = "wxid_leo"
 
 
-def encounter(name: str, *, quote: str = "随便说句话", kind: str = "group") -> Encounter:
+def encounter(
+    name: str, *, quote: str = "随便说句话", kind: str = "group", user_id: str = "wxid_a"
+) -> Encounter:
     return Encounter(
         tenant_id="t1",
         channel_instance_id="w1",
-        subject_channel_user_id="wxid_a",
+        subject_channel_user_id=user_id,
         conversation_id="conv-1",
         first_seen_at=NOW - timedelta(days=2),
         last_seen_at=NOW,
@@ -59,6 +62,16 @@ class FakeEncounters:
 
     async def recent(self, **_kwargs: Any) -> Sequence[Encounter]:
         return self.items
+
+    async def group_names(self, **kwargs: Any) -> tuple[tuple[str, str], ...]:
+        subjects = kwargs.get("subjects")
+        return tuple(
+            (item.subject_channel_user_id, item.subject_display_name)
+            for item in self.items
+            if item.conversation_id == kwargs["conversation_id"]
+            and item.subject_channel_user_id not in kwargs.get("excluded", ())
+            and (subjects is None or item.subject_channel_user_id in subjects)
+        )[: kwargs["limit"]]
 
     async def lookup(self, **kwargs: Any) -> Sequence[Encounter]:
         wanted = set(kwargs.get("subject_channel_user_ids") or ())
@@ -184,7 +197,24 @@ class TestRecentAcquaintances:
         person = result["people"][0]
         assert person["name"] == "松洋师傅"
         assert "first_impression" not in person
-        assert person["where"] == "工作群"
+        assert "where" not in person
+        assert result["has_more"] is False
+
+    async def test_group_roster_samples_familiar_members_only(self) -> None:
+        other_group = replace(encounter("King"), conversation_id="elsewhere")
+        people = tuple(
+            encounter(name, user_id=f"friend-{index}")
+            for index, name in enumerate(("羊驼大王", "ĕ", "🌠", "小舟", "茶云", "星语"))
+        )
+        result = payload(
+            await runner(encounters=FakeEncounters((other_group, *people))).run(
+                "recent_acquaintances", ctx(direct=False), "{}"
+            )
+        )
+        assert result["count"] == 5
+        assert result["has_more"] is True
+        assert "羊驼大王" in {entry["name"] for entry in result["people"]}
+        assert "King" not in {entry["name"] for entry in result["people"]}
 
     async def test_direct_can_get_a_first_impression(self) -> None:
         result = payload(
@@ -209,6 +239,19 @@ class TestWhoIs:
         assert result["found"] is True
         assert result["name"] == "松洋师傅"
         assert "松洋师傅" in result["also_called"]
+
+    async def test_wechat_subject_beats_tool_supplied_alias(self) -> None:
+        group = ctx(direct=False)
+        fixed = replace(group, subject_channel_user_id="wxid_b")
+        encounters = FakeEncounters((encounter("星语"), encounter("🌠", user_id="wxid_b")))
+        result = payload(
+            await runner(encounters=encounters).run("who_is", fixed, '{"alias": "星语"}')
+        )
+        assert result["name"] == "🌠"
+        unmatched = payload(
+            await runner(encounters=encounters).run("who_is", group, '{"alias": "星"}')
+        )
+        assert unmatched["found"] is False
 
     async def test_unknown_alias_returns_found_false(self) -> None:
         result = payload(await runner().run("who_is", ctx(direct=False), '{"alias": "路人甲"}'))

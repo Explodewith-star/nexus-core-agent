@@ -49,6 +49,15 @@ class TaskExecution:
     decided: bool = False
     observation_failed: bool = False
     lease_lost: bool = False
+    directed: bool = False
+
+    @property
+    def retryable(self) -> bool:
+        return (
+            self.error is None
+            or self.error.retryable
+            or (self.directed and self.error.code == "invalid_value")
+        )
 
 
 class TaskBoundProducer:
@@ -76,13 +85,30 @@ class TaskBoundProducer:
         self,
         command: ProduceResponseCommand,
     ) -> Result[ProduceResponseResult, DomainError]:
+        self._execution.directed = command.signal.is_hard_directed
         try:
-            result = await self._producer.handle(await self._command(command))
+            bound = await self._command(command)
         except DomainError as error:
             self._execution.error = error
+            structlog.get_logger(__name__).warning(
+                "task.reply_reserve_failed",
+                message_id=command.message.message_id,
+                code=error.code,
+                reason=error.message,
+            )
             return Err(error)
+        try:
+            result = await self._producer.handle(bound)
+        except DomainError as error:
+            result = Err(error)
         if isinstance(result, Err):
             self._execution.error = result.error
+            structlog.get_logger(__name__).warning(
+                "task.reply_pipeline_failed",
+                message_id=command.message.message_id,
+                code=result.error.code,
+                reason=result.error.message,
+            )
         else:
             self._execution.decided = True
         return result
@@ -188,7 +214,7 @@ class PersistentTaskScheduler:
                         if execution.error is not None
                         else "task_execution_failed"
                     ),
-                    retryable=(execution.error.retryable if execution.error is not None else True),
+                    retryable=execution.retryable,
                 )
             except TaskLeaseLostError:
                 structlog.get_logger(__name__).warning(
@@ -280,7 +306,7 @@ class PersistentTaskScheduler:
                         member,
                         now=self.clock.now(),
                         error_code=error.code if error is not None else "task_deferred",
-                        retryable=error.retryable if error is not None else True,
+                        retryable=execution.retryable,
                         # 观察任务用"分钟级"退避：它和回复共享同一个模型供应商，
                         # 按秒级退避（2s/4s/8s）在 20 分钟的抖动里必然三次全废，
                         # 而观察失败等于那段时间的记忆永久丢失

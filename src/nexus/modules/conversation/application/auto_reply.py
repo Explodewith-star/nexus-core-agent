@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -1174,6 +1175,62 @@ def _recent_interest_reply(
     return any(needle in text for text in previous_texts for needle in needles)
 
 
+def _message_text(content: Mapping[str, Any]) -> str:
+    return re.sub(r"@[^@\s]+", "", _text_of(content) or "").strip(" \t，。？！?!")
+
+
+def _self_identity_question(content: Mapping[str, Any]) -> bool:
+    return _message_text(content) in {
+        "我是谁",
+        "你知道我是谁吗",
+        "你记得我是谁吗",
+        "你认识我吗",
+        "为什么不认识我",
+    }
+
+
+def _identity_mention(content: Mapping[str, Any], agent_id: str) -> str:
+    if not _mentions(content, agent_id) or not any(
+        word in _message_text(content) for word in ("印象", "认识", "是谁", "了解", "叫什么")
+    ):
+        return ""
+    targets = {
+        target
+        for mention in (content.get("mentions") or ())
+        if isinstance(mention, dict)
+        and isinstance(target := mention.get("channel_user_id"), str)
+        and target
+        and target != agent_id
+    }
+    return next(iter(targets)) if len(targets) == 1 else ""
+
+
+def _addressed_followup(
+    item: PendingMessage, history: Sequence[HistoryMessage], agent_id: str
+) -> bool:
+    if item.conversation_kind is not ConversationKind.GROUP or _is_directed(item, agent_id):
+        return False
+    text = _message_text(item.content)
+    if not text or is_low_information(text) or _mentions_other(item.content, agent_id):
+        return False
+    if _quotes_other(item.content, agent_id, item.sender_channel_user_id):
+        return False
+    previous = next(
+        (
+            message
+            for message in reversed(history)
+            if message.sender_channel_user_id == item.sender_channel_user_id
+        ),
+        None,
+    )
+    return bool(
+        previous is not None
+        and timedelta(0) <= item.occurred_at - previous.occurred_at <= timedelta(seconds=30)
+        and _mentions(previous.content, agent_id)
+        and not _message_text(previous.content)
+    )
+
+
 def to_produce_command(
     pending: PendingMessage,
     *,
@@ -1183,6 +1240,9 @@ def to_produce_command(
     recalled: str = "",
     forced_reply: str = "",
     system_action_code: str = "",
+    identity_history: Sequence[HistoryMessage] = (),
+    identity_subject: str = "",
+    identity_display_name: str = "",
     evidence: tuple[EvidenceItem, ...] = (),
     memory_source_refs: tuple[str, ...] = (),
     preference_source_messages: tuple[tuple[str, str], ...] = (),
@@ -1224,6 +1284,24 @@ def to_produce_command(
     # 只取批尾那一条会漏掉"@ 在前、追问在后"的常见顺序。
     mentioned = any(_mentions(item.content, agent_id) for item in items)
     replies_to_agent = any(_quotes_agent(item.content, agent_id) for item in items)
+    addressed_followup = _addressed_followup(pending, identity_history, agent_id)
+    self_question = _self_identity_question(pending.content) and (
+        is_direct or mentioned or replies_to_agent or addressed_followup
+    )
+    if (
+        self_question
+        and not forced_reply
+        and all(
+            not _message_text(item.content) or _self_identity_question(item.content)
+            for item in items
+        )
+    ):
+        name = identity_display_name
+        forced_reply = f"你是群里的{name}呀。" if name else "我一时没认出来，怎么称呼你？"
+        if is_direct and name:
+            forced_reply = f"你是{name}呀。"
+        system_action_code = "identity_self"
+    subject = pending.sender_channel_user_id if self_question else identity_subject
     text = batch_text or _text_of(pending.content)
     return ProduceResponseCommand(
         tenant_id=pending.tenant_id,
@@ -1247,6 +1325,7 @@ def to_produce_command(
             is_direct_message=is_direct,
             mentioned=mentioned,
             replies_to_agent=replies_to_agent,
+            addressed_to_agent=addressed_followup or bool(identity_subject),
             interest_score=interest_score,
             nudged=nudged,
             mentions_other=(
@@ -1289,6 +1368,8 @@ def to_produce_command(
                 direct=is_direct,
                 now=pending.occurred_at,
                 agent_id=agent_id,
+                subject_channel_user_id=subject,
+                subject_display_name=identity_display_name if subject else "",
             )
             if config.memory_tools_enabled
             else None
@@ -1586,7 +1667,27 @@ class AutoReplyWorker:
             return await self._handle_forced(head, commitment_intercept, scanned=len(pending))
 
         interest_burst = self._uses_interest_burst(head)
-        if await self._covered_by_turn(head):
+        followup_history: Sequence[HistoryMessage] = ()
+        covered = await self._covered_by_turn(head)
+        if (
+            (covered or self._llm_cooling_down(now) or _self_identity_question(head.content))
+            and head.conversation_kind is ConversationKind.GROUP
+            and _message_text(head.content)
+            and not _is_directed(head, self._config.agent_channel_user_id)
+            and not is_low_information(_message_text(head.content))
+        ):
+            try:
+                followup_history = await self._history.recent_messages(
+                    conversation_id=head.conversation_id, cursor=HistoryCursor.of(head), limit=12
+                )
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.followup_history_failed", error_type=type(exc).__name__
+                )
+        addressed_followup = _addressed_followup(
+            head, followup_history, self._config.agent_channel_user_id
+        )
+        if covered and not addressed_followup:
             # 她在打字期间到达的消息：已经属于上一轮，只留痕、不再生成一遍。
             # 放在确定性拦截（遗忘/承诺/群控）**之后**：那些是命令，不能因为
             # "她刚说过话"就被吞掉。
@@ -1601,7 +1702,7 @@ class AutoReplyWorker:
                 reason_code=TURN_COVERED_REASON,
                 covered=(head.message_id,),
             )
-        if self._llm_cooling_down(now) and not self._asks_her(head):
+        if self._llm_cooling_down(now) and not (self._asks_her(head) or addressed_followup):
             # 模型连续失败中：非定向消息先记一笔收尾，别让它们排队等一个
             # 必然失败的生成长达几十分钟（2026-11-24 决策延迟峰值 24 分钟
             # 就是这么来的）。**定向消息不在此列**——被 @ 就得等，宁可慢。
@@ -1654,6 +1755,15 @@ class AutoReplyWorker:
                 conjunction_members=item.conversation_kind is not ConversationKind.DIRECT,
                 names=speaker_names,
             )
+        followup_history = followup_history or history_messages
+        addressed_followup = _addressed_followup(
+            item, followup_history, self._config.agent_channel_user_id
+        )
+        identity_subject, identity_display_name = await self._identity_reference(
+            turn,
+            history_messages,
+            directed_followup=addressed_followup,
+        )
         history_source_message_ids = tuple(
             sorted(
                 {
@@ -1907,7 +2017,9 @@ class AutoReplyWorker:
                 context=turn_context,
             )
         )
-        quota = await self._quota_decision(item, now, continuation=continuation)
+        quota = await self._quota_decision(
+            item, now, continuation=continuation and not addressed_followup
+        )
         snapshot = (
             await self._preference_snapshot_for_turn(turn)
             if interest_burst
@@ -2065,9 +2177,16 @@ class AutoReplyWorker:
             image_error=image_error,
             media_note=media_note,
             history=history,
-            memory=memory,
-            recalled=recalled,
-            evidence=evidence,
+            memory=memory if not identity_subject else "",
+            recalled=recalled if not identity_subject else "",
+            identity_history=followup_history,
+            identity_subject=identity_subject,
+            identity_display_name=identity_display_name,
+            evidence=(
+                tuple(entry for entry in evidence if entry.ref.startswith("msg:"))
+                if identity_subject
+                else evidence
+            ),
             memory_source_refs=memory_source_refs,
             preference_source_messages=tuple(
                 (member.message_id, _text_of(member.content) or "") for member in turn.items
@@ -2084,8 +2203,17 @@ class AutoReplyWorker:
             nudged=_is_nudge(item),
             preference=preference_hint,
             # 有命中分 = 这一轮是"她自己想说话"，不是对方找她。
-            proactive=interest > 0.0 and not continuation,
-            shadow=interest > 0.0 and not continuation and self._config.interest_shadow,
+            proactive=interest > 0.0
+            and not continuation
+            and not addressed_followup
+            and not identity_subject,
+            shadow=(
+                interest > 0.0
+                and not continuation
+                and not addressed_followup
+                and not identity_subject
+                and self._config.interest_shadow
+            ),
             mention_candidates=mention_candidates,
         )
         result = await self._produce.handle(command)
@@ -2093,9 +2221,7 @@ class AutoReplyWorker:
             error = result.error
             if error.code == "llm_unavailable":
                 self._record_llm_failure(now)
-            addressed_here = any(
-                _is_directed(member, self._config.agent_channel_user_id) for member in turn.items
-            ) or (item.conversation_kind is ConversationKind.DIRECT)
+            addressed_here = command.signal.is_hard_directed
             if error.retryable or addressed_here:
                 # 上游抖动：保持 pending，下一轮再试。静默吞消息比多花几次调用糟。
                 #
@@ -2987,6 +3113,87 @@ class AutoReplyWorker:
                         names[sender_id] = name
         return tuple((name, sender_id) for sender_id, name in names.items())[:_MENTION_CANDIDATES]
 
+    async def _identity_reference(
+        self,
+        turn: PendingTurn,
+        history: Sequence[HistoryMessage],
+        *,
+        directed_followup: bool,
+    ) -> tuple[str, str]:
+        item = turn.tail
+        agent = self._config.agent_channel_user_id
+        if _self_identity_question(item.content) and (
+            directed_followup or any(_is_directed(part, agent) for part in turn.items)
+        ):
+            subject = item.sender_channel_user_id
+            return subject, await self._identity_display(item, subject)
+        if item.conversation_kind is not ConversationKind.GROUP:
+            return "", ""
+        targets = {
+            value for part in turn.items if (value := _identity_mention(part.content, agent))
+        }
+        if targets:
+            if len(targets) != 1:
+                return "", ""
+            subject = next(iter(targets))
+            return subject, await self._identity_display(item, subject)
+        text = _message_text(item.content)
+        labels = re.split(r"(?:说的|指的)(?:是)?", text)
+        if len(labels) == 1:
+            return "", ""
+        wanted = labels[-1].strip().removeprefix("群里").strip().removesuffix("这个人").strip()
+        if not wanted:
+            return "", ""
+        if len(history) >= 10:
+            try:
+                history = await self._history.recent_messages(
+                    conversation_id=item.conversation_id, cursor=HistoryCursor.of(item), limit=40
+                )
+            except Exception as exc:
+                structlog.get_logger(__name__).warning(
+                    "auto_reply.identity_history_failed", error_type=type(exc).__name__
+                )
+        for previous in reversed(history):
+            if previous.sender_channel_user_id != item.sender_channel_user_id or not timedelta(
+                0
+            ) <= item.occurred_at - previous.occurred_at <= timedelta(minutes=3):
+                continue
+            subject = _identity_mention(previous.content, agent)
+            if not subject:
+                continue
+            name = await self._identity_display(item, subject)
+            labels = re.findall(r"@([^@\s]+)", _text_of(previous.content) or "")
+            mention_ids = tuple(
+                mention.get("channel_user_id")
+                for mention in (previous.content.get("mentions") or ())
+                if isinstance(mention, dict)
+            )
+            matched = (
+                labels[mention_ids.index(subject)]
+                if len(labels) == len(mention_ids) and subject in mention_ids
+                else ""
+            )
+            if wanted.casefold() in {value.casefold() for value in (matched, name) if value}:
+                return subject, name
+            return "", ""
+        return "", ""
+
+    async def _identity_display(self, item: PendingMessage, subject: str) -> str:
+        if self._display_names is None:
+            return ""
+        try:
+            names = await self._display_names.names(
+                tenant_id=item.tenant_id,
+                channel_instance_id=item.channel_instance_id,
+                channel_user_ids=(subject,),
+            )
+        except Exception as exc:
+            structlog.get_logger(__name__).warning(
+                "auto_reply.identity_display_failed", error_type=type(exc).__name__
+            )
+            return ""
+        return " ".join(names.get(subject, "").split())[:40]
+
     async def _speaker_names(
         self, item: PendingMessage, messages: Sequence[HistoryMessage]
     ) -> dict[str, str]:
@@ -3282,9 +3489,13 @@ class AutoReplyWorker:
             item, store, self_aliases(text), channel_user_id=item.sender_channel_user_id
         )
         introduced = introduced_aliases(text)
-        if introduced:
-            for channel_user_id in _mention_ids(item.content, self._config.agent_channel_user_id):
-                await self._bind_aliases(item, store, introduced, channel_user_id=channel_user_id)
+        targets = tuple(
+            dict.fromkeys(_mention_ids(item.content, self._config.agent_channel_user_id))
+        )
+        if introduced and len(targets) == 1:
+            await self._bind_aliases(item, store, introduced, channel_user_id=targets[0])
+        if item.conversation_kind is ConversationKind.GROUP:
+            return
         # 两条别名互指（"X 就是 Y"）：两边都能解析到人才绑。
         for left, right in equivalent_pairs(text):
             left_ids = await store.resolve(
@@ -3297,10 +3508,9 @@ class AutoReplyWorker:
                 channel_instance_id=item.channel_instance_id,
                 alias=right,
             )
-            for channel_user_id in (*left_ids, *right_ids):
-                await self._bind_aliases(
-                    item, store, (left, right), channel_user_id=channel_user_id
-                )
+            matching = tuple(dict.fromkeys((*left_ids, *right_ids)))
+            if len(matching) == 1:
+                await self._bind_aliases(item, store, (left, right), channel_user_id=matching[0])
 
     async def _bind_aliases(
         self,
