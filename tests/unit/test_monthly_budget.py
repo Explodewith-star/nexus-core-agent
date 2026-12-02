@@ -133,7 +133,7 @@ class StubHistory:
     async def recent_reply_turns(self, **kwargs):  # type: ignore[no-untyped-def]
         return ()
 
-    async def recent_messages(self, *, conversation_id, cursor, limit):  # type: ignore[no-untyped-def]
+    async def recent_messages(self, *, conversation_id, cursor, limit, include_ids=()):  # type: ignore[no-untyped-def]
         return ()
 
     async def recent_speakers(self, *, conversation_id, since, limit):  # type: ignore[no-untyped-def]
