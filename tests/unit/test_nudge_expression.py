@@ -65,6 +65,23 @@ async def test_group_nudge_prioritizes_another_speakers_direct_question() -> Non
     assert llm.requests[0].json_mode
 
 
+async def test_group_nudge_retries_when_reasoning_consumes_output_budget() -> None:
+    provider = QueueLlm(
+        LlmResponse(text="", model="deepseek-flash", usage=LlmUsage(), finish_reason="length"),
+        _reply('{"action":"reply","sources":[1],"text":"燕麦拿铁我也想听听好不好喝。"}'),
+    )
+    result = await NudgeExpressionGenerator(provider, model="test").join_group(
+        messages=(
+            NudgeMessage(message_id="latte", speaker="甲", text="想试燕麦拿铁", candidate=True),
+        ),
+        persona="",
+    )
+    assert result.action == "reply"
+    assert result.source_ids == ("latte",)
+    assert [request.max_output_tokens for request in provider.requests] == [1024, 1536]
+    assert all(request.json_mode for request in provider.requests)
+
+
 async def test_group_nudge_clarifies_two_current_topics() -> None:
     llm = FakeLlm(
         _reply('{"action":"clarify","sources":[1,2],"text":"你是让我看桌游，还是配电脑那句？"}')

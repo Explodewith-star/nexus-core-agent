@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import structlog
 
@@ -117,24 +117,27 @@ class NudgeExpressionGenerator:
             }
             for message in messages
         ]
+        request = LlmRequest(
+            model=self._model,
+            json_mode=True,
+            temperature=0.35,
+            # The provider charges reasoning and JSON against the same output budget.
+            max_output_tokens=1024,
+            messages=(
+                LlmMessage(
+                    role=LlmRole.SYSTEM,
+                    content=f"{_GROUP_RULES}\n角色：{redact_memory_text(persona)}",
+                ),
+                LlmMessage(role=LlmRole.USER, content=json.dumps(transcript, ensure_ascii=False)),
+            ),
+        )
         try:
-            response = await self._llm.complete(
-                LlmRequest(
-                    model=self._model,
-                    json_mode=True,
-                    temperature=0.35,
-                    max_output_tokens=240,
-                    messages=(
-                        LlmMessage(
-                            role=LlmRole.SYSTEM,
-                            content=f"{_GROUP_RULES}\n角色：{redact_memory_text(persona)}",
-                        ),
-                        LlmMessage(
-                            role=LlmRole.USER, content=json.dumps(transcript, ensure_ascii=False)
-                        ),
-                    ),
+            response = await self._llm.complete(request)
+            if response.finish_reason == "length":
+                structlog.get_logger(__name__).warning(
+                    "nudge.group_output_truncated", message_count=len(messages)
                 )
-            )
+                response = await self._llm.complete(replace(request, max_output_tokens=1536))
         except LlmCallError:
             return NudgeExpression(fallback.text, "provider_fallback", "ack")
         try:
