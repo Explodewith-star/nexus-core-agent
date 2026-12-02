@@ -97,7 +97,7 @@ class NudgeExpressionGenerator:
     async def join_group(
         self, *, messages: Sequence[NudgeMessage], persona: str
     ) -> NudgeExpression:
-        fallback = NudgeExpression("我在，你想让我看哪句？", "no_context", "ack")
+        fallback = NudgeExpression("嗯，我在。", "no_context", "ack")
         refs = {message.message_id: index for index, message in enumerate(messages, 1)}
         candidates = {
             refs[message.message_id]: message for message in messages if message.candidate

@@ -178,7 +178,8 @@ def relationship_reply(outcome: ToolOutcome, max_chars: int) -> tuple[str, tuple
     if not shown:
         return "我一时想不起该怎么称呼他们。", ()
     if mode == "person" and not shown[0].get("chatted"):
-        return f"我在群里见过{shown[0]['name']}，直接聊得比较少。"[:max_chars], ()
+        reply = f"我在群里见过{shown[0]['name']}，直接聊得比较少。"
+        return (reply if len(reply) <= max_chars else "在群里见过，聊得比较少。"), ()
     if mode == "affinity":
         prefix = "比较聊得来的有"
     elif mode == "person":

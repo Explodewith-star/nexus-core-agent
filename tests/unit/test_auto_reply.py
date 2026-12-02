@@ -512,6 +512,7 @@ class FakeDisplayNames:
 class FakeHistory:
     rows: list[HistoryMessage] = field(default_factory=list)
     replies: list[ReplyTurn] = field(default_factory=list)
+    referenced: list[HistoryMessage] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
     error: Exception | None = None
     reply_error: Exception | None = None
@@ -539,6 +540,7 @@ class FakeHistory:
         conversation_id: str,
         cursor: HistoryCursor,
         limit: int,
+        include_ids: Sequence[str] = (),
     ) -> Sequence[HistoryMessage]:
         self.calls.append(
             {
@@ -549,7 +551,7 @@ class FakeHistory:
         )
         if self.error is not None:
             raise self.error
-        return self.rows
+        return [*(row for row in self.referenced if row.message_id in include_ids), *self.rows]
 
 
 def worker(
@@ -2246,9 +2248,10 @@ async def test_contextual_nudge_only_covers_its_eligible_contiguous_turn(
         async def join_group(
             self, *, messages: Sequence[NudgeMessage], persona: str
         ) -> NudgeExpression:
-            if messages:
+            first = next((row for row in messages if row.candidate), None)
+            if first is not None:
                 return NudgeExpression(
-                    "我听到了，接着说", "generated", "reply", (messages[0].message_id,)
+                    "我听到了，接着说", "generated", "reply", (first.message_id,)
                 )
             return NudgeExpression("嗯，我在听", "generated", "ack")
 
@@ -2373,6 +2376,44 @@ async def test_pat_uses_contextual_expression_when_enabled() -> None:
 
     assert len(producer.commands) == 1
     assert producer.commands[0].forced_reply == "看到了，我接着你刚才那句"
+
+
+async def test_nudge_clarification_recovers_source_outside_history_page() -> None:
+    pat = HistoryMessage(
+        message_id="conv-1:10",
+        sender_channel_user_id="u1",
+        occurred_at=NOW - timedelta(seconds=5),
+        content={"parts": [{"type": "system", "event": "message.patted"}]},
+    )
+    clarification = HistoryMessage(
+        message_id="conv-1:11",
+        sender_channel_user_id=AGENT,
+        occurred_at=NOW - timedelta(seconds=3),
+        content={"parts": [{"type": "text", "text": "你是让我看桌游，还是配电脑那句？"}]},
+        reply_target_message_id=pat.message_id,
+        source_message_ids=("conv-1:2", "conv-1:3", pat.message_id),
+    )
+    source = HistoryMessage(
+        message_id="conv-1:2",
+        sender_channel_user_id="u2",
+        occurred_at=NOW - timedelta(minutes=2),
+        content={"parts": [{"type": "text", "text": "四个人第一次玩桌游玩什么？"}]},
+    )
+    producer = FakeProduce(result=sendable())
+    agent = worker(
+        FakeSource(
+            rows=[
+                pending(
+                    message_id="conv-1:12",
+                    content={"parts": [{"type": "text", "text": "桌游那个"}]},
+                )
+            ]
+        ),
+        producer,
+        history=FakeHistory(rows=[pat, clarification], referenced=[source]),
+    )
+    await agent.run_once()
+    assert source.content["parts"][0]["text"] in producer.commands[0].recent_messages
 
 
 def test_text_is_none_when_only_media_parts() -> None:

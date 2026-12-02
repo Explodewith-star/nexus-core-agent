@@ -364,6 +364,7 @@ class SqlConversationHistoryQuery:
         conversation_id: str,
         cursor: HistoryCursor,
         limit: int,
+        include_ids: Sequence[str] = (),
     ) -> Sequence[HistoryMessage]:
         if limit <= 0:
             return []
@@ -404,6 +405,7 @@ class SqlConversationHistoryQuery:
                 MessageRow.sender_channel_user_id,
                 MessageRow.occurred_at,
                 MessageRow.content,
+                MessageRow.channel_sequence,
             )
             .where(MessageRow.conversation_id == conversation_id)
             .where(
@@ -422,7 +424,21 @@ class SqlConversationHistoryQuery:
             .limit(limit)
         )
         async with self._session_factory() as session:
-            rows = (await session.execute(stmt)).all()
+            rows = list((await session.execute(stmt)).all())
+            missing = set(include_ids).difference(row.message_id for row in rows)
+            if missing:
+                extra = await session.execute(
+                    stmt.where(MessageRow.message_id.in_(missing)).limit(len(missing))
+                )
+                rows.extend(extra.all())
+                rows.sort(
+                    key=lambda row: (
+                        row.occurred_at,
+                        row.channel_sequence if row.channel_sequence is not None else -1,
+                        row.message_id,
+                    ),
+                    reverse=True,
+                )
             message_ids = {row.message_id for row in rows}
             sources_by_message: dict[str, set[str]] = {}
             response_messages: dict[str, set[str]] = {}

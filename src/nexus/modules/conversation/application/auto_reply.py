@@ -2535,6 +2535,33 @@ class AutoReplyWorker:
             _, history_messages, _ = await self._load_history(
                 item, limit=32 if group_join else None
             )
+            if group_join:
+                known = {row.message_id for row in history_messages}
+                referenced = tuple(
+                    dict.fromkeys(
+                        ref
+                        for row in reversed(history_messages)
+                        for part in row.content.get("parts", ())
+                        if isinstance(part, dict)
+                        and part.get("type") == "quote"
+                        and isinstance(ref := part.get("quoted_message_id"), str)
+                        and ref not in known
+                    )
+                )[:4]
+                if referenced:
+                    try:
+                        history_messages = tuple(
+                            await self._history.recent_messages(
+                                conversation_id=item.conversation_id,
+                                cursor=HistoryCursor.of(item),
+                                limit=32,
+                                include_ids=referenced,
+                            )
+                        )
+                    except Exception as exc:
+                        structlog.get_logger(__name__).warning(
+                            "nudge.quote_history_failed", error_type=type(exc).__name__
+                        )
             if related_items:
                 history_messages = (
                     *history_messages,
@@ -3058,8 +3085,18 @@ class AutoReplyWorker:
             for message in messages
             if message.sender_channel_user_id == agent and message.reply_target_message_id
         }
+        trigger = NudgeMessage(
+            message_id=item.message_id,
+            speaker="拍你的人",
+            text="[此时拍了拍你]",
+            timestamp=item.occurred_at.isoformat(),
+        )
         result = []
+        triggered = False
         for message in messages:
+            if not triggered and message.occurred_at > item.occurred_at:
+                result.append(trigger)
+                triggered = True
             content = message.content
             sender = message.sender_channel_user_id
             if any(
@@ -3097,7 +3134,38 @@ class AutoReplyWorker:
                     ),
                 )
             )
+        if not triggered:
+            result.append(trigger)
         return tuple(result)
+
+    def _nudge_clarification_sources(
+        self, item: PendingMessage, messages: Sequence[HistoryMessage]
+    ) -> tuple[str, ...]:
+        if item.conversation_kind is not ConversationKind.GROUP:
+            return ()
+        latest_agent = next(
+            (
+                row
+                for row in reversed(messages)
+                if row.sender_channel_user_id == self._config.agent_channel_user_id
+            ),
+            None,
+        )
+        if latest_agent is None or not (_text_of(latest_agent.content) or "").endswith(("？", "?")):
+            return ()
+        trigger = next(
+            (row for row in messages if row.message_id == latest_agent.reply_target_message_id),
+            None,
+        )
+        if trigger is None or trigger.sender_channel_user_id != item.sender_channel_user_id:
+            return ()
+        if not any(
+            isinstance(part, dict) and part.get("event") == "message.patted"
+            for part in trigger.content.get("parts", ())
+        ):
+            return ()
+        known = {row.message_id for row in messages}
+        return tuple(ref for ref in latest_agent.source_message_ids if ref not in known)[:2]
 
     async def _load_history(
         self,
@@ -3130,6 +3198,14 @@ class AutoReplyWorker:
                 cursor=HistoryCursor.of(cursor_message or item),
                 limit=self._config.history_limit if limit is None else limit,
             )
+            extra_ids = self._nudge_clarification_sources(item, messages) if limit is None else ()
+            if extra_ids:
+                messages = await self._history.recent_messages(
+                    conversation_id=item.conversation_id,
+                    cursor=HistoryCursor.of(cursor_message or item),
+                    limit=self._config.history_limit,
+                    include_ids=extra_ids,
+                )
         except Exception as exc:
             structlog.get_logger(__name__).warning(
                 "auto_reply.history_failed", conversation_id=item.conversation_id, error=str(exc)

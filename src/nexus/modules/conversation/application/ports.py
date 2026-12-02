@@ -187,6 +187,7 @@ class ConversationHistoryQuery(Protocol):
         conversation_id: str,
         cursor: HistoryCursor,
         limit: int,
+        include_ids: Sequence[str] = (),
     ) -> Sequence[HistoryMessage]:
         """按时间升序返回（最旧的在前），便于直接拼成时间线。
 
