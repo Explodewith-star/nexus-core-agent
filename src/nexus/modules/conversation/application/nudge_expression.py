@@ -90,6 +90,30 @@ _GROUP_RULES = (
 )
 
 
+def _group_clarification(messages: Sequence[NudgeMessage]) -> NudgeExpression:
+    roots: dict[str, NudgeMessage] = {}
+    for message in messages:
+        roots[message.message_id] = roots.get(message.reply_to, message)
+    topics = tuple({message.message_id: message for message in roots.values()}.values())
+    if not topics:
+        return NudgeExpression("嗯，我在。", "no_context", "ack")
+    snippets = [
+        redact_memory_text(message.text).strip().split("\n", 1)[0] for message in topics[:2]
+    ]
+    generic = NudgeExpression("你想让我接群里哪句话？", "context_fallback", "clarify")
+    if len(topics) == 1 and snippets[0]:
+        question = f"你是说「{snippets[0][-18:]}」这句吗？"
+    elif len(topics) == 2 and all(snippets):
+        question = f"你说「{snippets[0][:10]}」还是「{snippets[1][:10]}」？"
+    else:
+        return generic
+    if _rejection_reason(question, finish_reason=None):
+        return generic
+    return NudgeExpression(
+        question, "context_fallback", "clarify", tuple(message.message_id for message in topics)
+    )
+
+
 class NudgeExpressionGenerator:
     def __init__(self, llm: LlmProvider, *, model: str) -> None:
         self._llm = llm
@@ -98,7 +122,6 @@ class NudgeExpressionGenerator:
     async def join_group(
         self, *, messages: Sequence[NudgeMessage], persona: str
     ) -> NudgeExpression:
-        fallback = NudgeExpression("嗯，我在。", "no_context", "ack")
         latest_agent = next(
             (i for i in range(len(messages) - 1, -1, -1) if messages[i].agent),
             None,
@@ -119,16 +142,10 @@ class NudgeExpressionGenerator:
         candidates = {
             refs[message.message_id]: message for message in messages if message.candidate
         }
+        directed = {index: message for index, message in candidates.items() if message.directed}
+        fallback = _group_clarification(tuple((directed or candidates).values()))
         if not candidates:
             return fallback
-        if latest_agent is not None and len(candidates) == 1:
-            only = next(iter(candidates.values()))
-            excerpt = redact_memory_text(only.text).strip().split("\n", 1)[0][-18:]
-            question = f"你是说「{excerpt}」这句吗？"
-            if excerpt and not _rejection_reason(question, finish_reason=None):
-                fallback = NudgeExpression(
-                    question, "context_fallback", "clarify", (only.message_id,)
-                )
         transcript = [
             {
                 "id": refs[message.message_id],
@@ -180,7 +197,11 @@ class NudgeExpressionGenerator:
                 and not _rejection_reason(body.strip(), finish_reason=response.finish_reason)
             ):
                 body = body.strip()
-                if action == "reply" and len(sources) == 1:
+                if (
+                    action == "reply"
+                    and len(sources) == 1
+                    and (len(directed) != 1 or sources[0] in directed)
+                ):
                     return NudgeExpression(
                         body, "generated", action, (candidates[sources[0]].message_id,)
                     )
@@ -193,7 +214,8 @@ class NudgeExpressionGenerator:
                     )
                 if action == "ack" and not sources:
                     return replace(
-                        fallback, status="context_fallback" if fallback.source_ids else "generated"
+                        fallback,
+                        status="context_fallback" if fallback.action == "clarify" else "generated",
                     )
         return replace(fallback, status="validation_fallback")
 

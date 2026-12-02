@@ -99,6 +99,26 @@ async def test_group_nudge_retries_when_reasoning_consumes_output_budget() -> No
     assert all(request.json_mode for request in provider.requests)
 
 
+async def test_group_nudge_names_two_threads_when_model_output_is_invalid() -> None:
+    llm = FakeLlm(_reply('{"action":"reply","sources":[99],"text":"无关内容"}'))
+    messages = (
+        NudgeMessage(message_id="game", speaker="甲", text="周末想玩桌游", candidate=True),
+        NudgeMessage(message_id="pc", speaker="乙", text="我在配电脑", candidate=True),
+        NudgeMessage(
+            message_id="game-next", speaker="丙", text="我们有五人", reply_to="game", candidate=True
+        ),
+        NudgeMessage(
+            message_id="pc-next", speaker="丁", text="预算呢", reply_to="pc", candidate=True
+        ),
+    )
+    result = await NudgeExpressionGenerator(llm, model="test").join_group(
+        messages=messages, persona=""
+    )
+    assert result.action == "clarify"
+    assert result.source_ids == ("game", "pc")
+    assert "桌游" in result.text and "电脑" in result.text
+
+
 async def test_group_nudge_clarifies_two_current_topics() -> None:
     llm = FakeLlm(
         _reply('{"action":"clarify","sources":[1,2],"text":"你是让我看桌游，还是配电脑那句？"}')
