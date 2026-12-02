@@ -65,6 +65,23 @@ async def test_group_nudge_prioritizes_another_speakers_direct_question() -> Non
     assert llm.requests[0].json_mode
 
 
+async def test_group_nudge_focuses_one_new_topic_after_a_previous_reply() -> None:
+    llm = FakeLlm(_reply('{"action":"ack","sources":[],"text":"我在。"}'))
+    messages = (
+        NudgeMessage(message_id="old", speaker="甲", text="那只羊冲来了", candidate=True),
+        NudgeMessage(message_id="previous", speaker="我", text="刚才聊完了。", agent=True),
+        NudgeMessage(message_id="latte", speaker="乙", text="我们准备喝燕麦拿铁", candidate=True),
+        NudgeMessage(message_id="pat", speaker="拍你的人", text="[此时拍了拍你]"),
+    )
+    result = await NudgeExpressionGenerator(llm, model="test").join_group(
+        messages=messages, persona=""
+    )
+    prompt = llm.requests[0].messages[1].content
+    assert "那只羊" not in prompt and "燕麦拿铁" in prompt
+    assert result.action == "clarify" and result.source_ids == ("latte",)
+    assert "燕麦拿铁" in result.text
+
+
 async def test_group_nudge_retries_when_reasoning_consumes_output_budget() -> None:
     provider = QueueLlm(
         LlmResponse(text="", model="deepseek-flash", usage=LlmUsage(), finish_reason="length"),

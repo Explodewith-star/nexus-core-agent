@@ -3134,6 +3134,7 @@ class AutoReplyWorker:
                     timestamp=message.occurred_at.isoformat(),
                     reply_to=quoted_ids[0] if quoted_ids else message.reply_target_message_id,
                     answered=message.message_id in answered,
+                    agent=sender == agent,
                     directed=_mentions(content, agent) or _quotes_agent(content, agent),
                     candidate=(
                         sender != agent

@@ -74,12 +74,13 @@ class NudgeMessage:
     directed: bool = False
     answered: bool = False
     candidate: bool = False
+    agent: bool = False
 
 
 _GROUP_RULES = (
     "群成员拍了拍你，是邀请你参与这个群正在进行的对话。"
     "看所有人近期的消息和引用关系，拍你的人可以替另一位群友请你加入。"
-    "优先回答明确找你且还没回答的问题。旧话题已经结束或突然换题时按当前话题。"
+    "优先回答明确找你且还没回答的问题。上一轮之后新出现的具体内容优先。"
     "表情可以承接上一句，不能凭表情猜事件。根据对话是否还在继续判断，不按时间硬截断。"
     "只从 candidate 为 true 的消息选依据。一个意图明确则 reply，sources 填这一条的编号。"
     "两个活跃话题都可能，则 clarify，列对应编号，并用一句口语问是哪个。"
@@ -98,12 +99,36 @@ class NudgeExpressionGenerator:
         self, *, messages: Sequence[NudgeMessage], persona: str
     ) -> NudgeExpression:
         fallback = NudgeExpression("嗯，我在。", "no_context", "ack")
+        latest_agent = next(
+            (i for i in range(len(messages) - 1, -1, -1) if messages[i].agent),
+            None,
+        )
+        if latest_agent is not None:
+            current = messages[latest_agent + 1 :]
+            pending_ids = {message.message_id for message in current if message.candidate}
+            pending_ids.update(message.reply_to for message in current if message.reply_to)
+            if pending_ids:
+                # Keep the last answer for context. Older questions can reenter through a reply.
+                background = [
+                    message
+                    for message in messages[:latest_agent]
+                    if message.message_id in pending_ids
+                ]
+                messages = (*background, messages[latest_agent], *current)
         refs = {message.message_id: index for index, message in enumerate(messages, 1)}
         candidates = {
             refs[message.message_id]: message for message in messages if message.candidate
         }
         if not candidates:
             return fallback
+        if latest_agent is not None and len(candidates) == 1:
+            only = next(iter(candidates.values()))
+            excerpt = redact_memory_text(only.text).strip().split("\n", 1)[0][-18:]
+            question = f"你是说「{excerpt}」这句吗？"
+            if excerpt and not _rejection_reason(question, finish_reason=None):
+                fallback = NudgeExpression(
+                    question, "context_fallback", "clarify", (only.message_id,)
+                )
         transcript = [
             {
                 "id": refs[message.message_id],
@@ -139,7 +164,7 @@ class NudgeExpressionGenerator:
                 )
                 response = await self._llm.complete(replace(request, max_output_tokens=1536))
         except LlmCallError:
-            return NudgeExpression(fallback.text, "provider_fallback", "ack")
+            return replace(fallback, status="provider_fallback")
         try:
             result = json.loads(response.text)
         except ValueError:
@@ -167,8 +192,10 @@ class NudgeExpressionGenerator:
                         tuple(candidates[ref].message_id for ref in sources),
                     )
                 if action == "ack" and not sources:
-                    return NudgeExpression(fallback.text, "generated", action)
-        return NudgeExpression(fallback.text, "validation_fallback", "ack")
+                    return replace(
+                        fallback, status="context_fallback" if fallback.source_ids else "generated"
+                    )
+        return replace(fallback, status="validation_fallback")
 
     async def express(
         self,
