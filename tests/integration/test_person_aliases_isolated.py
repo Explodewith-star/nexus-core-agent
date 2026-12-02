@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
+from typing import TypedDict
 
 import pytest
 from sqlalchemy import text
@@ -87,7 +88,12 @@ async def test_group_alias_prefers_scoped_confirmation_over_unverified_history(
     factory: async_sessionmaker[AsyncSession],
 ) -> None:
     repo = SqlPersonAliasRepository(factory)
-    scope = {"tenant_id": "t1", "channel_instance_id": "w1"}
+
+    class AliasScope(TypedDict):
+        tenant_id: str
+        channel_instance_id: str
+
+    scope: AliasScope = {"tenant_id": "t1", "channel_instance_id": "w1"}
     async with factory() as session, session.begin():
         await session.execute(
             text(
