@@ -102,19 +102,18 @@ class PolicyRefresher:
         if self._owns_client:
             self._client.close()
 
+    def fetch_policy(self) -> tuple[ChatAccessPolicy, str]:
+        response = self._client.get(
+            self._url,
+            params={"tenant_id": self._tenant_id, "channel_instance_id": self._channel_instance_id},
+            headers={"Authorization": f"Bearer {self._token}"},
+        )
+        response.raise_for_status()
+        return _parse_policy(response.json(), expected_creator=self._creator_chat_id)
+
     def _refresh(self, now: float) -> None:
         try:
-            response = self._client.get(
-                self._url,
-                params={
-                    "tenant_id": self._tenant_id,
-                    "channel_instance_id": self._channel_instance_id,
-                },
-                headers={"Authorization": f"Bearer {self._token}"},
-            )
-            response.raise_for_status()
-            payload = response.json()
-            policy, etag = _parse_policy(payload, expected_creator=self._creator_chat_id)
+            policy, etag = self.fetch_policy()
         except (httpx.HTTPError, TypeError, ValueError) as exc:
             LOGGER.warning(
                 "策略拉取失败：沿用未过期策略；首次失败回退环境白名单：%s",

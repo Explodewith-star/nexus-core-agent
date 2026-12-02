@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+import io
 import struct
+import wave
 from dataclasses import dataclass
 
 #: 头部时长字段不可信时的占位值。0x7FFFFFC0 是流式编码器的常见写法，
@@ -47,6 +49,14 @@ class WavInfo:
     @property
     def seconds(self) -> float:
         return len(self.data) / (self.sample_rate * self.frame_bytes)
+
+    def to_wav(self) -> bytes:
+        """写入实际帧数，使浏览器和参考音接口能正确读取流式 PCM。"""
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as out:
+            out.setparams((self.channels, self.bits // 8, self.sample_rate, 0, "NONE", "NONE"))
+            out.writeframes(self.data)
+        return buffer.getvalue()
 
 
 def parse_wav(payload: bytes) -> WavInfo:

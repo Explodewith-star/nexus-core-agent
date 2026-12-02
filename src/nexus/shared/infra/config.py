@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -225,6 +225,9 @@ class Settings(BaseSettings):
         gt=0,
         description="用语音的字数上限。太长像念稿，而且 TTS 按字计费；超过就发文字",
     )
+    voice_out_test_chat_id: str = ""
+    voice_out_test_until: AwareDatetime | None = None
+    voice_out_owner_unlimited: bool = False
     auto_reply_group_max_chars: int = Field(
         default=200,
         gt=0,

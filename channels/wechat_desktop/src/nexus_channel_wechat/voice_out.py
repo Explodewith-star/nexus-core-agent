@@ -1,52 +1,39 @@
-"""发送微信**原生语音气泡**（「按住说话」路径）。
+"""在 Windows 微信私聊中打开录音面板、播放合成语音并提交一次。
 
-为什么绕这么大一圈：微信没有「提交一段新语音」的接口。vendor 的
-``ForwardVoiceMessage`` 只能把已有的 SILK 当**文件**转发，发出去是文件不是
-语音条。唯一能产生原生气泡的路是——让客户端自己去录一段：
-
-```text
-TTS 出 WAV → 播进 CABLE Input（虚拟声卡）
-          → CABLE Output 作为系统默认麦克风被微信录到
-          → 长按聊天框的「按住说话」→ 松开即发
-```
-
-这条路径的每一步都可能是假的，所以每一步都要验：
-
-1. **音频对不对**：``wav.parse_wav`` + 时长闸门（硅基流动给的是流式 WAV，
-   头部时长是 21 亿帧，信了就会发出 24 小时的语音）。
-2. **微信真能录到吗**：``loopback_check`` 播一小段、同时从**系统默认麦克风**
-   录回来量 RMS。静音说明默认麦克风不是 CABLE Output——那时发出去的是一条
-   听不见内容的语音，而回采看起来完全成功，是最坏的一种"成功"。
-3. **按钮按对了吗**：UIA 定位「按住说话」，定位不到就不发（认不准不发）。
-4. **发出去了吗**：按本地库 ``sort_seq`` 水位线回采一条 ``local_type=34``
-   的新消息。没回采到 = 结果不确定 → **不可重试**（可能已经在对方手机上了）。
-
-纪律照旧：不 OK 就退回文字（``declined``），绝不发键盘事件，绝不改系统
-默认播放设备，绝不自动重试一次已经按下去的长按。
+打开面板与点击“发送语音”是两个操作。提交前的录音失败应取消草稿；
+可能已提交的操作只回读目标会话，结果未知时交由人工核对。
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
+from xml.etree.ElementTree import ParseError
+
+from defusedxml.common import DefusedXmlException
+from defusedxml.ElementTree import fromstring
 
 from nexus_channel_wechat.audio_win import (
     AudioDevice,
     AudioDeviceError,
+    cable_capture_active,
+    check_cable_route,
     find_devices,
     list_input_devices,
     list_output_devices,
-    loopback_check,
     play_pcm,
+    temporary_communications_input,
 )
 from nexus_channel_wechat.config import ChannelConfig
-from nexus_channel_wechat.foreground import is_send_safe
+from nexus_channel_wechat.foreground import foreground_window, is_send_safe
 from nexus_channel_wechat.sender import SendResult
 from nexus_channel_wechat.tts import TtsError, TtsResult
-from nexus_channel_wechat.wav import WavError, check_speakable, parse_wav
+from nexus_channel_wechat.wav import WavError, WavInfo, check_speakable, parse_wav
 
 LOGGER = logging.getLogger("nexus.channel.wechat.voice")
 
@@ -65,6 +52,9 @@ class SenderLike(Protocol):
 
     @property
     def db(self) -> Any: ...
+
+    @property
+    def ui_lock(self) -> threading.RLock: ...
 
     def uia(self) -> Any: ...
 
@@ -86,7 +76,7 @@ class VoiceStatus:
 
 
 class VoiceSender:
-    """把一段文字变成一条微信原生语音。一次调用最多按一次长按。"""
+    """在原生录音面板中录制并提交一条语音。"""
 
     def __init__(
         self,
@@ -130,7 +120,13 @@ class VoiceSender:
         return (out[0] if out else None), (inp[0] if inp else None)
 
     # ------------------------------------------------------------------ 发送
-    def send(self, conversation_id: str, text: str) -> SendResult:
+    def send(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        before_submit: Callable[[], SendResult | None] | None = None,
+    ) -> SendResult:
         if not self._config.voice_send_enabled:
             return SendResult(ok=False, detail="voice_send_disabled", declined=True)
         body = (text or "").strip()
@@ -138,6 +134,17 @@ class VoiceSender:
             return SendResult(ok=False, detail="voice_text_empty", declined=True)
         if self._tts is None:
             return SendResult(ok=False, detail="voice_tts_unavailable", declined=True)
+
+        db = self._sender.db
+        self_id = str(getattr(db, "wxid", "") or "")
+        if not self_id or (self._config.self_wxid and self._config.self_wxid != self_id):
+            return SendResult(ok=False, detail="voice_account_unverified", skipped=True)
+        display = self._sender.resolve_display_name(conversation_id)
+        try:
+            if not display or set(db.chat_ids_for_display_name(display)) != {conversation_id}:
+                return SendResult(ok=False, detail="voice_target_ambiguous", skipped=True)
+        except Exception:
+            return SendResult(ok=False, detail="voice_target_unverified", skipped=True)
 
         out_device, in_device = self._cable_pair()
         if out_device is None or in_device is None:
@@ -149,13 +156,13 @@ class VoiceSender:
             return SendResult(ok=False, detail="voice_cable_missing", declined=True)
 
         try:
-            result = self._tts.synthesize(body)
+            synthesized = self._tts.synthesize(body)
         except TtsError as exc:
             LOGGER.warning("语音合成失败 code=%s retryable=%s", exc.code, exc.retryable)
-            return SendResult(ok=False, detail=exc.code, retryable=exc.retryable)
+            return SendResult(ok=False, detail=exc.code, declined=True)
 
         try:
-            info = parse_wav(result.wav)
+            info = parse_wav(synthesized.wav)
             check_speakable(
                 info,
                 min_seconds=self._config.voice_min_seconds,
@@ -165,126 +172,163 @@ class VoiceSender:
             LOGGER.warning("语音音频不合格 code=%s", exc.code)
             return SendResult(ok=False, detail=exc.code, declined=True)
 
-        # 默认麦克风必须真的是 CABLE Output。这一关**放在按按钮之前**：
-        # 播完才发现录不到，那时已经按下去并发出了一条没声音的语音。
-        loop = loopback_check(
-            info.data,
-            sample_rate=info.sample_rate,
-            channels=info.channels,
-            cable_input_index=out_device.index,
-            threshold=self._config.voice_loopback_threshold,
-        )
-        if not loop.ok:
-            LOGGER.error(
-                "语音回环未通过 reason=%s rms=%.4f（默认麦克风不是 CABLE Output？）",
-                loop.reason,
-                loop.rms,
+        with self._sender.ui_lock:
+            switch = (
+                temporary_communications_input(in_device.name)
+                if self._config.voice_switch_communications and not self._config.voice_send_dry_run
+                else nullcontext()
             )
-            return SendResult(ok=False, detail=f"voice_loopback_{loop.reason}", declined=True)
+            result: SendResult | None = None
+            try:
+                with switch:
+                    result = self._record(
+                        conversation_id,
+                        display,
+                        self_id,
+                        info,
+                        out_device,
+                        in_device,
+                        before_submit,
+                    )
+                return result
+            except AudioDeviceError as exc:
+                if result is not None:
+                    LOGGER.error("voice.device_restore_failed code=%s", exc.code)
+                    return replace(result, detail=exc.code)
+                return SendResult(ok=False, detail=exc.code, declined=True)
+            finally:
+                self._sender.restore_foreground()
 
-        if self._config.voice_send_dry_run:
-            LOGGER.warning(
-                "语音 dry-run：%s 会说 %.1fs（%d 字），回环 rms=%.4f，"
-                "端点=%s；**不按按钮、不发消息**。真发请把 "
-                "NEXUS_CHANNEL_VOICE_SEND_DRY_RUN 设为 false",
-                conversation_id,
-                info.seconds,
-                len(body),
-                loop.rms,
-                out_device.name,
-            )
-            return SendResult(ok=False, detail="voice_dry_run", declined=True)
-
+    def _record(
+        self,
+        conversation_id: str,
+        display: str,
+        self_id: str,
+        info: WavInfo,
+        out_device: AudioDevice,
+        in_device: AudioDevice,
+        before_submit: Callable[[], SendResult | None] | None = None,
+    ) -> SendResult:
         if self._config.skip_when_fullscreen:
             safe, why = is_send_safe(skip_fullscreen=True)
             if not safe:
                 return SendResult(ok=False, detail=why, skipped=True, retryable=True)
 
-        display = self._sender.resolve_display_name(conversation_id)
-        if not display:
-            return SendResult(
-                ok=False, detail=f"无法解析会话显示名（chat_id={conversation_id}）", retryable=True
-            )
         ok_target, target_detail = self._sender.ensure_target(display)
         if not ok_target:
             LOGGER.error("拒绝发语音 → %s：%s", display, target_detail)
-            return SendResult(ok=False, detail=f"目标会话校验失败：{target_detail}", retryable=True)
+            return SendResult(ok=False, detail=f"目标会话校验失败：{target_detail}", skipped=True)
 
         gui = self._sender.gui
         if gui is None:
             return SendResult(ok=False, detail="发送后端未初始化", retryable=True)
 
         watermark = self._watermark(conversation_id)
+        if watermark is None:
+            return SendResult(ok=False, detail="voice_watermark_unavailable", declined=True)
         button = self._voice_button()
         if button is None:
             LOGGER.warning("定位不到「按住说话」按钮，本次不发语音 → %s", display)
             return SendResult(ok=False, detail="voice_button_not_found", declined=True)
 
-        cx = (button[0] + button[2]) // 2
-        cy = (button[1] + button[3]) // 2
+        uia = self._sender.uia()
+        if uia is None or uia.current_chat() != display or foreground_window()[0] != gui.main_hwnd:
+            return SendResult(ok=False, detail="voice_target_changed", skipped=True)
+        try:
+            if uia.voice_control("cancel") or cable_capture_active(in_device.name, gui.pid):
+                return SendResult(ok=False, detail="voice_capture_already_active", skipped=True)
+        except AudioDeviceError as exc:
+            return SendResult(ok=False, detail=exc.code, declined=True)
+        loop = check_cable_route(out_device.index, self._config.voice_loopback_threshold)
+        if not loop.ok:
+            LOGGER.warning("语音回环未通过 reason=%s rms=%.4f", loop.reason, loop.rms)
+            return SendResult(ok=False, detail=f"voice_loopback_{loop.reason}", declined=True)
+        if self._config.voice_send_dry_run:
+            return SendResult(ok=False, detail="voice_dry_run", declined=True)
 
-        def _during() -> None:
-            # 微信要先把录音通道打开，开头 0.3~0.5 秒是底噪；
-            # 立刻放音会让第一个字被吃掉。
+        pressed_at = time.monotonic()
+        started = time.time()
+        submitting = False
+        try:
+            if not uia.click_voice_control("open", display):
+                return SendResult(ok=False, detail="voice_button_not_reachable", skipped=True)
+            deadline = time.monotonic() + 3.0
+            while not (uia.voice_control("send") and cable_capture_active(in_device.name, gui.pid)):
+                if time.monotonic() >= deadline:
+                    raise AudioDeviceError("voice_recording_not_observed")
+                self._sleep(0.05)
+            if foreground_window()[0] != gui.main_hwnd:
+                raise AudioDeviceError("voice_recording_focus_lost")
             self._sleep(self._config.voice_lead_seconds)
             play_pcm(
                 info.data,
                 sample_rate=info.sample_rate,
                 channels=info.channels,
                 device_index=out_device.index,
-                timeout_seconds=info.seconds + 15.0,
+                timeout_seconds=info.seconds + 5.0,
             )
             self._sleep(self._config.voice_tail_seconds)
-
-        pressed_at = time.monotonic()
-        try:
-            pressed = gui.wx_press_hold(cx, cy, during=_during)
-        except AudioDeviceError as exc:
-            # 播放阶段出错：按钮已经松开，微信那边大概率是一条空/短语音或没发。
-            # 按"不确定"处理，绝不重试。
-            self.failed += 1
-            LOGGER.error("语音播放失败 code=%s", exc.code)
-            return SendResult(ok=False, detail=exc.code, retryable=False)
+            if not cable_capture_active(in_device.name, gui.pid):
+                raise AudioDeviceError("voice_capture_interrupted")
+            if before_submit is not None:
+                decline = before_submit()
+                if decline is not None:
+                    if self._cancel_recording(uia, display):
+                        return decline
+                    return SendResult(ok=False, detail="voice_cancel_unconfirmed", retryable=False)
+            submitting = True
+            if not uia.click_voice_control("send", display):
+                submitting = False
+                raise AudioDeviceError("voice_submit_control_unavailable")
         except Exception as exc:
+            detail = exc.code if isinstance(exc, AudioDeviceError) else "voice_recorder_error"
             self.failed += 1
-            LOGGER.error("语音发送异常：%s", exc)
-            return SendResult(ok=False, detail=f"语音发送异常：{exc}", retryable=False)
-        finally:
-            self._sender.restore_foreground()
+            LOGGER.warning("语音录制或提交失败 detail=%s submitting=%s", detail, submitting)
+            if not submitting and self._cancel_recording(uia, display):
+                return SendResult(ok=False, detail=detail, declined=True)
+            return SendResult(ok=False, detail=detail, retryable=False)
 
-        if not pressed:
-            return SendResult(ok=False, detail="voice_button_not_reachable", retryable=True)
-
-        confirmed = self._confirm(conversation_id, watermark)
+        released = time.time()
+        confirmed = self._confirm(
+            conversation_id, watermark, self_id, started, released, info.seconds
+        )
         if confirmed is None:
             self.failed += 1
-            # 已经按过长按、松开就是一次真实发送动作，只是本地库还没写进来。
-            # 重试可能让用户收到两条一样的语音，所以判不可重试。
-            LOGGER.error("语音已发出但本地库未确认（请人工核对）→ %s", display)
+            LOGGER.error("语音已提交，本地库未确认（请人工核对）→ %s", display)
             return SendResult(ok=False, detail="voice_unconfirmed", retryable=False)
 
         self.sent += 1
         elapsed = time.monotonic() - pressed_at
         LOGGER.info(
-            "已发语音 → %s（%.1fs，rms=%.4f，整段耗时 %.1fs）",
+            "已回采语音 → %s（%.1fs，sort_seq=%s，发送及回采 %.1fs）",
             display,
             info.seconds,
-            loop.rms,
+            confirmed["sort_seq"],
             elapsed,
         )
         if elapsed > 30.0:
-            # 语音这条路**串行占用出站消费线程**：合成 + 回环 + 长按 + 回采。
-            # 超过 30 秒就说明某一步在拖，别的会话的回复会跟着排队。
             LOGGER.warning("语音发送耗时 %.1fs，出站消费被占用过久", elapsed)
-        return SendResult(ok=True, detail=f"voice {info.seconds:.1f}s")
+        return SendResult(ok=True, confirmed=True, detail=f"voice {info.seconds:.1f}s")
 
     # ------------------------------------------------------------------ 内部
+    def _cancel_recording(self, uia: Any, display: str) -> bool:
+        try:
+            if not uia.click_voice_control("cancel", display):
+                return False
+            for _ in range(10):
+                if uia.voice_control("cancel") is None and uia.voice_button_rect() is not None:
+                    return True
+                self._sleep(0.05)
+        except Exception:
+            LOGGER.exception("无法确认语音草稿是否已取消")
+        return False
+
     def _voice_button(self) -> tuple[int, int, int, int] | None:
         uia = self._sender.uia()
         if uia is None:
             return None
         try:
-            if not uia.ensure_window(wake=True):
+            if not uia.ensure_window(wake=False):
                 return None
             raw = uia.voice_button_rect()
         except Exception as exc:
@@ -294,23 +338,32 @@ class VoiceSender:
             return None
         return (int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
 
-    def _watermark(self, conversation_id: str) -> int:
+    def _watermark(self, conversation_id: str) -> int | None:
         db = self._sender.db
         if db is None:
-            return 0
+            return None
         try:
             rows = db.get_messages(conversation_id, limit=1)
         except Exception as exc:
             LOGGER.debug("读水位线失败：%s", exc)
-            return 0
+            return None
         if not rows:
-            return 0
+            return None
         try:
-            return int(rows[0].get("sort_seq") or 0)
-        except (TypeError, ValueError):
-            return 0
+            value = int(rows[0]["sort_seq"])
+            return value if value > 0 else None
+        except (KeyError, TypeError, ValueError):
+            return None
 
-    def _confirm(self, conversation_id: str, watermark: int) -> dict[str, Any] | None:
+    def _confirm(
+        self,
+        conversation_id: str,
+        watermark: int,
+        self_id: str,
+        started: float,
+        released: float,
+        seconds: float,
+    ) -> dict[str, Any] | None:
         """按 ``sort_seq`` 水位线等一条自己发的语音。
 
         ``get_new_messages`` 只看 ``sort_seq > since``，所以不能用"最新一条是
@@ -319,18 +372,50 @@ class VoiceSender:
         """
         db = self._sender.db
         if db is None:
-            return {}
+            return None
         deadline = time.monotonic() + self._config.voice_verify_timeout
         while time.monotonic() < deadline:
             try:
-                rows = db.get_new_messages(conversation_id, since_seq=watermark, limit=20)
+                rows = db.get_new_messages(conversation_id, since_seq=watermark, limit=100)
             except Exception as exc:
                 LOGGER.debug("语音回采失败：%s", exc)
                 rows = []
+            if len(rows) >= 100:
+                return None  # Readback is incomplete; uniqueness cannot be determined.
+            candidates = []
             for row in rows:
-                if isinstance(row, dict) and row.get("type") == VOICE_MESSAGE_TYPE:
-                    return dict(row)
+                if row.get("type") != VOICE_MESSAGE_TYPE or row.get("sender_username") != self_id:
+                    continue
+                try:
+                    if int(row["sort_seq"]) > watermark and int(started) <= int(
+                        row["create_time"]
+                    ) <= min(
+                        int(time.time()) + 1, int(released + self._config.voice_verify_timeout)
+                    ):
+                        candidates.append(row)
+                except (KeyError, TypeError, ValueError):
+                    return None
+            if len(candidates) > 1:
+                return None
+            if candidates:
+                duration = _voice_seconds(candidates[0].get("content"))
+                if (
+                    duration is not None
+                    and seconds - 0.5 <= duration <= max(seconds, released - started) + 1.0
+                ):
+                    return dict(candidates[0])
             self._sleep(0.5)
+        return None
+
+
+def _voice_seconds(content: object) -> float | None:
+    if not isinstance(content, str) or len(content) > 64_000:
+        return None
+    try:
+        root = fromstring(content)
+        voice = root if root.tag == "voicemsg" else root.find("voicemsg")
+        return int(voice.attrib["voicelength"]) / 1000 if voice is not None else None
+    except (ParseError, DefusedXmlException, ValueError, KeyError, OverflowError):
         return None
 
 

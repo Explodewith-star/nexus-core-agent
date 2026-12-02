@@ -26,7 +26,15 @@ import sys
 from pathlib import Path
 
 #: 这些目录里的 Markdown 不是我们的文档（第三方包 / 构建产物）。
-_SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
+_SKIP_DIRS = {
+    ".git",
+    ".venv",
+    ".state",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+}
 
 _LINK = re.compile(r"\]\((?P<target>[^)\s]+?)(?P<anchor>#[^)]*)?\)")
 
@@ -34,7 +42,7 @@ _LINK = re.compile(r"\]\((?P<target>[^)\s]+?)(?P<anchor>#[^)]*)?\)")
 def _markdown_files(root: Path) -> list[Path]:
     out: list[Path] = []
     for path in root.rglob("*.md"):
-        if any(part in _SKIP_DIRS for part in path.parts):
+        if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
             continue
         out.append(path)
     return sorted(out)

@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+import httpx
 import redis
 from dotenv import load_dotenv
 from redis import Redis
@@ -42,14 +45,17 @@ from nexus_channel_wechat.messages import MessageSource
 from nexus_channel_wechat.policy import PolicyRefresher
 from nexus_channel_wechat.preflight import run_preflight
 from nexus_channel_wechat.response_preflight import HttpResponseSourcePreflight
-from nexus_channel_wechat.sender import OutboundSender, UiaSender, build_sender
+from nexus_channel_wechat.sender import OutboundSender, SendResult, UiaSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource, load_wechatauto
 from nexus_channel_wechat.sticker_labeling import needs_label
 from nexus_channel_wechat.sticker_refresh import StickerCatalogRefresher, label_missing
 from nexus_channel_wechat.stickers import build_catalog, favorite_md5s, load_labels
-from nexus_channel_wechat.tts import SiliconFlowTts
-from nexus_channel_wechat.voice_out import VoiceSender
+from nexus_channel_wechat.tts import SiliconFlowTts, VivianTts
+from nexus_channel_wechat.voice_pilot import PilotWindow, VoicePilot
+
+if TYPE_CHECKING:
+    from nexus_channel_wechat.voice_out import VoiceSender
 
 LOGGER = logging.getLogger("nexus.channel.wechat")
 
@@ -319,15 +325,12 @@ def _build_sink(config: ChannelConfig) -> EventSink:
 def _build_consumer(
     config: ChannelConfig,
     sender: OutboundSender,
-    voice_sender: Any = None,
-) -> ResponseConsumer | None:
-    client = Redis.from_url(config.redis_url, decode_responses=True)
-    try:
-        client.ping()
-    except redis.RedisError as exc:
-        LOGGER.warning("Redis 不可用，出站消费禁用（入站不受影响）：%s", exc)
-        client.close()
-        return None
+    voice_sender: Callable[[str, str], SendResult] | None = None,
+    voice_pilot: VoicePilot | None = None,
+) -> ResponseConsumer:
+    client = Redis.from_url(
+        config.redis_url, decode_responses=True, socket_connect_timeout=3, socket_timeout=5
+    )
 
     return ResponseConsumer(
         client,
@@ -351,10 +354,11 @@ def _build_consumer(
             else None
         ),
         voice_sender=voice_sender,
+        voice_pilot_sender=voice_pilot.send_response if voice_pilot is not None else None,
     )
 
 
-def _build_voice_sender(config: ChannelConfig, sender: OutboundSender) -> Any:
+def _build_voice_sender(config: ChannelConfig, sender: OutboundSender) -> VoiceSender | None:
     """装配语音发送器。任何一步不满足都**只关闭语音**，不影响文字链路。"""
     if not config.voice_send_enabled:
         return None
@@ -363,13 +367,13 @@ def _build_voice_sender(config: ChannelConfig, sender: OutboundSender) -> Any:
             "语音发送需要 uia 发送后端（当前 backend=%s），本次关闭语音", config.send_backend
         )
         return None
+    from nexus_channel_wechat.voice_out import VoiceSender
+
     try:
-        tts = SiliconFlowTts(
-            config.voice_tts_api_key,
-            base_url=config.voice_tts_base_url,
-            model=config.voice_tts_model,
-            voice=config.voice_tts_voice,
-            timeout_seconds=config.voice_tts_timeout_seconds,
+        tts = (
+            VivianTts(config.voice_vivian_port, timeout_seconds=config.voice_tts_timeout_seconds)
+            if config.voice_vivian_port
+            else SiliconFlowTts.from_config(config)
         )
     except Exception as exc:
         LOGGER.warning("语音合成初始化失败，语音发送关闭：%s", type(exc).__name__)
@@ -395,6 +399,11 @@ def main() -> int:
     LOGGER.info("配置文件：%s", env_path or "（未找到 .env，只用进程环境变量）")
 
     config = ChannelConfig.from_env()
+    if sys.platform != "win32" and (
+        config.send_backend != "dry" or os.environ.get("NEXUS_CHANNEL_SOURCE") != "fixture"
+    ):
+        LOGGER.error("Linux 当前只支持 fixture 采集与 dry 发送")
+        return 2
     # **必须把表情开关的生效值打出来**。``_load_env_file`` 用的是
     # ``override=False``（真实环境变量优先，方便命令行临时覆盖），于是一个
     # 残留的 shell 变量会让 ``.env`` 里的值被静默忽略——2026-11-10 实测：
@@ -430,6 +439,20 @@ def main() -> int:
     sink = _build_sink(config)
     sticker_refresher = _load_sticker_catalog(config, sender, source)
     voice_sender = _build_voice_sender(config, sender)
+    voice_pilot = None
+    if voice_sender is not None:
+        try:
+            window = PilotWindow.from_env(os.environ)
+            if window is not None:
+                voice_pilot = VoicePilot(config, window, voice_sender)
+                if not window.stop_file.exists():
+                    voice_pilot.prime()
+            elif config.voice_vivian_port:
+                raise ValueError("Vivian requires a bounded voice pilot window")
+        except (ValueError, OSError, redis.RedisError, httpx.HTTPError) as exc:
+            LOGGER.error("语音试运行未启用：%s", type(exc).__name__)
+            voice_pilot = None
+            voice_sender = None
     LOGGER.info(
         "配置：instance=%s backend=%s platform=%s",
         config.channel_instance_id,
@@ -437,24 +460,22 @@ def main() -> int:
         config.platform_url,
     )
 
+    allowed_chats = getattr(source, "allowed_chats", None)
+    close_source = getattr(source, "close", None)
     mapper = ImageEventMapper(
         config=config,
-        read=source.read_local_image if isinstance(source, WechatDbSource) else None,
-        read_sticker=source.read_local_sticker if isinstance(source, WechatDbSource) else None,
-        read_video=source.read_local_video if isinstance(source, WechatDbSource) else None,
-        read_voice=source.read_local_voice if isinstance(source, WechatDbSource) else None,
-        read_quoted=(source.read_quoted_media if isinstance(source, WechatDbSource) else None),
-        read_quoted_voice=(
-            source.read_quoted_voice if isinstance(source, WechatDbSource) else None
-        ),
+        read=getattr(source, "read_local_image", None),
+        read_sticker=getattr(source, "read_local_sticker", None),
+        read_video=getattr(source, "read_local_video", None),
+        read_voice=getattr(source, "read_local_voice", None),
+        read_quoted=getattr(source, "read_quoted_media", None),
+        read_quoted_voice=getattr(source, "read_quoted_voice", None),
         upload=sink.upload_image if isinstance(sink, HttpSink) else None,
         defer_missing_local=True,
         # 图片/语音的准入**必须与采集用同一份策略**：采集走平台下发的实时
         # ACL，图片却按启动时的 env 判，于是"刚加进白名单的群"仍然被判未获准
         # （2026-11-24 实测 13:25 加入、13:26–14:55 仍 11 次拒绝）。
-        whitelist=(
-            (lambda: tuple(source.allowed_chats())) if isinstance(source, WechatDbSource) else None
-        ),
+        whitelist=(lambda: tuple(allowed_chats())) if callable(allowed_chats) else None,
     )
     agent = ChannelAgent(
         source=source,
@@ -463,14 +484,22 @@ def main() -> int:
         poll_interval_seconds=config.poll_interval_seconds,
     )
 
-    consumer = _build_consumer(config, sender, voice_sender)
+    consumer = _build_consumer(
+        config,
+        sender,
+        voice_sender.send if voice_sender is not None and voice_pilot is None else None,
+        voice_pilot,
+    )
     contact_lookup_server: ContactLookupServer | None = None
     if config.owner_channel_user_id and config.internal_api_token:
-        if not isinstance(source, WechatDbSource):
+        resolve_contacts = getattr(source, "resolve_contacts_exact", None)
+        if not callable(resolve_contacts):
             LOGGER.error("已配置访问控制，但当前消息源不支持本机联系人精确查找")
+            if callable(close_source):
+                close_source()
             return 2
         contact_lookup_server = ContactLookupServer(
-            source.resolve_contacts_exact,
+            resolve_contacts,
             token=config.internal_api_token,
             tenant_id=config.tenant_id,
             channel_instance_id=config.channel_instance_id,
@@ -478,13 +507,15 @@ def main() -> int:
         try:
             contact_lookup_server.start()
         except OSError:
-            source.close()
+            if callable(close_source):
+                close_source()
             LOGGER.exception("本机联系人查找服务无法启动")
             return 2
 
+    run_once = os.environ.get("NEXUS_CHANNEL_ONCE", "") in {"1", "true", "yes"}
     outbound_stop = threading.Event()
     outbound: threading.Thread | None = None
-    if consumer is not None:
+    if not run_once:
         outbound = threading.Thread(
             target=consumer.run_forever,
             args=(outbound_stop,),
@@ -504,11 +535,14 @@ def main() -> int:
         ).start()
 
     try:
-        if os.environ.get("NEXUS_CHANNEL_ONCE", "") in {"1", "true", "yes"}:
+        if run_once:
             accepted = agent.run_once()
             LOGGER.info("单轮完成：入站接受 %d 条", accepted)
-            if consumer is not None:
+            try:
+                consumer.ensure_group()
                 LOGGER.info("单轮完成：出站 %s", consumer.run_once())
+            except redis.RedisError as exc:
+                LOGGER.warning("本轮出站 Redis 不可用：%s", type(exc).__name__)
             return 0
         agent.run_forever()
     finally:
@@ -517,8 +551,8 @@ def main() -> int:
             outbound.join(timeout=5)
         if contact_lookup_server is not None:
             contact_lookup_server.close()
-        if isinstance(source, WechatDbSource):
-            source.close()
+        if callable(close_source):
+            close_source()
     return 0
 
 

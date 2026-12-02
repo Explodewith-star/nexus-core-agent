@@ -34,9 +34,36 @@ DEFAULT_MIN_CHARS = 2
 DEFAULT_PROBABILITY_PERCENT = 35
 
 _CODEISH = re.compile(
-    r"(```|`[^`\s]{2,}`|https?://|www\.|\b[a-z_][a-z0-9_]*\s*\([^)]*\)|\b\d+\.\d+\.\d+\b)",
+    r"(`|https?://|www\.|\b[a-z_][a-z0-9_]*\s*\([^)]*\)|\d{5,}|\d+\.\d+\.\d+|[\r\n])",
     re.IGNORECASE,
 )
+_MODALITY = {
+    "用语音回": "voice",
+    "用语音回我": "voice",
+    "用语音回复": "voice",
+    "发条语音": "voice",
+    "发文字": "text",
+    "用文字回": "text",
+    "用文字回我": "text",
+    "用文字回复": "text",
+    "不要发语音": "text",
+    "别用语音回我": "text",
+    "别发语音": "text",
+    "不要用语音回我": "text",
+}
+_EDGE_PUNCTUATION = " ，,。.!！?？"
+
+
+def requested_modality(text: str | None) -> str:
+    """Recognize a standalone request or a request followed by the user's message."""
+    body = (text or "").strip()
+    clause = re.split(r"[，,。！!？?：:\n]", body, maxsplit=1)[0].strip()
+    if clause.startswith("请"):
+        clause = clause[1:].lstrip()
+    mode = _MODALITY.get(clause.rstrip(_EDGE_PUNCTUATION), "")
+    if mode == "voice" and any(p in body for p in ("不要发语音", "用文字回", "发文字")):
+        return "text"
+    return mode
 
 
 class VoiceReason(StrEnum):
@@ -50,6 +77,7 @@ class VoiceReason(StrEnum):
     QUIET_HOURS = "voice_quiet_hours"
     UNSPEAKABLE = "voice_unspeakable"
     SAMPLED_OUT = "voice_sampled_out"
+    TEXT_REQUESTED = "voice_text_requested"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -59,6 +87,9 @@ class VoiceConfig(ValueObject):
     max_chars: int = DEFAULT_MAX_CHARS
     probability_percent: int = DEFAULT_PROBABILITY_PERCENT
     quiet_hours: QuietHours | None = None
+    test_chat_id: str = ""
+    test_until: datetime | None = None
+    unrestricted_owner_chat_id: str = ""
 
     def __post_init__(self) -> None:
         if self.min_chars < 0:
@@ -108,20 +139,28 @@ def decide_voice(
     message_id: str,
     now: datetime,
     config: VoiceConfig,
+    modality: str = "",
+    allow_quiet_test: bool = False,
 ) -> VoiceReason:
     if not config.enabled:
         return VoiceReason.DISABLED
     if conversation_kind != "direct":
         return VoiceReason.NOT_DIRECT
+    if modality == "text":
+        return VoiceReason.TEXT_REQUESTED
     body = (text or "").strip()
     if len(body) < config.min_chars:
         return VoiceReason.TOO_SHORT
     if len(body) > config.max_chars:
         return VoiceReason.TOO_LONG
-    if config.quiet_hours is not None and config.quiet_hours.contains(now.hour):
+    if (
+        not allow_quiet_test
+        and config.quiet_hours is not None
+        and config.quiet_hours.contains(now.hour)
+    ):
         return VoiceReason.QUIET_HOURS
     if not is_speakable(body):
         return VoiceReason.UNSPEAKABLE
-    if not _sampled_in(message_id, config.probability_percent):
+    if modality != "voice" and not _sampled_in(message_id, config.probability_percent):
         return VoiceReason.SAMPLED_OUT
     return VoiceReason.OK

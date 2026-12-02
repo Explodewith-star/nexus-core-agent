@@ -6,8 +6,8 @@
 uv run python scripts/probe_voice_out.py status
 uv run python scripts/probe_voice_out.py say --text "今天想吃火锅" --out .state/say.wav
 uv run python scripts/probe_voice_out.py loopback --wav .state/say.wav
-uv run python scripts/probe_voice_out.py dry --chat 文件传输助手 --text "在吗"
-uv run python scripts/probe_voice_out.py send --chat 文件传输助手 --text "在吗" --yes
+uv run python scripts/probe_voice_out.py dry --chat "测试联系人的微信号" --text "在吗"
+uv run python scripts/probe_voice_out.py send --chat "测试联系人的微信号" --text "在吗" --yes
 ```
 
 ``status`` / ``say`` / ``loopback`` 不碰微信界面；``dry`` 只走到「按钮定位」
@@ -15,7 +15,7 @@ uv run python scripts/probe_voice_out.py send --chat 文件传输助手 --text "
 
 纪律（与文档一致，脚本自己守）：
 
-* 不发送任何键盘事件——长按的是按钮，不是右 Alt；
+* 打开微信录音面板后通过面板的发送按钮提交；
 * 不改系统默认播放设备；默认麦克风必须**由人事先**设成 CABLE Output；
 * 一次运行最多发一条，失败**不重试**；
 * ``send`` 必须显式带 ``--yes``，并且打印确认清单。
@@ -38,15 +38,14 @@ from nexus_channel_wechat.audio_win import (
     loopback_check,
 )
 from nexus_channel_wechat.config import ChannelConfig
+from nexus_channel_wechat.contact_lookup import exact_contact_matches
 from nexus_channel_wechat.foreground import foreground_window
 from nexus_channel_wechat.sender import UiaSender, build_sender
 from nexus_channel_wechat.tts import SiliconFlowTts, TtsError
 from nexus_channel_wechat.voice_out import VoiceSender
 from nexus_channel_wechat.wav import WavError, check_speakable, parse_wav
 
-#: 仓库根相对通道包的深度：``channels/wechat_desktop/src/nexus_channel_wechat``
-REPO = Path(__file__).resolve().parents[2]
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+CHANNEL_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_env() -> None:
@@ -68,13 +67,7 @@ def _config() -> ChannelConfig:
 def _tts(config: ChannelConfig) -> SiliconFlowTts:
     if not config.voice_tts_api_key:
         raise SystemExit("缺少 NEXUS_VOICE_TTS_API_KEY / NEXUS_SILICONFLOW_API_KEY")
-    return SiliconFlowTts(
-        config.voice_tts_api_key,
-        base_url=config.voice_tts_base_url,
-        model=config.voice_tts_model,
-        voice=config.voice_tts_voice,
-        timeout_seconds=config.voice_tts_timeout_seconds,
-    )
+    return SiliconFlowTts.from_config(config)
 
 
 def _pair(config: ChannelConfig):
@@ -111,7 +104,8 @@ def cmd_status(config: ChannelConfig, *, probe_ui: bool = False) -> int:
     hwnd, exe, title = foreground_window()
     print(f"前台窗口: hwnd={hwnd} exe={exe or '-'} title={title or '-'}")
     print(f"语音发送开关: enabled={config.voice_send_enabled} dry_run={config.voice_send_dry_run}")
-    print(f"TTS: key={'有' if config.voice_tts_api_key else '无'} voice={config.voice_tts_voice}")
+    voice = config.voice_tts_reference_wav or config.voice_tts_voice
+    print(f"TTS: key={'有' if config.voice_tts_api_key else '无'} voice={voice}")
     if probe_ui:
         # **会动窗口**：ensure_window(wake=True) 会把微信带到前台。
         # 所以默认不跑，只有人明确加 --probe-ui 才做。
@@ -142,9 +136,11 @@ def cmd_say(config: ChannelConfig, text: str, out: Path) -> int:
     except TtsError as exc:
         print(f"合成失败: {exc.code} retryable={exc.retryable}")
         return 1
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(result.wav)
+    finally:
+        tts.close()
     info = parse_wav(result.wav)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(info.to_wav())
     print(f"已写入 {out}（{info.seconds:.2f}s，{info.sample_rate}Hz x{info.channels}）")
     return 0
 
@@ -202,23 +198,32 @@ def _voice_sender(config: ChannelConfig, *, force_dry_run: bool) -> tuple[VoiceS
     if not isinstance(sender, UiaSender):
         raise SystemExit("uia 发送后端未就绪")
     sender.start()
-    effective = replace(uia_config, voice_send_dry_run=force_dry_run)
+    effective = replace(uia_config, voice_send_enabled=True, voice_send_dry_run=force_dry_run)
     voice = VoiceSender(effective, sender, tts=_tts(config))
     return voice, sender
 
 
 def cmd_dry(config: ChannelConfig, chat: str, text: str) -> int:
-    voice, _sender = _voice_sender(config, force_dry_run=True)
-    status = voice.status(probe_ui=True)
-    print("按钮矩形:", status.button)
-    result = voice.send(chat, text)
+    voice, sender = _voice_sender(config, force_dry_run=True)
+    try:
+        chat_id = _direct_chat_id(sender, chat)
+        result = voice.send(chat_id, text)
+    finally:
+        sender.close()
     print(f"结果: ok={result.ok} detail={result.detail} declined={result.declined}")
     return 0 if result.detail == "voice_dry_run" else 1
 
 
+def _direct_chat_id(sender: UiaSender, query: str) -> str:
+    matches = exact_contact_matches(sender.db, query)
+    if len(matches) != 1 or matches[0].kind != "direct":
+        raise SystemExit("目标未唯一匹配普通私聊")
+    return matches[0].chat_id
+
+
 def cmd_send(config: ChannelConfig, chat: str, text: str, *, yes: bool) -> int:
     if not yes:
-        print("真发必须显式加 --yes；本命令会按住「按住说话」并真的发出消息。")
+        print("真发需显式加 --yes。探针会在目标私聊的录音面板提交一条语音。")
         return 2
     if config.voice_send_dry_run:
         print(
@@ -227,16 +232,12 @@ def cmd_send(config: ChannelConfig, chat: str, text: str, *, yes: bool) -> int:
         )
     print("发送前确认清单：")
     print("  1. 微信已登录，且当前**不是**正在录音/通话；")
-    print("  2. 系统默认麦克风 = CABLE Output；")
+    print("  2. 默认录音和默认通信录音设备均为 CABLE Output；")
     print("  3. 目标会话就是 --chat 指定的那个；")
     print("  4. 人就在旁边，能看到窗口发生什么。")
     voice, sender = _voice_sender(config, force_dry_run=False)
-    status = voice.status(probe_ui=True)
-    if status.button is None:
-        print("定位不到「按住说话」按钮，放弃（不发）")
-        return 3
     try:
-        result = voice.send(chat, text)
+        result = voice.send(_direct_chat_id(sender, chat), text)
     finally:
         with contextlib.suppress(Exception):
             sender.close()
@@ -262,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
 
     say = sub.add_parser("say", help="只做 TTS，不播放")
     say.add_argument("--text", required=True)
-    say.add_argument("--out", default=str(REPO / ".state" / "say.wav"))
+    say.add_argument("--out", default=str(CHANNEL_ROOT / ".state" / "say.wav"))
 
     loop = sub.add_parser("loopback", help="播放到 CABLE Input 并从默认麦克风录音")
     loop.add_argument("--wav", required=True)

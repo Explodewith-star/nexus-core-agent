@@ -16,6 +16,40 @@ import pytest
 VENDOR = Path(__file__).resolve().parents[1] / "vendor" / "wechatauto"
 
 
+@pytest.mark.parametrize("hit_send_surface", [True, False])
+def test_voice_submit_accepts_only_the_send_surface(hit_send_surface: bool) -> None:
+    # Native Windows recorder exposes the visible arrow and the hit-test layer as siblings.
+    panel = SimpleNamespace(ClassName="mmui::ChatVoiceRecordView", GetParentControl=lambda: None)
+    send_surface = SimpleNamespace(
+        ClassName="mmui::XMouseEventView", GetParentControl=lambda: panel
+    )
+    layer = SimpleNamespace(GetParentControl=lambda: send_surface)
+    button = SimpleNamespace(
+        GetParentControl=lambda: layer,
+        BoundingRectangle=SimpleNamespace(
+            left=10, right=30, top=20, bottom=40, width=lambda: 20, height=lambda: 20
+        ),
+    )
+    hit = SimpleNamespace(GetParentControl=lambda: send_surface if hit_send_surface else panel)
+    click = Mock()
+    cls = load_methods(
+        "uia_driver.py",
+        "WeChatUIA",
+        {"click_voice_control"},
+        _HAS_WIN32=True,
+        win32gui=SimpleNamespace(GetForegroundWindow=lambda: 42),
+        _find_by=lambda *args: SimpleNamespace(Name="test"),
+        auto=SimpleNamespace(
+            ControlFromPoint=lambda *args: hit, ControlsAreSame=lambda a, b: a is b, Click=click
+        ),
+    )
+    ui = cls()
+    ui._win = SimpleNamespace(NativeWindowHandle=42)
+    ui.voice_control = lambda _: button
+    assert ui.click_voice_control("send", "test") is hit_send_surface
+    assert click.call_count == int(hit_send_surface)
+
+
 def load_methods(filename: str, class_name: str, methods: set[str], **globals_: Any) -> Any:
     tree = ast.parse((VENDOR / filename).read_text(encoding="utf-8-sig"))
     original = next(

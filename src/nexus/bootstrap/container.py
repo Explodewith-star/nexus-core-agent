@@ -1088,6 +1088,11 @@ def build_container(
                 min_chars=settings.voice_out_min_chars,
                 max_chars=settings.voice_out_max_chars,
                 probability_percent=settings.voice_out_probability_percent,
+                test_chat_id=settings.voice_out_test_chat_id,
+                test_until=settings.voice_out_test_until,
+                unrestricted_owner_chat_id=(
+                    settings.owner_channel_user_id if settings.voice_out_owner_unlimited else ""
+                ),
                 quiet_hours=QuietHours(
                     start_hour=settings.quiet_hours_start,
                     end_hour=settings.quiet_hours_end,

@@ -19,16 +19,21 @@ import ctypes
 import logging
 from collections.abc import Iterable
 from ctypes import wintypes
+from functools import cache
 
 LOGGER = logging.getLogger("nexus.channel.wechat.foreground")
 
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
 
-_user32.GetForegroundWindow.restype = wintypes.HWND
-_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-_user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+@cache
+def _load_user32() -> ctypes.WinDLL:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    return user32
+
 
 _SM_CXSCREEN = 0
 _SM_CYSCREEN = 1
@@ -48,12 +53,13 @@ _NEUTRAL_EXES = {
 
 def foreground_window() -> tuple[int, str, str]:
     """返回 (hwnd, 进程名小写, 窗口标题)。拿不到时返回 (0, "", "")。"""
-    hwnd = int(_user32.GetForegroundWindow() or 0)
+    user32 = _load_user32()
+    hwnd = int(user32.GetForegroundWindow() or 0)
     if not hwnd:
         return 0, "", ""
 
     pid = wintypes.DWORD(0)
-    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
 
     exe = ""
     title = ""
@@ -67,7 +73,7 @@ def foreground_window() -> tuple[int, str, str]:
             exe = ""
     try:
         buf = ctypes.create_unicode_buffer(256)
-        _user32.GetWindowTextW(hwnd, buf, 256)
+        user32.GetWindowTextW(hwnd, buf, 256)
         title = buf.value or title
     except Exception:
         LOGGER.debug("读取窗口标题失败", exc_info=True)
@@ -76,13 +82,14 @@ def foreground_window() -> tuple[int, str, str]:
 
 def is_fullscreen(hwnd: int) -> bool:
     """窗口是否铺满整个屏幕（全屏游戏、全屏视频）。"""
-    if not hwnd or not _user32.IsWindowVisible(hwnd):
+    user32 = _load_user32()
+    if not hwnd or not user32.IsWindowVisible(hwnd):
         return False
     rect = wintypes.RECT()
-    if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return False
-    sw = _user32.GetSystemMetrics(_SM_CXSCREEN)
-    sh = _user32.GetSystemMetrics(_SM_CYSCREEN)
+    sw = user32.GetSystemMetrics(_SM_CXSCREEN)
+    sh = user32.GetSystemMetrics(_SM_CYSCREEN)
     if sw <= 0 or sh <= 0:
         return False
     # 允许 2px 误差，兼容某些无边框全屏

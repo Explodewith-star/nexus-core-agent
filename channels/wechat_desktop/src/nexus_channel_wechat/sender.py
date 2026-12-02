@@ -360,6 +360,10 @@ class UiaSender:
     def resolve_display_name(self, chat_id: str) -> str:
         return self._resolve_display_name(chat_id)
 
+    @property
+    def ui_lock(self) -> threading.RLock:
+        return self._lock
+
     def ensure_target(self, display_name: str) -> tuple[bool, str]:
         return self._ensure_target_chat(display_name)
 

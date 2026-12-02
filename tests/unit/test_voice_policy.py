@@ -26,6 +26,7 @@ from nexus.modules.conversation.domain.voice_policy import (
     VoiceReason,
     decide_voice,
     is_speakable,
+    requested_modality,
 )
 from nexus.shared.application.llm import LlmUsage
 
@@ -149,3 +150,12 @@ def test_voice_hint_lands_in_ext_without_touching_content_parts() -> None:
 def test_no_voice_hint_means_no_ext_key() -> None:
     response = build_response(outcome=_outcome("今晚吃火锅吗"), context=_context())
     assert response.ext is None or "voice" not in response.ext
+
+
+def test_explicit_voice_requests_are_not_substring_matches() -> None:
+    assert requested_modality("请用语音回我：给我讲个笑话") == "voice"
+    assert requested_modality("发文字，我稍后看") == "text"
+    assert requested_modality("用语音回我，不要发语音") == "text"
+    assert requested_modality("他说用语音回我") == ""
+    assert requested_modality("“用语音回我”是什么意思") == ""
+    assert requested_modality("别用语音回我") == "text"

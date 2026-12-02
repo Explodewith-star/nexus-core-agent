@@ -8,8 +8,7 @@ CI 跑不了的失败面。winmm 是系统自带，ctypes 直调即可。
 
 * **只播到指定设备**（CABLE Input）。绝不动系统默认播放设备——那会把
   用户正在听的音乐切走。
-* **默认录音设备只读不写**。默认麦克风必须由人事先设成 CABLE Output；
-  这里只做「录音听到有声」的验证，不做任何设备切换。
+* 默认录音设备须预先设成 CABLE Output。经授权试运行可临时切换通信角色。
 * 每个句柄都有 ``finally`` 关闭。音频句柄泄漏的症状是「第二次发送没声音」，
   比报错难查得多。
 """
@@ -19,10 +18,17 @@ from __future__ import annotations
 import ctypes
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
+import pythoncom  # type: ignore[import-untyped]
+from pycaw.api.audiopolicy import IAudioSessionControl2
+from pycaw.constants import EDataFlow, ERole
+from pycaw.utils import AudioUtilities
 
 WAVE_FORMAT_PCM = 1
 WAVE_MAPPER = 0xFFFFFFFF
@@ -368,6 +374,118 @@ class LoopbackResult:
     rms: float
 
 
+def check_cable_route(output_index: int, threshold: float) -> LoopbackResult:
+    """A short frequency sweep identifies the route before recording a reply."""
+    rate = 24000
+    t = np.arange(rate // 2) / rate
+    sweep = np.sin(2 * np.pi * (440 * t + 1400 * t**2)) * np.hanning(t.size)
+    pcm = (sweep * 8000).astype("<i2").tobytes()
+    return loopback_check(
+        pcm, sample_rate=rate, channels=1, cable_input_index=output_index, threshold=threshold
+    )
+
+
+@contextmanager
+def temporary_communications_input(device_name: str) -> Iterator[None]:
+    """Temporarily route an idle communications role to the existing default cable."""
+    pythoncom.CoInitialize()
+    try:
+        try:
+            enumerator = AudioUtilities.GetDeviceEnumerator()
+
+            def endpoint(role: ERole) -> Any:
+                return enumerator.GetDefaultAudioEndpoint(EDataFlow.eCapture.value, role.value)
+
+            cable = endpoint(ERole.eMultimedia)
+            original = endpoint(ERole.eCommunications)
+            if (
+                not AudioUtilities.CreateDevice(cable)
+                .FriendlyName.casefold()
+                .startswith(device_name.casefold())
+            ):
+                raise AudioDeviceError("voice_default_input_not_cable")
+            cable_id, original_id = cable.GetId(), original.GetId()
+            if cable_id != original_id:
+                sessions = AudioUtilities.CreateDevice(
+                    original
+                ).AudioSessionManager.GetSessionEnumerator()
+                if any(sessions.GetSession(i).GetState() == 1 for i in range(sessions.GetCount())):
+                    raise AudioDeviceError("voice_communications_input_busy")
+        except AudioDeviceError:
+            raise
+        except Exception as exc:
+            raise AudioDeviceError("voice_communications_input_unavailable") from exc
+
+        try:
+            if cable_id != original_id:
+                try:
+                    AudioUtilities.SetDefaultDevice(cable_id, [ERole.eCommunications])
+                    if endpoint(ERole.eCommunications).GetId() != cable_id:
+                        raise OSError("capture route did not change")
+                except Exception as exc:
+                    raise AudioDeviceError("voice_communications_switch_failed") from exc
+            yield
+        finally:
+            if cable_id != original_id:
+                try:
+                    if endpoint(ERole.eCommunications).GetId() == cable_id:
+                        AudioUtilities.SetDefaultDevice(original_id, [ERole.eCommunications])
+                        if endpoint(ERole.eCommunications).GetId() != original_id:
+                            raise OSError("capture route did not restore")
+                except Exception as exc:
+                    raise AudioDeviceError("voice_communications_restore_failed") from exc
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def cable_capture_active(device_name: str, process_id: int) -> bool:
+    """Check the client's capture session on the configured default cable endpoint."""
+    pythoncom.CoInitialize()
+    try:
+        enumerator = AudioUtilities.GetDeviceEnumerator()
+        capture = EDataFlow.eCapture.value
+        endpoint = enumerator.GetDefaultAudioEndpoint(capture, ERole.eMultimedia.value)
+        communications = enumerator.GetDefaultAudioEndpoint(capture, ERole.eCommunications.value)
+        device = AudioUtilities.CreateDevice(endpoint)
+        # MME truncates the friendly name. Compare the endpoint IDs for the two roles.
+        if not device or not device.FriendlyName.casefold().startswith(device_name.casefold()):
+            raise AudioDeviceError("voice_default_input_not_cable")
+        if communications.GetId() != device.id:
+            raise AudioDeviceError("voice_communications_input_differs")
+        sessions = device.AudioSessionManager.GetSessionEnumerator()
+        for index in range(sessions.GetCount()):
+            session = sessions.GetSession(index).QueryInterface(IAudioSessionControl2)
+            if session.GetProcessId() == process_id and session.GetState() == 1:
+                return True
+        return False
+    except AudioDeviceError:
+        raise
+    except Exception as exc:
+        raise AudioDeviceError("voice_capture_session_unavailable") from exc
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _matches_playback(pcm: bytes, recorded: bytes, channels: int) -> bool:
+    """Normalized cross-correlation allows for latency and changes in cable gain."""
+    source = np.frombuffer(pcm, dtype="<i2")
+    if source.size % channels or not recorded:
+        return False
+    reference = source.reshape(-1, channels).mean(axis=1)
+    captured = np.frombuffer(recorded, dtype="<i2").astype(np.float64)
+    if captured.size < reference.size or reference.size < 2:
+        return False
+    reference -= reference.mean()
+    captured -= captured.mean()
+    energy = np.linalg.norm(reference) * np.linalg.norm(captured)
+    if energy <= 0:
+        return False
+    nfft = 1 << (int(reference.size + captured.size) - 1).bit_length()
+    cross = np.fft.rfft(captured, nfft) * np.fft.rfft(reference, nfft).conj()
+    alignments = np.fft.irfft(cross, nfft)[: captured.size - reference.size + 1]
+    return bool(np.max(alignments) / energy >= 0.75)
+
+
 def loopback_check(
     pcm: bytes,
     *,
@@ -377,18 +495,11 @@ def loopback_check(
     record_device_index: int = WAVE_MAPPER,
     threshold: float = 0.01,
 ) -> LoopbackResult:
-    """播到 CABLE Input，同时从录音设备录回来，看有没有听到。
+    """将参考音频播放到 CABLE Input，检查录回信号的音量和波形。
 
-    这是唯一能证明「微信录音会拿到我们的声音」的办法：默认麦克风若不是
-    CABLE Output，微信录到的是环境声（甚至是静音），发出去会是一条
-    听不见内容的语音——而回采看起来完全成功。所以发送前必须先过这一关。
-
-    阈值 0.01（约 -40 dBFS）高于安静房间的底噪、远低于正常说话的音量。
-
-    ``record_device_index`` 默认 ``WAVE_MAPPER``（系统默认麦克风，也就是微信
-    实际会录的那个）。探针会再用 **CABLE Output 自身** 跑一遍，用来区分
-    「虚拟线缆坏了 / 装了两套对不上」与「默认麦克风选错了」——这两种故障
-    在微信那边看起来一模一样。
+    录音端点默认使用系统默认麦克风。探针也可指定 CABLE Output，
+    分别验证系统录音路由和虚拟线缆。微信进程实际使用的端点在打开
+    录音面板后单独检查。
     """
     info_rate = sample_rate
     seconds = max(0.5, len(pcm) / (info_rate * channels * 2))
@@ -399,10 +510,11 @@ def loopback_check(
         try:
             collected.append(
                 record_pcm(
-                    seconds,
+                    seconds + 0.8,
                     sample_rate=info_rate,
                     channels=1,
                     device_index=record_device_index,
+                    timeout_seconds=seconds + 3.0,
                 )
             )
         except AudioDeviceError as exc:
@@ -429,4 +541,6 @@ def loopback_check(
     level = rms(collected[0] if collected else b"")
     if level < threshold:
         return LoopbackResult(ok=False, reason="default_mic_silent", rms=level)
+    if not _matches_playback(pcm, collected[0] if collected else b"", channels):
+        return LoopbackResult(ok=False, reason="signal_mismatch", rms=level)
     return LoopbackResult(ok=True, reason="ok", rms=level)

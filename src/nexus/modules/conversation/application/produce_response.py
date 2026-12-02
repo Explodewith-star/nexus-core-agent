@@ -28,6 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import structlog
 
@@ -89,7 +90,12 @@ from nexus.modules.conversation.domain.tasks import (
     TaskState,
 )
 from nexus.modules.conversation.domain.value_objects import IncomingMessage
-from nexus.modules.conversation.domain.voice_policy import VoiceConfig, VoiceReason, decide_voice
+from nexus.modules.conversation.domain.voice_policy import (
+    VoiceConfig,
+    VoiceReason,
+    decide_voice,
+    requested_modality,
+)
 from nexus.modules.conversation.domain.world_state import (
     DIRECTED_FOLLOWUP_WINDOW,
     AgentActed,
@@ -992,14 +998,36 @@ class ProduceResponseHandler:
         ``is_direct`` 取 ``command.signal.is_direct_message``：``IncomingMessage``
         本身不带会话类型（那是渠道概念），而信号里这一位就是"私聊"。
         """
-        if self._voice is None or reply.draft is None:
+        if (
+            self._voice is None
+            or reply.draft is None
+            or command.system_action_code
+            or command.signal.proactive
+            or command.signal.nudged
+        ):
             return None
+        modality = requested_modality(command.signal.text)
+        owner_request = bool(
+            modality == "voice"
+            and self._voice.unrestricted_owner_chat_id
+            and command.conversation_id == self._voice.unrestricted_owner_chat_id
+            and command.message.sender_channel_user_id == self._voice.unrestricted_owner_chat_id
+        )
+        quiet_test = bool(
+            modality == "voice"
+            and self._voice.test_chat_id
+            and command.conversation_id == self._voice.test_chat_id
+            and self._voice.test_until is not None
+            and now < self._voice.test_until
+        )
         decision = decide_voice(
             text=reply.draft.text,
             conversation_kind="direct" if is_direct else "group",
             message_id=command.message.message_id,
-            now=now,
+            now=now.astimezone(ZoneInfo("Asia/Shanghai")),
             config=self._voice,
+            modality=modality,
+            allow_quiet_test=quiet_test or owner_request,
         )
         if decision is not VoiceReason.OK:
             LOGGER.info(
@@ -1008,7 +1036,14 @@ class ProduceResponseHandler:
                 command.message.message_id,
             )
             return None
-        return {"mode": "voice", "reason": decision.value}
+        return {
+            "mode": "voice",
+            "reason": decision.value,
+            "conversation_kind": "direct",
+            "requested": "true" if modality == "voice" else "false",
+            "owner_request": "true" if owner_request else "false",
+            "source_at": command.message.occurred_at.isoformat(),
+        }
 
     async def _verify_extracted_claims(
         self,
