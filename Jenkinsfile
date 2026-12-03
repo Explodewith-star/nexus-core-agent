@@ -28,6 +28,16 @@ pipeline {
                         fi
                     ''').trim()
                     env.CHECKED_SHA = sh(returnStdout: true, script: 'git rev-parse HEAD').trim()
+                    if (env.NEEDS_CHANNEL == 'yes') {
+                        sh '''
+                            set -eu
+                            mkdir -p tmp
+                            git archive --format=tar.gz --output=tmp/windows-ci-source.tar.gz HEAD
+                            git rev-parse HEAD > tmp/windows-ci.commit
+                        '''
+                        stash name: 'windows-ci-source',
+                            includes: 'tmp/windows-ci-source.tar.gz,tmp/windows-ci.commit'
+                    }
                 }
             }
         }
@@ -49,8 +59,11 @@ pipeline {
                     node('nexus-windows') {
                         ws("${pwd()}-wechat-ci") {
                             deleteDir()
-                            checkout scm
-                            bat 'git checkout --detach %CHECKED_SHA%'
+                            unstash 'windows-ci-source'
+                            bat '''
+                                powershell -NoProfile -Command "if ((Get-Content -Raw -LiteralPath 'tmp/windows-ci.commit').Trim() -ne $env:CHECKED_SHA) { exit 1 }" || exit /b 1
+                                tar -xzf tmp/windows-ci-source.tar.gz
+                            '''
                             withEnv(['UV_LINK_MODE=copy']) {
                                 bat 'uv run --locked python scripts/ci_integration.py --channel'
                             }
