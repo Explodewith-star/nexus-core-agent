@@ -39,7 +39,9 @@ _CODEISH = re.compile(
 )
 _MODALITY = {
     "用语音回": "voice",
+    "用语音回一句": "voice",
     "用语音回我": "voice",
+    "用语音回我一句": "voice",
     "用语音回复": "voice",
     "发条语音": "voice",
     "发文字": "text",

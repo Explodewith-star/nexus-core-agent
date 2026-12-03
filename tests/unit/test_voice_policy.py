@@ -161,5 +161,8 @@ def test_explicit_voice_requests_are_not_substring_matches() -> None:
     assert requested_modality("“用语音回我”是什么意思") == ""
     assert requested_modality("别用语音回我") == "text"
     assert requested_modality("@大肥鱼\u2005用语音回我：吃了吗", wechat_mention=True) == "voice"
+    assert requested_modality("@大肥鱼\u2005用语音回我一句", wechat_mention=True) == "voice"
+    assert requested_modality("用语音回一句。") == "voice"
+    assert requested_modality("他说用语音回我一句") == ""
     assert requested_modality("@大肥鱼 用文字回我：吃了吗", wechat_mention=True) == "text"
     assert requested_modality("@大肥鱼\u2005用语音回我：吃了吗") == ""

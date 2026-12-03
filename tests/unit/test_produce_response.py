@@ -2459,7 +2459,7 @@ async def test_explicit_voice_hint_in_groups_is_only_sent_to_wechat(channel_type
                 signal=ParticipationSignal(
                     message_id="m1",
                     occurred_at=NOW,
-                    text="@大肥鱼\u2005用语音回我：吃了吗",
+                    text="@大肥鱼\u2005用语音回我一句",
                     mentioned=True,
                 ),
             )
