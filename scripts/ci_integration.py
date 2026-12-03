@@ -38,10 +38,38 @@ def run_tests(name: str, args: list[str], env: dict[str, str], *, channel: bool 
         raise RuntimeError(f"Missing or skipped tests in {name}. See {report}")
 
 
+def wait_for_windows_docker() -> None:
+    """Wait for the Docker server after the Windows agent connects at login."""
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            subprocess.run(
+                ["docker", "version", "--format", "{{.Server.Version}}"],
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+            if not os.environ.get("DOCKER_HOST"):
+                host = subprocess.check_output(
+                    ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                ).strip()
+                if host.startswith("npipe:"):
+                    os.environ["DOCKER_HOST"] = host
+            return
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            time.sleep(3)
+    raise RuntimeError("Windows Docker server did not become ready within 120 seconds")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel", action="store_true")
     args = parser.parse_args()
+    if args.channel and sys.platform == "win32":
+        wait_for_windows_docker()
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NEXUS_")}
     REPORTS.mkdir(parents=True, exist_ok=True)
     if (ROOT / ".env").exists() or (ROOT / "channels/wechat_desktop/.env").exists():
