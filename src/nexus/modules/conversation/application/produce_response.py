@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 import structlog
 
+from nexus.contracts.canonical_event import ChannelType
 from nexus.contracts.canonical_response import CanonicalResponse, OutboundPart1
 from nexus.modules.access.api import AccessControl, Role
 from nexus.modules.conversation.application.claim_extraction import (
@@ -1006,9 +1007,14 @@ class ProduceResponseHandler:
             or command.signal.nudged
         ):
             return None
-        modality = requested_modality(command.signal.text)
+        if not is_direct and command.channel_type != ChannelType.wechat_desktop.value:
+            return None
+        modality = requested_modality(
+            command.signal.text, wechat_mention=not is_direct and command.signal.mentioned
+        )
         owner_request = bool(
-            modality == "voice"
+            is_direct
+            and modality == "voice"
             and self._voice.unrestricted_owner_chat_id
             and command.conversation_id == self._voice.unrestricted_owner_chat_id
             and command.message.sender_channel_user_id == self._voice.unrestricted_owner_chat_id
@@ -1020,9 +1026,10 @@ class ProduceResponseHandler:
             and self._voice.test_until is not None
             and now < self._voice.test_until
         )
+        kind = "direct" if is_direct else "group"
         decision = decide_voice(
             text=reply.draft.text,
-            conversation_kind="direct" if is_direct else "group",
+            conversation_kind=kind,
             message_id=command.message.message_id,
             now=now.astimezone(ZoneInfo("Asia/Shanghai")),
             config=self._voice,
@@ -1039,7 +1046,7 @@ class ProduceResponseHandler:
         return {
             "mode": "voice",
             "reason": decision.value,
-            "conversation_kind": "direct",
+            "conversation_kind": kind,
             "requested": "true" if modality == "voice" else "false",
             "owner_request": "true" if owner_request else "false",
             "source_at": command.message.occurred_at.isoformat(),

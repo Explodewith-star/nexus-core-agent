@@ -57,8 +57,9 @@ def test_disabled_never_speaks() -> None:
     assert _decide("今晚吃火锅吗", enabled=False) is VoiceReason.DISABLED
 
 
-def test_group_never_speaks() -> None:
-    assert _decide("今晚吃火锅吗", kind="group") is VoiceReason.NOT_DIRECT
+def test_group_uses_voice_policy() -> None:
+    assert _decide("今晚吃火锅吗", kind="group") is VoiceReason.OK
+    assert _decide("今晚吃火锅吗", kind="unsupported") is VoiceReason.NOT_DIRECT
 
 
 def test_length_window() -> None:
@@ -159,3 +160,6 @@ def test_explicit_voice_requests_are_not_substring_matches() -> None:
     assert requested_modality("他说用语音回我") == ""
     assert requested_modality("“用语音回我”是什么意思") == ""
     assert requested_modality("别用语音回我") == "text"
+    assert requested_modality("@大肥鱼\u2005用语音回我：吃了吗", wechat_mention=True) == "voice"
+    assert requested_modality("@大肥鱼 用文字回我：吃了吗", wechat_mention=True) == "text"
+    assert requested_modality("@大肥鱼\u2005用语音回我：吃了吗") == ""

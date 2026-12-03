@@ -20,11 +20,9 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
 import redis
 from dotenv import load_dotenv
 from redis import Redis
@@ -45,7 +43,7 @@ from nexus_channel_wechat.messages import MessageSource
 from nexus_channel_wechat.policy import PolicyRefresher
 from nexus_channel_wechat.preflight import run_preflight
 from nexus_channel_wechat.response_preflight import HttpResponseSourcePreflight
-from nexus_channel_wechat.sender import OutboundSender, SendResult, UiaSender, build_sender
+from nexus_channel_wechat.sender import OutboundSender, UiaSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
 from nexus_channel_wechat.source import FixtureSource, WechatDbSource, load_wechatauto
 from nexus_channel_wechat.sticker_labeling import needs_label
@@ -325,7 +323,6 @@ def _build_sink(config: ChannelConfig) -> EventSink:
 def _build_consumer(
     config: ChannelConfig,
     sender: OutboundSender,
-    voice_sender: Callable[[str, str], SendResult] | None = None,
     voice_pilot: VoicePilot | None = None,
 ) -> ResponseConsumer:
     client = Redis.from_url(
@@ -353,7 +350,6 @@ def _build_consumer(
             if config.internal_api_token
             else None
         ),
-        voice_sender=voice_sender,
         voice_pilot_sender=voice_pilot.send_response if voice_pilot is not None else None,
     )
 
@@ -443,16 +439,11 @@ def main() -> int:
     if voice_sender is not None:
         try:
             window = PilotWindow.from_env(os.environ)
-            if window is not None:
-                voice_pilot = VoicePilot(config, window, voice_sender)
-                if not window.stop_file.exists():
-                    voice_pilot.prime()
-            elif config.voice_vivian_port:
-                raise ValueError("Vivian requires a bounded voice pilot window")
-        except (ValueError, OSError, redis.RedisError, httpx.HTTPError) as exc:
-            LOGGER.error("语音试运行未启用：%s", type(exc).__name__)
-            voice_pilot = None
-            voice_sender = None
+            if window is None:
+                raise ValueError("automatic voice requires a bounded voice pilot window")
+            voice_pilot = VoicePilot(config, window, voice_sender)
+        except ValueError as exc:
+            LOGGER.error("语音试运行未启用：%s", exc)
     LOGGER.info(
         "配置：instance=%s backend=%s platform=%s",
         config.channel_instance_id,
@@ -484,12 +475,7 @@ def main() -> int:
         poll_interval_seconds=config.poll_interval_seconds,
     )
 
-    consumer = _build_consumer(
-        config,
-        sender,
-        voice_sender.send if voice_sender is not None and voice_pilot is None else None,
-        voice_pilot,
-    )
+    consumer = _build_consumer(config, sender, voice_pilot)
     contact_lookup_server: ContactLookupServer | None = None
     if config.owner_channel_user_id and config.internal_api_token:
         resolve_contacts = getattr(source, "resolve_contacts_exact", None)

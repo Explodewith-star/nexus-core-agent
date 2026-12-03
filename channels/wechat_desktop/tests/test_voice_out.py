@@ -27,7 +27,7 @@ from nexus_channel_wechat.audio_win import (
     _matches_playback,
 )
 from nexus_channel_wechat.config import ChannelConfig
-from nexus_channel_wechat.consumer import ResponseConsumer, _voice_requested
+from nexus_channel_wechat.consumer import ResponseConsumer, _voice_hint
 from nexus_channel_wechat.sender import SendResult
 from nexus_channel_wechat.tts import SiliconFlowTts, TtsError, TtsResult
 from nexus_channel_wechat.voice_out import VoiceSender
@@ -160,10 +160,10 @@ def test_speakable_window() -> None:
 
 
 def test_voice_requested_only_for_explicit_mode() -> None:
-    assert _voice_requested({"ext": {"voice": {"mode": "voice"}}}) is True
-    assert _voice_requested({"ext": {"voice": {"mode": "text"}}}) is False
-    assert _voice_requested({"ext": {}}) is False
-    assert _voice_requested({}) is False
+    assert _voice_hint({"ext": {"voice": {"mode": "voice"}}}) == {"mode": "voice"}
+    assert _voice_hint({"ext": {"voice": {"mode": "text"}}}) is None
+    assert _voice_hint({"ext": {}}) is None
+    assert _voice_hint({}) is None
 
 
 # ------------------------------------------------------------------ 通道路由
@@ -247,7 +247,9 @@ def _payload(text: str, *, voice: bool = True) -> dict[str, Any]:
     return body
 
 
-def _consumer(sender: TextOnlySender, voice: Any) -> tuple[ResponseConsumer, FakeRedis]:
+def _consumer(
+    sender: TextOnlySender, voice: Any = None, *, pilot: Any = None
+) -> tuple[ResponseConsumer, FakeRedis]:
     redis_client = FakeRedis()
     consumer = ResponseConsumer(
         redis_client,  # type: ignore[arg-type]
@@ -258,6 +260,7 @@ def _consumer(sender: TextOnlySender, voice: Any) -> tuple[ResponseConsumer, Fak
         channel_instance_id="wx-test",
         rate_guard=FakeGuard(),  # type: ignore[arg-type]
         voice_sender=voice,
+        voice_pilot_sender=pilot,
     )
     return consumer, redis_client
 
@@ -323,6 +326,39 @@ def test_voice_skipped_defers_without_text() -> None:
     assert sender.calls == []
     assert stats.deferred == 1
     assert redis_client.acked == []
+
+
+@pytest.mark.parametrize("declined", [False, True])
+def test_explicit_group_voice_keeps_quote_as_text_fallback(
+    declined: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group = "test@chatroom"
+    voice_calls: list[str] = []
+    quotes: list[tuple[str, str, str]] = []
+
+    def pilot(chat: str, text: str, payload: dict[str, Any]) -> SendResult:
+        assert chat == group
+        voice_calls.append(text)
+        return SendResult(ok=not declined, declined=declined)
+
+    def quote(chat: str, text: str, source: str) -> SendResult:
+        quotes.append((chat, text, source))
+        return SendResult(ok=True)
+
+    sender = TextOnlySender()
+    monkeypatch.setattr(sender, "send_quote", quote)
+    consumer, _ = _consumer(sender, pilot=pilot)
+    body = _payload("我今天准备吃火锅")
+    body["conversation_id"] = group
+    body["reply_to"]["quote"] = True
+    body["ext"]["quote_target_text"] = "晚上吃什么"
+    body["ext"]["voice"].update(conversation_kind="group", requested="true")
+    event = {"type": "response.ready", "payload": json.dumps(body)}
+    assert consumer._process("5-0", event).sent == 1
+    consumer._process("6-0", event)
+    assert voice_calls == ["我今天准备吃火锅"]
+    assert quotes == ([(group, "我今天准备吃火锅", "晚上吃什么")] if declined else [])
+    assert sender.calls == []
 
 
 # ------------------------------------------------------------------ 发送器闸门
@@ -486,6 +522,21 @@ def test_sender_confirms_by_new_voice_row() -> None:
     assert result.ok and result.confirmed
     assert fake.uia().actions == ["open", "send"]
     assert fake.restored == 1
+
+
+def test_sender_confirms_group_voice_without_counting_member_voice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeSender()
+    group = "test@chatroom"
+    title = "群聊测试"
+    monkeypatch.setattr(fake, "resolve_display_name", lambda chat: title if chat == group else "")
+    monkeypatch.setattr(fake.db, "chat_ids_for_display_name", lambda name: [group])
+    monkeypatch.setattr(fake.uia(), "current_chat", lambda: title)
+    fake.db.new_rows = [_voice_row(sender_username="member"), _voice_row(sort_seq=102)]
+    sender = VoiceSender(_config(), fake, tts=FakeTts())
+    assert sender.send(group, "你好").confirmed
+    assert fake.uia().actions == ["open", "send"]
 
 
 def test_sender_without_confirmation_is_not_retryable() -> None:

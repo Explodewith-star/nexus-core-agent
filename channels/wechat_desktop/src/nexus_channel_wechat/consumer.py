@@ -330,14 +330,21 @@ class ResponseConsumer:
         source_fence_required = (
             isinstance(ext, dict) and ext.get("memory_source_fence_required") is True
         )
-        voice_requested = _voice_requested(payload) and (
+        voice_hint = _voice_hint(payload)
+        voice_requested = voice_hint is not None and (
             self._voice is not None or self._voice_pilot is not None
         )
-        if _voice_requested(payload) and not voice_requested:
+        if voice_hint is not None and not voice_requested:
             LOGGER.warning(
                 "平台要求这段用语音回，但通道未启用语音发送，按文字发送：%s",
                 conversation_id,
             )
+        explicit_group_voice = (
+            voice_hint is not None
+            and voice_hint.get("conversation_kind") == "group"
+            and voice_hint.get("requested") == "true"
+            and str(conversation_id).endswith("@chatroom")
+        )
         # 文字在前、表情在后：一条"文字 + 表情"的回复里，表情是收尾的那个动作。
         jobs: list[tuple[str, str]] = [("text", text) for text in texts]
         jobs += [("sticker", md5) for md5 in stickers]
@@ -431,7 +438,15 @@ class ResponseConsumer:
                     quote_text=quote_text if index == 0 else "",
                     voice_requested=voice_requested
                     and index == 0
-                    and (self._voice_pilot is None or (len(texts) == 1 and not quote_target_id)),
+                    and (
+                        (self._voice_pilot is None and not quote_text)
+                        or (
+                            self._voice_pilot is not None
+                            and len(texts) == 1
+                            and not at_ids
+                            and (not quote_target_id or explicit_group_voice)
+                        )
+                    ),
                     at_ids=at_ids,
                     payload=payload,
                 )
@@ -542,12 +557,7 @@ class ResponseConsumer:
         payload: dict[str, Any] | None = None,
     ) -> SendResult:
         try:
-            if quote_text:
-                result = self._sender.send_quote(conversation_id, text, quote_text)
-                if result.ok or result.skipped or not result.retryable:
-                    return result
-                LOGGER.warning("引用发送失败，退回普通发送：%s", result.detail)
-            elif voice_requested:
+            if voice_requested:
                 if self._voice_pilot is not None and payload is not None:
                     result = self._voice_pilot(conversation_id, text, payload)
                 elif self._voice is not None:
@@ -559,6 +569,11 @@ class ResponseConsumer:
                 if result.ok or result.skipped or not result.retryable:
                     return result
                 LOGGER.info("本段改发文字（语音未发出）：%s", result.detail)
+            if quote_text:
+                result = self._sender.send_quote(conversation_id, text, quote_text)
+                if result.ok or result.skipped or not result.retryable:
+                    return result
+                LOGGER.warning("引用发送失败，退回普通发送：%s", result.detail)
             return self._sender.send_text(conversation_id, text, mention_channel_user_ids=at_ids)
         except Exception as exc:
             LOGGER.error("发送后端报错：error_type=%s", type(exc).__name__)
@@ -772,12 +787,12 @@ def _quote_target(payload: dict[str, Any]) -> tuple[str, str]:
 VOICE_EXT_KEY = "voice"
 
 
-def _voice_requested(payload: dict[str, Any]) -> bool:
+def _voice_hint(payload: dict[str, Any]) -> dict[str, Any] | None:
     ext = payload.get("ext")
     if not isinstance(ext, dict):
-        return False
+        return None
     voice = ext.get(VOICE_EXT_KEY)
-    return isinstance(voice, dict) and voice.get("mode") == "voice"
+    return voice if isinstance(voice, dict) and voice.get("mode") == "voice" else None
 
 
 def _extract_stickers(payload: dict[str, Any]) -> list[str]:

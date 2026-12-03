@@ -2445,25 +2445,34 @@ async def test_voice_hint_reaches_the_outbox_payload_for_a_direct_chat() -> None
     assert uow.outbox.rows[0].payload["content_parts"][0]["type"] == "text"
 
 
-async def test_voice_hint_is_absent_in_a_group_chat() -> None:
+@pytest.mark.parametrize("channel_type", ["wechat_desktop", "slack"])
+async def test_explicit_voice_hint_in_groups_is_only_sent_to_wechat(channel_type: str) -> None:
     uow = FakeUnitOfWork()
     result = value_of(
         await handler(
             uow,
             FakeLlm(ok_reply()),
-            voice=VoiceConfig(enabled=True, min_chars=1, max_chars=100, probability_percent=100),
+            voice=VoiceConfig(enabled=True, min_chars=1, max_chars=100, probability_percent=0),
         ).handle(
             command(
+                channel_type=channel_type,
                 signal=ParticipationSignal(
                     message_id="m1",
                     occurred_at=NOW,
-                    text="????????",
+                    text="@大肥鱼\u2005用语音回我：吃了吗",
                     mentioned=True,
-                )
+                ),
             )
         )
     )
 
     assert result.sendable
     payload = uow.outbox.rows[0].payload
-    assert (payload.get("ext") or {}).get("voice") is None
+    voice = (payload.get("ext") or {}).get("voice")
+    if channel_type == "wechat_desktop":
+        assert isinstance(voice, dict)
+        assert voice["conversation_kind"] == "group"
+        assert voice["requested"] == "true"
+        assert voice["owner_request"] == "false"
+    else:
+        assert voice is None

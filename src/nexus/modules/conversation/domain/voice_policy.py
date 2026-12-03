@@ -6,7 +6,7 @@
 
 五条判据，每条都对应一次真机上会尴尬的情形：
 
-* **只在私聊**：群里一条语音是广播——念错一次全群听见，而且没有"稍后重听"的余地。
+* **会话类型**：普通私聊和群聊可参与，微信通道按实时白名单核验目标。
 * **字数窗口**：太短（"嗯"）没必要；太长（>60 字）像在念稿，TTS 还按字计费。
 * **静默时段**：凌晨发语音会把对方吵醒，文字不会。
 * **说得出来**：代码、命令行、网址、大段英文读出来对方听不懂，还会被念错。
@@ -52,11 +52,14 @@ _MODALITY = {
     "不要用语音回我": "text",
 }
 _EDGE_PUNCTUATION = " ，,。.!！?？"
+_LEADING_WECHAT_MENTION = re.compile(r"^@[^@\r\n]+?\u2005|^@[^@\s]+[ \t]+")
 
 
-def requested_modality(text: str | None) -> str:
+def requested_modality(text: str | None, *, wechat_mention: bool = False) -> str:
     """Recognize a standalone request or a request followed by the user's message."""
     body = (text or "").strip()
+    if wechat_mention:
+        body = _LEADING_WECHAT_MENTION.sub("", body, count=1).lstrip()
     clause = re.split(r"[，,。！!？?：:\n]", body, maxsplit=1)[0].strip()
     if clause.startswith("请"):
         clause = clause[1:].lstrip()
@@ -144,7 +147,7 @@ def decide_voice(
 ) -> VoiceReason:
     if not config.enabled:
         return VoiceReason.DISABLED
-    if conversation_kind != "direct":
+    if conversation_kind not in {"direct", "group"}:
         return VoiceReason.NOT_DIRECT
     if modality == "text":
         return VoiceReason.TEXT_REQUESTED
