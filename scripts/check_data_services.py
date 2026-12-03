@@ -10,14 +10,20 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+from dotenv import load_dotenv
 from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 HOST = "127.0.0.1"
-FORWARDS = {15433: "172.30.77.2:5432", 16380: "172.30.77.3:6379"}
+POSTGRES_PORT = 15433
+REDIS_PORT = 16380
+FORWARDS = {POSTGRES_PORT: "172.30.77.2:5432", REDIS_PORT: "172.30.77.3:6379"}
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def listens(port: int) -> bool:
@@ -28,13 +34,10 @@ def listens(port: int) -> bool:
         return False
 
 
-def ensure_tunnel(*, check_only: bool) -> bool:
-    open_ports = [port for port in FORWARDS if listens(port)]
-    if len(open_ports) == len(FORWARDS):
+def ensure_tunnel(ports: tuple[int, ...], *, check_only: bool) -> bool:
+    missing = tuple(port for port in ports if not listens(port))
+    if not missing:
         return True
-    if open_ports:
-        print("[X] Only one tunnel port is open. Check ports 15433 and 16380, then reconnect.")
-        return False
 
     target = os.environ.get("NEXUS_CLOUD_SSH_TARGET", "").strip()
     if check_only or not target or sys.platform != "win32":
@@ -56,8 +59,8 @@ def ensure_tunnel(*, check_only: bool) -> bool:
         "-o",
         "ServerAliveCountMax=3",
     ]
-    for port, destination in FORWARDS.items():
-        command.extend(("-L", f"{HOST}:{port}:{destination}"))
+    for port in missing:
+        command.extend(("-L", f"{HOST}:{port}:{FORWARDS[port]}"))
     command.append(target)
     ssh_env = {
         key: value for key, value in os.environ.items() if not key.upper().startswith("NEXUS_")
@@ -73,7 +76,7 @@ def ensure_tunnel(*, check_only: bool) -> bool:
     print("[i] Sign in in the SSH window and leave it open.", flush=True)
     deadline = time.monotonic() + 60
     while process.poll() is None and time.monotonic() < deadline:
-        if all(listens(port) for port in FORWARDS):
+        if all(listens(port) for port in ports):
             return True
         time.sleep(0.5)
     print("[X] SSH tunnel did not become ready. Check the SSH window and retry.")
@@ -110,25 +113,81 @@ async def check_services(database_url: str, redis_url: str) -> bool:
     return all(await asyncio.gather(check_postgres(database_url), check_redis(redis_url)))
 
 
+def uses_tunnel(url: str, port: int) -> bool:
+    endpoint = urlsplit(url)
+    return endpoint.hostname in (HOST, "localhost") and endpoint.port == port
+
+
+def load_channel_env() -> None:
+    explicit = os.environ.get("NEXUS_CHANNEL_ENV_FILE")
+    channel_root = ROOT / "channels" / "wechat_desktop"
+    candidates = [channel_root / explicit] if explicit else []
+    candidates.extend((channel_root / ".env", ROOT / ".env"))
+    for path in candidates:
+        if path.is_file():
+            load_dotenv(path, override=False)
+            break
+
+
+async def check_platform(url: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get(f"{url.rstrip('/')}/health")
+            response.raise_for_status()
+            ready = response.json().get("status") == "ok"
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError):
+        ready = False
+    if not ready:
+        print("[X] Nexus platform is unavailable. Check NEXUS_CHANNEL_PLATFORM_URL and its tunnel.")
+        return False
+    print("[OK] Nexus platform health check passed.")
+    return True
+
+
+def check_channel(*, check_only: bool) -> int:
+    load_channel_env()
+    redis_url = (
+        os.environ.get("NEXUS_CHANNEL_REDIS_URL")
+        or os.environ.get("NEXUS_REDIS_URL")
+        or "redis://127.0.0.1:6380/0"
+    )
+    try:
+        tunneled = uses_tunnel(redis_url, REDIS_PORT)
+    except ValueError:
+        print("[X] Invalid WeChat channel Redis URL.")
+        return 1
+    if tunneled and not ensure_tunnel((REDIS_PORT,), check_only=check_only):
+        return 1
+    if not asyncio.run(check_redis(redis_url)):
+        return 1
+    if os.environ.get("NEXUS_CHANNEL_SINK") == "stdout":
+        return 0
+    platform_url = os.environ.get("NEXUS_CHANNEL_PLATFORM_URL") or "http://127.0.0.1:8000"
+    return 0 if asyncio.run(check_platform(platform_url)) else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--channel-only", action="store_true")
     args = parser.parse_args()
+    if args.channel_only:
+        return check_channel(check_only=args.check_only)
     database_url = os.environ.get("NEXUS_DATABASE_URL")
     redis_url = os.environ.get("NEXUS_REDIS_URL")
     if not database_url or not redis_url:
         print("[X] Both NEXUS_DATABASE_URL and NEXUS_REDIS_URL are required.")
         return 1
     try:
-        endpoints = [urlsplit(url) for url in (database_url, redis_url)]
-        uses_tunnel = all(
-            endpoint.hostname in (HOST, "localhost") and endpoint.port == port
-            for endpoint, port in zip(endpoints, FORWARDS, strict=True)
+        ports = tuple(
+            port
+            for url, port in ((database_url, POSTGRES_PORT), (redis_url, REDIS_PORT))
+            if uses_tunnel(url, port)
         )
     except ValueError:
         print("[X] Invalid PostgreSQL or Redis URL.")
         return 1
-    if uses_tunnel and not ensure_tunnel(check_only=args.check_only):
+    if ports and not ensure_tunnel(ports, check_only=args.check_only):
         return 1
     return 0 if asyncio.run(check_services(database_url, redis_url)) else 1
 

@@ -36,7 +36,9 @@ docker compose ps --all
 
 ## 2. 启动 Nexus
 
-双击仓库里的 `start-nexus.bat` 即可。脚本会读取 `.env.cloud`。需要连接时，脚本会另开 SSH 窗口，完成登录后保持该窗口打开。平台和通道会在 PostgreSQL 与 Redis 均通过认证后启动。
+双击仓库里的 `start-nexus.bat` 即可。脚本会读取 `.env.cloud`。需要连接时，脚本会另开 SSH 窗口，完成登录后保持该窗口打开。一起启动平台及通道时，PostgreSQL 与 Redis 均需通过认证。
+
+云端平台已运行时，双击 `start-nexus-channel.bat` 单独启动微信通道。通道检查自己的 Redis 和平台健康接口，PostgreSQL 由平台访问。可在仓库目录运行 `.\start-nexus-channel.bat check` 只验证这两个依赖。
 
 也可从 PowerShell 启动单个进程：
 

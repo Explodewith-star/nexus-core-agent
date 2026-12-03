@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 
-rem Usage: start-nexus.bat [local] [both^|platform^|channel^|channel-dry^|check]
+rem Usage: start-nexus.bat [local] [both^|platform^|channel^|channel-dry^|check^|channel-check]
 rem Keep this file ASCII so cmd.exe can parse it in any console code page.
 
 set "ROOT=%~dp0"
@@ -14,11 +14,16 @@ if /I "%MODE%"=="local" (
 )
 if not defined MODE set "MODE=both"
 set "VALID_MODE="
-for %%i in (both platform channel channel-dry check) do if /I "%MODE%"=="%%i" set "VALID_MODE=1"
+for %%i in (both platform channel channel-dry check channel-check) do if /I "%MODE%"=="%%i" set "VALID_MODE=1"
 if not defined VALID_MODE (
-    echo [X] Usage: start-nexus.bat [local] [both^|platform^|channel^|channel-dry^|check]
+    echo [X] Usage: start-nexus.bat [local] [both^|platform^|channel^|channel-dry^|check^|channel-check]
     exit /b 2
 )
+set "CHANNEL_ONLY="
+set "CHECK_ONLY="
+set "CHANNEL_PROBED="
+for %%i in (channel channel-dry channel-check) do if /I "%MODE%"=="%%i" set "CHANNEL_ONLY=1"
+for %%i in (check channel-check) do if /I "%MODE%"=="%%i" set "CHECK_ONLY=--check-only"
 
 if not exist "%ROOT%\.env" (
     echo [X] Missing .env. Copy .env.example to .env and fill in your local settings.
@@ -37,6 +42,8 @@ if defined LOCAL_ONLY (
     goto local_data
 )
 if defined NEXUS_LAUNCH_CLOUD goto external_data
+if defined CHANNEL_ONLY if defined NEXUS_CHANNEL_REDIS_URL goto external_data
+if defined CHANNEL_ONLY if defined NEXUS_REDIS_URL goto external_data
 if defined NEXUS_DATABASE_URL if defined NEXUS_REDIS_URL goto external_data
 if not exist "%ROOT%\.env.cloud" goto local_data
 
@@ -52,10 +59,9 @@ popd
 exit /b %RESULT%
 
 :external_data
+if defined CHANNEL_ONLY goto external_channel
 if not defined NEXUS_DATABASE_URL goto invalid_cloud_profile
 if not defined NEXUS_REDIS_URL goto invalid_cloud_profile
-set "CHECK_ONLY="
-if /I "%MODE%"=="check" set "CHECK_ONLY=--check-only"
 pushd "%ROOT%" || goto failed
 uv run -- python scripts/check_data_services.py %CHECK_ONLY%
 set "RESULT=%ERRORLEVEL%"
@@ -64,11 +70,29 @@ if not "%RESULT%"=="0" goto failed
 echo [OK] Using external PostgreSQL and Redis.
 goto check_processes
 
+:external_channel
+if not defined NEXUS_CHANNEL_REDIS_URL if not defined NEXUS_REDIS_URL (
+    echo [X] Set NEXUS_CHANNEL_REDIS_URL or NEXUS_REDIS_URL in the external profile.
+    goto failed
+)
+goto channel_probe
+
+:channel_probe
+pushd "%ROOT%" || goto failed
+uv run -- python scripts/check_data_services.py --channel-only %CHECK_ONLY%
+set "RESULT=%ERRORLEVEL%"
+popd
+if not "%RESULT%"=="0" goto failed
+if defined CHECK_ONLY exit /b 0
+set "CHANNEL_PROBED=1"
+goto check_processes
+
 :invalid_cloud_profile
 echo [X] .env.cloud must contain both NEXUS_DATABASE_URL and NEXUS_REDIS_URL.
 goto failed
 
 :local_data
+if /I "%MODE%"=="channel-check" goto channel_probe
 docker info >nul 2>&1
 if errorlevel 1 (
     echo [X] Local Docker is unavailable. Start Docker Desktop for local mode.
@@ -79,7 +103,11 @@ pushd "%ROOT%" || goto failed
 if /I "%MODE%"=="check" (
     docker compose ps postgres redis
 ) else (
-    docker compose up -d --no-recreate postgres redis
+    if defined CHANNEL_ONLY (
+        docker compose up -d --no-recreate redis
+    ) else (
+        docker compose up -d --no-recreate postgres redis
+    )
 )
 set "RESULT=%ERRORLEVEL%"
 popd
@@ -124,8 +152,7 @@ if /I not "%MODE%"=="platform" (
     if defined CHANNEL_BUSY (
         echo [i] WeChat channel is already running. Stop it before changing modes.
     ) else (
-        if /I "%MODE%"=="channel" if not defined PORT_BUSY echo [!] The platform is not listening on port 8000.
-        if /I "%MODE%"=="channel-dry" if not defined PORT_BUSY echo [!] The platform is not listening on port 8000.
+        if defined CHANNEL_ONLY if not defined CHANNEL_PROBED if not defined PORT_BUSY echo [!] The platform is not listening on port 8000.
         echo [i] Starting the WeChat channel.
         start "Nexus-WeChat" /D "%ROOT%\channels\wechat_desktop" cmd /d /k "uv run python -m nexus_channel_wechat"
     )
@@ -146,5 +173,5 @@ pause
 exit /b 0
 
 :failed
-if /I not "%MODE%"=="check" pause
+if not defined CHECK_ONLY pause
 exit /b 1
