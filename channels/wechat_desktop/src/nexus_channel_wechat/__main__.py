@@ -20,6 +20,7 @@ import logging
 import os
 import sys
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -49,7 +50,8 @@ from nexus_channel_wechat.source import FixtureSource, WechatDbSource, load_wech
 from nexus_channel_wechat.sticker_labeling import needs_label
 from nexus_channel_wechat.sticker_refresh import StickerCatalogRefresher, label_missing
 from nexus_channel_wechat.stickers import build_catalog, favorite_md5s, load_labels
-from nexus_channel_wechat.tts import SiliconFlowTts, VivianTts
+from nexus_channel_wechat.tts import TtsError
+from nexus_channel_wechat.tts_provider import build_tts, voice_description
 from nexus_channel_wechat.voice_pilot import PilotWindow, VoicePilot
 
 if TYPE_CHECKING:
@@ -354,7 +356,9 @@ def _build_consumer(
     )
 
 
-def _build_voice_sender(config: ChannelConfig, sender: OutboundSender) -> VoiceSender | None:
+def _build_voice_sender(
+    config: ChannelConfig, sender: OutboundSender, resources: ExitStack
+) -> VoiceSender | None:
     """装配语音发送器。任何一步不满足都**只关闭语音**，不影响文字链路。"""
     if not config.voice_send_enabled:
         return None
@@ -366,20 +370,20 @@ def _build_voice_sender(config: ChannelConfig, sender: OutboundSender) -> VoiceS
     from nexus_channel_wechat.voice_out import VoiceSender
 
     try:
-        tts = (
-            VivianTts(config.voice_vivian_port, timeout_seconds=config.voice_tts_timeout_seconds)
-            if config.voice_vivian_port
-            else SiliconFlowTts.from_config(config)
-        )
+        with ExitStack() as setup:
+            tts = build_tts(config)
+            setup.callback(tts.close)
+            voice = VoiceSender(config, sender, tts=tts)
+            status = voice.status()
+            resources.enter_context(setup.pop_all())
     except Exception as exc:
-        LOGGER.warning("语音合成初始化失败，语音发送关闭：%s", type(exc).__name__)
+        code = exc.code if isinstance(exc, TtsError) else type(exc).__name__
+        LOGGER.warning("语音合成初始化失败：%s %s", voice_description(config), code)
         return None
-    voice = VoiceSender(config, sender, tts=tts)
-    status = voice.status()
     LOGGER.info(
-        "语音发送：enabled=true dry_run=%s tts=%s outputs=%s inputs=%s",
+        "语音发送：enabled=true dry_run=%s %s outputs=%s inputs=%s",
         status.dry_run,
-        status.tts,
+        voice_description(config),
         " | ".join(status.output_devices) or "（无）",
         " | ".join(status.input_devices) or "（无）",
     )
@@ -387,6 +391,11 @@ def _build_voice_sender(config: ChannelConfig, sender: OutboundSender) -> VoiceS
 
 
 def main() -> int:
+    with ExitStack() as resources:
+        return _run(resources)
+
+
+def _run(resources: ExitStack) -> int:
     env_path = _load_env_file()
     logging.basicConfig(
         level=os.environ.get("NEXUS_CHANNEL_LOG_LEVEL", "INFO").upper(),
@@ -434,7 +443,7 @@ def main() -> int:
     source = _build_source(config)
     sink = _build_sink(config)
     sticker_refresher = _load_sticker_catalog(config, sender, source)
-    voice_sender = _build_voice_sender(config, sender)
+    voice_sender = _build_voice_sender(config, sender, resources)
     voice_pilot = None
     if voice_sender is not None:
         try:

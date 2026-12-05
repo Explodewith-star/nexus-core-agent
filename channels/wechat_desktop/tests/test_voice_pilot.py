@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -169,3 +171,23 @@ def test_canary_limit_stays_one_even_for_owner(
     assert send.send_response("owner", TEXT, explicit).ok
     assert send.send_response("owner", TEXT, explicit).detail == "voice_daily_limit"
     assert send.send_response("alice", TEXT, explicit).detail == "voice_chat_outside_pilot"
+
+
+def test_two_group_replies_compete_for_the_last_daily_submission(
+    pilot: tuple[VoicePilot, Mock, Mock, ChannelConfig, PilotWindow, datetime],
+) -> None:
+    pilot_sender, voice, _, _, _, now = pilot
+    group = "group@chatroom"
+    hint = payload(now, requested=True, owner_request=True, kind="group")
+    for _ in range(9):
+        assert pilot_sender.send_response(group, TEXT, hint).confirmed
+    both_synthesized = Barrier(2)
+
+    def submit(chat_id: str, text: str, *, before_submit: Mock) -> SendResult:
+        both_synthesized.wait(timeout=5)
+        return before_submit() or SendResult(ok=True, confirmed=True, detail="voice")
+
+    voice.send.side_effect = submit
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(pilot_sender.send_response, group, TEXT, hint) for _ in range(2)]
+        assert sorted(call.result().detail for call in attempts) == ["voice", "voice_daily_limit"]

@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DOUBAO_DEFAULT_SPEAKER = "zh_female_mengyatou_uranus_bigtts"
+
 
 @dataclass(frozen=True, kw_only=True)
 class ChannelConfig:
@@ -99,7 +101,10 @@ class ChannelConfig:
     #: 点击发送后等本地库出现匹配本人语音的时限（秒）。
     voice_verify_timeout: float = 12.0
     #: 语音合成（硅基流动 CosyVoice2）。没 Key 时整块降级：语音发送自动关闭。
-    voice_tts_api_key: str = ""
+    voice_tts_provider: str = ""
+    voice_doubao_api_key: str = field(default="", repr=False)
+    voice_doubao_speaker: str = DOUBAO_DEFAULT_SPEAKER
+    voice_tts_api_key: str = field(default="", repr=False)
     voice_tts_base_url: str = "https://api.siliconflow.cn/v1"
     voice_tts_model: str = "FunAudioLLM/CosyVoice2-0.5B"
     voice_tts_voice: str = "FunAudioLLM/CosyVoice2-0.5B:anna"
@@ -155,7 +160,9 @@ class ChannelConfig:
             raise ValueError("语音转写需要 NEXUS_VOICE_ASR_API_KEY（或 NEXUS_SILICONFLOW_API_KEY）")
         if not 0 <= self.voice_vivian_port <= 65535:
             raise ValueError("语音服务端口无效")
-        if self.voice_send_enabled and not (self.voice_tts_api_key or self.voice_vivian_port):
+        if self.voice_send_enabled and not (
+            self.voice_tts_provider or self.voice_tts_api_key or self.voice_vivian_port
+        ):
             raise ValueError("语音发送需要 NEXUS_VOICE_TTS_API_KEY（或 NEXUS_SILICONFLOW_API_KEY）")
         if self.voice_min_seconds < 0 or self.voice_max_seconds <= self.voice_min_seconds:
             raise ValueError("语音时长闸门非法：必须 0 <= min < max")
@@ -246,6 +253,9 @@ class ChannelConfig:
             voice_tail_seconds=float(get_or("VOICE_TAIL_SECONDS", "0.35")),
             voice_loopback_threshold=float(get_or("VOICE_LOOPBACK_THRESHOLD", "0.01")),
             voice_verify_timeout=float(get_or("VOICE_VERIFY_TIMEOUT", "12")),
+            voice_tts_provider=get("VOICE_TTS_PROVIDER").strip().lower(),
+            voice_doubao_api_key=get("VOICE_DOUBAO_API_KEY").strip(),
+            voice_doubao_speaker=get("VOICE_DOUBAO_SPEAKER").strip() or DOUBAO_DEFAULT_SPEAKER,
             voice_tts_api_key=(
                 source.get("NEXUS_VOICE_TTS_API_KEY", "").strip()
                 or source.get("NEXUS_SILICONFLOW_API_KEY", "").strip()

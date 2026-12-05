@@ -1,10 +1,11 @@
 """语音出站探针：**由人盯着跑**，不接生产链路。
 
-五个子命令，按风险从低到高：
+可先生成固定试听件，再按需要检查设备：
 
 ```powershell
 uv run python scripts/probe_voice_out.py status
 uv run python scripts/probe_voice_out.py say --text "今天想吃火锅" --out .state/say.wav
+uv run python scripts/probe_voice_out.py audition
 uv run python scripts/probe_voice_out.py loopback --wav .state/say.wav
 uv run python scripts/probe_voice_out.py dry --chat "测试联系人的微信号" --text "在吗"
 uv run python scripts/probe_voice_out.py send --chat "测试联系人的微信号" --text "在吗" --yes
@@ -25,9 +26,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
+import shutil
+import subprocess
 import sys
+import time
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from nexus_channel_wechat.audio_win import (
@@ -37,11 +43,12 @@ from nexus_channel_wechat.audio_win import (
     list_output_devices,
     loopback_check,
 )
-from nexus_channel_wechat.config import ChannelConfig
+from nexus_channel_wechat.config import DOUBAO_DEFAULT_SPEAKER, ChannelConfig
 from nexus_channel_wechat.contact_lookup import exact_contact_matches
 from nexus_channel_wechat.foreground import foreground_window
 from nexus_channel_wechat.sender import UiaSender, build_sender
-from nexus_channel_wechat.tts import SiliconFlowTts, TtsError
+from nexus_channel_wechat.tts import TtsError
+from nexus_channel_wechat.tts_provider import build_tts, voice_description
 from nexus_channel_wechat.voice_out import VoiceSender
 from nexus_channel_wechat.wav import WavError, check_speakable, parse_wav
 
@@ -62,12 +69,6 @@ def _load_env() -> None:
 
 def _config() -> ChannelConfig:
     return ChannelConfig.from_env()
-
-
-def _tts(config: ChannelConfig) -> SiliconFlowTts:
-    if not config.voice_tts_api_key:
-        raise SystemExit("缺少 NEXUS_VOICE_TTS_API_KEY / NEXUS_SILICONFLOW_API_KEY")
-    return SiliconFlowTts.from_config(config)
 
 
 def _pair(config: ChannelConfig):
@@ -104,8 +105,12 @@ def cmd_status(config: ChannelConfig, *, probe_ui: bool = False) -> int:
     hwnd, exe, title = foreground_window()
     print(f"前台窗口: hwnd={hwnd} exe={exe or '-'} title={title or '-'}")
     print(f"语音发送开关: enabled={config.voice_send_enabled} dry_run={config.voice_send_dry_run}")
-    voice = config.voice_tts_reference_wav or config.voice_tts_voice
-    print(f"TTS: key={'有' if config.voice_tts_api_key else '无'} voice={voice}")
+    try:
+        build_tts(config).close()
+        readiness = "已配置"
+    except TtsError as exc:
+        readiness = exc.code
+    print(f"TTS 配置: {voice_description(config)} status={readiness}（云合成由 say 验证）")
     if probe_ui:
         # **会动窗口**：ensure_window(wake=True) 会把微信带到前台。
         # 所以默认不跑，只有人明确加 --probe-ui 才做。
@@ -126,22 +131,81 @@ def cmd_status(config: ChannelConfig, *, probe_ui: bool = False) -> int:
         except Exception as exc:
             print(f"UIA 自检失败: {type(exc).__name__}: {exc}")
             return 1
-    return 0 if (out_device and in_device) else 3
+    return 0 if (out_device and in_device and readiness == "已配置") else 3
 
 
 def cmd_say(config: ChannelConfig, text: str, out: Path) -> int:
-    tts = _tts(config)
     try:
-        result = tts.synthesize(text)
+        with contextlib.closing(build_tts(config)) as tts:
+            result = tts.synthesize(text)
     except TtsError as exc:
         print(f"合成失败: {exc.code} retryable={exc.retryable}")
         return 1
-    finally:
-        tts.close()
     info = parse_wav(result.wav)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(info.to_wav())
-    print(f"已写入 {out}（{info.seconds:.2f}s，{info.sample_rate}Hz x{info.channels}）")
+    print(f"已写入 {out}（{result.voice}，{info.seconds:.2f}s，{info.sample_rate}Hz）")
+    return 0
+
+
+def cmd_audition(config: ChannelConfig, out: Path) -> int:
+    phrases = ("哪家的？我记一下。", "我哪儿圆了？你再看看。", "那我陪你待会儿。")
+    config = replace(
+        config, voice_tts_provider="doubao", voice_doubao_speaker=DOUBAO_DEFAULT_SPEAKER
+    )
+    with contextlib.closing(build_tts(config)) as tts:
+        if out.exists():
+            print(f"试听目录已存在，请选新目录以保留原样音：{out}")
+            return 2
+        revision = "unknown"
+        if git := shutil.which("git"):
+            revision = (
+                subprocess.run(  # noqa: S603 - resolved git executable and fixed arguments
+                    [git, "rev-parse", "HEAD"],
+                    cwd=CHANNEL_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout.strip()
+                or "unknown"
+            )
+        samples = []
+        out.mkdir(parents=True)
+        for index, phrase in enumerate(phrases, 1):
+            for take in (1, 2):
+                started = time.monotonic()
+                try:
+                    result = tts.synthesize(phrase)
+                except TtsError:
+                    if not samples:
+                        out.rmdir()
+                    raise
+                elapsed = time.monotonic() - started
+                info = parse_wav(result.wav)
+                filename = f"{index}-{take}.wav"
+                (out / filename).write_bytes(result.wav)
+                samples.append(
+                    {
+                        "file": filename,
+                        "text": phrase,
+                        "speaker": result.voice,
+                        "model": result.model,
+                        "sample_rate": info.sample_rate,
+                        "channels": info.channels,
+                        "bits": info.bits,
+                        "duration_s": info.seconds,
+                        "elapsed_s": round(elapsed, 3),
+                    }
+                )
+                (out / "manifest.json").write_text(
+                    json.dumps(
+                        {"revision": revision, "provider": "doubao", "samples": samples},
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                print(f"{out / filename}（{info.seconds:.2f}s）")
     return 0
 
 
@@ -192,24 +256,26 @@ def cmd_loopback(config: ChannelConfig, path: Path) -> int:
     return 0 if result.ok else 1
 
 
-def _voice_sender(config: ChannelConfig, *, force_dry_run: bool) -> tuple[VoiceSender, UiaSender]:
+def _voice_sender(
+    config: ChannelConfig, resources: contextlib.ExitStack, *, force_dry_run: bool
+) -> tuple[VoiceSender, UiaSender]:
+    tts = resources.enter_context(contextlib.closing(build_tts(config)))
     uia_config = replace(config, send_backend="uia")
     sender = build_sender(uia_config)
     if not isinstance(sender, UiaSender):
         raise SystemExit("uia 发送后端未就绪")
     sender.start()
     effective = replace(uia_config, voice_send_enabled=True, voice_send_dry_run=force_dry_run)
-    voice = VoiceSender(effective, sender, tts=_tts(config))
+    voice = VoiceSender(effective, sender, tts=tts)
     return voice, sender
 
 
 def cmd_dry(config: ChannelConfig, chat: str, text: str) -> int:
-    voice, sender = _voice_sender(config, force_dry_run=True)
-    try:
+    with contextlib.ExitStack() as resources:
+        voice, sender = _voice_sender(config, resources, force_dry_run=True)
+        resources.callback(sender.close)
         chat_id = _direct_chat_id(sender, chat)
         result = voice.send(chat_id, text)
-    finally:
-        sender.close()
     print(f"结果: ok={result.ok} detail={result.detail} declined={result.declined}")
     return 0 if result.detail == "voice_dry_run" else 1
 
@@ -235,12 +301,10 @@ def cmd_send(config: ChannelConfig, chat: str, text: str, *, yes: bool) -> int:
     print("  2. 默认录音和默认通信录音设备均为 CABLE Output；")
     print("  3. 目标会话就是 --chat 指定的那个；")
     print("  4. 人就在旁边，能看到窗口发生什么。")
-    voice, sender = _voice_sender(config, force_dry_run=False)
-    try:
+    with contextlib.ExitStack() as resources:
+        voice, sender = _voice_sender(config, resources, force_dry_run=False)
+        resources.callback(sender.close)
         result = voice.send(_direct_chat_id(sender, chat), text)
-    finally:
-        with contextlib.suppress(Exception):
-            sender.close()
     print(f"结果: ok={result.ok} detail={result.detail} retryable={result.retryable}")
     if not result.ok and result.retryable is False and result.detail == "voice_unconfirmed":
         print("已发出但本地库未确认：请人工看微信窗口，**不要重跑本命令**。")
@@ -265,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
     say.add_argument("--text", required=True)
     say.add_argument("--out", default=str(CHANNEL_ROOT / ".state" / "say.wav"))
 
+    audition = sub.add_parser("audition", help="用萌丫头 2.0 合成三句各两次，保存原始 WAV")
+    audition.add_argument("--out", type=Path, help="新的试听目录")
     loop = sub.add_parser("loopback", help="播放到 CABLE Input 并从默认麦克风录音")
     loop.add_argument("--wav", required=True)
 
@@ -278,6 +344,12 @@ def main(argv: list[str] | None = None) -> int:
     send.add_argument("--yes", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.command == "audition":
+        config = ChannelConfig.from_env(
+            {**os.environ, "NEXUS_CHANNEL_VOICE_TTS_PROVIDER": "doubao"}
+        )
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        return cmd_audition(config, args.out or CHANNEL_ROOT / ".state" / "auditions" / stamp)
     config = _config()
     if args.command == "status":
         return cmd_status(config, probe_ui=args.probe_ui)
@@ -295,6 +367,9 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except TtsError as exc:
+        print(f"语音合成失败：{exc.code}")
+        raise SystemExit(1) from exc
     except WavError as exc:
         print(f"WAV 不合格: {exc.code}")
         raise SystemExit(1) from exc
