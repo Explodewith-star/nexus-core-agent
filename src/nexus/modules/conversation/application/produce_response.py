@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -43,6 +44,7 @@ from nexus.modules.conversation.application.claim_extraction import (
 from nexus.modules.conversation.application.content import message_voice_modality
 from nexus.modules.conversation.application.empathy import EmpathyReader
 from nexus.modules.conversation.application.evidence import Downgrade, verify_claims
+from nexus.modules.conversation.application.knowledge import asks_to_recite
 from nexus.modules.conversation.application.memory_tools import ToolContext
 from nexus.modules.conversation.application.mind import MindService
 from nexus.modules.conversation.application.ports import (
@@ -97,6 +99,7 @@ from nexus.modules.conversation.domain.voice_policy import (
     VoiceConfig,
     VoiceReason,
     decide_voice,
+    is_speakable,
 )
 from nexus.modules.conversation.domain.world_state import (
     DIRECTED_FOLLOWUP_WINDOW,
@@ -144,9 +147,12 @@ _WECHAT_VOICE_CAPABILITY = (
     "说到语音功能时按这个事实回答，别沿用历史里说只能打字的说法，也别声称消息已经发出。"
 )
 _WECHAT_VOICE_REQUEST = (
-    "对方明确点播了语音。用 reply 给出一段自然、可直接朗读的话。简单问题尽量一句说完，"
-    "有指定台词就直接说台词。复杂问题仍要完整回答。尽量省掉引用与 @。"
+    "对方明确点播了语音。用 reply 给出一段自然、可直接朗读的话。"
+    "单条语音最多 {max_chars} 字（含标点）。"
+    "尽量一句话说清重点，有指定台词就直接说台词。复杂问题确实无法一句说清时，仍应保留必要信息。"
+    "尽量省掉引用与 @。"
 )
+_VOICE_REWRITE_TIMEOUT_SECONDS = 10.0
 _VOICE_DENIAL_CLAUSE = re.compile(
     r"(?:语音(?:我)?(?:发不出来|发不了|发不出)|"
     r"我(?:发不出来|发不了|发不出)(?:微信)?语音|"
@@ -710,6 +716,7 @@ class ProduceResponseHandler:
                     and not command.system_action_code
                     and not (command.signal.proactive or command.signal.nudged)
                 )
+                voice_request = self._voice if voice_configured and modality == "voice" else None
                 pipeline_command = ReplyPipelineCommand(
                     short_voice_reply=(
                         command.short_voice_reply
@@ -759,8 +766,8 @@ class ProduceResponseHandler:
                             command.follow_up,
                             command.media_note,
                             _WECHAT_VOICE_CAPABILITY if voice_configured else "",
-                            _WECHAT_VOICE_REQUEST
-                            if voice_configured and modality == "voice"
+                            _WECHAT_VOICE_REQUEST.format(max_chars=voice_request.max_chars)
+                            if voice_request is not None
                             else "",
                         )
                         if part
@@ -813,18 +820,25 @@ class ProduceResponseHandler:
                 )
                 if voice_configured and reply.sendable and (modality == "voice" or voice_question):
                     reply = _remove_voice_denial(reply, requested=modality == "voice")
-                draft = reply.draft
-                voice_body = draft.text if draft is not None else ""
-                if voice_configured and modality == "voice":
+                voice_body = reply.draft.text if reply.draft is not None else ""
+                if voice_request is not None:
                     voice_body = _spoken_reply(voice_body)
-                voice_hint = self._voice_hint(command, reply, now, voice_body, modality)
-                if (
-                    voice_hint is not None
-                    and draft is not None
-                    and voice_configured
-                    and modality == "voice"
-                ):
-                    reply = replace(reply, draft=replace(draft, text=voice_body, parts=()))
+                voice_hint = None
+                if voice_request is not None and len(voice_body) > voice_request.max_chars:
+                    reply, voice_hint, voice_downgrades = await self._fit_explicit_voice(
+                        command,
+                        pipeline_command,
+                        reply,
+                        voice_body,
+                        voice_request,
+                        repository=uow.evidence,
+                    )
+                    downgrades = (*downgrades, *voice_downgrades)
+                if voice_hint is None:
+                    voice_hint = self._voice_hint(command, reply, now, voice_body, modality)
+                if voice_hint is not None and reply.draft is not None and voice_request is not None:
+                    spoken = _spoken_reply(reply.draft.text)
+                    reply = replace(reply, draft=replace(reply.draft, text=spoken, parts=()))
                 response = _assemble(command, reply, now, voice=voice_hint)
                 # 影子模式只拦"本来会真的发出去"的那一档：被规则或门禁
                 # 拦下的回复本来就不发，加影子标记只会把审计搞乱。
@@ -1046,6 +1060,80 @@ class ProduceResponseHandler:
         except Exception as exc:  # pragma: no cover - 观察是增强项
             LOGGER.warning("media.observation_failed", error=str(exc))
 
+    async def _fit_explicit_voice(
+        self,
+        command: ProduceResponseCommand,
+        pipeline_command: ReplyPipelineCommand,
+        reply: ReplyOutcome,
+        text: str,
+        voice: VoiceConfig,
+        *,
+        repository: EvidenceRepository,
+    ) -> tuple[ReplyOutcome, dict[str, str] | None, tuple[Downgrade, ...]]:
+        """Try one shorter spoken version while retaining the approved original as fallback."""
+        draft = reply.draft
+        if (
+            draft is None
+            or not reply.sendable
+            or reply.system_action
+            or command.claims
+            or pipeline_command.images
+            or asks_to_recite(command.signal.text or "")
+            or not is_speakable(text)
+        ):
+            return reply, None, ()
+        try:
+            async with asyncio.timeout(_VOICE_REWRITE_TIMEOUT_SECONDS):
+                regenerated = await self._pipeline.generate(
+                    replace(
+                        pipeline_command,
+                        max_chars=min(voice.max_chars, command.max_chars),
+                        tool_context=None,
+                        collect_thought=False,
+                        extra_instruction=(
+                            f"将下方已写好的回复压成一句自然口语，含标点最多 {voice.max_chars} 字。"
+                            "保留回答和语气，禁止增加事实，省掉链接、引文与 @。"
+                            "直接回答对方，别谈能否发语音。只输出改写后的 reply。\n"
+                            f"<original_reply>{text}</original_reply>"
+                        ),
+                    ),
+                    decision=reply.decision,
+                )
+        except TimeoutError:
+            LOGGER.info("voice.rewrite_timeout", message_id=command.message.message_id)
+            return reply, None, ()
+        if isinstance(regenerated, Err) or regenerated.value.draft is None:
+            return reply, None, ()
+        shorter = regenerated.value.draft
+        spoken = _spoken_reply(shorter.text)
+        accounted = replace(
+            draft,
+            usage=_merge_usage(draft.usage, shorter.usage),
+            latency_ms=draft.latency_ms + shorter.latency_ms,
+        )
+        if (
+            not regenerated.value.sendable
+            or shorter.truncated
+            or not voice.min_chars <= len(spoken) <= voice.max_chars
+            or not is_speakable(spoken)
+        ):
+            return replace(reply, draft=accounted), None, ()
+        candidate = replace(reply, draft=replace(accounted, text=spoken, parts=(), truncated=False))
+        if _remove_voice_denial(candidate, requested=True) is not candidate:
+            return replace(reply, draft=accounted), None, ()
+        checked, downgrades = await self._verify_extracted_claims(
+            command, candidate, repository=repository, require_verification=True
+        )
+        if checked.draft is not None:
+            accounted = replace(accounted, usage=checked.draft.usage)
+            if checked.sendable:
+                hint = self._voice_hint(
+                    command, checked, pipeline_command.now, checked.draft.text, "voice"
+                )
+                if hint is not None:
+                    return checked, hint, downgrades
+        return replace(reply, draft=accounted), None, downgrades
+
     def _voice_hint(
         self,
         command: ProduceResponseCommand,
@@ -1100,9 +1188,12 @@ class ProduceResponseHandler:
         )
         if decision is not VoiceReason.OK:
             LOGGER.info(
-                "voice.skip reason=%s message_id=%s",
-                decision.value,
-                command.message.message_id,
+                "voice.skip",
+                reason=decision.value,
+                message_id=command.message.message_id,
+                requested=modality == "voice",
+                reply_chars=len(text.strip()),
+                max_chars=self._voice.max_chars,
             )
             return None
         hint = {

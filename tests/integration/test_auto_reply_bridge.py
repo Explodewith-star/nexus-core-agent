@@ -68,15 +68,17 @@ class FixedClock:
 
 
 class StubLlm:
-    def __init__(self, text: str | None = None) -> None:
+    def __init__(self, text: str | None = None, *, rewrite_text: str | None = None) -> None:
         self._text = text or json.dumps({"should_send": True, "reply": "先清日志再扩容。"})
+        self._rewrite_text = rewrite_text
         self.calls = 0
         self.requests: list[LlmRequest] = []
 
     async def complete(self, request: LlmRequest) -> LlmResponse:
         self.calls += 1
         self.requests.append(request)
-        return LlmResponse(text=self._text, model=request.model, usage=LlmUsage(), latency_ms=5)
+        body = (self._rewrite_text or self._text) if self.calls > 1 else self._text
+        return LlmResponse(text=body, model=request.model, usage=LlmUsage(), latency_ms=5)
 
 
 @pytest.fixture
@@ -386,6 +388,40 @@ async def test_addressed_voice_request_writes_one_voice_intent(
     )
     assert payload["ext"]["voice"]["requested"] == "true"
     assert [part["text"] for part in payload["content_parts"]] == ["这家羊杂真不错。"]
+
+
+async def test_direct_voice_rewrites_oversize_reply_before_outbox(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    original = "你遇到问题总能想出好几个办法，也肯花心思试清楚。对自己的要求挺高，对朋友也很热心。"
+    spoken = "你挺有办法，肯花心思，对朋友也上心。"
+    llm = StubLlm(
+        json.dumps({"should_send": True, "reply": original}),
+        rewrite_text=json.dumps({"should_send": True, "reply": spoken}),
+    )
+    await ingest(
+        factory,
+        event(
+            local_id=1,
+            text_body="用语音回我：说说你对我的印象",
+            kind="direct",
+            mentions_agent=False,
+        ),
+    )
+    worker = worker_for(
+        factory,
+        llm,
+        voice=VoiceConfig(enabled=True, min_chars=6, max_chars=35, probability_percent=0),
+    )
+
+    assert (await worker.run_once()).replied is True
+    assert (await worker.run_once()).scanned == 0
+    assert llm.calls == 2
+    [(payload,)] = await rows(
+        factory, "SELECT payload FROM outbox WHERE event_type='response.ready'"
+    )
+    assert payload["ext"]["voice"]["requested"] == "true"
+    assert [part["text"] for part in payload["content_parts"]] == [spoken]
 
 
 async def test_decided_message_is_not_processed_twice(factory) -> None:  # type: ignore[no-untyped-def]

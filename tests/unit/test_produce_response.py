@@ -2478,6 +2478,51 @@ async def test_explicit_voice_hint_in_groups_is_only_sent_to_wechat(channel_type
         assert voice is None
 
 
+@pytest.mark.parametrize("rewrite_verified", [True, False])
+async def test_explicit_direct_voice_fits_the_reply_and_verifies_the_shorter_version(
+    rewrite_verified: bool,
+) -> None:
+    uow = FakeUnitOfWork()
+    original = (
+        "你有很多新点子，想到一项就会动手试一试，对朋友也很热心。"
+        "平时做事很认真，答应别人的事也都会记着。"
+    )
+    spoken = "你点子多又肯动手，对朋友也特别上心。"
+    assert len(original) > 45
+    llm = SequenceLlm([ok_reply(original), ok_reply(spoken)])
+    extractor = SequenceLlm(
+        ['{"claims": []}', '{"claims": []}' if rewrite_verified else unsupported_extraction(spoken)]
+    )
+
+    result = value_of(
+        await handler(
+            uow,
+            llm,
+            claim_extractor=ClaimExtractor(extractor, model="deepseek-flash"),
+            voice=VoiceConfig(enabled=True, min_chars=6, max_chars=45, probability_percent=0),
+        ).handle(
+            command(
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    text="用语音回我：你觉得我是什么样的人？",
+                    is_direct_message=True,
+                )
+            )
+        )
+    )
+    assert result.sendable
+    assert len(llm.requests) == len(extractor.requests) == 2
+    assert any("最多 45 字" in str(item.content) for item in llm.requests[0].messages)
+    assert any(original in str(item.content) for item in llm.requests[1].messages)
+    [outbox] = uow.outbox.rows
+    assert [part["text"] for part in outbox.payload["content_parts"]] == [
+        spoken if rewrite_verified else original
+    ]
+    voice = (outbox.payload.get("ext") or {}).get("voice")
+    assert (voice is not None and voice["requested"] == "true") is rewrite_verified
+
+
 @pytest.mark.parametrize(
     ("parts", "expected"),
     [
