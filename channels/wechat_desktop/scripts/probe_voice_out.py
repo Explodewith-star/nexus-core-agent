@@ -1,4 +1,4 @@
-"""语音出站探针：**由人盯着跑**，不接生产链路。
+"""检查语音出站，并为 Windows 通道准备录音设备。
 
 可先生成固定试听件，再按需要检查设备：
 
@@ -11,13 +11,14 @@ uv run python scripts/probe_voice_out.py dry --chat "测试联系人的微信号
 uv run python scripts/probe_voice_out.py send --chat "测试联系人的微信号" --text "在吗" --yes
 ```
 
+``prepare-cable`` 供启动批处理调用，校准 Windows 默认录音设备。
 ``status`` / ``say`` / ``loopback`` 不碰微信界面；``dry`` 只走到「按钮定位」
 就停；只有 ``send`` 会真的按住说话并发出消息。
 
 纪律（与文档一致，脚本自己守）：
 
 * 打开微信录音面板后通过面板的发送按钮提交；
-* 不改系统默认播放设备；默认麦克风必须**由人事先**设成 CABLE Output；
+* 播放使用指定线缆，录音使用 Windows 默认的 CABLE Output；
 * 一次运行最多发一条，失败**不重试**；
 * ``send`` 必须显式带 ``--yes``，并且打印确认清单。
 """
@@ -38,6 +39,8 @@ from pathlib import Path
 
 from nexus_channel_wechat.audio_win import (
     AudioDeviceError,
+    device_hints,
+    ensure_cable_capture_defaults,
     find_devices,
     list_input_devices,
     list_output_devices,
@@ -69,6 +72,19 @@ def _load_env() -> None:
 
 def _config() -> ChannelConfig:
     return ChannelConfig.from_env()
+
+
+def cmd_prepare_cable(config: ChannelConfig) -> int:
+    if not config.voice_send_enabled or config.send_backend != "uia":
+        return 0
+    hints = device_hints(config.voice_input_device_hint, "CABLE Output", "CABLE Out")
+    inputs = find_devices(list_input_devices(), hints)
+    if len(inputs) != 1:
+        raise AudioDeviceError("cable_capture_ambiguous" if inputs else "cable_capture_missing")
+    name, changed = ensure_cable_capture_defaults(inputs[0].name)
+    status = "已切换至" if changed else "已指向"
+    print(f"[OK] Windows 默认录音（普通、媒体、通信）{status} {name}")
+    return 0
 
 
 def _pair(config: ChannelConfig):
@@ -314,9 +330,10 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     _load_env()
-    parser = argparse.ArgumentParser(description="语音出站探针（人工值守）")
+    parser = argparse.ArgumentParser(description="语音出站探针")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("prepare-cable", help="将默认录音角色设为通道选用的 CABLE Output")
     status_parser = sub.add_parser("status", help="只读：设备、前台窗口、开关")
     status_parser.add_argument(
         "--probe-ui",
@@ -350,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         return cmd_audition(config, args.out or CHANNEL_ROOT / ".state" / "auditions" / stamp)
     config = _config()
+    if args.command == "prepare-cable":
+        return cmd_prepare_cable(config)
     if args.command == "status":
         return cmd_status(config, probe_ui=args.probe_ui)
     if args.command == "say":

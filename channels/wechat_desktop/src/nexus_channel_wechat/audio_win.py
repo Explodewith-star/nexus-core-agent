@@ -8,7 +8,7 @@ CI 跑不了的失败面。winmm 是系统自带，ctypes 直调即可。
 
 * **只播到指定设备**（CABLE Input）。绝不动系统默认播放设备——那会把
   用户正在听的音乐切走。
-* 默认录音设备须预先设成 CABLE Output。经授权试运行可临时切换通信角色。
+* 启动可将默认录音设备设为 CABLE Output。经授权试运行可临时切换通信角色。
 * 每个句柄都有 ``finally`` 关闭。音频句柄泄漏的症状是「第二次发送没声音」，
   比报错难查得多。
 """
@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 import pythoncom  # type: ignore[import-untyped]
 from pycaw.api.audiopolicy import IAudioSessionControl2
-from pycaw.constants import EDataFlow, ERole
+from pycaw.constants import DEVICE_STATE, EDataFlow, ERole
 from pycaw.utils import AudioUtilities
 
 WAVE_FORMAT_PCM = 1
@@ -239,6 +239,67 @@ def find_devices(
             if needle in device.name.lower() and device not in found:
                 found.append(device)
     return tuple(found)
+
+
+def device_hints(configured: str, *defaults: str) -> tuple[str, ...]:
+    items = tuple(part.strip() for part in (configured or "").split(",") if part.strip())
+    return items or defaults
+
+
+def ensure_cable_capture_defaults(device_name: str) -> tuple[str, bool]:
+    """Align the three Windows capture roles with the selected WinMM cable."""
+    pythoncom.CoInitialize()
+    try:
+        capture = EDataFlow.eCapture.value
+        wanted = device_name.strip().casefold()
+        devices = AudioUtilities.GetAllDevices(capture, DEVICE_STATE.ACTIVE.value)
+        cables = [
+            device
+            for device in devices
+            if wanted
+            and isinstance(name := device.FriendlyName, str)
+            and name.casefold().startswith(wanted)
+            and "cable" in name.casefold()
+        ]
+        if len(cables) != 1:
+            raise AudioDeviceError("cable_capture_ambiguous" if cables else "cable_capture_missing")
+        cable = cables[0]
+        cable_id = cable.id
+        cable_name = str(cable.FriendlyName)
+        enumerator = AudioUtilities.GetDeviceEnumerator()
+
+        def default_id(role: ERole) -> str:
+            return str(enumerator.GetDefaultAudioEndpoint(capture, role.value).GetId())
+
+        previous = {
+            role: default_id(role)
+            for role in (ERole.eConsole, ERole.eMultimedia, ERole.eCommunications)
+        }
+        roles = [role for role, device_id in previous.items() if device_id != cable_id]
+        if not roles:
+            return cable_name, False
+        try:
+            AudioUtilities.SetDefaultDevice(cable_id, roles)
+            if any(default_id(role) != cable_id for role in previous):
+                raise AudioDeviceError("cable_capture_switch_unverified")
+        except Exception as exc:
+            restored = True
+            for role in roles:
+                try:
+                    if default_id(role) == cable_id:
+                        AudioUtilities.SetDefaultDevice(previous[role], [role])
+                        restored &= default_id(role) == previous[role]
+                except Exception:
+                    restored = False
+            code = "cable_capture_switch_failed" if restored else "cable_capture_restore_failed"
+            raise AudioDeviceError(code) from exc
+        return cable_name, True
+    except AudioDeviceError:
+        raise
+    except Exception as exc:
+        raise AudioDeviceError("cable_capture_unavailable") from exc
+    finally:
+        pythoncom.CoUninitialize()
 
 
 def rms(pcm: bytes) -> float:

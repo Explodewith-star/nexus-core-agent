@@ -153,6 +153,10 @@ if /I not "%MODE%"=="platform" (
         echo [i] WeChat channel is already running. Stop it before changing modes.
     ) else (
         if defined CHANNEL_ONLY if not defined CHANNEL_PROBED if not defined PORT_BUSY echo [!] The platform is not listening on port 8000.
+        if /I not "%MODE%"=="channel-dry" (
+            call :prepare_voice_capture
+            if errorlevel 1 echo [!] Could not prepare CABLE Output. Continuing channel startup.
+        )
         echo [i] Starting the WeChat channel.
         start "Nexus-WeChat" /D "%ROOT%\channels\wechat_desktop" cmd /d /k "uv run python -m nexus_channel_wechat"
     )
@@ -175,3 +179,10 @@ exit /b 0
 :failed
 if not defined CHECK_ONLY pause
 exit /b 1
+
+:prepare_voice_capture
+pushd "%ROOT%\channels\wechat_desktop" || exit /b 1
+uv run --locked python scripts/probe_voice_out.py prepare-cable
+set "RESULT=%ERRORLEVEL%"
+popd
+exit /b %RESULT%

@@ -23,6 +23,7 @@ from nexus_channel_wechat.audio_win import (
     AudioDeviceError,
     cable_capture_active,
     check_cable_route,
+    device_hints,
     find_devices,
     list_input_devices,
     list_output_devices,
@@ -113,8 +114,8 @@ class VoiceSender:
         )
 
     def _cable_pair(self) -> tuple[AudioDevice | None, AudioDevice | None]:
-        hints_out = _hints(self._config.voice_output_device_hint, "CABLE Input", "CABLE In")
-        hints_in = _hints(self._config.voice_input_device_hint, "CABLE Output", "CABLE Out")
+        hints_out = device_hints(self._config.voice_output_device_hint, "CABLE Input", "CABLE In")
+        hints_in = device_hints(self._config.voice_input_device_hint, "CABLE Output", "CABLE Out")
         out = find_devices(list_output_devices(), hints_out)
         inp = find_devices(list_input_devices(), hints_in)
         return (out[0] if out else None), (inp[0] if inp else None)
@@ -432,8 +433,3 @@ def _voice_seconds(content: object) -> float | None:
         return int(voice.attrib["voicelength"]) / 1000 if voice is not None else None
     except (ParseError, DefusedXmlException, ValueError, KeyError, OverflowError):
         return None
-
-
-def _hints(configured: str, *defaults: str) -> tuple[str, ...]:
-    items = tuple(part.strip() for part in (configured or "").split(",") if part.strip())
-    return items or tuple(defaults)

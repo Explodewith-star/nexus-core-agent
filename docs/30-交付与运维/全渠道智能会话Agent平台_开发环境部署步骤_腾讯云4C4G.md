@@ -40,6 +40,8 @@ docker compose ps --all
 
 云端平台已运行时，双击 `start-nexus-channel.bat` 单独启动微信通道。通道检查自己的 Redis 和平台健康接口，PostgreSQL 由平台访问。可在仓库目录运行 `.\start-nexus-channel.bat check` 只验证这两个依赖。
 
+启用微信语音时，正常启动会校准 Windows 默认录音设备到 `CABLE Output`。启动窗口会报告校准结果，设备准备失败时通道仍继续启动。[录音设备与验证记录](../20-会话能力/微信语音出站.md#微信通道启动时校准-cable)
+
 也可从 PowerShell 启动单个进程：
 
 ```powershell
