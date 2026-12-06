@@ -72,6 +72,7 @@ from nexus.modules.conversation.domain.send_quota import (
     SendRecord,
 )
 from nexus.modules.conversation.domain.value_objects import ConversationKind
+from nexus.shared.application.embedding import EmbeddingCallError
 from nexus.shared.application.llm import LlmImage
 from nexus.shared.application.media import ImageScope
 from nexus.shared.application.result import Err, Ok
@@ -2067,6 +2068,58 @@ async def test_pat_merges_into_nearby_text_when_contextual_nudge_enabled() -> No
     assert len(producer.commands) == 1
     assert producer.commands[0].forced_reply == "我看到了，接着说"
     assert producer.commands[0].merged_message_ids == (nearby.message_id,)
+
+
+@pytest.mark.parametrize(
+    ("target", "age", "reason"), [("u2", 1, "nudge_not_targeted"), (AGENT, 180, "nudge_expired")]
+)
+async def test_stale_or_third_party_pat_is_silent(target: str, age: int, reason: str) -> None:
+    event = pending(
+        occurred_at=NOW - timedelta(seconds=age),
+        content={
+            "parts": [
+                {"type": "system", "event": "message.patted"},
+                {"type": "text", "text": "有人拍了拍你"},
+            ],
+            "mentions": [{"kind": "user", "channel_user_id": target}],
+        },
+    )
+    producer = FakeProduce(result=sendable())
+    agent = worker(FakeSource(rows=[event]), producer)
+    result = await agent.run_once()
+    assert result.reason_code == reason
+    assert result.covered == (event.message_id,)
+    assert not producer.commands and producer.abandoned == [reason]
+
+
+async def test_photo_before_a_pat_does_not_steal_the_pat_as_reply_target() -> None:
+    wrote_image = pending(
+        occurred_at=NOW - timedelta(seconds=20),
+        content={
+            "parts": [{"type": "image"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    pat = pending(
+        message_id="conv-1:2",
+        occurred_at=NOW - timedelta(seconds=19),
+        content={
+            "parts": [{"type": "system", "event": "message.patted"}],
+            "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+        },
+    )
+    producer = FakeProduce(result=sendable())
+    agent = AutoReplyWorker(
+        source=FakeSource(rows=[wrote_image, pat]),
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, merge_quiet_seconds=6.0),
+    )
+    result = await agent.run_once()
+    assert result.covered == (wrote_image.message_id,)
+    assert producer.commands[0].message.message_id == wrote_image.message_id
+    assert not producer.commands[0].signal.nudged
     assert producer.abandoned == []
 
 
@@ -2175,8 +2228,8 @@ async def test_contextual_nudge_only_covers_its_eligible_contiguous_turn(
     elif boundary == "other_conversation":
         conversation_id = "conv-2"
     elif boundary == "outside_quiet_window":
-        pat_at = NOW - timedelta(seconds=180)
-        text_at = NOW - timedelta(seconds=150)
+        pat_at = NOW - timedelta(seconds=100)
+        text_at = NOW - timedelta(seconds=70)
     elif boundary == "mentions_other":
         mentions = [{"kind": "user", "channel_user_id": "u2"}]
     elif boundary == "quotes_other":
@@ -2950,6 +3003,22 @@ async def test_durable_observation_retries_memory_and_index_failures() -> None:
             include_reflection=True,
             raise_on_failure=True,
         )
+
+
+async def test_billing_error_during_vector_index_keeps_the_rest_of_observation() -> None:
+    class RejectedIndex(FakeRecall):
+        async def index(self, **kwargs: Any) -> int:
+            raise EmbeddingCallError("provider charged no credit", retryable=False, status=402)
+
+    store = FakeEncounterStore()
+    agent = worker(
+        FakeSource(rows=[]),
+        FakeProduce(),
+        recall=RejectedIndex(),
+        encounters=EncounterTracker(store, agent_channel_user_id=AGENT),
+    )
+    await agent.observe_persisted_message(pending(), raise_on_failure=True)
+    assert [item["subject_channel_user_id"] for item in store.touches] == ["u1"]
 
 
 @pytest.mark.parametrize("blocked_before_extraction", [True, False])
@@ -4303,6 +4372,49 @@ async def test_evidence_pool_covers_the_person_being_asked_about(scoped: bool) -
         assert asked == ["u1", "u9"]
         fact = next(item for item in produce.commands[0].evidence if item.ref == "fact:f1")
         assert fact.text in produce.commands[0].memory
+
+
+async def test_group_recognizes_a_known_alias_without_access_to_profile_facts() -> None:
+    class KnownPeople:
+        async def people_named_in(self, **kwargs: Any) -> list[tuple[str, str]]:
+            assert kwargs["any_conversation"] is False
+            return [("松洋师傅", "u2")]
+
+    class PublicNames:
+        async def names(self, **kwargs: Any) -> dict[str, str]:
+            assert "u2" in kwargs["channel_user_ids"]
+            return {"u2": "李孬蛋"}
+
+    person = HistoryMessage(
+        message_id="conv-1:0",
+        sender_channel_user_id="u2",
+        occurred_at=NOW - timedelta(seconds=30),
+        content={"parts": [{"type": "text", "text": "我在呢"}]},
+    )
+    producer = FakeProduce(result=sendable())
+    agent = AutoReplyWorker(
+        source=FakeSource(
+            rows=[
+                pending(
+                    content={
+                        "parts": [{"type": "text", "text": "你不认识松洋师傅了？"}],
+                        "mentions": [{"kind": "user", "channel_user_id": AGENT}],
+                    }
+                )
+            ]
+        ),
+        history=FakeHistory(rows=[person]),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=FixedClock(),
+        config=replace(CONFIG, memory_privacy_controls_enabled=True),
+        named_people=KnownPeople(),
+        display_names=PublicNames(),
+    )
+
+    assert (await agent.run_once()).replied
+    command = producer.commands[0]
+    assert "【松洋师傅】是已有记录的称呼。对应这段聊天记录里的「李孬蛋」。" in command.memory
+    assert all(not item.ref.startswith("fact:") for item in command.evidence)
 
 
 async def test_encounter_is_recorded_after_a_reply() -> None:

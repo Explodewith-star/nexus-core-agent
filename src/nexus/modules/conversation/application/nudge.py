@@ -28,6 +28,7 @@ from nexus.shared.domain.time import local_day_start
 
 #: 同一个人在这个窗口内只回应一次。
 NUDGE_COOLDOWN = timedelta(minutes=5)
+NUDGE_MAX_AGE = timedelta(minutes=2)
 #: 全局每天最多回应多少次。**这是风控闸**，不是体验参数。
 NUDGE_DAILY_CAP = 30
 #: 同一个人在这个窗口内被拍到这么多次，就转为"玩笑式拒收"。

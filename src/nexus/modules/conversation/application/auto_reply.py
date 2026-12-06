@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -60,7 +61,7 @@ from nexus.modules.conversation.application.images import image_failure, image_r
 from nexus.modules.conversation.application.knowledge import KnowledgeService
 from nexus.modules.conversation.application.memory_tools import ToolContext
 from nexus.modules.conversation.application.mind import ReflectionRunner
-from nexus.modules.conversation.application.nudge import NudgeResponder, NudgeVerdict
+from nexus.modules.conversation.application.nudge import NUDGE_MAX_AGE, NudgeResponder, NudgeVerdict
 from nexus.modules.conversation.application.nudge_expression import NudgeExpressionGenerator
 from nexus.modules.conversation.application.person_directory import (
     LocalPersonDirectory,
@@ -139,6 +140,7 @@ from nexus.modules.conversation.domain.voice_policy import requested_modality
 from nexus.modules.knowledge.api import FactAudience
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.content import semantic_text
+from nexus.shared.application.embedding import EmbeddingCallError
 from nexus.shared.application.llm import LlmImage
 from nexus.shared.application.media import ImageStore
 from nexus.shared.application.result import Err, Result
@@ -951,6 +953,8 @@ def select_turn(
 
     selected: list[PendingMessage] = []
     for item in same:
+        if item.message_id != head.message_id and _is_nudge(item):
+            break
         supplement = (
             bool(selected)
             and item.sender_channel_user_id == head.sender_channel_user_id
@@ -1010,6 +1014,7 @@ def select_interest_burst(
     for item in same[head_index + 1 :]:
         if (
             item.sender_channel_user_id != head.sender_channel_user_id
+            or _is_nudge(item)
             or item.conversation_kind is ConversationKind.DIRECT
             or _is_directed(item, agent_id)
             or _mentions_other(item.content, agent_id)
@@ -1508,13 +1513,9 @@ class AutoReplyWorker:
         # 拍一拍走独立分支：**不烧模型、不参与聚合**（它不是一句话）。
         # 必须在 think_delay 之前——轻互动不该背着"读消息再想"的延迟。
         # 只处理"拍的是她"的那些：别人互相拍跟这段对话无关（靠 mentions 判定）。
-        if (
-            self._nudge is not None
-            and _is_nudge(head)
-            and _mentions(head.content, self._config.agent_channel_user_id)
-        ):
-            return await self._handle_nudge(
-                head, scanned=len(pending), budget_allowed=budget_allowed
+        if _is_nudge(head):
+            return await self._decide_nudge(
+                head, now=now, scanned=len(pending), budget_allowed=budget_allowed
             )
 
         # 拟人延迟**不在这里**了：它只在"确定要说话"之后才付（见 ``ReplyPipeline``）。
@@ -1814,7 +1815,9 @@ class AutoReplyWorker:
         memory = ""
         with observe_span(self._tracer, "conversation.memory_read") as span:
             if use_old_memory and self._config.memory_privacy_controls_enabled:
-                memory, profile_evidence, profile_sources = await self._authorized_profile(item)
+                memory, profile_evidence, profile_sources = await self._authorized_profile(
+                    item, speaker_names=speaker_names
+                )
             elif use_old_memory:
                 memory = await self._describe_memory(item)
             if span is not None:
@@ -2460,6 +2463,26 @@ class AutoReplyWorker:
             message_id=item.message_id,
             replied=forced_result.value.sendable,
             reason_code=intercept.action,
+            covered=(item.message_id,),
+        )
+
+    async def _decide_nudge(
+        self, item: PendingMessage, *, now: datetime, scanned: int, budget_allowed: bool
+    ) -> AutoReplyTick:
+        if not _mentions(item.content, self._config.agent_channel_user_id):
+            reason = "nudge_not_targeted"
+        elif now - item.occurred_at > NUDGE_MAX_AGE:
+            reason = "nudge_expired"
+        elif self._nudge is None:
+            reason = "nudge_disabled"
+        else:
+            return await self._handle_nudge(item, scanned=scanned, budget_allowed=budget_allowed)
+        command = to_produce_command(item, config=self._config, nudged=True)
+        await self._produce.abandon(command, reason_code=reason)
+        return AutoReplyTick(
+            scanned=scanned,
+            message_id=item.message_id,
+            reason_code=reason,
             covered=(item.message_id,),
         )
 
@@ -3405,6 +3428,14 @@ class AutoReplyWorker:
                 ),
                 raise_on_failure=raise_on_failure,
             )
+        except EmbeddingCallError as exc:
+            # 消息已经持久化。向量服务失败时继续完成认人和观察，避免挡住后续回复。
+            structlog.get_logger(__name__).warning(
+                "auto_reply.index_provider_unavailable",
+                message_id=item.message_id,
+                status=exc.status,
+                retryable=exc.retryable,
+            )
         except Exception as exc:  # pragma: no cover - Port 约定不抛，兜底
             if raise_on_failure:
                 raise
@@ -3442,10 +3473,8 @@ class AutoReplyWorker:
         return "\n".join(part for part in (own, await self._describe_named_people(item)) if part)
 
     async def _authorized_profile(
-        self, item: PendingMessage
+        self, item: PendingMessage, *, speaker_names: Mapping[str, str]
     ) -> tuple[str, tuple[EvidenceItem, ...], tuple[str, ...]]:
-        if self._memory is None:
-            return "", (), ()
         sender = item.sender_channel_user_id
         audience = FactAudience(
             conversation_id=item.conversation_id,
@@ -3473,7 +3502,21 @@ class AutoReplyWorker:
         blocks: list[str] = []
         evidence: list[EvidenceItem] = []
         sources: set[str] = set()
+        name_counts = Counter(names.values())
         for user_id, name in names.items():
+            if user_id != sender:
+                if name_counts[name] > 1:
+                    notice = f"「{name}」这个称呼对应多人，需要确认是哪一位。"
+                    if notice not in blocks:
+                        blocks.append(notice)
+                    continue
+                display_name = speaker_names.get(user_id, "")
+                identity = f"【{name}】是已有记录的称呼。"
+                if display_name and display_name != name:
+                    identity += f"对应这段聊天记录里的「{display_name}」。"
+                blocks.append(identity)
+            if self._memory is None:
+                continue
             try:
                 facts = await self._memory.facts_for(
                     tenant_id=item.tenant_id,
@@ -3488,7 +3531,7 @@ class AutoReplyWorker:
                     "auto_reply.authorized_profile_failed", error_type=type(exc).__name__
                 )
                 continue
-            if user_id != sender or facts:
+            if user_id == sender and facts:
                 blocks.append(f"【{name}】")
             for fact in facts:
                 subject = f"{fact.scope} · {fact.label}" if fact.scope else fact.label
