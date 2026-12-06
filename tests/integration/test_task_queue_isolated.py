@@ -142,6 +142,7 @@ async def register(
     sequence: int | None = 1,
     available: datetime = NOW,
     max_attempts: int = 3,
+    priority: int = 0,
     pool: str = "chat",
     task_kind: str | None = None,
 ) -> TaskSpec:
@@ -156,6 +157,7 @@ async def register(
         available_at=available,
         deadline_at=NOW + timedelta(hours=1),
         max_attempts=max_attempts,
+        priority=priority,
         pool=pool,
     )
     async with factory() as session, session.begin():
@@ -319,7 +321,7 @@ async def test_due_head_blocks_later_message_without_blocking_other_conversation
     task_factory: Factory,
 ) -> None:
     await register(task_factory, "first", available=NOW + timedelta(seconds=10), sequence=1)
-    await register(task_factory, "later", sequence=2)
+    await register(task_factory, "later", sequence=2, priority=10)
     await register(task_factory, "ready", conversation="c2")
     queue = SqlTaskQueue(task_factory)
     lease = await queue.claim(now=NOW)
@@ -327,6 +329,21 @@ async def test_due_head_blocks_later_message_without_blocking_other_conversation
     assert await queue.claim(now=NOW) is None
     lease = await queue.claim(now=NOW + timedelta(seconds=10))
     assert lease and lease.task.source_message_id == "first"
+
+
+async def test_voice_priority_is_bounded_by_wait_for_other_conversations(
+    task_factory: Factory,
+) -> None:
+    await register(task_factory, "regular", conversation="a-regular")
+    await register(
+        task_factory, "aged", conversation="b-aged", available=NOW - timedelta(seconds=11)
+    )
+    await register(task_factory, "voice", conversation="z-voice", priority=10)
+    queue = SqlTaskQueue(task_factory)
+    first, second, third = [await queue.claim(now=NOW) for _ in range(3)]
+    assert first and first.task.source_message_id == "aged"
+    assert second and second.task.source_message_id == "voice"
+    assert third and third.task.source_message_id == "regular"
 
 
 async def test_fencing_reclaim_and_atomic_decision_rollback(task_factory: Factory) -> None:

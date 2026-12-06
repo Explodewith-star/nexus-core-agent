@@ -210,6 +210,10 @@ class Settings(BaseSettings):
         description="她**用语音回**（原生语音气泡）。默认关：通道侧要走虚拟声卡 +"
         "长按录音，且必须由人把默认麦克风设成 CABLE Output。关掉时行为不变",
     )
+    voice_out_fast_reply_enabled: bool = Field(
+        default=False,
+        description="Shorter WeChat merge window and reserved chat capacity for voice",
+    )
     voice_out_probability_percent: int = Field(
         default=35,
         ge=0,

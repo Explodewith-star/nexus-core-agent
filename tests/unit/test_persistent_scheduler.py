@@ -506,6 +506,44 @@ async def test_scheduler_wakes_when_a_worker_frees_capacity() -> None:
         await asyncio.wait_for(running, timeout=1)
 
 
+async def test_chat_slot_stays_available_during_background_backlog() -> None:
+    queue, stop = Queue(0), asyncio.Event()
+    queue.pending.extend(lease(number, pool="enhancement") for number in range(3))
+    enhancement_started, chat_started = asyncio.Event(), asyncio.Event()
+
+    class WaitingWorker:
+        def __init__(self, execution: TaskExecution) -> None:
+            self.execution = execution
+
+        async def run_once(self) -> object:
+            if self.execution.head.task.pool == "enhancement":
+                enhancement_started.set()
+                await asyncio.Future()
+            else:
+                self.execution.decided = True
+                chat_started.set()
+            return None
+
+    scheduler = PersistentTaskScheduler(
+        queue,
+        Clock(),
+        lambda _: Source(),
+        lambda _, execution: WaitingWorker(execution),
+        concurrency=2,
+        idle_seconds=0.01,
+        reserve_chat_slot=True,
+    )
+    running = asyncio.create_task(scheduler.run_forever(stop=stop))
+    try:
+        await asyncio.wait_for(enhancement_started.wait(), timeout=1)
+        queue.pending.append(lease(3))
+        await asyncio.wait_for(chat_started.wait(), timeout=1)
+        assert [item.task.task_id for item in queue.pending] == ["task1", "task2"]
+    finally:
+        stop.set()
+        await asyncio.wait_for(running, timeout=1)
+
+
 async def test_bounded_pool_and_shared_stop_cancel_and_await_all_children() -> None:
     queue, stop = Queue(10), asyncio.Event()
     active, peak = 0, 0

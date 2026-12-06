@@ -249,6 +249,7 @@ class ProduceResponseCommand:
     """
     batch_size: int = 1
     """本批一共几条消息。>1 时 Prompt 会明确要求"一起回一条，别逐条回"。"""
+    short_voice_reply: bool = False
     channel_user_id: str | None = None
     """这次说话的人在渠道侧的身份。用于查"她对这个人有多熟"。
 
@@ -677,6 +678,12 @@ class ProduceResponseHandler:
                         record_delivery_sources=tool_delivery_sources.update,
                     )
                 pipeline_command = ReplyPipelineCommand(
+                    short_voice_reply=(
+                        command.short_voice_reply
+                        and self._voice is not None
+                        and self._voice.enabled
+                        and not (command.images or command.image_error or command.media_note)
+                    ),
                     conversation_id=command.conversation_id,
                     message=command.message,
                     signal=command.signal,

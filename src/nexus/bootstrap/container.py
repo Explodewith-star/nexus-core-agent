@@ -936,6 +936,7 @@ def build_container(
         settings.auto_reply_think_delay_min_seconds,
         settings.auto_reply_think_delay_max_seconds,
     )
+    voice_fast_reply_enabled = settings.voice_out_enabled and settings.voice_out_fast_reply_enabled
 
     async def think_delay() -> None:
         """看到消息、读一下、想一下——**只在确定要开口时**付这段延迟。
@@ -1245,6 +1246,7 @@ def build_container(
             merge_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
             merge_max_wait_seconds=settings.auto_reply_merge_max_wait_seconds,
             merge_max_messages=settings.auto_reply_merge_max_messages,
+            voice_fast_reply_enabled=voice_fast_reply_enabled,
             reconcile_shadow=settings.reconcile_shadow,
         )
 
@@ -1349,6 +1351,7 @@ def build_container(
             lease_duration=timedelta(seconds=settings.conversation_task_lease_seconds),
             heartbeat_seconds=settings.conversation_task_heartbeat_seconds,
             idle_seconds=settings.auto_reply_interval_seconds,
+            reserve_chat_slot=voice_fast_reply_enabled,
         )
 
     # 月度成本闸：预算没有后果就只是装饰。查间隔默认 5 分钟——
@@ -1376,6 +1379,7 @@ def build_container(
             tracer=tracer,
             tasks_enabled=settings.conversation_tasks_enabled,
             task_quiet_seconds=settings.auto_reply_merge_quiet_seconds,
+            voice_fast_reply_enabled=voice_fast_reply_enabled,
             task_deadline=timedelta(seconds=settings.conversation_task_deadline_seconds),
             task_max_attempts=settings.conversation_task_max_attempts,
             memory_privacy_controls_enabled=settings.memory_privacy_controls_enabled,

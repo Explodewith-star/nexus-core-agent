@@ -7,6 +7,7 @@ import contextlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from time import perf_counter
 from typing import Protocol
 
 import structlog
@@ -138,7 +139,8 @@ class PersistentTaskScheduler:
     17:00 那 250 条 `no_reply` 就是积压一次性排空。回复还没进 outbox 之前
     取消是安全的（UoW 回滚，不存在"发了一半"），所以到点就放手比死等好。
     """
-    _active: set[asyncio.Task[None]] = field(default_factory=set, init=False)
+    reserve_chat_slot: bool = False
+    _active: dict[asyncio.Task[None], str] = field(default_factory=dict, init=False)
     _next_pool: str = field(default="chat", init=False)
     _next_recovery: float = field(default=0.0, init=False)
 
@@ -157,6 +159,10 @@ class PersistentTaskScheduler:
     async def _claim_next(self) -> TaskLease | None:
         preferred = self._next_pool
         for pool in (preferred, "enhancement" if preferred == "chat" else "chat"):
+            if pool == "enhancement" and self.reserve_chat_slot and self.concurrency > 1:
+                active_enhancements = sum(value == "enhancement" for value in self._active.values())
+                if active_enhancements >= self.concurrency - 1:
+                    continue
             lease = await self.queue.claim(
                 now=self.clock.now(),
                 pool=pool,
@@ -209,6 +215,22 @@ class PersistentTaskScheduler:
         return True
 
     async def _execute(self, lease: TaskLease) -> None:
+        started_at = self.clock.now()
+        started = perf_counter()
+        task = lease.task
+        queue_ms = max(0, round((started_at - task.available_at).total_seconds() * 1000))
+        log = structlog.get_logger(__name__)
+        track_latency = task.pool == "chat" and (task.priority > 0 or queue_ms >= 5000)
+        if track_latency:
+            log.info(
+                "conversation.task_started",
+                message_id=task.source_message_id,
+                task_id=task.task_id,
+                attempt=lease.attempt,
+                eligible_at=task.available_at.isoformat(),
+                started_at=started_at.isoformat(),
+                queue_ms=queue_ms,
+            )
         source = self.source_factory(lease)
         execution = TaskExecution(source, lease, (lease,))
         work: asyncio.Task[object] | None = None
@@ -323,12 +345,23 @@ class PersistentTaskScheduler:
                         observation_barrier="pending",
                     )
         finally:
-            children = tuple(task for task in (work, pulse) if task is not None)
-            for task in children:
-                task.cancel()
-            for task in children:
+            children = tuple(child for child in (work, pulse) if child is not None)
+            for child in children:
+                child.cancel()
+            for child in children:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+                    await child
+            if track_latency:
+                log.info(
+                    "conversation.task_finished",
+                    message_id=task.source_message_id,
+                    task_id=task.task_id,
+                    attempt=lease.attempt,
+                    elapsed_ms=round((perf_counter() - started) * 1000),
+                    decided=execution.decided,
+                    error_code=execution.error.code if execution.error is not None else None,
+                    observation_failed=execution.observation_failed,
+                )
 
     async def _recover_blocked(self, *, now: datetime) -> None:
         """定期把"失败过、还没自动恢复过"的观察任务重排一次。
@@ -357,12 +390,14 @@ class PersistentTaskScheduler:
                 for task in self._active:
                     if task.done() and not task.cancelled() and task.exception() is not None:
                         structlog.get_logger(__name__).warning("task.start_failed")
-                self._active = {task for task in self._active if not task.done()}
+                self._active = {
+                    task: pool for task, pool in self._active.items() if not task.done()
+                }
                 await self._recover_blocked(now=self.clock.now())
                 if len(self._active) < self.concurrency:
                     lease = await self._claim_next()
                     if lease is not None:
-                        self._active.add(asyncio.create_task(self._execute(lease)))
+                        self._active[asyncio.create_task(self._execute(lease))] = lease.task.pool
                         continue
                 stop_waiter = asyncio.create_task(stop.wait())
                 try:

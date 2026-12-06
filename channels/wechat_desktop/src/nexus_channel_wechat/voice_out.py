@@ -126,6 +126,7 @@ class VoiceSender:
         text: str,
         *,
         before_submit: Callable[[], SendResult | None] | None = None,
+        stage: Callable[[str], None] | None = None,
     ) -> SendResult:
         if not self._config.voice_send_enabled:
             return SendResult(ok=False, detail="voice_send_disabled", declined=True)
@@ -156,10 +157,14 @@ class VoiceSender:
             return SendResult(ok=False, detail="voice_cable_missing", declined=True)
 
         try:
+            if stage is not None:
+                stage("tts_start")
             synthesized = self._tts.synthesize(body)
         except TtsError as exc:
             LOGGER.warning("语音合成失败 code=%s retryable=%s", exc.code, exc.retryable)
             return SendResult(ok=False, detail=exc.code, declined=True)
+        if stage is not None:
+            stage("tts_returned")
 
         try:
             info = parse_wav(synthesized.wav)
@@ -171,6 +176,8 @@ class VoiceSender:
         except WavError as exc:
             LOGGER.warning("语音音频不合格 code=%s", exc.code)
             return SendResult(ok=False, detail=exc.code, declined=True)
+        if stage is not None:
+            stage("wav_validated")
 
         with self._sender.ui_lock:
             switch = (
@@ -189,6 +196,7 @@ class VoiceSender:
                         out_device,
                         in_device,
                         before_submit,
+                        stage,
                     )
                 return result
             except AudioDeviceError as exc:
@@ -208,6 +216,7 @@ class VoiceSender:
         out_device: AudioDevice,
         in_device: AudioDevice,
         before_submit: Callable[[], SendResult | None] | None = None,
+        stage: Callable[[str], None] | None = None,
     ) -> SendResult:
         if self._config.skip_when_fullscreen:
             safe, why = is_send_safe(skip_fullscreen=True)
@@ -257,6 +266,8 @@ class VoiceSender:
                 if time.monotonic() >= deadline:
                     raise AudioDeviceError("voice_recording_not_observed")
                 self._sleep(0.05)
+            if stage is not None:
+                stage("capture_active")
             if foreground_window()[0] != gui.main_hwnd:
                 raise AudioDeviceError("voice_recording_focus_lost")
             self._sleep(self._config.voice_lead_seconds)
@@ -289,6 +300,8 @@ class VoiceSender:
             return SendResult(ok=False, detail=detail, retryable=False)
 
         released = time.time()
+        if stage is not None:
+            stage("submitted")
         confirmed = self._confirm(
             conversation_id, watermark, self_id, started, released, info.seconds
         )
@@ -298,6 +311,8 @@ class VoiceSender:
             return SendResult(ok=False, detail="voice_unconfirmed", retryable=False)
 
         self.sent += 1
+        if stage is not None:
+            stage("confirmed")
         elapsed = time.monotonic() - pressed_at
         LOGGER.info(
             "已回采语音 → %s（%.1fs，sort_seq=%s，发送及回采 %.1fs）",

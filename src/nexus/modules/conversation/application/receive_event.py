@@ -11,7 +11,12 @@ from datetime import timedelta
 from typing import Any
 from uuid import uuid4
 
-from nexus.modules.conversation.application.content import text_of
+from nexus.modules.conversation.application.content import (
+    VOICE_REQUEST_PRIORITY,
+    VOICE_REQUEST_QUIET_SECONDS,
+    is_short_voice_request,
+    text_of,
+)
 from nexus.modules.conversation.application.naming import NamingObservation, SpeakerNaming
 from nexus.modules.conversation.application.ports import (
     ConversationUnitOfWork,
@@ -87,6 +92,7 @@ class ReceiveEventHandler:
         conversation_segments_enabled: bool = False,
         tasks_enabled: bool = False,
         task_quiet_seconds: float = 6,
+        voice_fast_reply_enabled: bool = False,
         task_deadline: timedelta = timedelta(minutes=30),
         task_max_attempts: int = 3,
         naming: SpeakerNaming | None = None,
@@ -100,6 +106,7 @@ class ReceiveEventHandler:
         self._tracer = tracer
         self._tasks_enabled = tasks_enabled
         self._task_quiet_seconds = task_quiet_seconds
+        self._voice_fast_reply_enabled = voice_fast_reply_enabled
         self._task_deadline = task_deadline
         self._task_max_attempts = task_max_attempts
         self._naming = naming
@@ -201,6 +208,17 @@ class ReceiveEventHandler:
                         and command.message.sender_channel_user_id != self._agent_channel_user_id
                     ):
                         received_at = self._clock.now()
+                        fast_voice = self._voice_fast_reply_enabled and is_short_voice_request(
+                            command.content,
+                            channel_type=command.record.channel_type,
+                            kind=command.conversation_kind,
+                            agent_id=self._agent_channel_user_id,
+                        )
+                        quiet_seconds = (
+                            min(self._task_quiet_seconds, VOICE_REQUEST_QUIET_SECONDS)
+                            if fast_voice
+                            else self._task_quiet_seconds
+                        )
                         await uow.tasks.register(
                             TaskSpec(
                                 task_id=str(uuid4()),
@@ -210,10 +228,10 @@ class ReceiveEventHandler:
                                 task_kind="reply",
                                 occurred_at=command.message.occurred_at,
                                 channel_sequence=command.message.channel_sequence,
-                                available_at=received_at
-                                + timedelta(seconds=self._task_quiet_seconds),
+                                available_at=received_at + timedelta(seconds=quiet_seconds),
                                 deadline_at=received_at + self._task_deadline,
                                 max_attempts=self._task_max_attempts,
+                                priority=VOICE_REQUEST_PRIORITY if fast_voice else 0,
                             )
                         )
                     if (

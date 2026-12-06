@@ -331,6 +331,13 @@ class ResponseConsumer:
             isinstance(ext, dict) and ext.get("memory_source_fence_required") is True
         )
         voice_hint = _voice_hint(payload)
+        if voice_hint is not None:
+            LOGGER.info(
+                "voice.dispatch response_id=%r entry_id=%r at_unix=%.3f",
+                response_id,
+                entry_id,
+                time.time(),
+            )
         voice_requested = voice_hint is not None and (
             self._voice is not None or self._voice_pilot is not None
         )

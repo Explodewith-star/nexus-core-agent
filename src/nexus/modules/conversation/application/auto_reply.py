@@ -31,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
@@ -43,7 +43,11 @@ from nexus.modules.access.api import (
     AccessStoreUnavailableError,
     AdminMessageContext,
 )
-from nexus.modules.conversation.application.content import text_of
+from nexus.modules.conversation.application.content import (
+    VOICE_REQUEST_QUIET_SECONDS,
+    is_short_voice_request,
+    text_of,
+)
 from nexus.modules.conversation.application.encounters import (
     EncounterTracker,
     render_roster,
@@ -308,6 +312,8 @@ class AutoReplyConfig:
     一个人刷 20 句时，人也只回最后几句的要点；更早的记 ``merged_overflow``，
     不静默丢弃（那些行同时是"这条我想过没有"的标记）。
     """
+
+    voice_fast_reply_enabled: bool = False
 
     reconcile_shadow: bool = True
     """**会话级合并的影子模式**：只记录"如果按水平触发会怎么选"，不改变发送。
@@ -2168,6 +2174,8 @@ class AutoReplyWorker:
             shadow=interest > 0.0 and not continuation and self._config.interest_shadow,
             mention_candidates=mention_candidates,
         )
+        if self._short_voice_turn(turn):
+            command = replace(command, short_voice_reply=True)
         result = await self._produce.handle(command)
         if isinstance(result, Err):
             error = result.error
@@ -2666,8 +2674,7 @@ class AutoReplyWorker:
         而且单测里的 FixedClock 不前进会直接挂死。
         """
         turn = self._select_turn(await self._pending_snapshot(), head)
-        quiet = self._config.merge_quiet_seconds
-        if quiet <= 0:
+        if self._config.merge_quiet_seconds <= 0:
             # 0 = 关闭聚合（总开关）。运维要"每条消息单独回"时只改这一个值，
             # 不用同时去动 merge_max_messages。
             return PendingTurn(items=(head,))
@@ -2675,6 +2682,9 @@ class AutoReplyWorker:
         deadline = self._clock.now() + timedelta(seconds=self._config.merge_max_wait_seconds)
         for _ in range(_MERGE_MAX_ROUNDS):
             now = self._clock.now()
+            quiet = self._config.merge_quiet_seconds
+            if self._short_voice_turn(turn):
+                quiet = min(quiet, VOICE_REQUEST_QUIET_SECONDS)
             image_turn = self._config.vision_enabled and any(
                 image_refs(item.content) for item in turn.items
             )
@@ -2697,6 +2707,19 @@ class AutoReplyWorker:
             await self._sleep(wait)
             turn = self._select_turn(await self._pending_snapshot(), head)
         return turn
+
+    def _short_voice_turn(self, turn: PendingTurn) -> bool:
+        return (
+            self._config.voice_fast_reply_enabled
+            and len(turn.items) == 1
+            and not turn.dropped
+            and is_short_voice_request(
+                turn.tail.content,
+                channel_type=turn.tail.channel_type,
+                kind=turn.tail.conversation_kind,
+                agent_id=self._config.agent_channel_user_id,
+            )
+        )
 
     def _same_speaker_stopped(
         self,

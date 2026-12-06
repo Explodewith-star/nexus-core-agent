@@ -16,8 +16,8 @@ from nexus_channel_wechat.tts import TtsError, TtsResult
 from nexus_channel_wechat.wav import WavError, check_speakable, parse_wav
 
 LOGGER = logging.getLogger(__name__)
-MODEL = "Qwen3-TTS 12Hz 1.7B Base"
 VOICE = "大肥鱼本地复刻"
+MODEL_SIZES = frozenset({"0.6b", "1.7b"})
 _CHANNEL_ROOT = Path(__file__).resolve().parents[2]
 _STATE = _CHANNEL_ROOT.parents[1] / ".state"
 _STARTUP_SECONDS = 45
@@ -25,8 +25,12 @@ _STARTUP_SECONDS = 45
 
 class QwenCloneTts:
     def __init__(self, config: ChannelConfig) -> None:
+        size = config.voice_qwen_model_size
+        if size not in MODEL_SIZES:
+            raise TtsError("tts_qwen_model_size_invalid")
+        self._model = f"Qwen3-TTS 12Hz {size.upper()} Base"
         self._python = _STATE / "qwen-voice-env" / "Scripts" / "python.exe"
-        self._model_dir = _STATE / "qwen3-tts-base-1.7b"
+        self._model_dir = _STATE / f"qwen3-tts-base-{size}"
         self._reference = _STATE / "qwen-clone-runtime" / "reference.wav"
         self._worker = _CHANNEL_ROOT / "scripts" / "serve_qwen_clone.py"
         self._log = self._reference.parent / "worker.log"
@@ -85,7 +89,11 @@ class QwenCloneTts:
                         if not 0 < port < 65536:
                             break
                         self._port = port
-                        LOGGER.info("tts.qwen_ready elapsed_s=%.2f", time.monotonic() - started)
+                        LOGGER.info(
+                            "tts.qwen_ready elapsed_s=%.2f model=%s",
+                            time.monotonic() - started,
+                            self._model,
+                        )
                         return port
                     if time.monotonic() - started >= _STARTUP_SECONDS:
                         raise TtsError("tts_qwen_startup_timeout")
@@ -156,4 +164,4 @@ class QwenCloneTts:
         LOGGER.info(
             "tts.qwen_success audio_s=%.2f elapsed_s=%.2f", info.seconds, time.monotonic() - started
         )
-        return TtsResult(wav=bytes(wav), model=MODEL, voice=VOICE)
+        return TtsResult(wav=bytes(wav), model=self._model, voice=VOICE)

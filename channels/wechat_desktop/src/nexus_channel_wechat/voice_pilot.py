@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta, timezone
 from pathlib import Path
+from time import monotonic
+from time import time as epoch_time
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -100,6 +102,32 @@ class VoicePilot:
         self._prefix = f"voice-pilot:{scope}:{int(window.start.timestamp())}"
 
     def send_response(self, chat_id: str, text: str, payload: dict[str, Any]) -> SendResult:
+        response_id = payload.get("response_id")
+        started = monotonic()
+
+        def stage(name: str) -> None:
+            LOGGER.info(
+                "voice.stage response_id=%r stage=%s at_unix=%.3f elapsed_ms=%.1f",
+                response_id,
+                name,
+                epoch_time(),
+                (monotonic() - started) * 1000,
+            )
+
+        stage("admission_start")
+        result = self._send_response(chat_id, text, payload, stage)
+        LOGGER.info(
+            "voice.pilot_result response_id=%r detail=%s confirmed=%s elapsed_ms=%.1f",
+            response_id,
+            result.detail,
+            result.confirmed,
+            (monotonic() - started) * 1000,
+        )
+        return result
+
+    def _send_response(
+        self, chat_id: str, text: str, payload: dict[str, Any], stage: Callable[[str], None]
+    ) -> SendResult:
         hint = payload["ext"]["voice"]
         kind = "group" if chat_id.endswith("@chatroom") else "direct"
         if hint.get("conversation_kind") != kind or not 6 <= len(text.strip()) <= 45:
@@ -129,7 +157,10 @@ class VoicePilot:
         decision = check(reserve=False)
         if decision is not None:
             return decision
-        result = self._voice.send(chat_id, text, before_submit=lambda: check(reserve=True))
+        stage("admitted")
+        result = self._voice.send(
+            chat_id, text, before_submit=lambda: check(reserve=True), stage=stage
+        )
         key = f"{self._prefix}:owner_unknown" if owner_request else f"{self._prefix}:unknown"
         try:
             if result.detail == "voice_communications_restore_failed":
@@ -146,7 +177,6 @@ class VoicePilot:
                 self._redis.delete(key)
         except (OSError, RedisError):
             LOGGER.error("voice.pilot_stop_state_unavailable")
-        LOGGER.info("voice.pilot_result detail=%s confirmed=%s", result.detail, result.confirmed)
         return result
 
     def _check(

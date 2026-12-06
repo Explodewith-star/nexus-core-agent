@@ -371,6 +371,10 @@ def create_app(
             # 排查"她说好了发语音怎么还是文字"时先看 enabled 与概率。
             "voice_out": {
                 "enabled": app_container.settings.voice_out_enabled,
+                "fast_reply_enabled": bool(
+                    app_container.auto_reply_config is not None
+                    and app_container.auto_reply_config.voice_fast_reply_enabled
+                ),
                 "probability_percent": app_container.settings.voice_out_probability_percent,
                 "min_chars": app_container.settings.voice_out_min_chars,
                 "max_chars": app_container.settings.voice_out_max_chars,

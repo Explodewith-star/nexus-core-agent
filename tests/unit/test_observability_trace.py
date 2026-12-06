@@ -29,6 +29,10 @@ class Rows:
         assert len(self.rows) == 1
         return self.rows[0]
 
+    def one_or_none(self) -> tuple[Any, ...] | None:
+        assert len(self.rows) <= 1
+        return self.first()
+
 
 class Session:
     def __init__(self, db: sqlite3.Connection) -> None:
@@ -80,9 +84,13 @@ def db() -> Iterator[sqlite3.Connection]:
             CREATE TABLE social_deliveries (
                 source_message_id TEXT, response_id TEXT, status TEXT,
                 delivered_at TEXT, received_ids TEXT);
+            CREATE TABLE conversation_tasks (
+                source_message_id TEXT, conversation_id TEXT, task_kind TEXT, pool TEXT,
+                available_at TEXT, finished_at TEXT, state TEXT, attempt INTEGER, last_error TEXT);
             CREATE TABLE llm_calls (
                 tenant_id TEXT, purpose TEXT, status TEXT, started_at TEXT,
-                attempt_count INTEGER, cost_nano_usd INTEGER);
+                attempt_count INTEGER, cost_nano_usd INTEGER, conversation_id TEXT,
+                message_id TEXT, call_id TEXT, finished_at TEXT);
             """
         )
         for sequence in (1, 2):
@@ -211,7 +219,8 @@ async def test_provider_costs_are_separate_and_keep_unknown_values_explicit(
     # 之后用例会随真实时间流逝变成"一条都查不到"（2026-11-11 就踩到了）。
     recent = datetime.now(UTC).replace(microsecond=0).isoformat()
     db.executemany(
-        "INSERT INTO llm_calls VALUES ('t1', ?, ?, ?, ?, ?)",
+        "INSERT INTO llm_calls (tenant_id, purpose, status, started_at, attempt_count, "
+        "cost_nano_usd) VALUES ('t1', ?, ?, ?, ?, ?)",
         [
             ("reply_generation", "succeeded", recent, 2, 12_500),
             ("embedding", "succeeded", recent, 2, None),
@@ -253,6 +262,27 @@ async def test_delivery_source_time_does_not_invent_confirmation_receive_time(
     assert delivery["source_delivered_at"] == NOW.isoformat()
     assert delivery["confirmed_at"] == delivery["source_delivered_at"]
     assert delivery["confirmation_received_at"] is None
+
+
+async def test_trace_reports_task_and_model_attempts_for_same_reply(db: sqlite3.Connection) -> None:
+    at = NOW.isoformat()
+    db.execute(
+        "INSERT INTO conversation_tasks VALUES "
+        "('m1', 'c1', 'reply', 'chat', ?, ?, 'completed', 1, NULL)",
+        (at, at),
+    )
+    db.execute(
+        "INSERT INTO llm_calls VALUES "
+        "('t1', 'reply_generation', 'succeeded', ?, 2, NULL, 'c1', 'm1', 'call1', ?),"
+        "('t1', 'reply_generation', 'started', ?, NULL, NULL, 'c1', 'm2', 'call2', NULL)",
+        (at, at, at),
+    )
+    trace = await service(db).trace(message_id="m1")
+    assert trace["task"]["state"] == "completed"
+    assert trace["task"]["available_at"] == at
+    assert len(trace["model_calls"]) == 1
+    assert trace["model_calls"][0]["attempt_count"] == 2
+    assert (await service(db).trace(message_id="m2"))["task"] is None
 
 
 async def test_trace_unknown_message_raises(db: sqlite3.Connection) -> None:

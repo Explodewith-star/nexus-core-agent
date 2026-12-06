@@ -3921,6 +3921,51 @@ async def test_single_message_waits_exactly_the_quiet_window() -> None:
     assert sleeps == [1.5], "只等一个静默窗，不重复等"
 
 
+@pytest.mark.parametrize("correction", [False, True])
+async def test_voice_request_inherits_regular_merge_when_follow_up_arrives(
+    correction: bool,
+) -> None:
+    clock = SteppingClock()
+    sleeps: list[float] = []
+    producer = FakeProduce(result=sendable())
+    source = FakeSource(
+        rows=burst(
+            "用语音回我：今天吃什么呢？",
+            channel_type="wechat_desktop",
+            conversation_kind=ConversationKind.DIRECT,
+        )
+    )
+
+    async def advance(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.advance(seconds)
+        if correction and len(sleeps) == 1:
+            source.rows.append(
+                pending(
+                    message_id="conv-1:2",
+                    channel_sequence=2,
+                    occurred_at=clock.now(),
+                    conversation_kind=ConversationKind.DIRECT,
+                    content={"parts": [{"type": "text", "text": "用文字回我：吃面怎么样？"}]},
+                )
+            )
+
+    worker = AutoReplyWorker(
+        source=source,
+        history=FakeHistory(),
+        produce=cast(ProduceResponseHandler, producer),
+        clock=clock,
+        config=replace(CONFIG, merge_quiet_seconds=6, voice_fast_reply_enabled=True),
+        sleep=advance,
+    )
+    await worker.run_once()
+
+    assert sleeps == ([1.5, 6] if correction else [1.5])
+    assert len(producer.commands) == 1
+    assert producer.commands[0].short_voice_reply is not correction
+    assert producer.commands[0].batch_size == (2 if correction else 1)
+
+
 async def test_endless_burst_is_cut_off_by_the_hard_limit() -> None:
     """对方一直不停发时，到硬上限必须先回一次，否则它永远不开口。
 

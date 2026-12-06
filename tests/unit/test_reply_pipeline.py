@@ -404,3 +404,16 @@ async def test_think_delay_is_skipped_when_she_stays_silent() -> None:
     assert outcome.decision.reason.value == "low_information"
     assert events == []
     assert llm.requests == []
+
+
+async def test_short_voice_reply_skips_artificial_delay_and_uses_same_generator() -> None:
+    events: list[str] = []
+
+    async def delay() -> None:
+        events.append("delay")
+
+    llm = RecordingLlm(ok_reply(), events)
+    outcome = expect_ok(await pipeline(llm, think_delay=delay).run(command(short_voice_reply=True)))
+    assert outcome.sendable
+    assert events == ["generate"]
+    assert any("约 12–24 字" in str(message.content) for message in llm.requests[0].messages)

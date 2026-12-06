@@ -51,7 +51,7 @@ def pilot(tmp_path: Path) -> tuple[VoicePilot, Mock, Mock, ChannelConfig, PilotW
     voice = Mock()
     result = VoicePilot(config, window, voice)
 
-    def send(chat_id: str, text: str, *, before_submit: Mock) -> SendResult:
+    def send(chat_id: str, text: str, *, before_submit: Mock, stage: Mock) -> SendResult:
         return before_submit() or SendResult(ok=True, confirmed=True, detail="voice")
 
     voice.send.side_effect = send
@@ -183,7 +183,7 @@ def test_two_group_replies_compete_for_the_last_daily_submission(
         assert pilot_sender.send_response(group, TEXT, hint).confirmed
     both_synthesized = Barrier(2)
 
-    def submit(chat_id: str, text: str, *, before_submit: Mock) -> SendResult:
+    def submit(chat_id: str, text: str, *, before_submit: Mock, stage: Mock) -> SendResult:
         both_synthesized.wait(timeout=5)
         return before_submit() or SendResult(ok=True, confirmed=True, detail="voice")
 

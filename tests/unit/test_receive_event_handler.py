@@ -676,6 +676,38 @@ async def test_task_registration_is_transactional_and_excludes_agent_messages() 
     assert len(uow.tasks.rows) == 1
 
 
+@pytest.mark.parametrize(
+    ("mention", "body", "expected_priority", "expected_wait"),
+    [
+        ("agent", "@大肥鱼\u2005用语音回我：今天吃什么？", 10, 1.5),
+        ("other", "@别人\u2005用语音回我：今天吃什么？", 0, 6),
+        ("agent", "@大肥鱼\u2005用语音回我：算了，用文字回。", 0, 6),
+    ],
+)
+async def test_voice_request_gets_earlier_eligibility_only_if_explicitly_addressed(
+    mention: str, body: str, expected_priority: int, expected_wait: float
+) -> None:
+    uow = FakeUnitOfWork()
+    handler = ReceiveEventHandler(
+        uow_factory=lambda: cast(ConversationUnitOfWork, uow),
+        clock=FakeClock(),
+        tasks_enabled=True,
+        voice_fast_reply_enabled=True,
+        agent_channel_user_id="agent",
+    )
+    command = make_command(
+        scope=replace(SCOPE, channel_type="wechat_desktop"),
+        content={
+            "parts": [{"type": "text", "text": body}],
+            "mentions": [{"channel_user_id": mention}],
+        },
+    )
+    assert isinstance(await handler.handle(command), Ok)
+    task = uow.tasks.rows[0]
+    assert task.priority == expected_priority
+    assert task.available_at == NOW + timedelta(seconds=expected_wait)
+
+
 async def test_duplicate_event_has_no_side_effects() -> None:
     uow = FakeUnitOfWork()
     handler = make_handler(uow)

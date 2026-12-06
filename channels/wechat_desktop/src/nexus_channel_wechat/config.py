@@ -102,6 +102,7 @@ class ChannelConfig:
     voice_verify_timeout: float = 12.0
     #: 语音合成（硅基流动 CosyVoice2）。没 Key 时整块降级：语音发送自动关闭。
     voice_tts_provider: str = ""
+    voice_qwen_model_size: str = "1.7b"
     voice_doubao_api_key: str = field(default="", repr=False)
     voice_doubao_speaker: str = DOUBAO_DEFAULT_SPEAKER
     voice_tts_api_key: str = field(default="", repr=False)
@@ -254,6 +255,7 @@ class ChannelConfig:
             voice_loopback_threshold=float(get_or("VOICE_LOOPBACK_THRESHOLD", "0.01")),
             voice_verify_timeout=float(get_or("VOICE_VERIFY_TIMEOUT", "12")),
             voice_tts_provider=get("VOICE_TTS_PROVIDER").strip().lower(),
+            voice_qwen_model_size=get_or("VOICE_QWEN_MODEL_SIZE", "1.7b").strip().lower(),
             voice_doubao_api_key=get("VOICE_DOUBAO_API_KEY").strip(),
             voice_doubao_speaker=get("VOICE_DOUBAO_SPEAKER").strip() or DOUBAO_DEFAULT_SPEAKER,
             voice_tts_api_key=(

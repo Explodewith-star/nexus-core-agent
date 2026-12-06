@@ -21,7 +21,7 @@ def voice_description(config: ChannelConfig) -> str:
     if provider == "doubao":
         speaker = config.voice_doubao_speaker
     elif provider == "qwen_clone":
-        speaker = VOICE
+        speaker = f"{VOICE} model_size={config.voice_qwen_model_size}"
     elif provider == "vivian":
         speaker = "Vivian"
     elif provider == "siliconflow":

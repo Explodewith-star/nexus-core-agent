@@ -63,15 +63,20 @@ def test_missing_reference_reports_configuration_error(
         build_tts(provisioned)
 
 
+@pytest.mark.parametrize("size", ["1.7b", "0.6b"])
 def test_worker_lifetime_and_short_reply(
-    provisioned: ChannelConfig, monkeypatch: pytest.MonkeyPatch
+    provisioned: ChannelConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, size: str
 ) -> None:
+    model = tmp_path / f"qwen3-tts-base-{size}"
+    model.mkdir(exist_ok=True)
+    (model / "model.safetensors").touch()
     process = Mock(spec=subprocess.Popen)
     process.stdin = Mock()
     process.poll.return_value = None
 
     def spawn(command: list[str], **kwargs: object) -> Mock:
         assert kwargs["stdin"] == subprocess.PIPE
+        assert Path(command[command.index("--model-dir") + 1]) == model
         Path(command[command.index("--ready-file") + 1]).write_text("50000", encoding="ascii")
         return process
 
@@ -84,7 +89,7 @@ def test_worker_lifetime_and_short_reply(
             headers={"content-type": "audio/wav"},
         )
     )
-    tts = build_tts(provisioned)
+    tts = build_tts(replace(provisioned, voice_qwen_model_size=size))
     assert isinstance(tts, QwenCloneTts)
     tts._client.close()
     tts._client = httpx.Client(transport=httpx.MockTransport(mocked), trust_env=False)
@@ -92,6 +97,7 @@ def test_worker_lifetime_and_short_reply(
         assert tts.start() == 50000
         response = tts.synthesize("我在，慢慢说。")
         assert response.voice == VOICE
+        assert response.model == f"Qwen3-TTS 12Hz {size.upper()} Base"
         assert parse_wav(response.wav) == source
         assert str(mocked.call_args.args[0].url) == "http://127.0.0.1:50000/speech"
     finally:
@@ -99,6 +105,21 @@ def test_worker_lifetime_and_short_reply(
     process.stdin.close.assert_called_once()
     process.wait.assert_called_once_with(timeout=1)
     process.kill.assert_not_called()
+
+
+def test_config_selects_candidate_and_rejects_unknown_model_size(
+    provisioned: ChannelConfig,
+) -> None:
+    channel = ChannelConfig.from_env(
+        {
+            "NEXUS_CHANNEL_VOICE_QWEN_MODEL_SIZE": "0.6B",
+            "NEXUS_CHANNEL_VOICE_TTS_PROVIDER": "qwen_clone",
+        }
+    )
+    assert channel.voice_qwen_model_size == "0.6b"
+    assert "model_size=0.6b" in voice_description(channel)
+    with pytest.raises(TtsError, match="tts_qwen_model_size_invalid"):
+        build_tts(replace(provisioned, voice_qwen_model_size="unknown"), warmup_local=False)
 
 
 @pytest.mark.parametrize(

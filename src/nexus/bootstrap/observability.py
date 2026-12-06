@@ -626,6 +626,26 @@ class ObservabilityService:
                 )
             ).all()
             outbox = outboxes[0] if len(outboxes) == 1 else None
+            task = (
+                await session.execute(
+                    text(
+                        "SELECT available_at, finished_at, state, attempt, last_error "
+                        "FROM conversation_tasks WHERE pool = 'chat' AND task_kind = 'reply' "
+                        "AND conversation_id = :c AND source_message_id = :m"
+                    ),
+                    {"c": message[0] if message is not None else "", "m": response_target},
+                )
+            ).one_or_none()
+            model_calls = (
+                await session.execute(
+                    text(
+                        "SELECT purpose, status, attempt_count, started_at, finished_at "
+                        "FROM llm_calls WHERE conversation_id = :c AND message_id = :m "
+                        "ORDER BY started_at, call_id LIMIT 50"
+                    ),
+                    {"c": message[0] if message is not None else "", "m": response_target},
+                )
+            ).all()
             episode_usage = (
                 await session.execute(
                     text(
@@ -669,6 +689,27 @@ class ObservabilityService:
         return {
             "message_id": message_id,
             "response_target_message_id": response_target,
+            "task": (
+                None
+                if task is None
+                else {
+                    "available_at": _iso(task[0]),
+                    "finished_at": _iso(task[1]),
+                    "state": task[2],
+                    "attempt": int(task[3]),
+                    "last_error": task[4],
+                }
+            ),
+            "model_calls": [
+                {
+                    "purpose": row[0],
+                    "status": row[1],
+                    "attempt_count": row[2],
+                    "started_at": _iso(row[3]),
+                    "finished_at": _iso(row[4]),
+                }
+                for row in model_calls
+            ],
             "outbox_link_status": (
                 "matched" if len(outboxes) == 1 else "ambiguous" if outboxes else "missing"
             ),

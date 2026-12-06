@@ -10,6 +10,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from nexus.contracts.canonical_event import ChannelType
+from nexus.modules.conversation.domain.value_objects import ConversationKind
+from nexus.modules.conversation.domain.voice_policy import is_speakable, requested_modality
+
+VOICE_REQUEST_QUIET_SECONDS = 1.5
+VOICE_REQUEST_PRIORITY = 10
+
 
 def text_of(content: Mapping[str, Any]) -> str | None:
     """把 ``text`` 段落拼回正文。
@@ -33,4 +40,48 @@ def text_of(content: Mapping[str, Any]) -> str | None:
     return joined or None
 
 
-__all__ = ["text_of"]
+def is_short_voice_request(
+    content: Mapping[str, Any],
+    *,
+    channel_type: str,
+    kind: ConversationKind,
+    agent_id: str,
+) -> bool:
+    """A standalone WeChat text request for a short spoken reply."""
+    if channel_type != ChannelType.wechat_desktop.value or kind not in (
+        ConversationKind.DIRECT,
+        ConversationKind.GROUP,
+    ):
+        return False
+    parts = content.get("parts")
+    if (
+        not isinstance(parts, list)
+        or len(parts) != 1
+        or not isinstance(parts[0], Mapping)
+        or parts[0].get("type") != "text"
+    ):
+        return False
+    if kind is ConversationKind.GROUP:
+        mentions = content.get("mentions")
+        if (
+            not agent_id
+            or not isinstance(mentions, list)
+            or len(mentions) != 1
+            or not isinstance(mentions[0], Mapping)
+            or mentions[0].get("channel_user_id") != agent_id
+        ):
+            return False
+    body = text_of(content) or ""
+    return (
+        len(body) <= 80
+        and is_speakable(body)
+        and requested_modality(body, wechat_mention=kind is ConversationKind.GROUP) == "voice"
+    )
+
+
+__all__ = [
+    "VOICE_REQUEST_PRIORITY",
+    "VOICE_REQUEST_QUIET_SECONDS",
+    "is_short_voice_request",
+    "text_of",
+]

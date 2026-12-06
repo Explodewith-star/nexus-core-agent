@@ -75,6 +75,7 @@ class ReplyPipelineCommand:
     outbox**——否则这条消息会被当成"没处理过"反复重扫，而
     「`chat_actions` 兼作决策标记」是自动回复桥接的前提。
     """
+    short_voice_reply: bool = False
     claims: tuple[Claim, ...] = ()
     quota: SendQuotaDecision | None = None
     """发送配额结论。``None`` 表示不检查（调试入口与既有测试的默认路径）。"""
@@ -212,7 +213,7 @@ class ReplyPipeline:
             return Ok(ReplyOutcome(decision=decision))
 
         # 只有真的要开口时才付拟人延迟：这一轮没人在等那句"不回复"。
-        if self._think_delay is not None:
+        if self._think_delay is not None and not command.short_voice_reply:
             await self._think_delay()
 
         # 只有"整轮一张都读不到"才跳过模型。部分失败已降级成 media_note
@@ -279,7 +280,19 @@ class ReplyPipeline:
                 mind=command.mind,
                 partner=command.partner,
                 preference=command.preference,
-                extra_instruction=command.extra_instruction,
+                extra_instruction="\n".join(
+                    part
+                    for part in (
+                        command.extra_instruction,
+                        (
+                            "对方明确点了语音。简单问题优先用一句自然接话，约 12–24 字，"
+                            "适合直接念出来。复杂问题按原要求完整回答。"
+                            if command.short_voice_reply
+                            else ""
+                        ),
+                    )
+                    if part
+                ),
                 collect_thought=command.collect_thought,
             )
         )
