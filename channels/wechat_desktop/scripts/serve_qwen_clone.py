@@ -112,7 +112,7 @@ def main() -> None:
                 self.send_error(400)
                 return
             if not lock.acquire(blocking=False):
-                self.send_error(503)
+                self.send_error(429)
                 return
             try:
                 audio = render(text)

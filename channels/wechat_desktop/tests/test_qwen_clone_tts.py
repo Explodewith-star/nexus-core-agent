@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import httpx
@@ -127,7 +128,7 @@ def test_config_selects_candidate_and_rejects_unknown_model_size(
     [
         (400, "tts_text_unspeakable"),
         (422, "tts_qwen_invalid_audio"),
-        (503, "tts_qwen_unavailable"),
+        (429, "tts_qwen_unavailable"),
         (200, "tts_qwen_invalid_audio"),
     ],
 )
@@ -139,7 +140,7 @@ def test_invalid_audio_or_worker_error_declines(
     tts = QwenCloneTts(provisioned)
     tts._process = Mock()
     tts._process.poll.return_value = None
-    tts._port = 50000
+    tts._ready = (tts._process, 50000)
     tts._client.close()
     tts._client = httpx.Client(
         transport=httpx.MockTransport(
@@ -156,23 +157,87 @@ def test_invalid_audio_or_worker_error_declines(
         tts.close()
 
 
-def test_timed_out_worker_is_closed_and_next_reply_declines_without_waiting(
-    provisioned: ChannelConfig,
+@pytest.mark.parametrize("outage", ["timeout", "worker_exit", "server_error"])
+def test_restarts_failed_worker_without_waiting_on_reply_thread(
+    provisioned: ChannelConfig, monkeypatch: pytest.MonkeyPatch, outage: str
 ) -> None:
-    tts = QwenCloneTts(provisioned)
-    process = Mock()
-    process.poll.return_value = None
-    tts._process = process
-    tts._port = 50000
+    instances: list[Mock] = []
+    recovering = Event()
+    finish_warmup = Event()
+
+    def spawn(command: list[str], **kwargs: object) -> Mock:
+        process = Mock()
+        process.stdin = Mock()
+        process.poll.return_value = None
+        instances.append(process)
+        if len(instances) == 2:
+            recovering.set()
+            assert finish_warmup.wait(timeout=5)
+        ready = Path(command[command.index("--ready-file") + 1])
+        ready.write_text(str(50000 + len(instances)), encoding="ascii")
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=spawn))
+    tts = build_tts(provisioned)
+    assert isinstance(tts, QwenCloneTts)
     tts._client.close()
-    timeout = Mock(side_effect=httpx.ReadTimeout("fixture"))
-    tts._client = httpx.Client(transport=httpx.MockTransport(timeout))
+    wave = WavInfo(channels=1, sample_rate=24_000, bits=16, data=b"ab" * 24_000)
+
+    def send(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 50001:
+            if outage == "timeout":
+                raise httpx.ReadTimeout("fixture")
+            if outage == "server_error":
+                return httpx.Response(503)
+            raise AssertionError("dead worker should not receive a request")
+        assert request.url.port == 50002
+        return httpx.Response(200, content=wave.to_wav(), headers={"content-type": "audio/wav"})
+
+    transport = Mock(side_effect=send)
+    tts._client = httpx.Client(transport=httpx.MockTransport(transport))
     try:
-        with pytest.raises(TtsError, match="tts_qwen_timeout"):
+        if outage == "worker_exit":
+            instances[0].poll.return_value = 1
+        code = "tts_qwen_timeout" if outage == "timeout" else "tts_qwen_unavailable"
+        with pytest.raises(TtsError, match=code):
             tts.synthesize("我在呢。")
+        assert recovering.wait(timeout=2)
         with pytest.raises(TtsError, match="tts_qwen_unavailable"):
             tts.synthesize("你慢慢说。")
-        timeout.assert_called_once()
-        process.stdin.close.assert_called_once()
+        instances[0].stdin.close.assert_called_once()
+        finish_warmup.set()
+        assert tts.start() == 50002
+        assert parse_wav(tts.synthesize("我听着呢。").wav) == wave
+        assert len(instances) == 2
+        assert transport.call_count == (1 if outage == "worker_exit" else 2)
+    finally:
+        finish_warmup.set()
+        tts.close()
+
+
+def test_failed_prewarm_respects_retry_delay_and_can_recover(
+    provisioned: ChannelConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = Mock(spec=subprocess.Popen)
+    process.stdin = Mock()
+    process.poll.return_value = None
+
+    def spawn(command: list[str], **kwargs: object) -> Mock:
+        Path(command[command.index("--ready-file") + 1]).write_text("50000", encoding="ascii")
+        return process
+
+    start_worker = Mock(side_effect=OSError("missing CUDA runtime"))
+    monkeypatch.setattr(subprocess, "Popen", start_worker)
+    tts = QwenCloneTts(provisioned)
+    try:
+        with pytest.raises(TtsError, match="tts_qwen_startup_failed"):
+            tts.start()
+        with pytest.raises(TtsError, match="tts_qwen_unavailable"):
+            tts.synthesize("我在呢。")
+        start_worker.assert_called_once()
+        start_worker.side_effect = spawn
+        tts._retry_at = 0.0
+        assert tts.start() == 50000
+        assert start_worker.call_count == 2
     finally:
         tts.close()

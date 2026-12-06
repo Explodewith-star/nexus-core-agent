@@ -43,6 +43,7 @@ from nexus_channel_wechat.media_setup import initialize_current_client, running_
 from nexus_channel_wechat.messages import MessageSource
 from nexus_channel_wechat.policy import PolicyRefresher
 from nexus_channel_wechat.preflight import run_preflight
+from nexus_channel_wechat.qwen_clone_tts import QwenCloneTts
 from nexus_channel_wechat.response_preflight import HttpResponseSourcePreflight
 from nexus_channel_wechat.sender import OutboundSender, UiaSender, build_sender
 from nexus_channel_wechat.sink import EventSink, HttpSink, StdoutSink
@@ -371,8 +372,10 @@ def _build_voice_sender(
 
     try:
         with ExitStack() as setup:
-            tts = build_tts(config)
+            tts = build_tts(config, warmup_local=False)
             setup.callback(tts.close)
+            if isinstance(tts, QwenCloneTts):
+                tts.prewarm()
             voice = VoiceSender(config, sender, tts=tts)
             status = voice.status()
             resources.enter_context(setup.pop_all())
