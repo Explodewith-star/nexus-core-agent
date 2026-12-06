@@ -40,12 +40,30 @@ def text_of(content: Mapping[str, Any]) -> str | None:
     return joined or None
 
 
+def message_voice_modality(
+    body: str | None,
+    *,
+    channel_type: str,
+    is_direct: bool,
+    mentioned: bool = False,
+    agent_display_name: str = "",
+) -> str:
+    return requested_modality(
+        body,
+        wechat_mention=not is_direct and mentioned,
+        direct_address=agent_display_name
+        if is_direct and channel_type == ChannelType.wechat_desktop.value
+        else "",
+    )
+
+
 def is_short_voice_request(
     content: Mapping[str, Any],
     *,
     channel_type: str,
     kind: ConversationKind,
     agent_id: str,
+    agent_display_name: str = "",
 ) -> bool:
     """A standalone WeChat text request for a short spoken reply."""
     if channel_type != ChannelType.wechat_desktop.value or kind not in (
@@ -75,7 +93,14 @@ def is_short_voice_request(
     return (
         len(body) <= 80
         and is_speakable(body)
-        and requested_modality(body, wechat_mention=kind is ConversationKind.GROUP) == "voice"
+        and message_voice_modality(
+            body,
+            channel_type=channel_type,
+            is_direct=kind is ConversationKind.DIRECT,
+            mentioned=kind is ConversationKind.GROUP,
+            agent_display_name=agent_display_name,
+        )
+        == "voice"
     )
 
 
@@ -83,5 +108,6 @@ __all__ = [
     "VOICE_REQUEST_PRIORITY",
     "VOICE_REQUEST_QUIET_SECONDS",
     "is_short_voice_request",
+    "message_voice_modality",
     "text_of",
 ]

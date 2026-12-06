@@ -57,11 +57,15 @@ _EDGE_PUNCTUATION = " ，,。.!！?？"
 _LEADING_WECHAT_MENTION = re.compile(r"^@[^@\r\n]+?\u2005|^@[^@\s]+[ \t]+")
 
 
-def requested_modality(text: str | None, *, wechat_mention: bool = False) -> str:
+def requested_modality(
+    text: str | None, *, wechat_mention: bool = False, direct_address: str = ""
+) -> str:
     """Recognize a standalone request or a request followed by the user's message."""
     body = (text or "").strip()
     if wechat_mention:
         body = _LEADING_WECHAT_MENTION.sub("", body, count=1).lstrip()
+    elif name := direct_address.strip():
+        body = re.sub(rf"^@?{re.escape(name)}(?:[^\S\r\n]|[，,：:])+", "", body, count=1)
     clause = re.split(r"[，,。！!？?：:\n]", body, maxsplit=1)[0].strip()
     if clause.startswith("请"):
         clause = clause[1:].lstrip()

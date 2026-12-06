@@ -40,6 +40,7 @@ from nexus.modules.conversation.application.claim_extraction import (
     ClaimExtractor,
     drop_claims,
 )
+from nexus.modules.conversation.application.content import message_voice_modality
 from nexus.modules.conversation.application.empathy import EmpathyReader
 from nexus.modules.conversation.application.evidence import Downgrade, verify_claims
 from nexus.modules.conversation.application.memory_tools import ToolContext
@@ -96,7 +97,6 @@ from nexus.modules.conversation.domain.voice_policy import (
     VoiceConfig,
     VoiceReason,
     decide_voice,
-    requested_modality,
 )
 from nexus.modules.conversation.domain.world_state import (
     DIRECTED_FOLLOWUP_WINDOW,
@@ -339,6 +339,7 @@ class ProduceResponseHandler:
         social_enabled: bool = False,
         developer_public: bool = False,
         agent_channel_user_id: str = "",
+        agent_display_name: str = "",
         tracer: Tracer | None = None,
         voice: VoiceConfig | None = None,
         stickers: StickerCollectionService | None = None,
@@ -357,6 +358,7 @@ class ProduceResponseHandler:
         self._social_enabled = social_enabled
         self._developer_public = developer_public
         self._agent_channel_user_id = agent_channel_user_id
+        self._agent_display_name = agent_display_name
         self._tracer = tracer
         #: ``None`` = 不筛语音（行为与引入前逐字一致）。
         self._voice = voice
@@ -700,7 +702,7 @@ class ProduceResponseHandler:
                         record_sources=tool_source_refs.update,
                         record_delivery_sources=tool_delivery_sources.update,
                     )
-                modality = _voice_modality(command)
+                modality = _voice_modality(command, agent_display_name=self._agent_display_name)
                 voice_configured = (
                     self._voice is not None
                     and self._voice.enabled
@@ -1574,12 +1576,15 @@ def _merge_usage(base: LlmUsage, extra: LlmUsage) -> LlmUsage:
     )
 
 
-def _voice_modality(command: ProduceResponseCommand) -> str:
+def _voice_modality(command: ProduceResponseCommand, *, agent_display_name: str) -> str:
     mode = command.voice_modality
     if mode is None:
-        mode = requested_modality(
+        mode = message_voice_modality(
             command.signal.text,
-            wechat_mention=not command.signal.is_direct_message and command.signal.mentioned,
+            channel_type=command.channel_type,
+            is_direct=command.signal.is_direct_message,
+            mentioned=command.signal.mentioned,
+            agent_display_name=agent_display_name,
         )
     if mode == "voice" and (not command.signal.is_hard_directed or command.signal.mentions_other):
         return ""

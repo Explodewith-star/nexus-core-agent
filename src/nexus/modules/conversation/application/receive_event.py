@@ -88,6 +88,7 @@ class ReceiveEventHandler:
         *,
         social_enabled: bool = False,
         agent_channel_user_id: str = "",
+        agent_display_name: str = "",
         tracer: Tracer | None = None,
         conversation_segments_enabled: bool = False,
         tasks_enabled: bool = False,
@@ -102,6 +103,7 @@ class ReceiveEventHandler:
         self._clock = clock
         self._social_enabled = social_enabled
         self._agent_channel_user_id = agent_channel_user_id
+        self._agent_display_name = agent_display_name
         self._conversation_segments_enabled = conversation_segments_enabled
         self._tracer = tracer
         self._tasks_enabled = tasks_enabled
@@ -213,6 +215,7 @@ class ReceiveEventHandler:
                             channel_type=command.record.channel_type,
                             kind=command.conversation_kind,
                             agent_id=self._agent_channel_user_id,
+                            agent_display_name=self._agent_display_name,
                         )
                         quiet_seconds = (
                             min(self._task_quiet_seconds, VOICE_REQUEST_QUIET_SECONDS)

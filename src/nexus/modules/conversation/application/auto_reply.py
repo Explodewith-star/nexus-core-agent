@@ -47,6 +47,7 @@ from nexus.modules.access.api import (
 from nexus.modules.conversation.application.content import (
     VOICE_REQUEST_QUIET_SECONDS,
     is_short_voice_request,
+    message_voice_modality,
     text_of,
 )
 from nexus.modules.conversation.application.encounters import (
@@ -136,7 +137,6 @@ from nexus.modules.conversation.domain.send_quota import (
 )
 from nexus.modules.conversation.domain.turn_plan import TurnCandidate, plan_turn
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
-from nexus.modules.conversation.domain.voice_policy import requested_modality
 from nexus.modules.knowledge.api import FactAudience
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.content import semantic_text
@@ -158,6 +158,7 @@ class AutoReplyConfig:
     """
 
     agent_channel_user_id: str
+    agent_display_name: str = ""
     vision_enabled: bool = False
     contextual_nudge_enabled: bool = False
     conversation_segments_enabled: bool = False
@@ -1219,9 +1220,12 @@ def to_produce_command(
     for item in reversed(items):
         if item.sender_channel_user_id != pending.sender_channel_user_id:
             continue
-        voice_modality = requested_modality(
+        voice_modality = message_voice_modality(
             _text_of(item.content),
-            wechat_mention=not is_direct and _mentions(item.content, agent_id),
+            channel_type=item.channel_type,
+            is_direct=is_direct,
+            mentioned=_mentions(item.content, agent_id),
+            agent_display_name=config.agent_display_name,
         )
         if voice_modality:
             break
@@ -2753,6 +2757,7 @@ class AutoReplyWorker:
                 channel_type=turn.tail.channel_type,
                 kind=turn.tail.conversation_kind,
                 agent_id=self._config.agent_channel_user_id,
+                agent_display_name=self._config.agent_display_name,
             )
         )
 

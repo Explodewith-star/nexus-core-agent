@@ -677,15 +677,18 @@ async def test_task_registration_is_transactional_and_excludes_agent_messages() 
 
 
 @pytest.mark.parametrize(
-    ("mention", "body", "expected_priority", "expected_wait"),
+    ("kind", "mention", "body", "expected_priority", "expected_wait"),
     [
-        ("agent", "@大肥鱼\u2005用语音回我：今天吃什么？", 10, 1.5),
-        ("other", "@别人\u2005用语音回我：今天吃什么？", 0, 6),
-        ("agent", "@大肥鱼\u2005用语音回我：算了，用文字回。", 0, 6),
+        (ConversationKind.GROUP, "agent", "@大肥鱼\u2005用语音回我：今天吃什么？", 10, 1.5),
+        (ConversationKind.GROUP, "other", "@别人\u2005用语音回我：今天吃什么？", 0, 6),
+        (ConversationKind.GROUP, "agent", "@大肥鱼\u2005用语音回我：算了，用文字回。", 0, 6),
+        (ConversationKind.GROUP, "", "我真的不是肥鱼 用语音回我：吃什么？", 0, 6),
+        (ConversationKind.DIRECT, "", "我真的不是肥鱼 用语音回我：吃什么？", 10, 1.5),
+        (ConversationKind.DIRECT, "", "别人 用语音回我：吃什么？", 0, 6),
     ],
 )
 async def test_voice_request_gets_earlier_eligibility_only_if_explicitly_addressed(
-    mention: str, body: str, expected_priority: int, expected_wait: float
+    kind: ConversationKind, mention: str, body: str, expected_priority: int, expected_wait: float
 ) -> None:
     uow = FakeUnitOfWork()
     handler = ReceiveEventHandler(
@@ -694,15 +697,16 @@ async def test_voice_request_gets_earlier_eligibility_only_if_explicitly_address
         tasks_enabled=True,
         voice_fast_reply_enabled=True,
         agent_channel_user_id="agent",
+        agent_display_name="我真的不是肥鱼",
     )
     command = make_command(
         scope=replace(SCOPE, channel_type="wechat_desktop"),
         content={
             "parts": [{"type": "text", "text": body}],
-            "mentions": [{"channel_user_id": mention}],
+            "mentions": [{"channel_user_id": mention}] if mention else [],
         },
     )
-    assert isinstance(await handler.handle(command), Ok)
+    assert isinstance(await handler.handle(replace(command, conversation_kind=kind)), Ok)
     task = uow.tasks.rows[0]
     assert task.priority == expected_priority
     assert task.available_at == NOW + timedelta(seconds=expected_wait)

@@ -166,3 +166,12 @@ def test_explicit_voice_requests_are_not_substring_matches() -> None:
     assert requested_modality("他说用语音回我一句") == ""
     assert requested_modality("@大肥鱼 用文字回我：吃了吗", wechat_mention=True) == "text"
     assert requested_modality("@大肥鱼\u2005用语音回我：吃了吗") == ""
+
+
+def test_direct_voice_requests_accept_only_the_supplied_name_as_an_address() -> None:
+    name = "我真的不是肥鱼"
+    assert requested_modality(f"{name} 用语音回我：吃了吗", direct_address=name) == "voice"
+    assert requested_modality(f"@{name}，请发条语音", direct_address=name) == "voice"
+    assert requested_modality(f"{name}：用文字回我", direct_address=name) == "text"
+    assert requested_modality(f"{name}说 用语音回我", direct_address=name) == ""
+    assert requested_modality("别人 用语音回我", direct_address=name) == ""

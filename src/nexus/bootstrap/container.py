@@ -1080,6 +1080,7 @@ def build_container(
         social_enabled=settings.social_memory_enabled,
         developer_public=settings.developer_public,
         agent_channel_user_id=settings.agent_channel_user_id,
+        agent_display_name=settings.agent_display_name,
         tracer=tracer,
         # 语音回复的**决策**（要不要用语音说）在平台侧；合成与发送在通道侧。
         # 关掉时这里传 None，回复与引入前逐字一致。
@@ -1208,6 +1209,7 @@ def build_container(
         )
         auto_reply_config = AutoReplyConfig(
             agent_channel_user_id=settings.agent_channel_user_id,
+            agent_display_name=settings.agent_display_name,
             contextual_nudge_enabled=settings.contextual_nudge_enabled,
             conversation_segments_enabled=settings.conversation_segments_enabled,
             memory_corrections_enabled=settings.memory_corrections_enabled,
@@ -1375,6 +1377,7 @@ def build_container(
             clock=resolved_clock,
             social_enabled=settings.social_memory_enabled,
             agent_channel_user_id=settings.agent_channel_user_id,
+            agent_display_name=settings.agent_display_name,
             conversation_segments_enabled=settings.conversation_segments_enabled,
             tracer=tracer,
             tasks_enabled=settings.conversation_tasks_enabled,

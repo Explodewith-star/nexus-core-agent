@@ -169,6 +169,7 @@ def worker_for(
         clock=FixedClock(),
         config=AutoReplyConfig(
             agent_channel_user_id=AGENT,
+            agent_display_name="我真的不是肥鱼",
             group_controls_enabled=group_controls_enabled,
             lookback_seconds=lookback,
             history_limit=history_limit,
@@ -354,13 +355,23 @@ async def test_mentioned_message_triggers_reply_end_to_end(factory) -> None:  # 
     assert await action_kinds(factory) == ["reply:direct_mention"]
 
 
-async def test_group_voice_request_from_real_mention_writes_one_voice_intent(
+@pytest.mark.parametrize(
+    ("kind", "body", "mentioned"),
+    [
+        ("group", "@大肥鱼\u2005用语音回我：这家羊杂不错", True),
+        ("direct", "我真的不是肥鱼 用语音回我：你认为你最好的朋友是谁？除了我", False),
+    ],
+)
+async def test_addressed_voice_request_writes_one_voice_intent(
     factory: async_sessionmaker[AsyncSession],
+    kind: str,
+    body: str,
+    mentioned: bool,
 ) -> None:
     llm = StubLlm(
         json.dumps({"should_send": True, "parts": ["语音我发不出来，只能打字", "这家羊杂真不错。"]})
     )
-    await ingest(factory, event(local_id=1, text_body="@大肥鱼\u2005用语音回我：这家羊杂不错"))
+    await ingest(factory, event(local_id=1, text_body=body, kind=kind, mentions_agent=mentioned))
     worker = worker_for(
         factory,
         llm,
