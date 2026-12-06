@@ -106,11 +106,11 @@ def cmd_status(config: ChannelConfig, *, probe_ui: bool = False) -> int:
     print(f"前台窗口: hwnd={hwnd} exe={exe or '-'} title={title or '-'}")
     print(f"语音发送开关: enabled={config.voice_send_enabled} dry_run={config.voice_send_dry_run}")
     try:
-        build_tts(config).close()
+        build_tts(config, warmup_local=False).close()
         readiness = "已配置"
     except TtsError as exc:
         readiness = exc.code
-    print(f"TTS 配置: {voice_description(config)} status={readiness}（云合成由 say 验证）")
+    print(f"TTS 配置: {voice_description(config)} status={readiness}（实际合成由 say 验证）")
     if probe_ui:
         # **会动窗口**：ensure_window(wake=True) 会把微信带到前台。
         # 所以默认不跑，只有人明确加 --probe-ui 才做。
@@ -252,7 +252,6 @@ def cmd_loopback(config: ChannelConfig, path: Path) -> int:
             )
         elif not result.ok:
             print("线缆是通的，但**系统默认麦克风不是 CABLE Output**——微信录不到我们的声音。")
-    print("rms 很低说明系统默认麦克风不是 CABLE Output，请在 Windows 声音设置里改好再试。")
     return 0 if result.ok else 1
 
 

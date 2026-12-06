@@ -6,9 +6,10 @@ import math
 
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.doubao_tts import DoubaoTts
+from nexus_channel_wechat.qwen_clone_tts import VOICE, QwenCloneTts
 from nexus_channel_wechat.tts import SiliconFlowTts, TtsError, VivianTts
 
-type TtsClient = DoubaoTts | SiliconFlowTts | VivianTts
+type TtsClient = DoubaoTts | QwenCloneTts | SiliconFlowTts | VivianTts
 
 
 def selected_provider(config: ChannelConfig) -> str:
@@ -19,6 +20,8 @@ def voice_description(config: ChannelConfig) -> str:
     provider = selected_provider(config)
     if provider == "doubao":
         speaker = config.voice_doubao_speaker
+    elif provider == "qwen_clone":
+        speaker = VOICE
     elif provider == "vivian":
         speaker = "Vivian"
     elif provider == "siliconflow":
@@ -32,7 +35,7 @@ def voice_description(config: ChannelConfig) -> str:
     return f"provider={provider} speaker={speaker} timeout_s={budget:g}"
 
 
-def build_tts(config: ChannelConfig) -> TtsClient:
+def build_tts(config: ChannelConfig, *, warmup_local: bool = True) -> TtsClient:
     provider = selected_provider(config)
     if not math.isfinite(config.voice_tts_timeout_seconds) or config.voice_tts_timeout_seconds <= 0:
         raise TtsError("tts_timeout_config_invalid")
@@ -44,6 +47,15 @@ def build_tts(config: ChannelConfig) -> TtsClient:
         if not all(math.isfinite(s) for s in (config.voice_min_seconds, config.voice_max_seconds)):
             raise TtsError("tts_doubao_duration_invalid")
         return DoubaoTts(config)
+    if provider == "qwen_clone":
+        client = QwenCloneTts(config)
+        if warmup_local:
+            try:
+                client.start()
+            except BaseException:
+                client.close()
+                raise
+        return client
     if provider == "vivian":
         if not config.voice_vivian_port:
             raise TtsError("tts_vivian_port_missing")
