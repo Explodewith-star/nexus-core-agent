@@ -135,6 +135,7 @@ from nexus.modules.conversation.domain.send_quota import (
 )
 from nexus.modules.conversation.domain.turn_plan import TurnCandidate, plan_turn
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
+from nexus.modules.conversation.domain.voice_policy import requested_modality
 from nexus.modules.knowledge.api import FactAudience
 from nexus.shared.application.clock import Clock
 from nexus.shared.application.content import semantic_text
@@ -1209,6 +1210,16 @@ def to_produce_command(
     mentioned = any(_mentions(item.content, agent_id) for item in items)
     replies_to_agent = any(_quotes_agent(item.content, agent_id) for item in items)
     text = batch_text or _text_of(pending.content)
+    voice_modality = ""
+    for item in reversed(items):
+        if item.sender_channel_user_id != pending.sender_channel_user_id:
+            continue
+        voice_modality = requested_modality(
+            _text_of(item.content),
+            wechat_mention=not is_direct and _mentions(item.content, agent_id),
+        )
+        if voice_modality:
+            break
     return ProduceResponseCommand(
         tenant_id=pending.tenant_id,
         images=images,
@@ -1294,6 +1305,7 @@ def to_produce_command(
         merged_message_ids=tuple(item.message_id for item in batch),
         overflow_message_ids=tuple(overflow),
         batch_size=len(items),
+        voice_modality=voice_modality,
         # 被引用的那段内容单列，不并进 signal.text（见 `_quoted_texts` 的说明）。
         quoted=_quote_context(items),
         mention_candidates=mention_candidates,

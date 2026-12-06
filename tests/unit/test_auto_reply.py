@@ -3964,6 +3964,20 @@ async def test_voice_request_inherits_regular_merge_when_follow_up_arrives(
     assert len(producer.commands) == 1
     assert producer.commands[0].short_voice_reply is not correction
     assert producer.commands[0].batch_size == (2 if correction else 1)
+    assert producer.commands[0].voice_modality == ("text" if correction else "voice")
+
+
+def test_group_voice_modality_uses_sender_text_before_speaker_labels() -> None:
+    first, last = burst("@大肥鱼\u2005用语音回我", "今天吃羊杂")
+    first = replace(first, content={**first.content, "mentions": [{"channel_user_id": AGENT}]})
+    command = to_produce_command(
+        last,
+        config=CONFIG,
+        batch=(first,),
+        batch_text="成员1: @大肥鱼\u2005用语音回我\n成员1: 今天吃羊杂",
+    )
+    assert command.signal.mentioned
+    assert command.voice_modality == "voice"
 
 
 async def test_endless_burst_is_cut_off_by_the_hard_limit() -> None:

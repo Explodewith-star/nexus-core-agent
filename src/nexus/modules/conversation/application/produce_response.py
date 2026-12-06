@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -138,6 +139,27 @@ SHADOW_REASON = "interest_shadow"
 （前者调 Prompt，后者看证据池与抽取范围）。
 """
 
+_WECHAT_VOICE_CAPABILITY = (
+    "这次回复在已配置语音功能的微信会话里。符合本轮规则时，微信通道可以尝试发原生语音。"
+    "说到语音功能时按这个事实回答，别沿用历史里说只能打字的说法，也别声称消息已经发出。"
+)
+_WECHAT_VOICE_REQUEST = (
+    "对方明确点播了语音。用 reply 给出一段自然、可直接朗读的话。简单问题尽量一句说完，"
+    "有指定台词就直接说台词。复杂问题仍要完整回答。尽量省掉引用与 @。"
+)
+_VOICE_DENIAL_CLAUSE = re.compile(
+    r"(?:语音(?:我)?(?:发不出来|发不了|发不出)|"
+    r"我(?:发不出来|发不了|发不出)(?:微信)?语音|"
+    r"我(?:还|暂时)?(?:不会|不能|没法|无法|不支持)(?:发(?:送)?)?(?:微信)?语音|"
+    r"(?:我)?(?:就)?只能(?:打字|发文字|用文字回复?))"
+)
+_VOICE_CLAUSE_END = re.compile(r"(?<=[，,。！!？?；;])")
+_VOICE_CAPABILITY_QUESTION = re.compile(
+    r"(?:^|\s)(?:你)?(?:现在|还)?(?:能(?:不能)?|会(?:不会)?|可以|支持)"
+    r"(?:在群里)?(?:发(?:一条|个|条|送)?语音|用语音回(?:复|我)?)"
+    r"(?:吗|嘛|么)?[?？]?\s*$"
+)
+
 DEFAULT_MODEL = "deepseek-flash"
 
 MERGED_REASON_PREFIX = "merged_into:"
@@ -250,6 +272,7 @@ class ProduceResponseCommand:
     batch_size: int = 1
     """本批一共几条消息。>1 时 Prompt 会明确要求"一起回一条，别逐条回"。"""
     short_voice_reply: bool = False
+    voice_modality: str | None = None
     channel_user_id: str | None = None
     """这次说话的人在渠道侧的身份。用于查"她对这个人有多熟"。
 
@@ -677,6 +700,14 @@ class ProduceResponseHandler:
                         record_sources=tool_source_refs.update,
                         record_delivery_sources=tool_delivery_sources.update,
                     )
+                modality = _voice_modality(command)
+                voice_configured = (
+                    self._voice is not None
+                    and self._voice.enabled
+                    and command.channel_type == ChannelType.wechat_desktop.value
+                    and not command.system_action_code
+                    and not (command.signal.proactive or command.signal.nudged)
+                )
                 pipeline_command = ReplyPipelineCommand(
                     short_voice_reply=(
                         command.short_voice_reply
@@ -721,7 +752,16 @@ class ProduceResponseHandler:
                     partner=partner_context,
                     preference=command.preference,
                     extra_instruction="\n".join(
-                        part for part in (command.follow_up, command.media_note) if part
+                        part
+                        for part in (
+                            command.follow_up,
+                            command.media_note,
+                            _WECHAT_VOICE_CAPABILITY if voice_configured else "",
+                            _WECHAT_VOICE_REQUEST
+                            if voice_configured and modality == "voice"
+                            else "",
+                        )
+                        if part
                     ),
                     # 总开关同时决定"要不要产出独白"：关掉时提示词逐字回到
                     # 引入之前，这样它才真的能用来隔离问题。
@@ -765,9 +805,24 @@ class ProduceResponseHandler:
                             sorted({*command.memory_source_refs, *tool_source_refs})
                         ),
                     )
-                voice_hint = self._voice_hint(
-                    command, reply, now, is_direct=command.signal.is_direct_message
+                voice_question = (
+                    command.signal.is_hard_directed
+                    and _VOICE_CAPABILITY_QUESTION.search(command.signal.text or "")
                 )
+                if voice_configured and reply.sendable and (modality == "voice" or voice_question):
+                    reply = _remove_voice_denial(reply, requested=modality == "voice")
+                draft = reply.draft
+                voice_body = draft.text if draft is not None else ""
+                if voice_configured and modality == "voice":
+                    voice_body = _spoken_reply(voice_body)
+                voice_hint = self._voice_hint(command, reply, now, voice_body, modality)
+                if (
+                    voice_hint is not None
+                    and draft is not None
+                    and voice_configured
+                    and modality == "voice"
+                ):
+                    reply = replace(reply, draft=replace(draft, text=voice_body, parts=()))
                 response = _assemble(command, reply, now, voice=voice_hint)
                 # 影子模式只拦"本来会真的发出去"的那一档：被规则或门禁
                 # 拦下的回复本来就不发，加影子标记只会把审计搞乱。
@@ -994,8 +1049,8 @@ class ProduceResponseHandler:
         command: ProduceResponseCommand,
         reply: ReplyOutcome,
         now: datetime,
-        *,
-        is_direct: bool,
+        text: str,
+        modality: str,
     ) -> dict[str, str] | None:
         """这一轮是否请通道用语音发（决定在平台，执行在通道）。
 
@@ -1006,6 +1061,7 @@ class ProduceResponseHandler:
         ``is_direct`` 取 ``command.signal.is_direct_message``：``IncomingMessage``
         本身不带会话类型（那是渠道概念），而信号里这一位就是"私聊"。
         """
+        is_direct = command.signal.is_direct_message
         if (
             self._voice is None
             or reply.draft is None
@@ -1016,9 +1072,6 @@ class ProduceResponseHandler:
             return None
         if not is_direct and command.channel_type != ChannelType.wechat_desktop.value:
             return None
-        modality = requested_modality(
-            command.signal.text, wechat_mention=not is_direct and command.signal.mentioned
-        )
         owner_request = bool(
             is_direct
             and modality == "voice"
@@ -1035,7 +1088,7 @@ class ProduceResponseHandler:
         )
         kind = "direct" if is_direct else "group"
         decision = decide_voice(
-            text=reply.draft.text,
+            text=text,
             conversation_kind=kind,
             message_id=command.message.message_id,
             now=now.astimezone(ZoneInfo("Asia/Shanghai")),
@@ -1050,7 +1103,7 @@ class ProduceResponseHandler:
                 command.message.message_id,
             )
             return None
-        return {
+        hint = {
             "mode": "voice",
             "reason": decision.value,
             "conversation_kind": kind,
@@ -1058,6 +1111,13 @@ class ProduceResponseHandler:
             "owner_request": "true" if owner_request else "false",
             "source_at": command.message.occurred_at.isoformat(),
         }
+        if (
+            not is_direct
+            and modality == "voice"
+            and reply.draft.mention_channel_user_id == command.message.sender_channel_user_id
+        ):
+            hint["requester_id"] = command.message.sender_channel_user_id
+        return hint
 
     async def _verify_extracted_claims(
         self,
@@ -1511,6 +1571,49 @@ def _merge_usage(base: LlmUsage, extra: LlmUsage) -> LlmUsage:
         input_tokens=base.input_tokens + extra.input_tokens,
         cached_tokens=base.cached_tokens + extra.cached_tokens,
         output_tokens=base.output_tokens + extra.output_tokens,
+    )
+
+
+def _voice_modality(command: ProduceResponseCommand) -> str:
+    mode = command.voice_modality
+    if mode is None:
+        mode = requested_modality(
+            command.signal.text,
+            wechat_mention=not command.signal.is_direct_message and command.signal.mentioned,
+        )
+    if mode == "voice" and (not command.signal.is_hard_directed or command.signal.mentions_other):
+        return ""
+    return mode
+
+
+def _remove_voice_denial(reply: ReplyOutcome, *, requested: bool) -> ReplyOutcome:
+    draft = reply.draft
+    if draft is None or not draft.text.strip():
+        return reply
+    original = draft.parts or (draft.text,)
+    kept = []
+    for part in original:
+        clauses = _VOICE_CLAUSE_END.split(part)
+        remaining = "".join(
+            clause
+            for clause in clauses
+            if not _VOICE_DENIAL_CLAUSE.fullmatch(clause.strip(" ，,。！!？?；;"))
+        ).strip()
+        if remaining:
+            kept.append(remaining)
+    if tuple(kept) == original:
+        return reply
+    text = "\n".join(kept) or (
+        "可以呀，我试着说一句给你听。" if requested else "可以呀，想听就点我回条语音。"
+    )
+    return replace(reply, draft=replace(draft, text=text, parts=tuple(kept) if draft.parts else ()))
+
+
+def _spoken_reply(text: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return "".join(
+        line if index == len(lines) - 1 or line[-1] in "。？！，、,.?!；;…" else line + "。"
+        for index, line in enumerate(lines)
     )
 
 

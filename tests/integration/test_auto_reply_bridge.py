@@ -40,6 +40,7 @@ from nexus.modules.conversation.domain.participation import (
     ParticipationConfig,
     ParticipationPolicy,
 )
+from nexus.modules.conversation.domain.voice_policy import VoiceConfig
 from nexus.modules.conversation.domain.world_state import ConversationState
 from nexus.modules.conversation.infrastructure.repositories import (
     SqlChatActionRepository,
@@ -149,6 +150,7 @@ def worker_for(
     merge_quiet: float = 0.0,
     merge_max_messages: int = 5,
     group_controls_enabled: bool = False,
+    voice: VoiceConfig | None = None,
 ) -> AutoReplyWorker:
     pipeline = ReplyPipeline(
         participation=ParticipationPolicy(ParticipationConfig()),
@@ -162,6 +164,7 @@ def worker_for(
             uow_factory=lambda: SqlAlchemyUnitOfWork(factory),
             clock=FixedClock(),
             pipeline=pipeline,
+            voice=voice,
         ),
         clock=FixedClock(),
         config=AutoReplyConfig(
@@ -349,6 +352,29 @@ async def test_mentioned_message_triggers_reply_end_to_end(factory) -> None:  # 
     assert llm.calls == 1
     assert await outbox_types(factory) == ["response.ready"]
     assert await action_kinds(factory) == ["reply:direct_mention"]
+
+
+async def test_group_voice_request_from_real_mention_writes_one_voice_intent(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    llm = StubLlm(
+        json.dumps({"should_send": True, "parts": ["语音我发不出来，只能打字", "这家羊杂真不错。"]})
+    )
+    await ingest(factory, event(local_id=1, text_body="@大肥鱼\u2005用语音回我：这家羊杂不错"))
+    worker = worker_for(
+        factory,
+        llm,
+        voice=VoiceConfig(enabled=True, min_chars=6, max_chars=45, probability_percent=0),
+    )
+
+    assert (await worker.run_once()).replied is True
+    await worker.run_once()
+    assert llm.calls == 1
+    [(payload,)] = await rows(
+        factory, "SELECT payload FROM outbox WHERE event_type='response.ready'"
+    )
+    assert payload["ext"]["voice"]["requested"] == "true"
+    assert [part["text"] for part in payload["content_parts"]] == ["这家羊杂真不错。"]
 
 
 async def test_decided_message_is_not_processed_twice(factory) -> None:  # type: ignore[no-untyped-def]

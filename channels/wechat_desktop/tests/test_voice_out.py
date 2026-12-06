@@ -361,6 +361,52 @@ def test_explicit_group_voice_keeps_quote_as_text_fallback(
     assert sender.calls == []
 
 
+@pytest.mark.parametrize(
+    ("mentioned", "declined", "expected_voice", "expected_text"),
+    [
+        ("requester", False, True, False),
+        ("requester", True, True, True),
+        ("someone-else", False, False, True),
+    ],
+)
+def test_explicit_group_voice_can_answer_requester_without_losing_text_mention(
+    mentioned: str, declined: bool, expected_voice: bool, expected_text: bool
+) -> None:
+    group = "test@chatroom"
+    voice_calls: list[str] = []
+    text_mentions: list[tuple[str, ...]] = []
+
+    def pilot(chat: str, text: str, payload: dict[str, Any]) -> SendResult:
+        voice_calls.append(chat)
+        return SendResult(ok=not declined, declined=declined)
+
+    class MentionSender(TextOnlySender):
+        def send_text(
+            self,
+            conversation_id: str,
+            text: str,
+            *,
+            mention_channel_user_ids: tuple[str, ...] = (),
+        ) -> SendResult:
+            text_mentions.append(mention_channel_user_ids)
+            return super().send_text(
+                conversation_id, text, mention_channel_user_ids=mention_channel_user_ids
+            )
+
+    sender = MentionSender()
+    consumer, _ = _consumer(sender, pilot=pilot)
+    body = _payload("我今天准备吃火锅")
+    body["conversation_id"] = group
+    body["mentions"] = [{"channel_user_id": mentioned}]
+    body["ext"]["voice"].update(
+        conversation_kind="group", requested="true", requester_id="requester"
+    )
+    event = {"type": "response.ready", "payload": json.dumps(body)}
+    assert consumer._process("7-0", event).sent == 1
+    assert voice_calls == ([group] if expected_voice else [])
+    assert text_mentions == ([(mentioned,)] if expected_text else [])
+
+
 # ------------------------------------------------------------------ 发送器闸门
 
 

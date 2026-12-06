@@ -439,6 +439,11 @@ class ResponseConsumer:
                         entry_id, conversation_id, len(jobs), sent_parts, reason="attempt_reserved"
                     )
                     return ConsumeStats(read=1, skipped=1, deferred=1)
+                can_speak_to_requester = (
+                    explicit_group_voice
+                    and voice_hint is not None
+                    and at_ids == (voice_hint.get("requester_id"),)
+                )
                 result = self._send_text_part(
                     str(conversation_id),
                     value,
@@ -450,7 +455,7 @@ class ResponseConsumer:
                         or (
                             self._voice_pilot is not None
                             and len(texts) == 1
-                            and not at_ids
+                            and (not at_ids or can_speak_to_requester)
                             and (not quote_target_id or explicit_group_voice)
                         )
                     ),

@@ -2476,3 +2476,88 @@ async def test_explicit_voice_hint_in_groups_is_only_sent_to_wechat(channel_type
         assert voice["owner_request"] == "false"
     else:
         assert voice is None
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        (["语音我发不出来，只能打字", "这家羊杂味道不错呀。"], "这家羊杂味道不错呀。"),
+        (["今天去吃羊杂了", "这家味道还真不错"], "今天去吃羊杂了。这家味道还真不错"),
+        (["我不会发语音。"], "可以呀，我试着说一句给你听。"),
+    ],
+)
+async def test_explicit_group_voice_sends_one_speakable_part(
+    parts: list[str], expected: str
+) -> None:
+    uow = FakeUnitOfWork()
+    llm = FakeLlm(json.dumps({"should_send": True, "parts": parts, "reason": "direct"}))
+    request = command(
+        signal=ParticipationSignal(
+            message_id="m1",
+            occurred_at=NOW,
+            text="@大肥鱼\u2005用语音回我：今天吃羊杂。",
+            mentioned=True,
+        )
+    )
+    result = value_of(
+        await handler(
+            uow,
+            llm,
+            voice=VoiceConfig(enabled=True, min_chars=6, max_chars=45, probability_percent=0),
+        ).handle(request)
+    )
+    assert result.sendable
+    payload = uow.outbox.rows[0].payload
+    assert payload["content_parts"][0]["text"] == expected
+    assert len(payload["content_parts"]) == 1
+    assert payload["ext"]["voice"]["requested"] == "true"
+    assert any(
+        "微信通道可以尝试发原生语音" in str(item.content) for item in llm.requests[0].messages
+    )
+
+
+async def test_explicit_group_voice_preserves_oversize_reply_as_text() -> None:
+    uow = FakeUnitOfWork()
+    parts = ["第一段要说得稍微详细一点，这里还有一个注意点。", "第二段接着补充几句话把事情说完整。"]
+    llm = FakeLlm(json.dumps({"should_send": True, "parts": parts, "reason": "direct"}))
+    result = value_of(
+        await handler(
+            uow, llm, voice=VoiceConfig(enabled=True, max_chars=24, probability_percent=0)
+        ).handle(
+            command(
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    text="@大肥鱼\u2005用语音回我：怎么处理？",
+                    mentioned=True,
+                )
+            )
+        )
+    )
+    assert result.sendable
+    payload = uow.outbox.rows[0].payload
+    assert [part["text"] for part in payload["content_parts"]] == parts
+    assert "voice" not in (payload.get("ext") or {})
+
+
+async def test_voice_capability_question_does_not_echo_an_invented_limitation() -> None:
+    uow = FakeUnitOfWork()
+    result = value_of(
+        await handler(
+            uow,
+            FakeLlm(ok_reply("语音我发不出来，只能打字。")),
+            voice=VoiceConfig(enabled=True, probability_percent=0),
+        ).handle(
+            command(
+                signal=ParticipationSignal(
+                    message_id="m1",
+                    occurred_at=NOW,
+                    text="@大肥鱼\u2005你会发语音吗？",
+                    mentioned=True,
+                )
+            )
+        )
+    )
+    assert result.sendable and result.outcome.draft is not None
+    assert result.outcome.draft.text == "可以呀，想听就点我回条语音。"
+    assert "voice" not in (uow.outbox.rows[0].payload.get("ext") or {})
