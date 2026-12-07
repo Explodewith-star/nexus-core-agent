@@ -131,7 +131,8 @@ def load_channel_env() -> None:
 
 async def check_platform(url: str) -> bool:
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        local = urlsplit(url).hostname in {HOST, "localhost", "::1"}
+        async with httpx.AsyncClient(timeout=5, trust_env=not local) as client:
             response = await client.get(f"{url.rstrip('/')}/health")
             response.raise_for_status()
             ready = response.json().get("status") == "ok"

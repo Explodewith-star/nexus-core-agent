@@ -1,9 +1,11 @@
 """The channel launcher must not inherit the platform's database requirement."""
 
+import asyncio
 from pathlib import Path
 from runpy import run_path
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 PROBE = Path(__file__).resolve().parents[2] / "scripts" / "check_data_services.py"
@@ -34,3 +36,23 @@ def test_channel_check_uses_only_channel_redis_and_platform(
     redis.assert_awaited_once_with("redis://localhost:16380/0")
     platform.assert_awaited_once_with("http://127.0.0.1:8080")
     postgres.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("url", "trust_env"),
+    [("http://127.0.0.1:8000", False), ("http://[::1]:8000", False), ("https://nexus.test", True)],
+)
+def test_platform_check_only_bypasses_proxies_for_loopback(
+    monkeypatch: pytest.MonkeyPatch, url: str, trust_env: bool
+) -> None:
+    check = run_path(str(PROBE))["check_platform"]
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.get.return_value = httpx.Response(
+        200, request=httpx.Request("GET", f"{url}/health"), json={"status": "ok"}
+    )
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+
+    assert asyncio.run(check(url)) is True
+    factory.assert_called_once_with(timeout=5, trust_env=trust_env)

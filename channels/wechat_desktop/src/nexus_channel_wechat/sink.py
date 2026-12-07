@@ -22,6 +22,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from nexus_channel_wechat.platform_http import platform_client
+
 LOGGER = logging.getLogger("nexus.channel.wechat.sink")
 
 #: 值得重投的状态码。409 是平台侧"会话被其他事务修改"，等一拍就能过；
@@ -61,7 +63,7 @@ class HttpSink:
         internal_api_token: str = "",
     ) -> None:
         self._url = f"{base_url.rstrip('/')}/internal/events"
-        self._client = client or httpx.Client(timeout=timeout_seconds)
+        self._client = client or platform_client(base_url, timeout_seconds=timeout_seconds)
         self._headers = (
             {"Authorization": f"Bearer {internal_api_token}"} if internal_api_token else {}
         )

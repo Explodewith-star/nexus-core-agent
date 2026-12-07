@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+from nexus_channel_wechat.platform_http import platform_client
+
 
 class SourcePreflightUnavailableError(RuntimeError):
     """The platform could not answer whether the reply source is still valid."""
@@ -25,7 +27,7 @@ class HttpResponseSourcePreflight:
         timeout_seconds: float = 3.0,
     ) -> None:
         self._url = f"{platform_url.rstrip('/')}/internal/responses/preflight"
-        self._client = client or httpx.Client(timeout=timeout_seconds)
+        self._client = client or platform_client(platform_url, timeout_seconds=timeout_seconds)
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     def __call__(self, payload: dict[str, Any]) -> bool:

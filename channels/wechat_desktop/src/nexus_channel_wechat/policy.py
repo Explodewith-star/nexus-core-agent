@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from nexus_channel_wechat.platform_http import platform_client
+
 LOGGER = logging.getLogger("nexus.channel.wechat.policy")
 
 
@@ -49,6 +51,7 @@ class PolicyRefresher:
         max_stale_seconds: float = 300.0,
         client: httpx.Client | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        timeout_seconds: float = 3.0,
     ) -> None:
         self._url = f"{platform_url.rstrip('/')}/internal/access/policy"
         self._tenant_id = tenant_id
@@ -58,7 +61,7 @@ class PolicyRefresher:
         self._refresh_seconds = refresh_seconds
         self._max_stale_seconds = max_stale_seconds
         self._monotonic = monotonic
-        self._client = client or httpx.Client(timeout=3.0)
+        self._client = client or platform_client(platform_url, timeout_seconds=timeout_seconds)
         self._owns_client = client is None
         allow = set(fallback_whitelist)
         if self._creator_chat_id:

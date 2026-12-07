@@ -95,7 +95,7 @@ class VoicePilot:
             token=config.internal_api_token,
             creator_chat_id=config.owner_channel_user_id,
             fallback_whitelist=(),
-            client=httpx.Client(timeout=2),
+            timeout_seconds=2,
         )
         scope = f"{config.tenant_id}:{config.channel_instance_id}"
         self._quota_prefix = f"voice-quota:{scope}"

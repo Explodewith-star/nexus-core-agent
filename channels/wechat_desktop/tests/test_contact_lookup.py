@@ -73,7 +73,7 @@ def test_contact_lookup_http_requires_bearer_and_returns_exact_candidates() -> N
     server.start()
     try:
         url = f"http://127.0.0.1:{server.port}{CONTACT_LOOKUP_PATH}"
-        with httpx.Client() as client:
+        with httpx.Client(trust_env=False) as client:
             payload = {
                 "tenant_id": "t1",
                 "channel_instance_id": "wx-1",
