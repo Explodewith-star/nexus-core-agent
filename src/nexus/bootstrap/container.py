@@ -1098,7 +1098,9 @@ def build_container(
                 quiet_hours=QuietHours(
                     start_hour=settings.quiet_hours_start,
                     end_hour=settings.quiet_hours_end,
-                ),
+                )
+                if settings.voice_out_quiet_hours_enabled
+                else None,
             )
             if settings.voice_out_enabled
             else None

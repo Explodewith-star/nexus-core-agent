@@ -452,10 +452,11 @@ def _run(resources: ExitStack) -> int:
         try:
             window = PilotWindow.from_env(os.environ)
             if window is None:
-                raise ValueError("automatic voice requires a bounded voice pilot window")
+                raise ValueError("voice output requires continuous mode or a bounded pilot window")
             voice_pilot = VoicePilot(config, window, voice_sender)
+            LOGGER.info("语音运行模式：%s", "全天" if window.start is None else "定时试运行")
         except ValueError as exc:
-            LOGGER.error("语音试运行未启用：%s", exc)
+            LOGGER.error("语音出站未启用：%s", exc)
     LOGGER.info(
         "配置：instance=%s backend=%s platform=%s",
         config.channel_instance_id,

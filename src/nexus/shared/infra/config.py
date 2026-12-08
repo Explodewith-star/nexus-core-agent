@@ -214,6 +214,9 @@ class Settings(BaseSettings):
         default=False,
         description="Shorter WeChat merge window and reserved chat capacity for voice",
     )
+    voice_out_quiet_hours_enabled: bool = Field(
+        default=True, description="Restrict voice replies during the configured quiet hours"
+    )
     voice_out_probability_percent: int = Field(
         default=35,
         ge=0,

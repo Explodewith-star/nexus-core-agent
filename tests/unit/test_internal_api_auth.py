@@ -141,3 +141,20 @@ async def test_health_marks_vision_disabled_and_no_image_transfer() -> None:
         }
     finally:
         await container.aclose()
+
+
+async def test_voice_quiet_hours_can_be_disabled_independently() -> None:
+    container = build_container(
+        Settings(_env_file=None, voice_out_enabled=True, voice_out_quiet_hours_enabled=False)
+    )
+    app = create_app(container, enable_relay=False, enable_auto_reply=False)
+    try:
+        voice = container.produce_response_handler._voice
+        assert voice is not None and voice.quiet_hours is None
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get("/health")
+        assert response.json()["voice_out"]["quiet_hours_enabled"] is False
+    finally:
+        await container.aclose()

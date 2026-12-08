@@ -1,4 +1,4 @@
-"""Enforce the voice pilot window, live allowlist and daily submission quota."""
+"""Enforce the voice schedule, live allowlist and daily submission quota."""
 
 from __future__ import annotations
 
@@ -56,8 +56,8 @@ def _timestamp(value: object) -> datetime:
 
 @dataclass(frozen=True)
 class PilotWindow:
-    start: datetime
-    end: datetime
+    start: datetime | None
+    end: datetime | None
     stop_file: Path
     test_chat_id: str
 
@@ -65,15 +65,24 @@ class PilotWindow:
     def from_env(cls, env: Mapping[str, str]) -> PilotWindow | None:
         start = env.get("NEXUS_CHANNEL_VOICE_PILOT_START", "")
         end = env.get("NEXUS_CHANNEL_VOICE_PILOT_END", "")
-        if not start and not end:
+        continuous = env.get("NEXUS_CHANNEL_VOICE_CONTINUOUS_ENABLED", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if not continuous and not start and not end:
             return None
+        stop = env.get("NEXUS_CHANNEL_VOICE_PILOT_STOP_FILE", "")
+        if not stop or not Path(stop).is_absolute():
+            raise ValueError("voice output requires an absolute stop-file path")
+        test_chat = env.get("NEXUS_CHANNEL_VOICE_TEST_CHAT_ID", "").strip()
+        if continuous:
+            if start.strip() or end.strip() or test_chat:
+                raise ValueError("continuous voice requires empty pilot dates and test chat")
+            return cls(None, None, Path(stop), "")
         opens, closes = _timestamp(start), _timestamp(end)
         if not 0 < (closes - opens).total_seconds() <= 24 * 3600:
             raise ValueError("voice pilot window must be within 24 hours")
-        stop = env.get("NEXUS_CHANNEL_VOICE_PILOT_STOP_FILE", "")
-        if not stop or not Path(stop).is_absolute():
-            raise ValueError("voice pilot requires an absolute stop-file path")
-        test_chat = env.get("NEXUS_CHANNEL_VOICE_TEST_CHAT_ID", "").strip()
         return cls(opens, closes, Path(stop), test_chat)
 
 
@@ -99,7 +108,8 @@ class VoicePilot:
         )
         scope = f"{config.tenant_id}:{config.channel_instance_id}"
         self._quota_prefix = f"voice-quota:{scope}"
-        self._prefix = f"voice-pilot:{scope}:{int(window.start.timestamp())}"
+        period = int(window.start.timestamp()) if window.start is not None else "continuous"
+        self._prefix = f"voice-pilot:{scope}:{period}"
 
     def send_response(self, chat_id: str, text: str, payload: dict[str, Any]) -> SendResult:
         response_id = payload.get("response_id")
@@ -167,7 +177,7 @@ class VoicePilot:
                 self._window.stop_file.touch()
             elif not (result.ok or result.skipped or result.declined or result.retryable):
                 unknown = self._redis.incr(key)
-                if owner_request:
+                if owner_request or self._window.end is None:
                     self._redis.expire(key, 86400)
                 else:
                     self._redis.expireat(key, int(self._window.end.timestamp()) + 86400)
@@ -208,19 +218,21 @@ class VoicePilot:
         )
         outside_window = owner and owner_request and not window.test_chat_id
         now = datetime.now(UTC)
+        day_start = datetime.combine(now.astimezone(BEIJING).date(), time.min, tzinfo=BEIJING)
+        start, end = day_start, day_start + timedelta(days=1)
         if outside_window:
             if not source_at <= created <= now <= source_at + timedelta(seconds=120):
                 return SendResult(ok=False, detail="voice_request_expired", declined=True)
-        elif not window.start <= source_at <= created <= now < window.end:
-            return SendResult(ok=False, detail="voice_window", declined=True)
+        elif window.start is not None and window.end is not None:
+            if not window.start <= source_at <= created <= now < window.end:
+                return SendResult(ok=False, detail="voice_window", declined=True)
+            start, end = max(start, window.start), min(end, window.end)
+        elif not source_at <= created <= now:
+            return SendResult(ok=False, detail="voice_invalid_source_time", declined=True)
 
-        day_start = datetime.combine(now.astimezone(BEIJING).date(), time.min, tzinfo=BEIJING)
-        day_end = day_start + timedelta(days=1)
-        start = day_start if outside_window else max(day_start, window.start)
-        end = day_end if outside_window else min(day_end, window.end)
-        legacy_key = f"{self._prefix}:chat:{chat_id}"
-        # Keep usage from the current rollout when upgrading a running pilot.
+        # Keep the same daily counter across timed and continuous operation.
         daily_key = f"{self._quota_prefix}:{day_start.date()}:{chat_id}"
+        legacy_key = f"{self._prefix}:chat:{chat_id}" if window.start is not None else daily_key
         key = legacy_key if window.test_chat_id else daily_key
         limit = 1 if window.test_chat_id else OWNER_DAILY_LIMIT if owner else DAILY_LIMIT
         reason = self._redis.eval(

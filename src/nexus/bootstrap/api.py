@@ -376,6 +376,7 @@ def create_app(
                     and app_container.auto_reply_config.voice_fast_reply_enabled
                 ),
                 "probability_percent": app_container.settings.voice_out_probability_percent,
+                "quiet_hours_enabled": app_container.settings.voice_out_quiet_hours_enabled,
                 "min_chars": app_container.settings.voice_out_min_chars,
                 "max_chars": app_container.settings.voice_out_max_chars,
             },

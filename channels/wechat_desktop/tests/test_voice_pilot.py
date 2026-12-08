@@ -29,6 +29,19 @@ def test_window_rejects_naive_time(tmp_path: Path) -> None:
         )
 
 
+def test_continuous_mode_requires_explicit_opt_in_and_stop_file(tmp_path: Path) -> None:
+    env = {"NEXUS_CHANNEL_VOICE_PILOT_STOP_FILE": str(tmp_path / "stop")}
+    assert PilotWindow.from_env(env) is None
+    env["NEXUS_CHANNEL_VOICE_CONTINUOUS_ENABLED"] = "true"
+    assert PilotWindow.from_env(env) == PilotWindow(None, None, tmp_path / "stop", "")
+    with pytest.raises(ValueError, match="empty pilot dates"):
+        PilotWindow.from_env({**env, "NEXUS_CHANNEL_VOICE_PILOT_END": "2026-12-09T23:59:00+08:00"})
+    with pytest.raises(ValueError, match="empty pilot dates"):
+        PilotWindow.from_env({**env, "NEXUS_CHANNEL_VOICE_TEST_CHAT_ID": "alice"})
+    with pytest.raises(ValueError, match="absolute stop-file"):
+        PilotWindow.from_env({**env, "NEXUS_CHANNEL_VOICE_PILOT_STOP_FILE": ""})
+
+
 @pytest.fixture
 def pilot(tmp_path: Path) -> tuple[VoicePilot, Mock, Mock, ChannelConfig, PilotWindow, datetime]:
     url = os.environ.get("NEXUS_CHANNEL_TEST_REDIS_URL", "redis://127.0.0.1:6380/0")
@@ -98,6 +111,7 @@ def test_whitelisted_chat_has_ten_submissions_and_keeps_cooldown(
     assert all(send.send_response(chat_id, TEXT, explicit).ok for _ in range(9))
     assert send.send_response(chat_id, TEXT, explicit).detail == "voice_daily_limit"
     assert voice.send.call_count == 10
+    assert window.start is not None
     before_window = payload(window.start - timedelta(seconds=1), kind=kind)
     assert send.send_response(chat_id, TEXT, before_window).declined
 
@@ -129,6 +143,7 @@ def test_owner_shares_a_hundred_submissions_across_rollout_and_restart(
     restart = VoicePilot(replace(config, voice_owner_unlimited=False), window, voice)
     restart._policy = policy
     assert restart.send_response("owner", TEXT, payload(now, requested=True)).ok
+    assert window.start is not None
     source = window.start - timedelta(seconds=1)
     owner_hint = payload(source, requested=True, owner_request=True)
     assert all(send.send_response("owner", TEXT, owner_hint).ok for _ in range(99))
@@ -145,6 +160,44 @@ def test_owner_shares_a_hundred_submissions_across_rollout_and_restart(
     )
     result = send.send_response("owner", TEXT, owner_hint)
     assert result.detail == "voice_access_revoked" and not result.retryable
+
+
+@pytest.mark.parametrize(("chat_id", "kind"), [("alice", "direct"), ("group@chatroom", "group")])
+def test_continuous_voice_uses_existing_daily_quota_and_stop_file(
+    pilot: tuple[VoicePilot, Mock, Mock, ChannelConfig, PilotWindow, datetime],
+    chat_id: str,
+    kind: str,
+) -> None:
+    timed, voice, policy, config, window, now = pilot
+    assert window.start is not None
+    before_window = payload(window.start - timedelta(seconds=1), requested=True, kind=kind)
+    assert timed.send_response(chat_id, TEXT, before_window).detail == "voice_window"
+    assert timed.send_response(chat_id, TEXT, payload(now, kind=kind)).ok
+
+    continuous = VoicePilot(config, replace(window, start=None, end=None), voice)
+    continuous._policy = policy
+    assert (
+        continuous.send_response(chat_id, TEXT, payload(now, kind=kind)).detail == "voice_interval"
+    )
+    assert all(continuous.send_response(chat_id, TEXT, before_window).ok for _ in range(9))
+    assert continuous.send_response(chat_id, TEXT, before_window).detail == "voice_daily_limit"
+    assert voice.send.call_count == 10
+    window.stop_file.touch()
+    assert continuous.send_response(chat_id, TEXT, before_window).detail == "voice_pilot_paused"
+
+
+def test_continuous_voice_pauses_after_two_unconfirmed_submissions(
+    pilot: tuple[VoicePilot, Mock, Mock, ChannelConfig, PilotWindow, datetime],
+) -> None:
+    _, voice, policy, config, window, now = pilot
+    continuous = VoicePilot(config, replace(window, start=None, end=None), voice)
+    continuous._policy = policy
+    voice.send.side_effect = None
+    voice.send.return_value = SendResult(ok=False, detail="voice_unconfirmed", retryable=False)
+    hint = payload(now, requested=True)
+    for _ in range(2):
+        assert continuous.send_response("alice", TEXT, hint).detail == "voice_unconfirmed"
+    assert continuous.send_response("alice", TEXT, hint).detail == "voice_pilot_paused"
 
 
 def test_regular_quota_preserves_prior_version_usage_and_is_daily(
