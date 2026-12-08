@@ -91,6 +91,7 @@ from nexus.modules.conversation.domain.participation import (
 )
 from nexus.modules.conversation.domain.quiet_hours import QuietHours
 from nexus.modules.conversation.domain.send_quota import SendQuotaConfig
+from nexus.modules.conversation.domain.social import SocialScope
 from nexus.modules.conversation.domain.voice_policy import VoiceConfig
 from nexus.modules.conversation.infrastructure.aliases import SqlPersonAliasRepository
 from nexus.modules.conversation.infrastructure.encounters import (
@@ -122,6 +123,7 @@ from nexus.modules.conversation.infrastructure.repositories import (
     SqlSendLedgerQuery,
     SqlStickerInboundQuery,
 )
+from nexus.modules.conversation.infrastructure.role_relationships import SqlRoleRelationships
 from nexus.modules.conversation.infrastructure.social import SqlNamedPeopleQuery, SqlSocialForgetter
 from nexus.modules.conversation.infrastructure.stickers import SqlStickerShelf
 from nexus.modules.conversation.infrastructure.task_queue import SqlTaskQueue
@@ -398,6 +400,7 @@ def _make_response_source_validity(
     require_specific_grants: bool = False,
     cross_session_memory_enabled: bool = False,
     clock: Clock | None = None,
+    persona_role_agent_id: str = "",
 ) -> ResponseSourceValidity:
     async def source_is_valid(
         tenant_id: str,
@@ -411,6 +414,7 @@ def _make_response_source_validity(
         episode_ids: set[str] = set()
         commitment_ids: set[str] = set()
         knowledge_ids: set[str] = set()
+        role_refs: set[str] = set()
         for ref in source_refs:
             prefix, separator, identifier = ref.partition(":")
             if not separator or not identifier:
@@ -425,6 +429,8 @@ def _make_response_source_validity(
                 commitment_ids.add(identifier)
             elif prefix == "knowledge":
                 knowledge_ids.add(identifier)
+            elif prefix == "persona_role":
+                role_refs.add(ref)
             else:
                 return False
         raw_source_ids = set(source_ids)
@@ -452,6 +458,24 @@ def _make_response_source_validity(
             ).one_or_none()
             if target is None:
                 return False
+            if role_refs:
+                if not persona_role_agent_id:
+                    return False
+                role = await SqlRoleRelationships.read(
+                    session,
+                    SocialScope(
+                        tenant_id=tenant_id,
+                        channel_type=target[0],
+                        channel_instance_id=channel_instance_id,
+                        agent_id=persona_role_agent_id,
+                        user_id=target[2],
+                        conversation_id=conversation_id,
+                        direct=target[1] == "direct",
+                    ),
+                    source_message_id,
+                )
+                if role is None or role_refs != {role.source_ref}:
+                    return False
 
             if knowledge_ids:
                 knowledge_sources = await SqlAgentKnowledgeRepository.outbound_sources(
@@ -684,6 +708,11 @@ def build_container(
 
     engine = create_engine(settings.database_url)
     session_factory = create_session_factory(engine)
+    role_relationships = (
+        SqlRoleRelationships(session_factory)
+        if settings.persona_roles_enabled and settings.internal_api_token
+        else None
+    )
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     resolved_clock: Clock = clock or SystemClock()
     image_store = (
@@ -834,6 +863,7 @@ def build_container(
         require_specific_grants=settings.memory_privacy_controls_enabled,
         cross_session_memory_enabled=settings.cross_session_memory_enabled,
         clock=resolved_clock,
+        persona_role_agent_id=settings.agent_channel_user_id if role_relationships else "",
     )
 
     episodic_recall = SqlEpisodicRecall(
@@ -1079,6 +1109,7 @@ def build_container(
         access=access_service if settings.internal_api_token else None,
         social_enabled=settings.social_memory_enabled,
         developer_public=settings.developer_public,
+        role_relationships=role_relationships,
         agent_channel_user_id=settings.agent_channel_user_id,
         agent_display_name=settings.agent_display_name,
         tracer=tracer,
@@ -1282,6 +1313,7 @@ def build_container(
             send_ledger=SqlSendLedgerQuery(session_factory),
             preferences=preference_service,
             admin_gate=admin_gate,
+            role_consent=role_relationships,
             reflection=reflection_runner,
             nudge=nudge_responder,
             config=auto_reply_config,

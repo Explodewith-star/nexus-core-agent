@@ -56,6 +56,8 @@ from nexus.modules.conversation.infrastructure.models import (
     EpisodeSourceRow,
     MessageRow,
     PersonAliasRow,
+    PersonaRoleBindingRow,
+    PersonaRoleGrantRow,
     RelationshipStateRow,
     SocialDeliveryRow,
     SocialDeliverySourceRow,
@@ -540,6 +542,7 @@ class SqlSocialRepository:
         queued_at: datetime,
         track_relationship: bool = True,
         track_question_obligation: bool = False,
+        role_context_used: bool = False,
     ) -> None:
         if not parts or scope.user_id == scope.agent_id:
             raise InvalidValueError("有效互动必须有对端和发送内容")
@@ -590,6 +593,7 @@ class SqlSocialRepository:
                 queued_at=queued_at,
                 track_relationship=track_relationship,
                 track_question_obligation=track_question_obligation,
+                role_context_used=role_context_used,
             )
             .on_conflict_do_nothing()
         )
@@ -618,7 +622,11 @@ class SqlSocialRepository:
     ) -> None:
         await self._session.flush()
         body, is_sticker = _delivery_part(content)
-        if not body:
+        parts = content.get("parts")
+        is_voice = isinstance(parts, list) and any(
+            isinstance(part, Mapping) and part.get("type") == "voice" for part in parts
+        )
+        if not body and not is_voice:
             return
         message = await self._session.get(MessageRow, message_id)
         conversation = await self._session.get(ConversationRow, conversation_id)
@@ -664,6 +672,14 @@ class SqlSocialRepository:
             and body == row.expected_parts[len(row.received_ids)].strip()
             and is_sticker == body.startswith(STICKER_DELIVERY_PREFIX)
         ]
+        if any(row.role_context_used for row in (pending if is_voice else matching)):
+            # Protected reply echoes must never become an independent source of the role.
+            message.memory_learning_blocked = True
+            await self._session.execute(
+                pg_insert(EpisodeSourceBlockRow)
+                .values(message_id=message_id, tenant_id=tenant_id, reason_code="private")
+                .on_conflict_do_nothing()
+            )
         if len(matching) > 1:
             LOGGER.warning(
                 "social.confirmation_ambiguous",
@@ -885,6 +901,31 @@ class SqlSocialForgetter:
                 ConversationRow.channel_instance_id == identity[1],
             )
             if not predicates or set(predicates) & {"social", "relationship"}:
+                revoked_at = func.now()
+                bindings = (
+                    await session.scalars(
+                        update(PersonaRoleBindingRow)
+                        .where(
+                            PersonaRoleBindingRow.tenant_id == tenant_id,
+                            PersonaRoleBindingRow.channel_type == identity[0],
+                            PersonaRoleBindingRow.channel_instance_id == identity[1],
+                            PersonaRoleBindingRow.subject_id == identity[2],
+                            PersonaRoleBindingRow.revoked_at.is_(None),
+                        )
+                        .values(revoked_at=revoked_at)
+                        .returning(PersonaRoleBindingRow.binding_id)
+                    )
+                ).all()
+                if bindings:
+                    await session.execute(
+                        update(PersonaRoleGrantRow)
+                        .where(
+                            PersonaRoleGrantRow.binding_id.in_(bindings),
+                            PersonaRoleGrantRow.revoked_at.is_(None),
+                        )
+                        .values(revoked_at=revoked_at)
+                    )
+                    count += len(bindings)
                 legacy_agents = (
                     await session.scalars(
                         select(SocialRelationshipRow.agent_id).where(

@@ -23,6 +23,7 @@ from nexus.modules.conversation.application.ports import (
     InboundEventRecord,
     OutboxMessage,
 )
+from nexus.modules.conversation.application.role_relationships import is_role_consent
 from nexus.modules.conversation.domain.conversation import Conversation, ReceiveOutcome
 from nexus.modules.conversation.domain.knowledge import detect_teaching
 from nexus.modules.conversation.domain.memory_control import (
@@ -281,13 +282,15 @@ class ReceiveEventHandler:
         )
 
     def _blocks_memory_learning(self, command: ReceiveEventCommand) -> bool:
+        body = _event_text(command.content)
+        if is_role_consent(body):
+            return True
         if not self._memory_privacy_controls_enabled:
             return False
         if command.message is not None and (
             command.message.sender_channel_user_id == self._agent_channel_user_id
         ):
             return True
-        body = _event_text(command.content)
         if command.conversation_kind is ConversationKind.DIRECT:
             return memory_control(body).stop_write
         mentions = command.content.get("mentions")

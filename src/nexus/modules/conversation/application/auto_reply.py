@@ -68,7 +68,10 @@ from nexus.modules.conversation.application.person_directory import (
     LocalPersonDirectory,
     PersonDirectory,
 )
-from nexus.modules.conversation.application.personal_memory import PersonalMemory
+from nexus.modules.conversation.application.personal_memory import (
+    PersonalMemory,
+    PersonalMemoryReply,
+)
 from nexus.modules.conversation.application.ports import (
     ChannelDisplayNames,
     CommitmentMemoryManager,
@@ -107,6 +110,12 @@ from nexus.modules.conversation.application.prompt import (
     StableBlocks,
 )
 from nexus.modules.conversation.application.recall_scope import RecallScope, scope_for
+from nexus.modules.conversation.application.role_relationships import (
+    PRIVATE_WITHDRAW,
+    RoleConsentWriter,
+    consent_binding_id,
+    is_role_consent,
+)
 from nexus.modules.conversation.domain.alias import (
     equivalent_pairs,
     introduced_aliases,
@@ -135,6 +144,7 @@ from nexus.modules.conversation.domain.send_quota import (
     SendQuotaPolicy,
     SendScope,
 )
+from nexus.modules.conversation.domain.social import SocialScope
 from nexus.modules.conversation.domain.turn_plan import TurnCandidate, plan_turn
 from nexus.modules.conversation.domain.value_objects import ConversationKind, IncomingMessage
 from nexus.modules.knowledge.api import FactAudience
@@ -1384,6 +1394,7 @@ class AutoReplyWorker:
         nudge: NudgeResponder | None = None,
         preferences: PreferenceService | None = None,
         admin_gate: AccessAdminGate | None = None,
+        role_consent: RoleConsentWriter | None = None,
         image_store: ImageStore | None = None,
         tracer: Tracer | None = None,
         nudge_expression: NudgeExpressionGenerator | None = None,
@@ -1411,6 +1422,7 @@ class AutoReplyWorker:
         self._aliases = aliases
         self._forget_gate = forget_gate
         self._admin_gate = admin_gate
+        self._role_consent = role_consent
         self._image_store = image_store
         self._budget = budget
         self._send_ledger = send_ledger
@@ -1592,6 +1604,10 @@ class AutoReplyWorker:
                 covered=(head.message_id,),
             )
 
+        role_result = await self._intercept_role_consent(head)
+        if role_result is not None:
+            return await self._handle_forced(head, role_result, scanned=len(pending))
+
         if self._personal_memory is not None:
             personal = await self._personal_memory.intercept(
                 head, text=_text_of(head.content) or "", now=now
@@ -1648,6 +1664,9 @@ class AutoReplyWorker:
         if self._config.reconcile_shadow:
             await self._log_reconcile_shadow(head, turn, now=now)
         if turn.tail.message_id != head.message_id:
+            role_result = await self._intercept_role_consent(turn.tail)
+            if role_result is not None:
+                return await self._handle_forced(turn.tail, role_result, scanned=len(pending))
             if self._personal_memory is not None:
                 personal = await self._personal_memory.intercept(
                     turn.tail, text=_text_of(turn.tail.content) or "", now=now
@@ -2424,6 +2443,41 @@ class AutoReplyWorker:
             names=await self._speaker_names(item, safe),
         )
 
+    async def _intercept_role_consent(self, item: PendingMessage) -> PersonalMemoryReply | None:
+        command = (_text_of(item.content) or "").strip()
+        if not is_role_consent(command) or self._role_consent is None:
+            return None
+        if item.conversation_kind is not ConversationKind.DIRECT:
+            return PersonalMemoryReply("请在本人私聊管理角色关系。", action="memory_persona_role")
+        enabled = command != PRIVATE_WITHDRAW
+        binding_id = consent_binding_id(command)
+        if enabled and binding_id is None:
+            return PersonalMemoryReply(
+                "请用 /relation accept 和创造者给你的绑定编号确认。",
+                action="memory_persona_role",
+            )
+        changed = await self._role_consent.set_private_consent(
+            SocialScope(
+                tenant_id=item.tenant_id,
+                channel_type=item.channel_type,
+                channel_instance_id=item.channel_instance_id,
+                agent_id=self._config.agent_channel_user_id,
+                user_id=item.sender_channel_user_id,
+                conversation_id=item.conversation_id,
+                direct=True,
+            ),
+            item.message_id,
+            allow=enabled,
+            expected_binding_id=binding_id,
+        )
+        if changed:
+            message = (
+                "已允许在这段私聊中使用角色关系。" if enabled else "已撤销这段私聊的角色关系许可。"
+            )
+        else:
+            message = "没有可更改的角色关系，或这条指令已经处理。"
+        return PersonalMemoryReply(message, action="memory_persona_role")
+
     async def _handle_forced(
         self, item: PendingMessage, intercept: Any, *, scanned: int
     ) -> AutoReplyTick:
@@ -2868,6 +2922,15 @@ class AutoReplyWorker:
                     break
                 before_command.append(item)
             pending = before_command
+        if self._role_consent is not None:
+            before_consent: list[PendingMessage] = []
+            for item in pending:
+                if item.conversation_id == head.conversation_id and is_role_consent(
+                    _text_of(item.content) or ""
+                ):
+                    break
+                before_consent.append(item)
+            pending = before_consent
         if self._uses_interest_burst(head):
             return select_interest_burst(
                 pending,

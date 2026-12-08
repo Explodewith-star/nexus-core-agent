@@ -43,6 +43,8 @@ EXPECTED_TABLES = {
     "conversation_tasks",
     # conversation · 跨会话记忆（C1）
     "person_encounters",
+    "persona_role_bindings",
+    "persona_role_grants",
     # 按人聚合的投影（熟人册读它）。可重建，见 rebuild_person_summaries.py。
     "person_summaries",
     # 她的表情架：见过什么、收过什么、为什么收（V2.0）。

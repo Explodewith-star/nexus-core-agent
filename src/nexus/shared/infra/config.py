@@ -128,6 +128,10 @@ class Settings(BaseSettings):
     conversation_task_heartbeat_seconds: float = Field(default=20, gt=0)
     conversation_task_deadline_seconds: int = Field(default=1800, gt=0)
     conversation_task_max_attempts: int = Field(default=3, ge=1, le=10)
+    persona_roles_enabled: bool = Field(
+        default=False,
+        description="在已许可的微信本人私聊中按发件人加载大肥鱼角色关系。",
+    )
     social_memory_enabled: bool = Field(
         default=False, description="Source-backed names and delivery-confirmed social relationships"
     )
@@ -537,6 +541,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "启用 NEXUS_MEMORY_CORRECTIONS_ENABLED 时必须配置 NEXUS_INTERNAL_API_TOKEN"
             )
+        if self.persona_roles_enabled and not (
+            self.internal_api_token and self.agent_channel_user_id and self.owner_channel_user_id
+        ):
+            raise ValueError("启用 NEXUS_PERSONA_ROLES_ENABLED 时必须配置 Agent、创造者和内部令牌")
         if self.conversation_tasks_enabled and (
             not self.auto_reply_enabled or not self.agent_channel_user_id
         ):

@@ -27,6 +27,22 @@ class SqlChatTargetResolver:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
+    async def has_direct_identity(
+        self, *, tenant_id: str, channel_instance_id: str, channel_user_id: str
+    ) -> bool:
+        async with self._session_factory() as session:
+            return bool(
+                await session.scalar(
+                    select(ChannelIdentityRow.identity_id).where(
+                        ChannelIdentityRow.tenant_id == tenant_id,
+                        ChannelIdentityRow.channel_instance_id == channel_instance_id,
+                        ChannelIdentityRow.channel_type == "wechat_desktop",
+                        ChannelIdentityRow.channel_user_id == channel_user_id,
+                        ChannelIdentityRow.last_seen_at.is_not(None),
+                    )
+                )
+            )
+
     async def find_by_name(
         self, *, tenant_id: str, channel_instance_id: str, name: str
     ) -> Sequence[ChatTarget]:

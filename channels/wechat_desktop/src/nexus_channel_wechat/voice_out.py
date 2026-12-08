@@ -33,6 +33,7 @@ from nexus_channel_wechat.audio_win import (
 from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.foreground import foreground_window, is_send_safe
 from nexus_channel_wechat.sender import SendResult
+from nexus_channel_wechat.submission_guard import check_submission
 from nexus_channel_wechat.tts import TtsError, TtsResult
 from nexus_channel_wechat.wav import WavError, WavInfo, check_speakable, parse_wav
 
@@ -282,12 +283,13 @@ class VoiceSender:
             self._sleep(self._config.voice_tail_seconds)
             if not cable_capture_active(in_device.name, gui.pid):
                 raise AudioDeviceError("voice_capture_interrupted")
-            if before_submit is not None:
+            decline = check_submission()
+            if decline is None and before_submit is not None:
                 decline = before_submit()
-                if decline is not None:
-                    if self._cancel_recording(uia, display):
-                        return decline
-                    return SendResult(ok=False, detail="voice_cancel_unconfirmed", retryable=False)
+            if decline is not None:
+                if self._cancel_recording(uia, display):
+                    return decline
+                return SendResult(ok=False, detail="voice_cancel_unconfirmed", retryable=False)
             submitting = True
             if not uia.click_voice_control("send", display):
                 submitting = False

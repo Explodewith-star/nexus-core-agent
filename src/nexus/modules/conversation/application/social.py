@@ -42,6 +42,7 @@ class SocialRepository(Protocol):
         queued_at: datetime,
         track_relationship: bool = True,
         track_question_obligation: bool = False,
+        role_context_used: bool = False,
     ) -> None: ...
 
     async def confirm(

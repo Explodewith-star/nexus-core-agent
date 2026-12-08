@@ -30,6 +30,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, cast
 
 import redis
@@ -43,6 +44,7 @@ from nexus_channel_wechat.response_preflight import (
 )
 from nexus_channel_wechat.sender import OutboundSender, SendResult, visible_text
 from nexus_channel_wechat.sticker_delivery import StickerDeliveryJournal
+from nexus_channel_wechat.submission_guard import submission_guard
 
 LOGGER = logging.getLogger("nexus.channel.wechat.consumer")
 
@@ -330,6 +332,12 @@ class ResponseConsumer:
         source_fence_required = (
             isinstance(ext, dict) and ext.get("memory_source_fence_required") is True
         )
+        refs = ext.get("memory_source_refs") if isinstance(ext, dict) else ()
+        role_protected = isinstance(refs, list) and any(
+            isinstance(ref, str) and ref.startswith("persona_role:") for ref in refs
+        )
+        source_fence_required = source_fence_required or role_protected
+        final_check = partial(self._final_role_preflight, payload) if role_protected else None
         voice_hint = _voice_hint(payload)
         if voice_hint is not None:
             LOGGER.info(
@@ -444,30 +452,35 @@ class ResponseConsumer:
                     and voice_hint is not None
                     and at_ids == (voice_hint.get("requester_id"),)
                 )
-                result = self._send_text_part(
-                    str(conversation_id),
-                    value,
-                    quote_text=quote_text if index == 0 else "",
-                    voice_requested=voice_requested
-                    and index == 0
-                    and (
-                        (self._voice_pilot is None and not quote_text)
-                        or (
-                            self._voice_pilot is not None
-                            and len(texts) == 1
-                            and (not at_ids or can_speak_to_requester)
-                            and (not quote_target_id or explicit_group_voice)
-                        )
-                    ),
-                    at_ids=at_ids,
-                    payload=payload,
-                )
+                with submission_guard(final_check):
+                    result = self._send_text_part(
+                        str(conversation_id),
+                        value,
+                        quote_text=quote_text if index == 0 else "",
+                        voice_requested=voice_requested
+                        and index == 0
+                        and (
+                            (self._voice_pilot is None and not quote_text)
+                            or (
+                                self._voice_pilot is not None
+                                and len(texts) == 1
+                                and (not at_ids or can_speak_to_requester)
+                                and (not quote_target_id or explicit_group_voice)
+                            )
+                        ),
+                        at_ids=at_ids,
+                        payload=payload,
+                    )
                 if not result.ok and (result.declined or result.skipped or result.retryable):
                     self._redis.delete(status_key)
             else:
-                result = self._stickers.send(
-                    self._sender, part_key=part_key, conversation=str(conversation_id), md5=value
-                )
+                with submission_guard(final_check):
+                    result = self._stickers.send(
+                        self._sender,
+                        part_key=part_key,
+                        conversation=str(conversation_id),
+                        md5=value,
+                    )
             if result.declined:
                 # 主动放弃（表情没启用 / 面板上认不准）。既不算失败也不算待重试，
                 # 但**必须留痕**：否则"她为什么没发表情"永远查不到。
@@ -557,6 +570,18 @@ class ResponseConsumer:
         if declined_parts:
             return ConsumeStats(read=1, partial=1)
         return ConsumeStats(read=1, sent=1)
+
+    def _final_role_preflight(self, payload: dict[str, Any]) -> SendResult | None:
+        try:
+            if self._source_preflight is not None and self._source_preflight(payload):
+                return None
+        except SourcePreflightUnavailableError:
+            return SendResult(ok=False, detail="persona_role_preflight_unavailable", skipped=True)
+        except SourcePreflightRejectedError:
+            pass
+        return SendResult(
+            ok=False, detail="persona_role_preflight_denied", declined=True, retryable=False
+        )
 
     def _send_text_part(
         self,

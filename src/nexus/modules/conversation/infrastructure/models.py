@@ -709,6 +709,76 @@ class AgentStickerRow(Base):
     )
 
 
+class PersonaRoleBindingRow(Base):
+    __tablename__ = "persona_role_bindings"
+
+    binding_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_instance_id: Mapped[str] = mapped_column(Text, nullable=False)
+    channel_type: Mapped[str] = mapped_column(Text, nullable=False)
+    agent_id: Mapped[str] = mapped_column(Text, nullable=False)
+    subject_id: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    variant: Mapped[str] = mapped_column(Text, nullable=False)
+    bound_by: Mapped[str] = mapped_column(Text, nullable=False)
+    bound_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        CheckConstraint(
+            "channel_type = 'wechat_desktop' AND agent_id <> subject_id",
+            name="ck_persona_role_binding_scope",
+        ),
+        CheckConstraint(
+            "(role = 'mother' AND variant = 'unspecified') OR "
+            "(role = 'older_brother' AND variant IN ('unspecified', 'family', 'online'))",
+            name="ck_persona_role_binding_type",
+        ),
+        Index(
+            "uq_persona_role_active_subject",
+            "tenant_id",
+            "channel_instance_id",
+            "agent_id",
+            "subject_id",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+        Index(
+            "uq_persona_role_active_mother",
+            "tenant_id",
+            "channel_instance_id",
+            "agent_id",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL AND role = 'mother'"),
+        ),
+    )
+
+
+class PersonaRoleGrantRow(Base):
+    __tablename__ = "persona_role_grants"
+
+    grant_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    binding_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("persona_role_bindings.binding_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    source_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index(
+            "uq_persona_role_active_grant",
+            "binding_id",
+            "conversation_id",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+    )
+
+
 class SocialDeliveryRow(Base):
     __tablename__ = "social_deliveries"
 
@@ -735,6 +805,9 @@ class SocialDeliveryRow(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'pending'"))
     track_relationship: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
+    )
+    role_context_used: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
     )
     __table_args__ = (
         CheckConstraint(

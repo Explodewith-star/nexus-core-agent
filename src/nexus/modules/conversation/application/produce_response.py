@@ -66,6 +66,10 @@ from nexus.modules.conversation.application.response import (
     build_response,
     total_cost_micro_usd,
 )
+from nexus.modules.conversation.application.role_relationships import (
+    RoleRelationshipReader,
+    RoleUse,
+)
 from nexus.modules.conversation.application.sticker_collection import StickerCollectionService
 from nexus.modules.conversation.domain.autonomy import AutonomyBudget, AutonomyRules
 from nexus.modules.conversation.domain.mind import count_hostility, parse_appraisal
@@ -349,6 +353,7 @@ class ProduceResponseHandler:
         tracer: Tracer | None = None,
         voice: VoiceConfig | None = None,
         stickers: StickerCollectionService | None = None,
+        role_relationships: RoleRelationshipReader | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -370,6 +375,16 @@ class ProduceResponseHandler:
         self._voice = voice
         #: ``None`` = 不做表情收藏决策（默认，且默认还要影子模式）。
         self._stickers = stickers
+        self._role_relationships = role_relationships
+
+    async def _read_role(self, scope: SocialScope, message_id: str) -> RoleUse | None:
+        if self._role_relationships is None:
+            return None
+        try:
+            return await self._role_relationships.for_message(scope, message_id)
+        except Exception as exc:
+            LOGGER.warning("persona_role.read_failed", error_type=type(exc).__name__)
+            return None
 
     async def _collect_stickers(
         self,
@@ -621,6 +636,23 @@ class ProduceResponseHandler:
                     promoted_question = pending_questions[0]
                 social = None
                 social_enabled = self._social_enabled and bool(self._agent_channel_user_id)
+                role_use = None
+                if command.use_old_memory and not command.forced_reply and self._access is not None:
+                    role_use = await self._read_role(social_scope, command.message.message_id)
+                if role_use is not None:
+                    role_context = role_use.context()
+                    partner_context = "\n".join(filter(None, (partner_context, role_context)))
+                    command = replace(
+                        command,
+                        evidence=(
+                            *command.evidence,
+                            EvidenceItem(
+                                ref=f"doc:persona-role-{role_use.grant_id}", text=role_context
+                            ),
+                        ),
+                        memory_source_fence_required=True,
+                        memory_source_refs=(*command.memory_source_refs, role_use.source_ref),
+                    )
                 if command.use_old_memory and social_enabled:
                     social = await uow.social.context(
                         social_scope,
@@ -839,6 +871,16 @@ class ProduceResponseHandler:
                 if voice_hint is not None and reply.draft is not None and voice_request is not None:
                     spoken = _spoken_reply(reply.draft.text)
                     reply = replace(reply, draft=replace(reply.draft, text=spoken, parts=()))
+                if (
+                    role_use is not None
+                    and reply.sendable
+                    and reply.draft is not None
+                    and await self._read_role(social_scope, command.message.message_id) != role_use
+                ):
+                    reply = replace(
+                        reply,
+                        draft=replace(reply.draft, suppressed=True, reason="persona_role_changed"),
+                    )
                 response = _assemble(command, reply, now, voice=voice_hint)
                 # 影子模式只拦"本来会真的发出去"的那一档：被规则或门禁
                 # 拦下的回复本来就不发，加影子标记只会把审计搞乱。
@@ -919,6 +961,7 @@ class ProduceResponseHandler:
                         queued_at=now,
                         track_relationship=command.allow_memory_learning and social_enabled,
                         track_question_obligation=command.conversation_segments_enabled,
+                        **({"role_context_used": True} if role_use is not None else {}),
                     )
                 await _record_merged(uow, command, now)
 

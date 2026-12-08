@@ -32,6 +32,7 @@ from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.foreground import is_send_safe
 from nexus_channel_wechat.members import GroupMembers
 from nexus_channel_wechat.stickers import StickerEntry
+from nexus_channel_wechat.submission_guard import check_submission
 
 LOGGER = logging.getLogger("nexus.channel.wechat.sender")
 
@@ -558,6 +559,8 @@ class UiaSender:
                 if current != display:
                     opened = False
                     return SendResult(ok=False, detail="sticker_target_changed", skipped=True)
+            if (decline := check_submission()) is not None:
+                return decline
             attempting_click = True
             clicked_after = int(time.time())
             if not self._click(match.x, match.y):
@@ -712,6 +715,8 @@ class UiaSender:
                     return SendResult(
                         ok=False, detail=f"目标会话校验失败：{detail}", retryable=True
                     )
+            if (decline := check_submission()) is not None:
+                return decline
             resp = self._gui.send_msg(text, display, verify=self._config.send_verify, uia_only=True)
         except Exception as exc:
             LOGGER.error("发送异常 → %s：%s", display, exc)
@@ -795,6 +800,8 @@ class UiaSender:
 
         try:
             self._type_delay(len(text))
+            if (decline := check_submission()) is not None:
+                return decline
             resp = self._gui.at_member(member, text, who=display)
         except Exception as exc:
             # 与普通发送同一条规矩：弹层/点击中途异常时无法判断是否已发出
@@ -911,6 +918,8 @@ class UiaSender:
                     return SendResult(
                         ok=False, detail=f"目标会话校验失败：{detail}", retryable=True
                     )
+            if (decline := check_submission()) is not None:
+                return decline
             resp = self._gui.quote_msg_uia(
                 text,
                 who=display,

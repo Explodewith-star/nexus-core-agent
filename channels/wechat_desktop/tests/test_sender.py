@@ -20,6 +20,7 @@ from nexus_channel_wechat.config import ChannelConfig
 from nexus_channel_wechat.sender import SendResult, UiaSender
 from nexus_channel_wechat.sticker_panel import PanelMatch
 from nexus_channel_wechat.stickers import StickerEntry
+from nexus_channel_wechat.submission_guard import submission_guard
 
 GROUP_ID = "12345678@chatroom"
 FRIEND_ID = "wxid_friend_001"
@@ -336,6 +337,25 @@ def test_target_is_rechecked_after_typing_delay(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(sender, "_type_delay", switch_during_wait)
     result = sender.send_text(GROUP_ID, "你好")
     assert not result.ok
+    assert not gui.sent
+
+
+def test_revoked_role_after_typing_prevents_wechat_submission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gui = FakeGui(uia=FakeUia(current="测试群"))
+    sender = sender_with(gui=gui)
+    enabled = True
+
+    def revoke_during_wait(_: int) -> None:
+        nonlocal enabled
+        enabled = False
+
+    monkeypatch.setattr(sender, "_type_delay", revoke_during_wait)
+    with submission_guard(
+        lambda: None if enabled else SendResult(ok=False, declined=True, retryable=False)
+    ):
+        assert sender.send_text(GROUP_ID, "你好").declined
     assert not gui.sent
 
 
