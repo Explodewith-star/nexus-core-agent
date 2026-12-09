@@ -157,8 +157,16 @@ if /I not "%MODE%"=="platform" (
             call :prepare_voice_capture
             if errorlevel 1 echo [!] Could not prepare CABLE Output. Continuing channel startup.
         )
-        echo [i] Starting the WeChat channel.
-        start "Nexus-WeChat" /D "%ROOT%\channels\wechat_desktop" cmd /d /k "uv run python -m nexus_channel_wechat"
+        if not exist "%ROOT%\logs\" mkdir "%ROOT%\logs"
+        type nul >> "%ROOT%\logs\wechat-channel.log"
+        if errorlevel 1 (
+            echo [X] Could not open the WeChat channel log.
+            goto failed
+        )
+        set "PYTHONIOENCODING=utf-8"
+        echo [i] WeChat channel log: "%ROOT%\logs\wechat-channel.log"
+        rem Redirect in the child cmd so the app and vendor never write to its console.
+        start "Nexus-WeChat" /D "%ROOT%\channels\wechat_desktop" cmd /d /k uv run --locked python -m nexus_channel_wechat ^>^> "%ROOT%\logs\wechat-channel.log" 2^>^&1
     )
 )
 if /I "%MODE%"=="channel" goto success
