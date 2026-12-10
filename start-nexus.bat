@@ -6,6 +6,9 @@ rem Keep this file ASCII so cmd.exe can parse it in any console code page.
 
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+rem uv selects each project's environment from its working directory.
+set "VIRTUAL_ENV="
+if /I "%~1"=="--run-wechat-channel" goto run_channel
 set "MODE=%~1"
 set "LOCAL_ONLY="
 if /I "%MODE%"=="local" (
@@ -157,20 +160,15 @@ if /I not "%MODE%"=="platform" (
             call :prepare_voice_capture
             if errorlevel 1 echo [!] Could not prepare CABLE Output. Continuing channel startup.
         )
-        if not exist "%ROOT%\logs\" mkdir "%ROOT%\logs"
-        type nul >> "%ROOT%\logs\wechat-channel.log"
+        if defined CHANNEL_ONLY goto run_channel
+        start "Nexus-WeChat" /D "%ROOT%" "%ComSpec%" /d /c call "%~nx0" --run-wechat-channel
         if errorlevel 1 (
-            echo [X] Could not open the WeChat channel log.
+            echo [X] Could not open the WeChat channel window.
             goto failed
         )
-        set "PYTHONIOENCODING=utf-8"
-        echo [i] WeChat channel log: "%ROOT%\logs\wechat-channel.log"
-        rem Redirect in the child cmd so the app and vendor never write to its console.
-        start "Nexus-WeChat" /D "%ROOT%\channels\wechat_desktop" cmd /d /k uv run --locked python -m nexus_channel_wechat ^>^> "%ROOT%\logs\wechat-channel.log" 2^>^&1
     )
 )
-if /I "%MODE%"=="channel" goto success
-if /I "%MODE%"=="channel-dry" goto success
+if defined CHANNEL_ONLY goto success
 
 echo [i] Waiting for the platform health check.
 powershell -NoProfile -Command "for($i=0;$i -lt 40;$i++){try{$h=Invoke-RestMethod 'http://127.0.0.1:8000/health' -TimeoutSec 2; if($h.status -eq 'ok'){exit 0}}catch{}; Start-Sleep -Seconds 1}; exit 1"
@@ -187,6 +185,25 @@ exit /b 0
 :failed
 if not defined CHECK_ONLY pause
 exit /b 1
+
+:run_channel
+pushd "%ROOT%\channels\wechat_desktop" || goto failed
+if not exist "%ROOT%\logs\" mkdir "%ROOT%\logs"
+set "CHANNEL_LOG=%ROOT%\logs\wechat-channel.log"
+set "PYTHONIOENCODING=utf-8"
+echo [i] Starting the WeChat channel in this window. Press Ctrl+C to stop it.
+echo [i] WeChat channel log: "%CHANNEL_LOG%"
+rem Redirect inside a child cmd so QuickEdit cannot block app or vendor output.
+"%ComSpec%" /d /c uv run --locked python -u -m nexus_channel_wechat ^>^> "%CHANNEL_LOG%" 2^>^&1
+set "RESULT=%ERRORLEVEL%"
+popd
+if "%RESULT%"=="0" (
+    echo [i] WeChat channel stopped.
+) else (
+    echo [X] WeChat channel exited with code %RESULT%. See the log above.
+    pause
+)
+exit /b %RESULT%
 
 :prepare_voice_capture
 pushd "%ROOT%\channels\wechat_desktop" || exit /b 1

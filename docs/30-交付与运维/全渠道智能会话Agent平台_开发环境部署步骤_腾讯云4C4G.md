@@ -38,9 +38,11 @@ docker compose ps --all
 
 双击仓库里的 `start-nexus.bat` 即可。脚本会读取 `.env.cloud`。需要连接时，脚本会另开 SSH 窗口，完成登录后保持该窗口打开。一起启动平台及通道时，PostgreSQL 与 Redis 均需通过认证。
 
-云端平台已运行时，双击 `start-nexus-channel.bat` 单独启动微信通道。通道检查自己的 Redis 和平台健康接口，PostgreSQL 由平台访问。可在仓库目录运行 `.\start-nexus-channel.bat check` 只验证这两个依赖。
+云端平台已运行时，双击 `start-nexus-channel.bat` 单独启动微信通道。通道检查自己的 Redis 和平台健康接口，PostgreSQL 由平台访问。可在仓库目录运行 `.\start-nexus-channel.bat check` 只验证这两个依赖。使用 `.env.cloud` 时，连接地址以该文件为准，通道可能提示这些值覆盖了 `.env` 中的配置。
 
-Windows 启动脚本把微信通道的标准输出和错误输出追加到仓库的 `logs/wechat-channel.log`。可用 `Get-Content -Encoding UTF8 .\logs\wechat-channel.log -Tail 80` 查看最近日志。12 月 9 日的通道全停发生在控制台快速编辑选中文本后，发送线程写日志时阻塞，入站线程等待同一日志锁。把两路输出改到文件后，控制台文本选择不会阻塞通过该脚本启动的通道。
+单独启动通道时，启动窗口会等待通道进程退出。可在该窗口按 `Ctrl+C` 停止，Windows 询问是否终止批处理时输入 `Y`。同时启动平台和通道时，通道在单独的 `Nexus-WeChat` 窗口运行。通道异常退出时，所在窗口会显示退出码和日志路径。
+
+Windows 启动脚本把微信通道的标准输出和错误输出追加到仓库的 `logs/wechat-channel.log`。可在另一个 PowerShell 窗口运行 `Get-Content -Encoding UTF8 .\logs\wechat-channel.log -Tail 80 -Wait`，查看自检、首轮轮询和后续日志。12 月 9 日的通道全停发生在控制台快速编辑选中文本后，发送线程写日志时阻塞，入站线程等待同一日志锁。把两路输出改到文件后，控制台文本选择不会阻塞通过该脚本启动的通道。
 
 启用微信语音时，正常启动会校准 Windows 默认录音设备到 `CABLE Output`。启动窗口会报告校准结果，设备准备失败时通道仍继续启动。[录音设备与验证记录](../20-会话能力/微信语音出站.md#微信通道启动时校准-cable)
 
