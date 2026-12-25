@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 500" width="1040" height="500" role="img" aria-labelledby="title desc">
+  <title id="title">Nexus message flow</title>
+  <desc id="desc">The Windows WeChat adapter posts events to FastAPI. The platform stores inbound messages in PostgreSQL. A worker evaluates participation, context and output. A relay publishes approved replies from the outbox to Redis Streams. The adapter checks the response before sending.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0 0 6 3 0 6Z" fill="#167268"/></marker>
+    <style>
+      text{font-family:Arial,Helvetica,sans-serif;fill:#152e3f}
+      .label{font-size:15px;font-weight:700;letter-spacing:2px;fill:#176d65}
+      .name{font-size:22px;font-weight:700}
+      .sub{font-size:17px;fill:#445f6b}
+      .card{fill:#fff;stroke:#b8cfce;stroke-width:1.6}
+      .flow{fill:none;stroke:#167268;stroke-width:2.6;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1040" height="500" rx="20" fill="#f1f6f5"/>
+  <rect x="26" y="24" width="258" height="450" rx="16" fill="#dcece9"/>
+  <text class="label" x="50" y="61">WINDOWS ADAPTER</text>
+  <text class="label" x="330" y="61">NEXUS PLATFORM</text>
+  <text x="1005" y="61" text-anchor="end" class="sub">One event, one possible reply</text>
+  <rect class="card" x="46" y="94" width="218" height="114" rx="12"/>
+  <text class="name" x="65" y="130">WeChat Desktop</text>
+  <text class="sub" x="65" y="161">Read message</text>
+  <text class="sub" x="65" y="185">Map to event</text>
+  <rect class="card" x="334" y="94" width="282" height="114" rx="12"/>
+  <text class="name" x="356" y="130">FastAPI</text>
+  <text class="sub" x="356" y="161">POST /internal/events</text>
+  <text class="sub" x="356" y="185">Validate and deduplicate</text>
+  <rect class="card" x="696" y="94" width="310" height="114" rx="12"/>
+  <text class="name" x="718" y="130">PostgreSQL</text>
+  <text class="sub" x="718" y="161">Messages and identities</text>
+  <text class="sub" x="718" y="185">Facts and episode sources</text>
+  <path class="flow" d="M264 150H329"/>
+  <path class="flow" d="M616 150H691"/>
+  <path class="flow" d="M851 208V267"/>
+  <text class="sub" x="868" y="246">Poll pending</text>
+  <rect x="696" y="272" width="310" height="180" rx="12" fill="#14374a"/>
+  <g style="fill:white">
+    <text class="name" x="718" y="310" style="fill:white">Reply worker</text>
+    <text class="sub" x="718" y="343" style="fill:#d1edeb">Should it speak?</text>
+    <text class="sub" x="718" y="370" style="fill:#d1edeb">What can it disclose?</text>
+    <text class="sub" x="718" y="397" style="fill:#d1edeb">Generate and check output</text>
+    <text class="sub" x="718" y="431" style="fill:#ffda95">A decision can end in silence.</text>
+  </g>
+  <rect class="card" x="334" y="272" width="282" height="180" rx="12"/>
+  <text class="name" x="356" y="310">Outbox relay</text>
+  <text class="sub" x="356" y="340">Read committed responses</text>
+  <path d="M356 361H592" stroke="#c7dcd8" stroke-width="1.6"/>
+  <text class="name" x="356" y="398">Redis Streams</text>
+  <text class="sub" x="356" y="428">Publish response.ready</text>
+  <rect class="card" x="46" y="272" width="218" height="180" rx="12"/>
+  <text class="name" x="65" y="310">Delivery</text>
+  <text class="sub" x="65" y="343">Match instance</text>
+  <text class="sub" x="65" y="370">Check response ID</text>
+  <text class="sub" x="65" y="397">Run preflight</text>
+  <text class="sub" x="65" y="428">Send or skip</text>
+  <path class="flow" d="M696 325H621"/>
+  <path class="flow" d="M334 410H269"/>
+</svg>

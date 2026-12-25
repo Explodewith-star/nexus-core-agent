@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="380" viewBox="0 0 1040 380" role="img" aria-labelledby="title desc">
+  <title id="title">Which message gets a turn? Who can recall a private episode?</title>
+  <desc id="desc">Two offline results using synthetic data. Lin's direct mention m2 and follow-up m3 form one proposed turn. A private episode is eligible in Lin's direct chat on day zero, blocked in a group or for Bo, and below the recall threshold on day fifteen.</desc>
+  <style>
+    text{font-family:Arial,Helvetica,sans-serif;fill:#eff7fa}
+    .label,.id,.status{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+    .label{font-weight:bold;letter-spacing:1.6px;fill:#75e4cb;font-size:16px}
+    .title{font-weight:700;font-size:25px}
+    .id{font-size:17px;fill:#a3bece}
+    .detail{font-size:19px}
+    .status{font-size:17px;fill:#ffc28f;font-weight:bold;letter-spacing:1px}
+    .note{font-size:17px;fill:#bcd1de}
+    .ok{fill:#76efd0}
+    .pulse{opacity:0}
+    @media (prefers-reduced-motion:no-preference){
+      .pulse{animation:show 9s infinite}
+      .two{animation-delay:3s}
+      .three{animation-delay:6s}
+      @keyframes show{0%,33%,100%{opacity:0}5%,28%{opacity:1}}
+    }
+  </style>
+  <rect width="1040" height="380" rx="20" fill="#102332"/>
+  <path d="M515 32V348M36 295H480M550 295H1004" stroke="#30485c" stroke-width="1.5"/>
+  <text x="36" y="47" class="label">01   /   TURN PLANNER</text>
+  <text x="36" y="91" class="title">Four messages, one turn</text>
+  <rect x="27" y="155" width="459" height="81" rx="10" fill="#15413f"/>
+  <rect class="pulse" x="27" y="155" width="459" height="81" rx="10" fill="none" stroke="#6bddbf" stroke-width="2"/>
+  <g class="id">
+    <text x="40" y="141">m1</text><text x="94" y="141">Bo</text>
+    <text x="40" y="183" class="ok">m2</text><text x="94" y="183">Lin</text>
+    <text x="40" y="225" class="ok">m3</text><text x="94" y="225">Lin</text>
+    <text x="40" y="267">m4</text><text x="94" y="267">Bo</text>
+  </g>
+  <g class="detail">
+    <text x="164" y="141">Anyone around?</text>
+    <text x="164" y="183">@Nexus, suggest a film?</text>
+    <text x="164" y="225">Something under 90 minutes.</text>
+    <text x="164" y="267">I have popcorn.</text>
+  </g>
+  <text x="36" y="337" class="note">Target m2   ·   Include m3   ·   Supersede m1, m4</text>
+  <text x="550" y="47" class="label">02   /   PRIVATE MEMORY</text>
+  <text x="550" y="91" class="title">Same memory, different audience</text>
+  <rect x="541" y="112" width="469" height="43" rx="9" fill="#15413f"/>
+  <rect class="pulse two" x="541" y="112" width="469" height="43" rx="9" fill="none" stroke="#6bddbf" stroke-width="2"/>
+  <rect class="pulse three" x="541" y="239" width="469" height="42" rx="9" fill="none" stroke="#ffc28f" stroke-width="2"/>
+  <g class="id">
+    <text x="556" y="141">Day 0</text><text x="556" y="183">Day 0</text>
+    <text x="556" y="225">Day 0</text><text x="556" y="267">Day 15</text>
+  </g>
+  <g class="detail">
+    <text x="656" y="141">Lin · direct chat</text>
+    <text x="656" y="183">Lin · group chat</text>
+    <text x="656" y="225">Bo · direct chat</text>
+    <text x="656" y="267">Lin · direct chat</text>
+  </g>
+  <g text-anchor="end" class="status">
+    <text x="992" y="141" class="ok">ALLOW</text>
+    <text x="992" y="183">BLOCK</text><text x="992" y="225">BLOCK</text><text x="992" y="267">BLOCK</text>
+  </g>
+  <text x="550" y="337" class="note">Day 15 retention   ·   0.03125 falls below 0.05</text>
+</svg>
